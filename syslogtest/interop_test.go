@@ -90,7 +90,6 @@ func TestGoStdlibLogSyslogInterop(t *testing.T) {
 		if m.Framing != syslogtest.FramingNonTransparent || m.Facility != syslogtest.FacLocal0 || m.Severity != syslogtest.SevErr {
 			t.Fatalf("unexpected header: %+v", m)
 		}
-		// Non-transparent TCP strips the LF delimiter.
 		if m.AppName != "go-tcp-app" || m.Msg != "upstream failed" {
 			t.Fatalf("unexpected fields: app=%q msg=%q", m.AppName, m.Msg)
 		}
@@ -149,7 +148,6 @@ func TestPythonSysLogHandlerInterop(t *testing.T) {
 		script := fmt.Sprintf(`
 import logging, logging.handlers, socket
 
-# 1. Default Python SysLogHandler over TCP (NUL-terminated, no timestamp)
 l1 = logging.getLogger("py_default")
 l1.setLevel(logging.INFO)
 h1 = logging.handlers.SysLogHandler(address=(%q, %s), socktype=socket.SOCK_STREAM, facility=logging.handlers.SysLogHandler.LOG_LOCAL1)
@@ -158,7 +156,6 @@ l1.addHandler(h1)
 l1.warning("hello from python default")
 h1.close()
 
-# 2. RFC 3164 formatted via Python SysLogHandler over TCP (NUL-terminated)
 l2 = logging.getLogger("py_rfc3164")
 l2.setLevel(logging.INFO)
 h2 = logging.handlers.SysLogHandler(address=(%q, %s), socktype=socket.SOCK_STREAM, facility=logging.handlers.SysLogHandler.LOG_LOCAL2)
@@ -175,7 +172,6 @@ h2.close()
 			t.Fatalf("python3 failed: %v\n%s", err, out)
 		}
 
-		// Match by Facility rather than index because h1 and h2 use distinct TCP connections.
 		mDefault, err := srv.WaitFor(ctx, func(m syslogtest.Message) bool {
 			return m.Facility == syslogtest.FacLocal1
 		})
@@ -283,7 +279,6 @@ closelog();
 		t.Fatalf("perl Sys::Syslog failed: %v\n%s", err, out)
 	}
 
-	// Server skips Perl's empty 0-byte UDP probe so Wait(ctx, 1) returns the real log.
 	msgs, err := srv.Wait(ctx, 1)
 	if err != nil {
 		t.Fatal(err)

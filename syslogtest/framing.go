@@ -7,21 +7,13 @@ import (
 	"io"
 )
 
-const defaultMaxFrameSize = 1 << 20 // 1 MiB
+const defaultMaxFrameSize = 1 << 20
 
 var (
 	errInvalidFraming = errors.New("syslogtest: invalid stream framing")
 	errFrameTooLarge  = errors.New("syslogtest: frame exceeds maximum size")
 )
 
-// readFrame reads one RFC 6587 message from r, auto-detecting framing per
-// message. Leading ASCII digits '0'..'9' enter octet-counting (RFC 6587 §3.4.1,
-// where leading '0' fails as an invalid length); all other bytes enter
-// non-transparent framing delimited by LF, CRLF, or NUL (RFC 6587 §3.4.2).
-// Empty non-transparent frames are skipped.
-//
-// On error, readFrame returns any partial bytes already consumed so callers
-// can log diagnostics when a peer disconnects mid-frame.
 func readFrame(r *bufio.Reader, maxSize int) ([]byte, Framing, error) {
 	for {
 		first, err := r.Peek(1)
@@ -105,7 +97,6 @@ func readNonTransparentFrame(r *bufio.Reader, maxSize int) ([]byte, error) {
 		if b == 0 {
 			return buf, nil
 		}
-		// Allow a single trailing CR at maxSize when followed by LF.
 		if len(buf) == maxSize && b == '\r' {
 			next, peekErr := r.Peek(1)
 			if peekErr == nil && next[0] == '\n' {

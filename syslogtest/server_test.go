@@ -104,7 +104,6 @@ func TestServerTLSAndMTLS(t *testing.T) {
 		if cert == nil || srv.ClientTLSConfig() == nil {
 			t.Fatal("expected Certificate and ClientTLSConfig on TLS server")
 		}
-		// Mutating returned Certificate().Raw must not affect live handshakes.
 		cert.Raw[0] ^= 0xff
 
 		conn, err := tls.Dial("tcp", srv.Addr, srv.ClientTLSConfig())
@@ -147,7 +146,6 @@ func TestServerTLSAndMTLS(t *testing.T) {
 		srv.Start()
 		defer srv.Close()
 
-		// Caller's tls.Config must not be mutated.
 		if len(callerCfg.Certificates) != 0 {
 			t.Fatal("Start mutated caller's tls.Config")
 		}
@@ -277,7 +275,6 @@ func TestServerEmptyUDPDatagramIgnored(t *testing.T) {
 	}
 	defer conn.Close()
 
-	// Empty datagram (like Perl Sys::Syslog UDP probe) must be ignored.
 	if _, err := conn.Write(nil); err != nil {
 		t.Fatal(err)
 	}
@@ -307,7 +304,7 @@ func TestOnMessageSerializedAcrossConcurrentTCPConns(t *testing.T) {
 		if cur > maxActive.Load() {
 			maxActive.Store(cur)
 		}
-		_ = srv.Count() // must not deadlock
+		_ = srv.Count()
 		time.Sleep(2 * time.Millisecond)
 		hookCount.Add(1)
 		active.Add(-1)
@@ -385,7 +382,6 @@ func TestWaitWaitForResetAndOnMessage(t *testing.T) {
 	}
 	defer conn.Close()
 
-	// Verify OnMessage runs serialized and can safely call srv.Count().
 	var activeHooks atomic.Int32
 	var maxConcurrent atomic.Int32
 	var observed []int
@@ -394,7 +390,7 @@ func TestWaitWaitForResetAndOnMessage(t *testing.T) {
 		if cur > maxConcurrent.Load() {
 			maxConcurrent.Store(cur)
 		}
-		_ = srv.Count() // must not deadlock
+		_ = srv.Count()
 		observed = append(observed, m.Seq)
 		activeHooks.Add(-1)
 	})
@@ -419,18 +415,15 @@ func TestWaitWaitForResetAndOnMessage(t *testing.T) {
 		t.Fatalf("OnMessage ran concurrently: max=%d", maxConcurrent.Load())
 	}
 
-	// Wait(ctx, 0) returns immediately even with a canceled context.
 	canceledCtx, cancelNow := context.WithCancel(t.Context())
 	cancelNow()
 	if got, err := srv.Wait(canceledCtx, 0); err != nil || len(got) != 3 {
 		t.Fatalf("Wait(0) = (%d, %v)", len(got), err)
 	}
-	// Already-satisfied Wait takes precedence over canceled context.
 	if got, err := srv.Wait(canceledCtx, 2); err != nil || len(got) != 3 {
 		t.Fatalf("satisfied Wait on canceled ctx = (%d, %v)", len(got), err)
 	}
 
-	// WaitFor checks already-captured messages and can call srv.Count() without deadlock.
 	found, err := srv.WaitFor(canceledCtx, func(m Message) bool {
 		_ = srv.Count()
 		return m.MsgID == "M2"
@@ -439,7 +432,6 @@ func TestWaitWaitForResetAndOnMessage(t *testing.T) {
 		t.Fatalf("WaitFor existing = (%+v, %v)", found, err)
 	}
 
-	// Reset clears buffer and Count, while Seq stays monotonic.
 	srv.Reset()
 	if srv.Count() != 0 || len(srv.Messages()) != 0 {
 		t.Fatalf("after Reset: Count=%d", srv.Count())
@@ -528,7 +520,6 @@ func TestServerMisconfigurationAndCloseSafety(t *testing.T) {
 		s.Start()
 	})
 
-	// Close unblocks persistent TCP connection and Wait/WaitFor callers, and is idempotent.
 	srv := NewTCPServer()
 	keepAlive, err := net.Dial("tcp", srv.Addr)
 	if err != nil {
@@ -568,7 +559,6 @@ func TestServerMisconfigurationAndCloseSafety(t *testing.T) {
 func TestServerMismatchedProtocolLogsWithoutFailing(t *testing.T) {
 	ft := &fakeTB{TB: t}
 
-	// Plaintext TCP server receiving TLS ClientHello (0x16).
 	tcpSrv := NewTestTCPServer(ft)
 	c1, err := tls.Dial("tcp", tcpSrv.Addr, &tls.Config{InsecureSkipVerify: true})
 	if err == nil {
@@ -577,14 +567,12 @@ func TestServerMismatchedProtocolLogsWithoutFailing(t *testing.T) {
 	}
 	tcpSrv.Close()
 
-	// TLS server receiving plaintext.
 	tlsSrv := NewTestTLSServer(ft)
 	c2, err := net.Dial("tcp", tlsSrv.Addr)
 	if err != nil {
 		t.Fatal(err)
 	}
 	_, _ = c2.Write([]byte("<14>1 - host app - - - plaintext\n"))
-	// Wait for the server to reject the handshake and close the socket.
 	var drain [16]byte
 	_, _ = c2.Read(drain[:])
 	_ = c2.Close()
@@ -608,7 +596,6 @@ func TestServerSynctestDeterministic(t *testing.T) {
 			defer srv.Close()
 			defer cliConn.Close()
 
-			// Timeout advances instantly on the virtual clock.
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
 			partial, err := srv.Wait(ctx, 1)
@@ -616,7 +603,6 @@ func TestServerSynctestDeterministic(t *testing.T) {
 				t.Fatalf("Wait timeout = (%d, %v)", len(partial), err)
 			}
 
-			// Concurrent Reset while WaitFor is blocked; WaitFor must still match post-reset msg.
 			gotCh := make(chan Message, 1)
 			errCh := make(chan error, 1)
 			go func() {
@@ -643,7 +629,6 @@ func TestServerSynctestDeterministic(t *testing.T) {
 				}
 			}
 
-			// Close returns partial snapshot on unmet Wait.
 			waitRes := make(chan struct {
 				msgs []Message
 				err  error
@@ -691,8 +676,6 @@ func TestServerSynctestDeterministic(t *testing.T) {
 			tlsCli := tls.Client(rawCli, cliCfg)
 			defer tlsCli.Close()
 
-			// Certificate validity window must succeed at synctest's 2000-01-01 clock,
-			// and SessionTicketsDisabled prevents net.Pipe mTLS deadlock.
 			if err := tlsCli.HandshakeContext(t.Context()); err != nil {
 				t.Fatalf("TLS handshake inside synctest failed: %v", err)
 			}
@@ -709,8 +692,6 @@ func TestServerSynctestDeterministic(t *testing.T) {
 				t.Fatalf("WaitFor TLS = (%+v, %v)", msg, err)
 			}
 
-			// Closing while the net.Pipe client is not reading relies on synctest's
-			// deadlock detector to verify Close does not stall on close_notify.
 			srv.Close()
 		})
 	})

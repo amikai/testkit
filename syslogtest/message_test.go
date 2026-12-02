@@ -326,7 +326,6 @@ func TestParseMessageRFC3164AndGoLogSyslog(t *testing.T) {
 		if msg.Hostname != "devbox" || msg.AppName != "myservice" || msg.ProcID != "1234" {
 			t.Fatalf("parsed = (%q, %q, %q)", msg.Hostname, msg.AppName, msg.ProcID)
 		}
-		// UDP raw newline preserved verbatim.
 		if msg.Msg != "hello world\n" {
 			t.Fatalf("Msg = %q, want %q", msg.Msg, "hello world\n")
 		}
@@ -386,7 +385,6 @@ func TestParseMessagePRIAndMutationIsolation(t *testing.T) {
 		}
 	}
 
-	// Valid boundary PRI values 0 and 191.
 	m0, err := ParseMessage([]byte("<0>1 - - - - - - zero"))
 	if err != nil || m0.Facility != FacKern || m0.Severity != SevEmerg || m0.PRI() != 0 {
 		t.Fatalf("PRI 0 failed: %+v err=%v", m0, err)
@@ -396,7 +394,6 @@ func TestParseMessagePRIAndMutationIsolation(t *testing.T) {
 		t.Fatalf("PRI 191 failed: %+v err=%v", m191, err)
 	}
 
-	// Mutating input slice must not affect msg.Raw.
 	in := []byte("<14>1 - - - - - - hi")
 	msg, err := ParseMessage(in)
 	if err != nil {

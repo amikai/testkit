@@ -6,8 +6,6 @@ import (
 	"time"
 )
 
-// memPacketConn is an in-memory datagram endpoint backed by bubble-local
-// channels for deterministic testing/synctest tests.
 type memPacketConn struct {
 	mu        *sync.Mutex
 	localAddr *net.UDPAddr
@@ -95,8 +93,6 @@ func (c *memPacketConn) Close() error {
 	return nil
 }
 
-// memListener is an in-memory net.Listener backed by net.Pipe for
-// deterministic testing/synctest stream and TLS tests.
 type memListener struct {
 	addr   net.Addr
 	accept chan net.Conn

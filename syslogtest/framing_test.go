@@ -17,14 +17,13 @@ func TestReadFrameMixedAndDelimiters(t *testing.T) {
 
 	var stream bytes.Buffer
 	fmt.Fprintf(&stream, "%d %s", len(multiline), multiline)
-	stream.WriteString("\n") // blank line after octet-counted frame must be skipped
+	stream.WriteString("\n")
 	stream.WriteString("<14>1 - host app - - - lf-frame\n")
 	stream.WriteString("<14>1 - host app - - - crlf-frame\r\n")
 	stream.WriteString("<14>1 - host app - - - nul-frame\x00")
 	fmt.Fprintf(&stream, "%d %s", len(utf8Msg), utf8Msg)
 	stream.WriteString("<14>1 - host app - - - eof-unterminated")
 
-	// Wrap with OneByteReader to stress split reads across every boundary.
 	br := bufio.NewReader(iotest.OneByteReader(&stream))
 
 	type want struct {

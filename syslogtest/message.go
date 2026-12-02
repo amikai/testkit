@@ -3,6 +3,7 @@ package syslogtest
 import (
 	"bytes"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"net/netip"
@@ -188,14 +189,12 @@ type Message struct {
 	ReceivedAt time.Time            // UTC arrival time recorded by Server
 	RemoteAddr string               // unmapped sender ip:port or unix socket address
 	Framing    Framing              // transport framing detected for this message
-	TLS        *tls.ConnectionState // read-only TLS state snapshot; non-nil on TLS connections
+	TLS        *tls.ConnectionState // TLS connection state; non-nil on TLS connections
 
-	// Raw wire bytes and parse outcome.
 	Raw      []byte
 	Format   Format
 	ParseErr error
 
-	// Parsed syslog fields.
 	Facility       Facility
 	Severity       Severity
 	Timestamp      time.Time   // zero when NILVALUE "-" or unparsed; year 0000 UTC for RFC 3164 Stamp
@@ -242,8 +241,36 @@ func cloneMessage(m Message) Message {
 		}
 		m.StructuredData = sd
 	}
-	// TLS points to an immutable per-connection snapshot captured after handshake.
+	if m.TLS != nil {
+		m.TLS = cloneTLSState(m.TLS)
+	}
 	return m
+}
+
+func cloneTLSState(src *tls.ConnectionState) *tls.ConnectionState {
+	cp := *src
+	if src.PeerCertificates != nil {
+		cp.PeerCertificates = append([]*x509.Certificate(nil), src.PeerCertificates...)
+	}
+	if src.VerifiedChains != nil {
+		cp.VerifiedChains = make([][]*x509.Certificate, len(src.VerifiedChains))
+		for i, chain := range src.VerifiedChains {
+			cp.VerifiedChains[i] = append([]*x509.Certificate(nil), chain...)
+		}
+	}
+	if src.SignedCertificateTimestamps != nil {
+		cp.SignedCertificateTimestamps = make([][]byte, len(src.SignedCertificateTimestamps))
+		for i, sct := range src.SignedCertificateTimestamps {
+			cp.SignedCertificateTimestamps[i] = append([]byte(nil), sct...)
+		}
+	}
+	if src.OCSPResponse != nil {
+		cp.OCSPResponse = append([]byte(nil), src.OCSPResponse...)
+	}
+	if src.TLSUnique != nil {
+		cp.TLSUnique = append([]byte(nil), src.TLSUnique...)
+	}
+	return &cp
 }
 
 // ParseMessage decodes a single RFC 5424 or RFC 3164 syslog message from b.
@@ -348,7 +375,6 @@ func parseRFC5424(msg *Message, rest []byte) error {
 	var tok []byte
 	var ok bool
 
-	// TIMESTAMP
 	tok, rest, ok = cutSP(rest)
 	if !ok || len(tok) == 0 {
 		return fmt.Errorf("%w: missing timestamp", ErrInvalidRFC5424)
@@ -365,7 +391,6 @@ func parseRFC5424(msg *Message, rest []byte) error {
 		}
 	}
 
-	// HOSTNAME (max 255)
 	tok, rest, ok = cutSP(rest)
 	if !ok || !isPrintUSASCII(tok) {
 		return fmt.Errorf("%w: invalid hostname", ErrInvalidRFC5424)
@@ -375,7 +400,6 @@ func parseRFC5424(msg *Message, rest []byte) error {
 	}
 	msg.Hostname = nilOrString(tok)
 
-	// APP-NAME (max 48)
 	tok, rest, ok = cutSP(rest)
 	if !ok || !isPrintUSASCII(tok) {
 		return fmt.Errorf("%w: invalid app-name", ErrInvalidRFC5424)
@@ -385,7 +409,6 @@ func parseRFC5424(msg *Message, rest []byte) error {
 	}
 	msg.AppName = nilOrString(tok)
 
-	// PROCID (max 128)
 	tok, rest, ok = cutSP(rest)
 	if !ok || !isPrintUSASCII(tok) {
 		return fmt.Errorf("%w: invalid procid", ErrInvalidRFC5424)
@@ -395,7 +418,6 @@ func parseRFC5424(msg *Message, rest []byte) error {
 	}
 	msg.ProcID = nilOrString(tok)
 
-	// MSGID (max 32)
 	tok, rest, ok = cutSP(rest)
 	if !ok || !isPrintUSASCII(tok) {
 		return fmt.Errorf("%w: invalid msgid", ErrInvalidRFC5424)
@@ -405,7 +427,6 @@ func parseRFC5424(msg *Message, rest []byte) error {
 	}
 	msg.MsgID = nilOrString(tok)
 
-	// STRUCTURED-DATA
 	sd, rem, sdSoftErr, fatalErr := parseStructuredData(rest)
 	if fatalErr != nil {
 		return fatalErr
@@ -413,7 +434,6 @@ func parseRFC5424(msg *Message, rest []byte) error {
 	recordErr(sdSoftErr)
 	msg.StructuredData = sd
 
-	// Optional [SP MSG]
 	if len(rem) == 0 {
 		return firstErr
 	}
@@ -434,9 +454,6 @@ func parseRFC5424(msg *Message, rest []byte) error {
 	return firstErr
 }
 
-// parseRFC5424Timestamp validates RFC 5424 §6.2.3 timestamp spelling while still
-// decoding valid RFC 3339 timestamps (such as Go's time.RFC3339Nano) so callers
-// get a populated Timestamp alongside any strict conformance error.
 func parseRFC5424Timestamp(s string) (ts time.Time, strictErr error, parseErr error) {
 	ts, parseErr = time.Parse(time.RFC3339Nano, s)
 	if parseErr != nil {
@@ -449,7 +466,6 @@ func parseRFC5424Timestamp(s string) (ts time.Time, strictErr error, parseErr er
 }
 
 func validateRFC5424TimestampSyntax(s string) error {
-	// Minimum: "YYYY-MM-DDTHH:MM:SSZ" (20 bytes)
 	if len(s) < 20 {
 		return errors.New("too short")
 	}
@@ -507,10 +523,6 @@ func parseStructuredData(b []byte) (elems []SDElement, rem []byte, softErr error
 		return nil, nil, nil, fmt.Errorf("%w: missing structured data", ErrInvalidRFC5424)
 	}
 	if b[0] == '-' {
-		if len(b) == 1 || b[1] == ' ' {
-			return nil, b[1:], nil, nil
-		}
-		// Keep decoding if trailing bytes exist (e.g. "-\n" over UDP).
 		return nil, b[1:], nil, nil
 	}
 	if b[0] != '[' {
@@ -520,7 +532,7 @@ func parseStructuredData(b []byte) (elems []SDElement, rem []byte, softErr error
 	seenIDs := make(map[string]struct{})
 	i := 0
 	for i < len(b) && b[i] == '[' {
-		i++ // consume '['
+		i++
 		idStart := i
 		for i < len(b) && isSDNameChar(b[i]) {
 			i++
@@ -542,7 +554,7 @@ func parseStructuredData(b []byte) (elems []SDElement, rem []byte, softErr error
 
 		el := SDElement{ID: id}
 		for i < len(b) && b[i] == ' ' {
-			i++ // consume SP
+			i++
 			nameStart := i
 			for i < len(b) && isSDNameChar(b[i]) {
 				i++
@@ -558,7 +570,7 @@ func parseStructuredData(b []byte) (elems []SDElement, rem []byte, softErr error
 			if i+1 >= len(b) || b[i] != '=' || b[i+1] != '"' {
 				return nil, nil, nil, fmt.Errorf("%w: expected =\" after SD-PARAM name %q", ErrInvalidRFC5424, name)
 			}
-			i += 2 // consume ="
+			i += 2
 
 			var val strings.Builder
 			closed := false
@@ -604,7 +616,7 @@ func parseStructuredData(b []byte) (elems []SDElement, rem []byte, softErr error
 		if i >= len(b) || b[i] != ']' {
 			return nil, nil, nil, fmt.Errorf("%w: expected ']' closing SD-ELEMENT %q", ErrInvalidRFC5424, el.ID)
 		}
-		i++ // consume ']'
+		i++
 		elems = append(elems, el)
 	}
 
@@ -637,8 +649,6 @@ func parseRFC3164(msg *Message, rest []byte) error {
 			}
 			afterTS = rem
 		} else {
-			// RFC 3164 §4.3.2 fallback: record missing timestamp error while still
-			// populating Tag/Msg (e.g. default Python SysLogHandler "<PRI>tag: msg").
 			first, tailRem, sp := cutSP(rest)
 			if !sp {
 				first = rest
@@ -726,7 +736,6 @@ func parseExactRFC3164Stamp(b []byte) (time.Time, bool) {
 	if !monthOK {
 		return time.Time{}, false
 	}
-	// Day: either " 1".." 9" or "10".."31" (no leading zero like "05").
 	if b[4] == ' ' {
 		if b[5] < '1' || b[5] > '9' {
 			return time.Time{}, false
@@ -750,8 +759,6 @@ func parseExactRFC3164Stamp(b []byte) (time.Time, bool) {
 	return ts, true
 }
 
-// splitBSDTag parses a BSD syslog tag token such as "app:", "app[123]:", or
-// "app[123]:msg".
 func splitBSDTag(tok []byte) (app, proc string, tail []byte, ok bool) {
 	colon := bytes.IndexByte(tok, ':')
 	if colon <= 0 {
@@ -800,9 +807,6 @@ func isIPOrAddrPort(b []byte) bool {
 	return false
 }
 
-// validateSDID checks RFC 5424 §6.3.2 enterprise SD-ID syntax ("name@PEN") when
-// an '@' is present. PEN must be one or more dot-separated non-empty decimal
-// segments.
 func validateSDID(id string) error {
 	at := strings.IndexByte(id, '@')
 	if at < 0 {
