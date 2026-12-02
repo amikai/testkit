@@ -1,0 +1,776 @@
+package syslogtest
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"errors"
+	"fmt"
+	"math/big"
+	"net"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"testing/synctest"
+	"time"
+)
+
+func TestServerUDP(t *testing.T) {
+	srv := NewTestUDPServer(t)
+
+	conn, err := net.Dial("udp", srv.Addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	wire := `<34>1 2026-12-02T19:40:00Z host app 123 AUTH_LOGIN [auth@32473 user="alice"] login ok`
+	if _, err := conn.Write([]byte(wire)); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	msg, err := srv.WaitFor(ctx, func(m Message) bool { return m.MsgID == "AUTH_LOGIN" })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if msg.ParseErr != nil {
+		t.Fatalf("unexpected ParseErr: %v", msg.ParseErr)
+	}
+	if msg.Seq != 1 || msg.Framing != FramingNone || msg.TLS != nil {
+		t.Fatalf("metadata = seq:%d framing:%v tls:%v", msg.Seq, msg.Framing, msg.TLS)
+	}
+	if msg.RemoteAddr == "" || msg.ReceivedAt.IsZero() {
+		t.Fatalf("missing remote/receivedAt: %+v", msg)
+	}
+	if u, ok := msg.SDParam("auth@32473", "user"); !ok || u != "alice" {
+		t.Fatalf("SDParam = (%q, %v)", u, ok)
+	}
+	if srv.Count() != 1 || len(srv.Messages()) != 1 {
+		t.Fatalf("Count=%d len(Messages)=%d", srv.Count(), len(srv.Messages()))
+	}
+}
+
+func TestServerTCPFraming(t *testing.T) {
+	srv := NewTestTCPServer(t)
+
+	conn, err := net.Dial("tcp", srv.Addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	multi := "<14>1 2026-12-02T19:40:00Z host app - M1 - line1\nline2"
+	line := "<14>1 2026-12-02T19:40:01Z host app - M2 - newline-framed"
+	nul := "<14>1 2026-12-02T19:40:02Z host app - M3 - nul-framed"
+
+	if _, err := fmt.Fprintf(conn, "%d %s%s\r\n%s\x00", len(multi), multi, line, nul); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	msgs, err := srv.Wait(ctx, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(msgs) != 3 {
+		t.Fatalf("len(msgs) = %d, want 3", len(msgs))
+	}
+	if msgs[0].Framing != FramingOctetCounting || msgs[0].Msg != "line1\nline2" {
+		t.Fatalf("msg[0] = framing:%v msg:%q", msgs[0].Framing, msgs[0].Msg)
+	}
+	if msgs[1].Framing != FramingNonTransparent || msgs[1].Msg != "newline-framed" {
+		t.Fatalf("msg[1] = framing:%v msg:%q", msgs[1].Framing, msgs[1].Msg)
+	}
+	if msgs[2].Framing != FramingNonTransparent || msgs[2].Msg != "nul-framed" {
+		t.Fatalf("msg[2] = framing:%v msg:%q", msgs[2].Framing, msgs[2].Msg)
+	}
+}
+
+func TestServerTLSAndMTLS(t *testing.T) {
+	t.Run("DefaultSelfSignedTLS", func(t *testing.T) {
+		srv := NewTestTLSServer(t)
+		cert := srv.Certificate()
+		if cert == nil || srv.ClientTLSConfig() == nil {
+			t.Fatal("expected Certificate and ClientTLSConfig on TLS server")
+		}
+		// Mutating returned Certificate().Raw must not affect live handshakes.
+		cert.Raw[0] ^= 0xff
+
+		conn, err := tls.Dial("tcp", srv.Addr, srv.ClientTLSConfig())
+		if err != nil {
+			t.Fatalf("tls.Dial: %v", err)
+		}
+		defer conn.Close()
+
+		payload := `<14>1 2026-12-02T19:40:00Z host tlsapp - TLS1 - secret log`
+		if _, err := fmt.Fprintf(conn, "%d %s", len(payload), payload); err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		msg, err := srv.WaitFor(ctx, func(m Message) bool { return m.MsgID == "TLS1" })
+		if err != nil {
+			t.Fatal(err)
+		}
+		if msg.ParseErr != nil {
+			t.Fatalf("ParseErr: %v", msg.ParseErr)
+		}
+		if msg.Framing != FramingOctetCounting || msg.TLS == nil || !msg.TLS.HandshakeComplete {
+			t.Fatalf("unexpected TLS metadata: framing=%v tls=%+v", msg.Framing, msg.TLS)
+		}
+	})
+
+	t.Run("AutoFilledServerCertForMTLS", func(t *testing.T) {
+		clientCert, clientLeaf := generateTestClientCert(t, "syslog-client")
+		clientPool := x509.NewCertPool()
+		clientPool.AddCert(clientLeaf)
+
+		callerCfg := &tls.Config{
+			ClientAuth: tls.RequireAndVerifyClientCert,
+			ClientCAs:  clientPool,
+		}
+
+		srv := NewUnstartedServer()
+		srv.TLS = callerCfg
+		srv.Start()
+		defer srv.Close()
+
+		// Caller's tls.Config must not be mutated.
+		if len(callerCfg.Certificates) != 0 {
+			t.Fatal("Start mutated caller's tls.Config")
+		}
+
+		cliCfg := srv.ClientTLSConfig()
+		if cliCfg == nil {
+			t.Fatal("expected auto-generated ClientTLSConfig for mTLS")
+		}
+		cliCfg.Certificates = []tls.Certificate{clientCert}
+
+		conn, err := tls.Dial("tcp", srv.Addr, cliCfg)
+		if err != nil {
+			t.Fatalf("mTLS dial failed: %v", err)
+		}
+		defer conn.Close()
+
+		payload := `<14>1 2026-12-02T19:40:00Z host mtls - MTLS1 - authenticated`
+		if _, err := fmt.Fprintf(conn, "%d %s", len(payload), payload); err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		msg, err := srv.WaitFor(ctx, func(m Message) bool { return m.MsgID == "MTLS1" })
+		if err != nil {
+			t.Fatal(err)
+		}
+		if msg.TLS == nil || len(msg.TLS.PeerCertificates) != 1 || msg.TLS.PeerCertificates[0].Subject.CommonName != "syslog-client" {
+			t.Fatalf("unexpected PeerCertificates: %+v", msg.TLS)
+		}
+	})
+}
+
+func shortTempDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	// macOS sockaddr_un.sun_path is limited to 104 bytes.
+	if len(dir)+32 <= 100 {
+		return dir
+	}
+	short, err := os.MkdirTemp("/tmp", "st-*")
+	if err != nil {
+		return dir
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(short) })
+	return short
+}
+
+func TestServerUnixSockets(t *testing.T) {
+	if runtime.GOOS == "windows" || runtime.GOOS == "plan9" {
+		t.Skip("unix sockets not supported on " + runtime.GOOS)
+	}
+
+	t.Run("unixgram", func(t *testing.T) {
+		sock := filepath.Join(shortTempDir(t), "syslog.sock")
+		pc, err := net.ListenPacket("unixgram", sock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv := NewUnstartedServer()
+		srv.PacketConn = pc
+		srv.Start()
+		defer srv.Close()
+
+		if srv.Addr != sock {
+			t.Fatalf("Addr = %q, want %q", srv.Addr, sock)
+		}
+
+		c, err := net.Dial("unixgram", srv.Addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+
+		if _, err := c.Write([]byte("<30>Dec  2 19:40:00 app[1]: via unixgram\n")); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		msgs, err := srv.Wait(ctx, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if msgs[0].ParseErr != nil || msgs[0].AppName != "app" || msgs[0].Msg != "via unixgram\n" {
+			t.Fatalf("unexpected msg: %+v", msgs[0])
+		}
+	})
+
+	t.Run("unix_stream", func(t *testing.T) {
+		sock := filepath.Join(shortTempDir(t), "syslog-stream.sock")
+		ln, err := net.Listen("unix", sock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv := NewUnstartedServer()
+		srv.Listener = ln
+		srv.Start()
+		defer srv.Close()
+
+		c, err := net.Dial("unix", srv.Addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+
+		if _, err := c.Write([]byte("<30>Dec  2 19:40:00 app[2]: via unix stream\n")); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		msgs, err := srv.Wait(ctx, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if msgs[0].ParseErr != nil || msgs[0].AppName != "app" || msgs[0].Msg != "via unix stream" {
+			t.Fatalf("unexpected msg: %+v", msgs[0])
+		}
+	})
+}
+
+func TestServerEmptyUDPDatagramIgnored(t *testing.T) {
+	srv := NewTestUDPServer(t)
+
+	conn, err := net.Dial("udp", srv.Addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	// Empty datagram (like Perl Sys::Syslog UDP probe) must be ignored.
+	if _, err := conn.Write(nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Write([]byte("<14>1 - host app - REAL - after empty")); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	msgs, err := srv.Wait(ctx, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(msgs) != 1 || msgs[0].MsgID != "REAL" || msgs[0].ParseErr != nil {
+		t.Fatalf("unexpected msgs: %+v", msgs)
+	}
+}
+
+func TestOnMessageSerializedAcrossConcurrentTCPConns(t *testing.T) {
+	srv := NewTestTCPServer(t)
+
+	var active atomic.Int32
+	var maxActive atomic.Int32
+	var hookCount atomic.Int32
+	srv.SetOnMessage(func(Message) {
+		cur := active.Add(1)
+		if cur > maxActive.Load() {
+			maxActive.Store(cur)
+		}
+		_ = srv.Count() // must not deadlock
+		time.Sleep(2 * time.Millisecond)
+		hookCount.Add(1)
+		active.Add(-1)
+	})
+
+	var sendWG sync.WaitGroup
+	for id := range 2 {
+		sendWG.Add(1)
+		go func(connID int) {
+			defer sendWG.Done()
+			c, err := net.Dial("tcp", srv.Addr)
+			if err != nil {
+				t.Errorf("dial %d: %v", connID, err)
+				return
+			}
+			defer c.Close()
+			for i := range 5 {
+				_, _ = fmt.Fprintf(c, "<14>1 - host app - C%d_%d - msg\n", connID, i)
+			}
+		}(id)
+	}
+	sendWG.Wait()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if _, err := srv.Wait(ctx, 10); err != nil {
+		t.Fatal(err)
+	}
+	srv.Close()
+
+	if maxActive.Load() > 1 {
+		t.Fatalf("OnMessage ran concurrently across TCP conns: maxActive=%d", maxActive.Load())
+	}
+	if hookCount.Load() != 10 {
+		t.Fatalf("hookCount = %d, want 10", hookCount.Load())
+	}
+}
+
+func TestWaitUnblockedByTerminalReceiveError(t *testing.T) {
+	ft := &fakeTB{TB: t}
+	termErr := errors.New("injected read failure")
+	srv := NewUnstartedServer()
+	srv.t = ft
+	srv.PacketConn = failingPacketConn{err: termErr}
+	srv.Start()
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if _, err := srv.Wait(ctx, 1); !errors.Is(err, termErr) {
+		t.Fatalf("Wait err = %v, want %v", err, termErr)
+	}
+	if _, err := srv.WaitFor(ctx, func(Message) bool { return true }); !errors.Is(err, termErr) {
+		t.Fatalf("WaitFor err = %v, want %v", err, termErr)
+	}
+}
+
+type failingPacketConn struct {
+	net.PacketConn
+	err error
+}
+
+func (f failingPacketConn) LocalAddr() net.Addr {
+	return &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 51400}
+}
+func (f failingPacketConn) ReadFrom([]byte) (int, net.Addr, error) { return 0, nil, f.err }
+func (f failingPacketConn) Close() error                           { return nil }
+
+func TestWaitWaitForResetAndOnMessage(t *testing.T) {
+	srv := NewTestUDPServer(t)
+
+	conn, err := net.Dial("udp", srv.Addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	// Verify OnMessage runs serialized and can safely call srv.Count().
+	var activeHooks atomic.Int32
+	var maxConcurrent atomic.Int32
+	var observed []int
+	srv.SetOnMessage(func(m Message) {
+		cur := activeHooks.Add(1)
+		if cur > maxConcurrent.Load() {
+			maxConcurrent.Store(cur)
+		}
+		_ = srv.Count() // must not deadlock
+		observed = append(observed, m.Seq)
+		activeHooks.Add(-1)
+	})
+
+	for i := 1; i <= 3; i++ {
+		_, err := fmt.Fprintf(conn, "<14>1 - host app - M%d - msg-%d", i, i)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	msgs, err := srv.Wait(ctx, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(msgs) != 3 || msgs[0].Seq != 1 || msgs[2].Seq != 3 {
+		t.Fatalf("unexpected msgs: %+v", msgs)
+	}
+	if maxConcurrent.Load() > 1 {
+		t.Fatalf("OnMessage ran concurrently: max=%d", maxConcurrent.Load())
+	}
+
+	// Wait(ctx, 0) returns immediately even with a canceled context.
+	canceledCtx, cancelNow := context.WithCancel(t.Context())
+	cancelNow()
+	if got, err := srv.Wait(canceledCtx, 0); err != nil || len(got) != 3 {
+		t.Fatalf("Wait(0) = (%d, %v)", len(got), err)
+	}
+	// Already-satisfied Wait takes precedence over canceled context.
+	if got, err := srv.Wait(canceledCtx, 2); err != nil || len(got) != 3 {
+		t.Fatalf("satisfied Wait on canceled ctx = (%d, %v)", len(got), err)
+	}
+
+	// WaitFor checks already-captured messages and can call srv.Count() without deadlock.
+	found, err := srv.WaitFor(canceledCtx, func(m Message) bool {
+		_ = srv.Count()
+		return m.MsgID == "M2"
+	})
+	if err != nil || found.Seq != 2 {
+		t.Fatalf("WaitFor existing = (%+v, %v)", found, err)
+	}
+
+	// Reset clears buffer and Count, while Seq stays monotonic.
+	srv.Reset()
+	if srv.Count() != 0 || len(srv.Messages()) != 0 {
+		t.Fatalf("after Reset: Count=%d", srv.Count())
+	}
+
+	if _, err := conn.Write([]byte("<14>1 - host app - M4 - after-reset")); err != nil {
+		t.Fatal(err)
+	}
+	m4, err := srv.WaitFor(ctx, func(m Message) bool { return m.MsgID == "M4" })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m4.Seq != 4 {
+		t.Fatalf("Seq after Reset = %d, want 4", m4.Seq)
+	}
+}
+
+func TestOnMessagePanicReportedToTestingTB(t *testing.T) {
+	ft := &fakeTB{TB: t}
+	srv := NewTestUDPServer(ft)
+	srv.SetOnMessage(func(Message) {
+		panic("boom")
+	})
+
+	conn, err := net.Dial("udp", srv.Addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err := conn.Write([]byte("<14>1 - host app - - - trigger")); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if _, err := srv.Wait(ctx, 1); err != nil {
+		t.Fatal(err)
+	}
+	srv.Close()
+
+	if !ft.hasError("panic in OnMessage: boom") {
+		t.Fatalf("expected panic reported via Errorf, got %v", ft.errors)
+	}
+}
+
+func TestServerMisconfigurationAndCloseSafety(t *testing.T) {
+	assertPanics := func(name string, fn func()) {
+		t.Helper()
+		defer func() {
+			if recover() == nil {
+				t.Fatalf("%s: expected panic", name)
+			}
+		}()
+		fn()
+	}
+
+	assertPanics("both_conn_and_listener", func() {
+		pc, _ := net.ListenPacket("udp4", "127.0.0.1:0")
+		defer pc.Close()
+		ln, _ := net.Listen("tcp4", "127.0.0.1:0")
+		defer ln.Close()
+		s := NewUnstartedServer()
+		s.PacketConn = pc
+		s.Listener = ln
+		s.Start()
+	})
+
+	assertPanics("packetconn_with_tls", func() {
+		pc, _ := net.ListenPacket("udp4", "127.0.0.1:0")
+		defer pc.Close()
+		s := NewUnstartedServer()
+		s.PacketConn = pc
+		s.TLS = &tls.Config{}
+		s.Start()
+	})
+
+	assertPanics("double_start", func() {
+		s := NewUDPServer()
+		defer s.Close()
+		s.Start()
+	})
+
+	assertPanics("start_after_close", func() {
+		s := NewUnstartedServer()
+		s.Close()
+		s.Start()
+	})
+
+	// Close unblocks persistent TCP connection and Wait/WaitFor callers, and is idempotent.
+	srv := NewTCPServer()
+	keepAlive, err := net.Dial("tcp", srv.Addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer keepAlive.Close()
+
+	waitErrCh := make(chan error, 2)
+	go func() {
+		_, err := srv.Wait(t.Context(), 5)
+		waitErrCh <- err
+	}()
+	go func() {
+		_, err := srv.WaitFor(t.Context(), func(Message) bool { return false })
+		waitErrCh <- err
+	}()
+
+	time.Sleep(20 * time.Millisecond)
+
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			srv.Close()
+		}()
+	}
+	wg.Wait()
+
+	for range 2 {
+		if err := <-waitErrCh; !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("blocked waiter err = %v, want net.ErrClosed", err)
+		}
+	}
+}
+
+func TestServerMismatchedProtocolLogsWithoutFailing(t *testing.T) {
+	ft := &fakeTB{TB: t}
+
+	// Plaintext TCP server receiving TLS ClientHello (0x16).
+	tcpSrv := NewTestTCPServer(ft)
+	c1, err := tls.Dial("tcp", tcpSrv.Addr, &tls.Config{InsecureSkipVerify: true})
+	if err == nil {
+		_ = c1.Close()
+		t.Fatal("expected TLS dial to plaintext TCP server to fail")
+	}
+	tcpSrv.Close()
+
+	// TLS server receiving plaintext.
+	tlsSrv := NewTestTLSServer(ft)
+	c2, err := net.Dial("tcp", tlsSrv.Addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = c2.Write([]byte("<14>1 - host app - - - plaintext\n"))
+	// Wait for the server to reject the handshake and close the socket.
+	var drain [16]byte
+	_, _ = c2.Read(drain[:])
+	_ = c2.Close()
+	tlsSrv.Close()
+
+	if len(ft.errors) != 0 {
+		t.Fatalf("mismatched client should not call t.Errorf, got: %v", ft.errors)
+	}
+	if len(ft.logs) < 2 {
+		t.Fatalf("expected diagnostic Logf entries for mismatched protocols, got: %v", ft.logs)
+	}
+}
+
+func TestServerSynctestDeterministic(t *testing.T) {
+	t.Run("UDP_TimeoutArrivalResetAndPartialClose", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			srvConn, cliConn := newMemPacketConnPair()
+			srv := NewUnstartedServer()
+			srv.PacketConn = srvConn
+			srv.Start()
+			defer srv.Close()
+			defer cliConn.Close()
+
+			// Timeout advances instantly on the virtual clock.
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			partial, err := srv.Wait(ctx, 1)
+			if !errors.Is(err, context.DeadlineExceeded) || len(partial) != 0 {
+				t.Fatalf("Wait timeout = (%d, %v)", len(partial), err)
+			}
+
+			// Concurrent Reset while WaitFor is blocked; WaitFor must still match post-reset msg.
+			gotCh := make(chan Message, 1)
+			errCh := make(chan error, 1)
+			go func() {
+				m, err := srv.WaitFor(t.Context(), func(m Message) bool { return m.MsgID == "POST_RESET" })
+				if err != nil {
+					errCh <- err
+					return
+				}
+				gotCh <- m
+			}()
+			synctest.Wait()
+
+			_, _ = cliConn.WriteTo([]byte("<14>1 - host app - PRE_RESET - before"), srvConn.LocalAddr())
+			synctest.Wait()
+			srv.Reset()
+			_, _ = cliConn.WriteTo([]byte("<14>1 - host app - POST_RESET - after"), srvConn.LocalAddr())
+
+			select {
+			case err := <-errCh:
+				t.Fatalf("WaitFor failed: %v", err)
+			case msg := <-gotCh:
+				if msg.ParseErr != nil || msg.Msg != "after" || msg.Seq != 2 {
+					t.Fatalf("unexpected post-reset msg: %+v", msg)
+				}
+			}
+
+			// Close returns partial snapshot on unmet Wait.
+			waitRes := make(chan struct {
+				msgs []Message
+				err  error
+			}, 1)
+			go func() {
+				msgs, err := srv.Wait(t.Context(), 5)
+				waitRes <- struct {
+					msgs []Message
+					err  error
+				}{msgs, err}
+			}()
+			synctest.Wait()
+			srv.Close()
+			res := <-waitRes
+			if !errors.Is(res.err, net.ErrClosed) || len(res.msgs) != 1 {
+				t.Fatalf("Wait on Close = (%d, %v), want (1, net.ErrClosed)", len(res.msgs), res.err)
+			}
+		})
+	})
+
+	t.Run("TLS_And_MTLS_InBubbleWithSessionCache", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			clientCert, clientLeaf := generateTestClientCert(t, "bubble-client")
+			clientPool := x509.NewCertPool()
+			clientPool.AddCert(clientLeaf)
+
+			ln := newMemListener()
+			srv := NewUnstartedServer()
+			srv.Listener = ln
+			srv.TLS = &tls.Config{
+				ClientAuth: tls.RequireAndVerifyClientCert,
+				ClientCAs:  clientPool,
+			}
+			srv.Start()
+			defer srv.Close()
+
+			rawCli, err := ln.Dial()
+			if err != nil {
+				t.Fatal(err)
+			}
+			cliCfg := srv.ClientTLSConfig()
+			cliCfg.Certificates = []tls.Certificate{clientCert}
+			cliCfg.ClientSessionCache = tls.NewLRUClientSessionCache(4)
+
+			tlsCli := tls.Client(rawCli, cliCfg)
+			defer tlsCli.Close()
+
+			// Certificate validity window must succeed at synctest's 2000-01-01 clock,
+			// and SessionTicketsDisabled prevents net.Pipe mTLS deadlock.
+			if err := tlsCli.HandshakeContext(t.Context()); err != nil {
+				t.Fatalf("TLS handshake inside synctest failed: %v", err)
+			}
+
+			payload := "<14>1 2000-01-01T00:00:00Z host app - SYNC_TLS - ok"
+			if _, err := fmt.Fprintf(tlsCli, "%d %s", len(payload), payload); err != nil {
+				t.Fatal(err)
+			}
+
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			msg, err := srv.WaitFor(ctx, func(m Message) bool { return m.MsgID == "SYNC_TLS" })
+			if err != nil || msg.ParseErr != nil || msg.TLS == nil {
+				t.Fatalf("WaitFor TLS = (%+v, %v)", msg, err)
+			}
+
+			// Closing while the net.Pipe client is not reading relies on synctest's
+			// deadlock detector to verify Close does not stall on close_notify.
+			srv.Close()
+		})
+	})
+}
+
+func generateTestClientCert(t *testing.T, cn string) (tls.Certificate, *x509.Certificate) {
+	t.Helper()
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(42),
+		Subject:               pkix.Name{CommonName: cn},
+		NotBefore:             certNotBefore,
+		NotAfter:              certNotAfter,
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: priv, Leaf: leaf}, leaf
+}
+
+type fakeTB struct {
+	testing.TB
+	mu     sync.Mutex
+	errors []string
+	logs   []string
+}
+
+func (f *fakeTB) Helper() {}
+func (f *fakeTB) Cleanup(fn func()) {
+	f.TB.Cleanup(fn)
+}
+func (f *fakeTB) Errorf(format string, args ...any) {
+	f.mu.Lock()
+	f.errors = append(f.errors, fmt.Sprintf(format, args...))
+	f.mu.Unlock()
+}
+func (f *fakeTB) Logf(format string, args ...any) {
+	f.mu.Lock()
+	f.logs = append(f.logs, fmt.Sprintf(format, args...))
+	f.mu.Unlock()
+}
+func (f *fakeTB) hasError(substr string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, e := range f.errors {
+		if strings.Contains(e, substr) {
+			return true
+		}
+	}
+	return false
+}
