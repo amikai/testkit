@@ -12,6 +12,15 @@ const HeaderSize = 48
 
 const ntpEpochOffset int64 = 2208988800
 
+var (
+	// ErrPacketTooShort is returned when an NTP datagram is shorter than HeaderSize.
+	ErrPacketTooShort = errors.New("ntptest: packet shorter than 48-byte NTP header")
+	// ErrInvalidHeader is returned when a Packet header field is out of wire range.
+	ErrInvalidHeader = errors.New("ntptest: invalid NTP header field")
+)
+
+var defaultRefID = ReferenceID{'L', 'O', 'C', 'L'}
+
 // LeapIndicator is the 2-bit leap-second warning indicator in an NTP header.
 type LeapIndicator uint8
 
@@ -54,8 +63,6 @@ func TimestampFromTime(t time.Time) Timestamp {
 		sec++
 		frac -= 1 << 32
 	}
-	// Truncating int64 to uint32 wraps pre-1900 negative seconds modulo 2^32
-	// without Go's signed remainder behavior.
 	return Timestamp(uint64(uint32(sec))<<32 | frac)
 }
 
@@ -76,32 +83,18 @@ func (ts Timestamp) Time(pivot time.Time) time.Time {
 		pivotNTP++
 		pivotFrac -= 1 << 32
 	}
-	delta := unwrapEraDeltaSeconds(ts.Seconds(), ts.Fraction(), pivotNTP, uint32(pivotFrac))
+	ntpSec, ntpFrac := uint32(ts>>32), uint32(ts)
+	delta := int64(int32(ntpSec - uint32(pivotNTP)))
+	if delta == -(int64(1)<<31) && ntpFrac < uint32(pivotFrac) {
+		delta += int64(1) << 32
+	}
 	unixSec := (pivotNTP + delta) - ntpEpochOffset
-	nsec := ((uint64(ts.Fraction()) * 1e9) + (1 << 31)) >> 32
+	nsec := ((uint64(ntpFrac) * 1e9) + (1 << 31)) >> 32
 	if nsec >= 1e9 {
 		unixSec++
 		nsec -= 1e9
 	}
 	return time.Unix(unixSec, int64(nsec)).UTC()
-}
-
-func unwrapEraDeltaSeconds(ntpSec, ntpFrac uint32, pivotNTP int64, pivotFrac uint32) int64 {
-	secDelta := int64(int32(ntpSec - uint32(pivotNTP)))
-	if secDelta == -(int64(1)<<31) && ntpFrac < pivotFrac {
-		secDelta += int64(1) << 32
-	}
-	return secDelta
-}
-
-// Seconds returns the upper 32-bit seconds component of ts.
-func (ts Timestamp) Seconds() uint32 {
-	return uint32(ts >> 32)
-}
-
-// Fraction returns the lower 32-bit fractional component of ts.
-func (ts Timestamp) Fraction() uint32 {
-	return uint32(ts)
 }
 
 // ShortFormat is an RFC 5905 32-bit unsigned 16.16 fixed-point duration.
@@ -137,9 +130,7 @@ func (s ShortFormat) Duration() time.Duration {
 // ReferenceID is the 4-byte reference clock or kiss-o'-death identifier.
 type ReferenceID [4]byte
 
-// KissCode encodes up to four ASCII characters as a left-justified,
-// zero-padded ReferenceID.
-func KissCode(code string) ReferenceID {
+func kissCode(code string) ReferenceID {
 	var id ReferenceID
 	copy(id[:], code)
 	return id
@@ -166,21 +157,6 @@ func (id ReferenceID) String() string {
 	}
 	return fmt.Sprintf("%d.%d.%d.%d", id[0], id[1], id[2], id[3])
 }
-
-var (
-	RefIDLocal = KissCode("LOCL")
-	KissRate   = KissCode("RATE")
-	KissDeny   = KissCode("DENY")
-	KissRstr   = KissCode("RSTR")
-	KissInit   = KissCode("INIT")
-)
-
-var (
-	// ErrPacketTooShort is returned when an NTP datagram is shorter than HeaderSize.
-	ErrPacketTooShort = errors.New("ntptest: packet shorter than 48-byte NTP header")
-	// ErrInvalidHeader is returned when a Packet header field is out of wire range.
-	ErrInvalidHeader = errors.New("ntptest: invalid NTP header field")
-)
 
 // Packet represents the fixed 48-byte RFC 5905 NTPv4 packet header.
 type Packet struct {

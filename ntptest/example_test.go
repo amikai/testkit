@@ -59,11 +59,9 @@ func ExampleServer_SetOffset() {
 }
 
 func ExampleServer_SetOnPacket() {
-	srvConn, cliConn := ntptest.NewMemoryPacketConnPair()
-	defer cliConn.Close()
+	srv := ntptest.NewServer()
+	defer srv.Close()
 
-	srv := ntptest.NewUnstartedServer()
-	srv.Conn = srvConn
 	srv.SetOnPacket(func(ex *ntptest.Exchange) {
 		switch ex.Seq {
 		case 1:
@@ -74,33 +72,41 @@ func ExampleServer_SetOnPacket() {
 			ex.Response.Stratum = 2
 		}
 	})
-	srv.Start()
-	defer srv.Close()
 
-	req, err := (ntptest.Packet{Version: 4, Mode: ntptest.ModeClient, TransmitTime: 0x1234}).MarshalBinary()
+	conn, err := net.DialTimeout("udp", srv.Addr, time.Second)
+	if err != nil {
+		panic(err)
+	}
+	defer conn.Close()
+
+	req, err := (ntptest.Packet{
+		Version:      4,
+		Mode:         ntptest.ModeClient,
+		TransmitTime: 0x1234,
+	}).MarshalBinary()
 	if err != nil {
 		panic(err)
 	}
 	buf := make([]byte, ntptest.HeaderSize)
 
 	// Seq 1: dropped (times out).
-	if _, err := cliConn.Write(req); err != nil {
+	if _, err := conn.Write(req); err != nil {
 		panic(err)
 	}
-	if err := cliConn.SetReadDeadline(time.Now().Add(20 * time.Millisecond)); err != nil {
+	if err := conn.SetReadDeadline(time.Now().Add(40 * time.Millisecond)); err != nil {
 		panic(err)
 	}
-	_, err = cliConn.Read(buf)
+	_, err = conn.Read(buf)
 	fmt.Println("seq1 timeout:", errors.Is(err, os.ErrDeadlineExceeded))
 
 	// Seq 2: Kiss-o'-Death RATE.
-	if err := cliConn.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+	if err := conn.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
 		panic(err)
 	}
-	if _, err := cliConn.Write(req); err != nil {
+	if _, err := conn.Write(req); err != nil {
 		panic(err)
 	}
-	n, err := cliConn.Read(buf)
+	n, err := conn.Read(buf)
 	if err != nil {
 		panic(err)
 	}
@@ -111,10 +117,10 @@ func ExampleServer_SetOnPacket() {
 	fmt.Println("seq2 kiss:", p2.Stratum, p2.ReferenceID)
 
 	// Seq 3: normal reply with Stratum 2.
-	if _, err := cliConn.Write(req); err != nil {
+	if _, err := conn.Write(req); err != nil {
 		panic(err)
 	}
-	n, err = cliConn.Read(buf)
+	n, err = conn.Read(buf)
 	if err != nil {
 		panic(err)
 	}

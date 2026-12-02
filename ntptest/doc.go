@@ -1,29 +1,52 @@
 // Package ntptest provides an in-process NTPv4 server-mode test double and
 // 48-byte wire header codec for testing NTP and SNTP clients.
 //
+// # Quick start
+//
+// Start a loopback test server bound to a test and inject a clock offset:
+//
+//	srv := ntptest.NewTestServer(t)
+//	srv.SetOffset(5 * time.Second)
+//	// Dial srv.Addr from your NTP client under test.
+//
+// Jump the server clock to a specific instant such as the 2036 era rollover:
+//
+//	srv.SetTime(time.Date(2036, 2, 7, 6, 28, 16, 0, time.UTC))
+//
+// Simulate asymmetric network latency (client sees offset +(a-b)/2 and RTT a+b):
+//
+//	srv.SetNetworkDelay(100*time.Millisecond, 20*time.Millisecond)
+//
+// Script per-packet behavior with SetOnPacket:
+//
+//	srv.SetOnPacket(func(ex *ntptest.Exchange) {
+//		switch ex.Seq {
+//		case 1:
+//			ex.Drop()
+//		case 2:
+//			ex.Kiss("RATE")
+//		default:
+//			ex.Response.Stratum = 2
+//		}
+//	})
+//
 // # Scope
 //
-// Server implements RFC 5905 server mode (Mode 3 client requests answered with
-// Mode 4 server responses) for NTP versions 2–4, plus synthetic Mode 3 NTPv1
-// packets (historical RFC 1059 VN1 packets with Mode 0 are not supported). It
-// does not implement symmetric active/passive, broadcast, control (Mode 6),
-// private (Mode 7), or cryptographic authentication protocols.
+// Server handles RFC 5905 Mode 3 client requests for NTP versions 1 through 4
+// and replies with Mode 4 48-byte server packets. Bytes after the 48-byte
+// header remain in Exchange.RequestRaw and are never reflected in replies
+// (RFC 7822 §4). Symmetric, broadcast, control (Mode 6), private (Mode 7), and
+// cryptographic authentication modes are not implemented.
 //
-// Supported protocol behaviors include:
-//   - RFC 5905 §7.4 Kiss-o'-Death responses with configurable ASCII kiss codes.
-//   - RFC 7822 extension field framing validation for NTPv4 packets (with
-//     stricter {4, 20, 24}-byte NTPv4 legacy MAC lengths, and 4–24 byte
-//     4-byte-aligned legacy MAC handling for NTP versions 1–3). Server replies
-//     never echo extension fields (RFC 7822 §4).
-//   - RFC 8633 handling of Mode 6/7 rejection and client origin timestamp echo.
-//   - RFC 9109 source-port routing (replies are sent to the request's source
-//     address and port).
+// # Concurrency and synctest
 //
-// # Deterministic Testing with testing/synctest
+// OnPacket hooks run concurrently across per-packet goroutines; hooks must not
+// block or call Server.Close. Mutating Exchange.Response.TransmitTime directly
+// without Exchange.ProcessingDelay skips the wait and only tests client
+// subtraction formulas (client RTT can shrink or become negative).
 //
-// Real UDP sockets created by NewServer, NewTestServer, or Start (with a nil
-// Conn) block in Go's netpoller and must not be used inside a testing/synctest
-// bubble. Use NewMemoryTestServer (passing the inner *testing.T from
-// synctest.Test's callback) or NewMemoryPacketConnPair for deterministic
-// virtual-clock tests inside synctest.Test.
+// NewServer and NewTestServer bind real UDP sockets and must not be used inside
+// a testing/synctest bubble. For deterministic virtual-clock tests, construct a
+// server with NewUnstartedServer and assign an in-memory net.PacketConn to Conn
+// before calling Start.
 package ntptest

@@ -37,7 +37,7 @@ func TestPacketGoldenVectors(t *testing.T) {
 		Precision:      -20,
 		RootDelay:      ShortFormatFromDuration(500 * time.Millisecond),
 		RootDispersion: ShortFormatFromDuration(1250 * time.Millisecond),
-		ReferenceID:    RefIDLocal,
+		ReferenceID:    defaultRefID,
 		ReferenceTime:  TimestampFromTime(time.Date(1970, 1, 1, 0, 0, 0, 0, time.UTC)),
 		OriginTime:     TimestampFromTime(time.Date(1972, 1, 1, 0, 0, 0, 0, time.UTC)),
 		ReceiveTime:    TimestampFromTime(time.Date(2036, 2, 7, 6, 28, 15, 0, time.UTC)),
@@ -97,7 +97,7 @@ func TestPacketGoldenVectors(t *testing.T) {
 		Stratum:     0,
 		Poll:        -4,
 		Precision:   -1,
-		ReferenceID: KissRate,
+		ReferenceID: kissCode("RATE"),
 	}
 	wire, err := kod.MarshalBinary()
 	if err != nil {
@@ -136,8 +136,9 @@ func TestTimestampHistoricAndEraRollover(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			ts := TimestampFromTime(tc.time)
-			if ts.Seconds() != tc.wantSec || ts.Fraction() != 0 {
-				t.Fatalf("TimestampFromTime(%v) = (%#x, %#x), want (%#x, 0)", tc.time, ts.Seconds(), ts.Fraction(), tc.wantSec)
+			sec, frac := uint32(ts>>32), uint32(ts)
+			if sec != tc.wantSec || frac != 0 {
+				t.Fatalf("TimestampFromTime(%v) = (%#x, %#x), want (%#x, 0)", tc.time, sec, frac, tc.wantSec)
 			}
 			if ts == 0 {
 				return
@@ -154,11 +155,11 @@ func TestTimestampHistoricAndEraRollover(t *testing.T) {
 	ref := t2.Add(-64 * time.Second)
 	ts2 := TimestampFromTime(t2)
 	tsRef := TimestampFromTime(ref)
-	if ts2.Seconds() != 4 {
-		t.Fatalf("era 1 T2 seconds = %d, want 4", ts2.Seconds())
+	if uint32(ts2>>32) != 4 {
+		t.Fatalf("era 1 T2 seconds = %d, want 4", uint32(ts2>>32))
 	}
-	if tsRef.Seconds() != 0xffffffc4 {
-		t.Fatalf("cross-era ReferenceTime seconds = %#x, want 0xffffffc4", tsRef.Seconds())
+	if uint32(tsRef>>32) != 0xffffffc4 {
+		t.Fatalf("cross-era ReferenceTime seconds = %#x, want 0xffffffc4", uint32(tsRef>>32))
 	}
 	if got := tsRef.Time(t2); !got.Equal(ref) {
 		t.Fatalf("cross-era ReferenceTime.Time(T2) = %v, want %v", got, ref)
@@ -208,7 +209,7 @@ func TestTimestampFractionCarryAndPrecision(t *testing.T) {
 	}
 
 	base := time.Date(2025, 6, 15, 12, 0, 0, 0, time.UTC)
-	baseSec := TimestampFromTime(base).Seconds()
+	baseSec := uint32(TimestampFromTime(base) >> 32)
 
 	carryCases := []struct {
 		name string
@@ -311,10 +312,10 @@ func TestReferenceID(t *testing.T) {
 		id   ReferenceID
 		want string
 	}{
-		{RefIDLocal, "LOCL"},
-		{KissCode("GPS"), "GPS"},
-		{KissCode("RATE"), "RATE"},
-		{KissCode("TOOLONG"), "TOOL"},
+		{defaultRefID, "LOCL"},
+		{kissCode("GPS"), "GPS"},
+		{kissCode("RATE"), "RATE"},
+		{kissCode("TOOLONG"), "TOOL"},
 		{ReferenceID{127, 0, 0, 1}, "127.0.0.1"},
 		{ReferenceID{192, 0, 2, 1}, "192.0.2.1"},
 		{ReferenceID{0, 0, 0, 0}, "0.0.0.0"},
@@ -407,7 +408,6 @@ func FuzzTimestamp(f *testing.F) {
 	f.Add(int64(1750000000), int32(500_000_000))
 
 	f.Fuzz(func(t *testing.T, unixSec int64, nsec int32) {
-		// Keep unixSec within realistic Go time.Time range where +/- 1s never overflows int64.
 		if unixSec < -62135596800 || unixSec > 253402300799 {
 			return
 		}
@@ -427,7 +427,6 @@ func FuzzTimestamp(f *testing.F) {
 			return
 		}
 		if ts == 0 {
-			// Exact 0 only occurs at era rollover boundaries with 0ns.
 			if ns != 0 || uint32(unixSec+ntpEpochOffset) != 0 {
 				t.Fatalf("unexpected zero timestamp for %v", orig)
 			}
@@ -436,58 +435,6 @@ func FuzzTimestamp(f *testing.F) {
 		got := ts.Time(orig)
 		if !got.Equal(orig) {
 			t.Fatalf("round-trip mismatch for %v: ts=%#016x got=%v", orig, uint64(ts), got)
-		}
-	})
-}
-
-func FuzzValidateTrailing(f *testing.F) {
-	f.Add(uint8(4), []byte(nil))
-	f.Add(uint8(4), make([]byte, 4))
-	f.Add(uint8(4), []byte{0, 0, 0, 1})
-	f.Add(uint8(4), make([]byte, 12))
-	f.Add(uint8(4), make([]byte, 20))
-	f.Add(uint8(4), make([]byte, 24))
-	f.Add(uint8(4), makeExtensionField(0x0104, 28))
-	f.Add(uint8(4), append(makeExtensionField(0x0104, 16), make([]byte, 20)...))
-	f.Add(uint8(4), append(makeExtensionField(0x0104, 16), makeExtensionField(0x0204, 28)...))
-	f.Add(uint8(3), make([]byte, 12))
-	f.Add(uint8(3), make([]byte, 28))
-	f.Add(uint8(4), []byte{1, 2, 3})
-
-	f.Fuzz(func(t *testing.T, version uint8, data []byte) {
-		reason := validateTrailing(version, data)
-		if len(data) == 0 {
-			if reason != "" {
-				t.Fatalf("empty trailing rejected (v=%d): %q", version, reason)
-			}
-			return
-		}
-		if len(data)%4 != 0 {
-			if reason == "" {
-				t.Fatalf("unaligned trailing len=%d accepted (v=%d)", len(data), version)
-			}
-			return
-		}
-		if version < 4 {
-			wantValid := len(data) >= 4 && len(data) <= 24
-			if (reason == "") != wantValid {
-				t.Fatalf("v=%d len=%d: reason=%q, wantValid=%v", version, len(data), reason, wantValid)
-			}
-			return
-		}
-		if len(data) == 4 {
-			wantValid := data[0]|data[1]|data[2]|data[3] == 0
-			if (reason == "") != wantValid {
-				t.Fatalf("v=%d crypto-NAK data=%x: reason=%q, wantValid=%v", version, data, reason, wantValid)
-			}
-		} else if len(data) == 20 || len(data) == 24 {
-			if reason != "" {
-				t.Fatalf("v=%d legacy MAC len=%d rejected: %q", version, len(data), reason)
-			}
-		} else if len(data) < 16 {
-			if reason == "" {
-				t.Fatalf("v=%d short non-MAC trailing len=%d accepted", version, len(data))
-			}
 		}
 	})
 }
