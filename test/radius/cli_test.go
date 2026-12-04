@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/netip"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -76,6 +77,26 @@ func TestRadclientInterop(t *testing.T) {
 		assert.Contains(t, res.Output, "Received Access-Reject")
 	})
 
+	t.Run("pap_long_password_multiblock", func(t *testing.T) {
+		const (
+			pass37        = "0123456789abcdef0123456789abcdef12345"
+			pass37WrongB3 = "0123456789abcdef0123456789abcdef1234X"
+		)
+		srv := newTestServer(t)
+		srv.SetUser(testUser, pass37, testReplyAttrs()...)
+
+		okAttrs := fmt.Sprintf("User-Name = %q\nUser-Password = %q\n", testUser, pass37)
+		res := rc.run(t, srv.Addr, "auth", okAttrs)
+		assert.Equal(t, 0, res.ExitCode, res.Output)
+		assert.Contains(t, res.Output, "Received Access-Accept")
+		assert.Contains(t, res.Output, testReplyMsg)
+
+		badAttrs := fmt.Sprintf("User-Name = %q\nUser-Password = %q\n", testUser, pass37WrongB3)
+		res = rc.run(t, srv.Addr, "auth", badAttrs)
+		assert.Equal(t, 1, res.ExitCode, res.Output)
+		assert.Contains(t, res.Output, "Received Access-Reject")
+	})
+
 	t.Run("chap_accept", func(t *testing.T) {
 		srv := newTestServer(t)
 		attrs := fmt.Sprintf("User-Name = %q\nCHAP-Password = %q\n", testUser, testPass)
@@ -90,6 +111,28 @@ func TestRadclientInterop(t *testing.T) {
 			UserName:      testUser,
 			Password:      testPass,
 			Ident:         0x07,
+			AuthChallenge: mustDecodeHex16(t, "101112131415161718191a1b1c1d1e1f"),
+			PeerChallenge: mustDecodeHex16(t, "202122232425262728292a2b2c2d2e2f"),
+		}
+		attrs := fmt.Sprintf("User-Name = %q\nMS-CHAP-Challenge = 0x%s\nMS-CHAP2-Response = 0x%s\n",
+			testUser,
+			hex.EncodeToString(ex.MSCHAPChallengeAttr()),
+			hex.EncodeToString(ex.MSCHAP2ResponseAttr()),
+		)
+		res := rc.run(t, srv.Addr, "auth", attrs)
+		assert.Equal(t, 0, res.ExitCode, res.Output)
+		assert.Contains(t, res.Output, "Received Access-Accept")
+		assert.True(t, strings.Contains(res.Output, "MS-CHAP2-Success") || strings.Contains(res.Output, "S="),
+			"expected MS-CHAP2-Success or S= in:\n%s", res.Output)
+	})
+
+	t.Run("mschapv2_unicode_password", func(t *testing.T) {
+		srv := newTestServer(t)
+		srv.SetUser(testUser, unicodePass, testReplyAttrs()...)
+		ex := mschapv2Exchange{
+			UserName:      testUser,
+			Password:      unicodePass,
+			Ident:         0x08,
 			AuthChallenge: mustDecodeHex16(t, "101112131415161718191a1b1c1d1e1f"),
 			PeerChallenge: mustDecodeHex16(t, "202122232425262728292a2b2c2d2e2f"),
 		}
@@ -147,6 +190,49 @@ func TestRadclientInterop(t *testing.T) {
 		assert.Contains(t, res.Output, "Received Access-Accept")
 	})
 
+	t.Run("accounting_with_message_authenticator_blast_radius", func(t *testing.T) {
+		srv := newTestServer(t)
+		var sawMA atomic.Bool
+		srv.SetOnPacket(func(ex *radiustest.Exchange) {
+			if _, ok := ex.Request.Get(radiustest.AttrMessageAuthenticator); ok && ex.Request.Code == radiustest.CodeAccountingRequest {
+				sawMA.Store(true)
+			}
+			// FreeRADIUS 3.2.5 rad_verify() hashes Accounting-Response Message-Authenticator
+			// over 16 zero bytes instead of Request Authenticator (fixed upstream in v3.2.x 837d4d6d).
+			ex.SignMessageAuth = false
+		})
+		attrs := fmt.Sprintf("User-Name = %q\nAcct-Status-Type = Start\nAcct-Session-Id = \"sess-ma-1\"\nMessage-Authenticator = 0x00\n", testUser)
+		res := rc.run(t, srv.Addr, "acct", attrs, "-b")
+		assert.Equal(t, 0, res.ExitCode, res.Output)
+		assert.Contains(t, res.Output, "Received Accounting-Response")
+		assert.True(t, sawMA.Load(), "server did not observe verified Accounting-Request Message-Authenticator")
+	})
+
+	t.Run("concurrent_batch_requests", func(t *testing.T) {
+		srv := newTestServer(t)
+		ex := mschapv2Exchange{
+			UserName:      testUser,
+			Password:      testPass,
+			Ident:         0x09,
+			AuthChallenge: mustDecodeHex16(t, "101112131415161718191a1b1c1d1e1f"),
+			PeerChallenge: mustDecodeHex16(t, "202122232425262728292a2b2c2d2e2f"),
+		}
+		batch := strings.Join([]string{
+			fmt.Sprintf("User-Name = %q\nUser-Password = %q\nNAS-Port = 1\n", testUser, testPass),
+			fmt.Sprintf("User-Name = %q\nUser-Password = %q\nNAS-Port = 2\n", `CORP\`+testUser, testPass),
+			fmt.Sprintf("User-Name = %q\nCHAP-Password = %q\nNAS-Port = 3\n", testUser, testPass),
+			fmt.Sprintf("User-Name = %q\nMS-CHAP-Challenge = 0x%s\nMS-CHAP2-Response = 0x%s\nNAS-Port = 4\n",
+				testUser,
+				hex.EncodeToString(ex.MSCHAPChallengeAttr()),
+				hex.EncodeToString(ex.MSCHAP2ResponseAttr()),
+			),
+		}, "\n")
+		res := rc.run(t, srv.Addr, "auth", batch, "-p", "8", "-c", "2")
+		assert.Equal(t, 0, res.ExitCode, res.Output)
+		assert.Equal(t, 8, srv.RequestCount(), res.Output)
+		assert.Equal(t, 8, strings.Count(res.Output, "Received Access-Accept"), res.Output)
+	})
+
 	t.Run("blast_radius_rejects_unsigned_reply", func(t *testing.T) {
 		t.Parallel()
 		srv := newTestServer(t)
@@ -155,7 +241,9 @@ func TestRadclientInterop(t *testing.T) {
 		})
 		attrs := papAttrs + "Message-Authenticator = 0x00\n"
 		res := rc.run(t, srv.Addr, "auth", attrs, "-b")
-		assert.NotEqual(t, 0, res.ExitCode, res.Output)
+		// radclient 3.2.5 intermittently exits 0 when discarding a reply before the retry timer elapses.
+		assert.Contains(t, res.Output, "discarding packet due to Blast RADIUS checks", res.Output)
+		assert.NotContains(t, res.Output, "Received Access-Accept", res.Output)
 	})
 
 	t.Run("response_secret_mismatch", func(t *testing.T) {

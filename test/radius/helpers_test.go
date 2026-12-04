@@ -28,6 +28,7 @@ const (
 	wrongSecret        = "wrong-secret"
 	testUser           = "alice"
 	testPass           = "s3cret"
+	unicodePass        = "pässwörd-密碼-123"
 	testReplyMsg       = "welcome alice"
 	testFilterID       = "staff"
 	testClass          = "cls-1"
@@ -170,9 +171,12 @@ func signMessageAuth(p *radius.Packet, secret []byte) error {
 	if err := rfc2869.MessageAuthenticator_Set(p, zeros[:]); err != nil {
 		return err
 	}
-	wire, err := p.Encode()
+	wire, err := p.MarshalBinary()
 	if err != nil {
 		return err
+	}
+	if p.Code == radius.CodeAccountingRequest {
+		clear(wire[4:20])
 	}
 	mac := hmac.New(md5.New, secret)
 	mac.Write(wire)
@@ -204,15 +208,27 @@ func verifyMessageAuth(rawResp []byte, reqAuth [16]byte, secret []byte) error {
 	return nil
 }
 
-func newTestServer(t *testing.T) *radiustest.Server {
-	t.Helper()
-	srv := radiustest.NewTestServer(t, testSecret)
-	reply := []radiustest.Attribute{
+func chapPassword(ident byte, pass string, challenge []byte) []byte {
+	h := md5.New()
+	h.Write([]byte{ident})
+	h.Write([]byte(pass))
+	h.Write(challenge)
+	return append([]byte{ident}, h.Sum(nil)...)
+}
+
+func testReplyAttrs() []radiustest.Attribute {
+	return []radiustest.Attribute{
 		radiustest.StringAttr(radiustest.AttrReplyMessage, testReplyMsg),
 		radiustest.StringAttr(radiustest.AttrFilterID, testFilterID),
 		{Type: radiustest.AttrClass, Value: []byte(testClass)},
 		radiustest.Uint32Attr(radiustest.AttrSessionTimeout, testSessionTimeout),
 	}
+}
+
+func newTestServer(t *testing.T) *radiustest.Server {
+	t.Helper()
+	srv := radiustest.NewTestServer(t, testSecret)
+	reply := testReplyAttrs()
 	srv.SetUser(testUser, testPass, reply...)
 	srv.SetUser(`CORP\`+testUser, testPass, reply...)
 	return srv

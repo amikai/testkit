@@ -2,8 +2,9 @@ package radius_test
 
 import (
 	"context"
-	"crypto/md5"
 	"encoding/hex"
+	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -109,21 +110,53 @@ func TestLayehRadiusInterop(t *testing.T) {
 		assert.Equal(t, radius.CodeAccessReject, resp.Code)
 	})
 
+	t.Run("pap_multiblock_password", func(t *testing.T) {
+		const (
+			pass16        = "0123456789abcdef"
+			pass32        = "0123456789abcdef0123456789abcdef"
+			pass37        = "0123456789abcdef0123456789abcdef12345"
+			pass37WrongB3 = "0123456789abcdef0123456789abcdef1234X"
+		)
+		cases := []struct {
+			name       string
+			serverPass string
+			clientPass string
+			wantCode   radius.Code
+		}{
+			{"16_byte_boundary", pass16, pass16, radius.CodeAccessAccept},
+			{"32_byte_boundary", pass32, pass32, radius.CodeAccessAccept},
+			{"37_byte_multiblock", pass37, pass37, radius.CodeAccessAccept},
+			{"37_byte_wrong_third_block", pass37, pass37WrongB3, radius.CodeAccessReject},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				srv := newTestServer(t)
+				srv.SetUser(testUser, tc.serverPass, testReplyAttrs()...)
+
+				req := radius.New(radius.CodeAccessRequest, []byte(testSecret))
+				require.NoError(t, rfc2865.UserName_SetString(req, testUser))
+				require.NoError(t, rfc2865.UserPassword_SetString(req, tc.clientPass))
+
+				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+				defer cancel()
+				resp, err := newLayehClient().Exchange(ctx, req, srv.Addr)
+				require.NoError(t, err)
+				assert.Equal(t, tc.wantCode, resp.Code)
+				if tc.wantCode == radius.CodeAccessAccept {
+					assertStandardReplyAttrs(t, resp)
+				}
+			})
+		}
+	})
+
 	t.Run("chap_explicit_challenge", func(t *testing.T) {
 		srv := newTestServer(t)
 		req := radius.New(radius.CodeAccessRequest, []byte(testSecret))
 		require.NoError(t, rfc2865.UserName_SetString(req, testUser))
 
 		challenge := []byte("0123456789abcdef")
-		const ident byte = 0x05
-		h := md5.New()
-		h.Write([]byte{ident})
-		h.Write([]byte(testPass))
-		h.Write(challenge)
-		chapPW := append([]byte{ident}, h.Sum(nil)...)
-
 		require.NoError(t, rfc2865.CHAPChallenge_Set(req, challenge))
-		require.NoError(t, rfc2865.CHAPPassword_Set(req, chapPW))
+		require.NoError(t, rfc2865.CHAPPassword_Set(req, chapPassword(0x05, testPass, challenge)))
 
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 		defer cancel()
@@ -138,14 +171,7 @@ func TestLayehRadiusInterop(t *testing.T) {
 		req := radius.New(radius.CodeAccessRequest, []byte(testSecret))
 		require.NoError(t, rfc2865.UserName_SetString(req, testUser))
 
-		const ident byte = 0x09
-		h := md5.New()
-		h.Write([]byte{ident})
-		h.Write([]byte(testPass))
-		h.Write(req.Authenticator[:])
-		chapPW := append([]byte{ident}, h.Sum(nil)...)
-
-		require.NoError(t, rfc2865.CHAPPassword_Set(req, chapPW))
+		require.NoError(t, rfc2865.CHAPPassword_Set(req, chapPassword(0x09, testPass, req.Authenticator[:])))
 
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 		defer cancel()
@@ -156,21 +182,26 @@ func TestLayehRadiusInterop(t *testing.T) {
 	})
 
 	msCases := []struct {
-		name     string
-		user     string
-		pass     string
-		wantCode radius.Code
+		name       string
+		user       string
+		serverPass string
+		clientPass string
+		wantCode   radius.Code
 	}{
-		{"mschapv2_bare_user", testUser, testPass, radius.CodeAccessAccept},
-		{"mschapv2_domain_prefix", `CORP\` + testUser, testPass, radius.CodeAccessAccept},
-		{"mschapv2_wrong_password", testUser, "wrong-pass", radius.CodeAccessReject},
+		{"mschapv2_bare_user", testUser, testPass, testPass, radius.CodeAccessAccept},
+		{"mschapv2_domain_prefix", `CORP\` + testUser, testPass, testPass, radius.CodeAccessAccept},
+		{"mschapv2_wrong_password", testUser, testPass, "wrong-pass", radius.CodeAccessReject},
+		{"mschapv2_unicode_password", testUser, unicodePass, unicodePass, radius.CodeAccessAccept},
+		{"mschapv2_unicode_domain_prefix", `CORP\` + testUser, unicodePass, unicodePass, radius.CodeAccessAccept},
+		{"mschapv2_unicode_wrong_password", testUser, unicodePass, "pässwörd-密碼-124", radius.CodeAccessReject},
 	}
 	for _, tc := range msCases {
 		t.Run(tc.name, func(t *testing.T) {
 			srv := newTestServer(t)
+			srv.SetUser(tc.user, tc.serverPass, testReplyAttrs()...)
 			ex := mschapv2Exchange{
 				UserName:      tc.user,
-				Password:      tc.pass,
+				Password:      tc.clientPass,
 				Ident:         0x11,
 				AuthChallenge: mustDecodeHex16(t, "101112131415161718191a1b1c1d1e1f"),
 				PeerChallenge: mustDecodeHex16(t, "202122232425262728292a2b2c2d2e2f"),
@@ -300,6 +331,146 @@ func TestLayehRadiusInterop(t *testing.T) {
 		_, err := newLayehClient().Exchange(ctx, req, srv.Addr)
 		var nonAuth *radius.NonAuthenticResponseError
 		require.ErrorAs(t, err, &nonAuth)
+	})
+
+	t.Run("accounting_message_authenticator", func(t *testing.T) {
+		srv := newTestServer(t)
+		req := radius.New(radius.CodeAccountingRequest, []byte(testSecret))
+		require.NoError(t, rfc2865.UserName_SetString(req, testUser))
+		require.NoError(t, rfc2866.AcctStatusType_Set(req, rfc2866.AcctStatusType_Value_Start))
+		require.NoError(t, rfc2866.AcctSessionID_SetString(req, "sess-ma-1"))
+		require.NoError(t, signMessageAuth(req, []byte(testSecret)))
+
+		reqWire, err := req.Encode()
+		require.NoError(t, err)
+		var reqAuth [16]byte
+		copy(reqAuth[:], reqWire[4:20])
+
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		resp, err := newLayehClient().Exchange(ctx, req, srv.Addr)
+		require.NoError(t, err)
+		assert.Equal(t, radius.CodeAccountingResponse, resp.Code)
+		require.NotEmpty(t, resp.Attributes)
+		assert.Equal(t, rfc2869.MessageAuthenticator_Type, resp.Attributes[0].Type)
+
+		rawResp, err := resp.MarshalBinary()
+		require.NoError(t, err)
+		require.NoError(t, verifyMessageAuth(rawResp, reqAuth, []byte(testSecret)))
+	})
+
+	t.Run("concurrent_burst", func(t *testing.T) {
+		srv := newTestServer(t)
+		client := newLayehClient()
+
+		const workers = 16
+		start := make(chan struct{})
+		errs := make(chan error, workers)
+		var wg sync.WaitGroup
+
+		for i := range workers {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				<-start
+
+				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+				defer cancel()
+
+				reqCode := radius.CodeAccessRequest
+				wantCode := radius.CodeAccessAccept
+				if id%4 == 3 {
+					reqCode = radius.CodeAccountingRequest
+					wantCode = radius.CodeAccountingResponse
+				}
+				req := radius.New(reqCode, []byte(testSecret))
+				if err := rfc2865.UserName_SetString(req, testUser); err != nil {
+					errs <- err
+					return
+				}
+
+				var verifyResp func(*radius.Packet) error
+				switch id % 4 {
+				case 0:
+					if err := rfc2865.UserPassword_SetString(req, testPass); err != nil {
+						errs <- err
+						return
+					}
+				case 1:
+					challenge := []byte("burst-chap-chall")
+					if err := rfc2865.CHAPChallenge_Set(req, challenge); err != nil {
+						errs <- err
+						return
+					}
+					if err := rfc2865.CHAPPassword_Set(req, chapPassword(byte(id), testPass, challenge)); err != nil {
+						errs <- err
+						return
+					}
+				case 2:
+					ex := mschapv2Exchange{
+						UserName:      testUser,
+						Password:      testPass,
+						Ident:         byte(id),
+						AuthChallenge: [16]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, byte(id)},
+						PeerChallenge: [16]byte{16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, byte(id)},
+					}
+					if err := microsoft.MSCHAPChallenge_Set(req, ex.MSCHAPChallengeAttr()); err != nil {
+						errs <- err
+						return
+					}
+					if err := microsoft.MSCHAP2Response_Set(req, ex.MSCHAP2ResponseAttr()); err != nil {
+						errs <- err
+						return
+					}
+					verifyResp = func(resp *radius.Packet) error {
+						successAttr, err := microsoft.MSCHAP2Success_Lookup(resp)
+						if err != nil {
+							return fmt.Errorf("MS-CHAP2-Success missing: %w", err)
+						}
+						return ex.VerifySuccess(successAttr)
+					}
+				case 3:
+					if err := rfc2866.AcctStatusType_Set(req, rfc2866.AcctStatusType_Value_InterimUpdate); err != nil {
+						errs <- err
+						return
+					}
+					if err := rfc2866.AcctSessionID_SetString(req, fmt.Sprintf("sess-%d", id)); err != nil {
+						errs <- err
+						return
+					}
+				}
+
+				resp, err := client.Exchange(ctx, req, srv.Addr)
+				if err != nil {
+					errs <- fmt.Errorf("worker %d exchange: %w", id, err)
+					return
+				}
+				if resp.Code != wantCode {
+					errs <- fmt.Errorf("worker %d code = %v, want %v", id, resp.Code, wantCode)
+					return
+				}
+				if wantCode == radius.CodeAccessAccept {
+					msg, err := rfc2865.ReplyMessage_LookupString(resp)
+					if err != nil || msg != testReplyMsg {
+						errs <- fmt.Errorf("worker %d Reply-Message = (%q, %v)", id, msg, err)
+						return
+					}
+				}
+				if verifyResp != nil {
+					if err := verifyResp(resp); err != nil {
+						errs <- fmt.Errorf("worker %d verify: %w", id, err)
+					}
+				}
+			}(i)
+		}
+
+		close(start)
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			require.NoError(t, err)
+		}
+		assert.Equal(t, workers, srv.RequestCount())
 	})
 
 	t.Run("delay_and_drop", func(t *testing.T) {
