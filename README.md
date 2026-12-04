@@ -6,6 +6,7 @@
 
 ```sh
 go get github.com/amikai/testkit/ntptest
+go get github.com/amikai/testkit/radiustest
 go get github.com/amikai/testkit/syslogtest
 ```
 
@@ -45,6 +46,50 @@ Hooks run concurrently across per-packet goroutines. Do not block or call `srv.C
 ### Protocol scope
 
 `ntptest.Server` answers RFC 5905 Mode 3 client requests for NTP versions 1 through 4 with 48-byte Mode 4 server packets. Bytes after the 48-byte header remain available in `Exchange.RequestRaw` and are never echoed in replies (RFC 7822 §4). Symmetric, broadcast, control (Mode 6), private (Mode 7), and cryptographic authentication modes are out of scope.
+
+`NewServer` and `NewTestServer` bind real UDP sockets and must not run inside a `testing/synctest` bubble. Construct a server with `NewUnstartedServer` and assign an in-memory `net.PacketConn` to `Server.Conn` before calling `Start` for deterministic virtual-clock tests.
+
+## radiustest
+
+Start an in-process RADIUS UDP server with a shared secret and register test users with reply attributes.
+
+```go
+func TestRADIUSClientAuth(t *testing.T) {
+	srv := radiustest.NewTestServer(t, "testing123")
+	srv.SetUser("alice", "s3cr3t",
+		radiustest.StringAttr(radiustest.AttrFilterID, "admins"),
+		radiustest.StringAttr(radiustest.AttrReplyMessage, "welcome"),
+	)
+	// Point your RADIUS client at srv.Addr with shared secret "testing123".
+}
+```
+
+Use `SetRequireMessageAuthenticator(true)` to discard `Access-Request` packets that lack a valid `Message-Authenticator` attribute. Use `SetDelay` to add response latency.
+
+### Fault injection
+
+Use `SetOnPacket` to drop requests, send `Access-Challenge` replies, override responses, emit raw bytes, simulate a shared-secret mismatch via `ResponseSecret`, or add per-packet processing delay.
+
+```go
+srv.SetOnPacket(func(ex *radiustest.Exchange) {
+	switch ex.Seq {
+	case 1:
+		ex.Drop()
+	case 2:
+		ex.Challenge([]byte("otp-1"),
+			radiustest.StringAttr(radiustest.AttrReplyMessage, "enter code"),
+		)
+	default:
+		ex.ResponseSecret = "wrong-secret"
+	}
+})
+```
+
+Hooks run concurrently across per-packet goroutines. Do not block, call `srv.Close()`, or retain `*Exchange` inside a hook.
+
+### Protocol scope
+
+`radiustest.Server` handles UDP `Access-Request` packets (RFC 2865 PAP, CHAP, `Proxy-State`, and Vendor-Specific attributes; RFC 2548 and RFC 2759 MS-CHAPv2 including `MS-CHAP2-Success`), `Accounting-Request` packets (RFC 2866), and `Message-Authenticator` verification and response signing (RFC 3579 and `draft-ietf-radext-deprecating-radius`). EAP, CoA and Disconnect (RFC 5176), and RadSec (TCP/TLS) are out of scope.
 
 `NewServer` and `NewTestServer` bind real UDP sockets and must not run inside a `testing/synctest` bubble. Construct a server with `NewUnstartedServer` and assign an in-memory `net.PacketConn` to `Server.Conn` before calling `Start` for deterministic virtual-clock tests.
 
