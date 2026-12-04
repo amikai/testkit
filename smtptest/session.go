@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"slices"
@@ -41,6 +42,11 @@ type session struct {
 	esmtp       bool
 	authUser    string
 	authOffered bool
+	// quarantine names the event, a rejected AUTH or DATA or an over-long
+	// line, after which client lines are logged by length only. A client
+	// that misses the rejection keeps sending credentials or message content,
+	// which can parse as commands.
+	quarantine string
 
 	from       string
 	mailParams []string
@@ -55,30 +61,43 @@ type step struct {
 	then   func() (open bool)
 }
 
-var commands = map[string]func(*session, string) step{
-	"EHLO":     (*session).cmdEHLO,
-	"HELO":     (*session).cmdHELO,
-	"MAIL":     (*session).cmdMAIL,
-	"RCPT":     (*session).cmdRCPT,
-	"DATA":     (*session).cmdDATA,
-	"RSET":     (*session).cmdRSET,
-	"NOOP":     (*session).cmdNOOP,
-	"QUIT":     (*session).cmdQUIT,
-	"VRFY":     (*session).cmdVRFY,
-	"HELP":     (*session).cmdHELP,
-	"STARTTLS": (*session).cmdSTARTTLS,
-	"AUTH":     (*session).cmdAUTH,
+type tlsGate uint8
+
+const (
+	// gateBeforeDispatch rejects the command with 530 before its handler runs
+	// while the server requires TLS and the connection is plaintext.
+	gateBeforeDispatch tlsGate = iota
+	// gateExempt runs regardless of TLS: the commands RFC 3207 §4 permits
+	// before STARTTLS, plus HELO and RSET.
+	gateExempt
+	// gateInHandler leaves the check to the handler, so its own sequencing
+	// replies take precedence over the 530.
+	gateInHandler
+)
+
+type command struct {
+	handler func(*session, string) step
+	gate    tlsGate
+}
+
+var commands = map[string]command{
+	"EHLO":     {(*session).cmdEHLO, gateExempt},
+	"HELO":     {(*session).cmdHELO, gateExempt},
+	"MAIL":     {(*session).cmdMAIL, gateBeforeDispatch},
+	"RCPT":     {(*session).cmdRCPT, gateBeforeDispatch},
+	"DATA":     {(*session).cmdDATA, gateBeforeDispatch},
+	"RSET":     {(*session).cmdRSET, gateExempt},
+	"NOOP":     {(*session).cmdNOOP, gateExempt},
+	"QUIT":     {(*session).cmdQUIT, gateExempt},
+	"VRFY":     {(*session).cmdVRFY, gateBeforeDispatch},
+	"HELP":     {(*session).cmdHELP, gateBeforeDispatch},
+	"STARTTLS": {(*session).cmdSTARTTLS, gateExempt},
+	"AUTH":     {(*session).cmdAUTH, gateInHandler},
 }
 
 var unimplemented = map[string]bool{
 	"EXPN": true, "TURN": true, "ETRN": true, "BDAT": true,
 	"SEND": true, "SOML": true, "SAML": true,
-}
-
-// tlsExempt lists the commands RFC 3207 §4 permits before STARTTLS when the
-// server requires TLS, plus HELO and RSET.
-var tlsExempt = map[string]bool{
-	"EHLO": true, "HELO": true, "NOOP": true, "STARTTLS": true, "QUIT": true, "RSET": true,
 }
 
 var (
@@ -110,6 +129,7 @@ func reply(code int, text string) Reply { return Reply{Code: code, Lines: []stri
 func reject(code int, text string) step { return step{reply: reply(code, text)} }
 
 func (c *session) serve() {
+	defer c.note("[connection closed]")
 	if c.srv.implicitTLS && !c.handshake() {
 		return
 	}
@@ -118,18 +138,19 @@ func (c *session) serve() {
 		reply:  reply(220, c.srv.hostname+" ESMTP smtptest ready"),
 		expect: expect220,
 	}
-	if !c.finish(c.exchange(StageGreeting, "", "", ""), greeting) {
+	if !c.finish(c.exchange(StageGreeting, "", "", ""), greeting, "") {
 		return
 	}
 	for {
-		line, err := readLine(c.br, maxReadLine)
+		line, n, err := readLine(c.br, maxReadLine)
 		switch {
 		case errors.Is(err, errLineTooLong):
-			if !c.write(reply(500, "5.5.2 Line too long")) {
+			if !c.rejectOverlong(n, "5.5.2 Line too long") {
 				return
 			}
 			continue
 		case errors.Is(err, errBareNewline):
+			c.note("C: [bare CR or LF]")
 			c.srv.logInfo("closing connection %d from %s: bare CR or LF in command", c.id, c.remote)
 			c.write(reply(500, "5.5.2 Bare CR or LF not allowed"))
 			return
@@ -146,9 +167,11 @@ func (c *session) command(line string) (open bool) {
 	verbText, arg := splitCommand(line)
 	verb := strings.ToUpper(verbText)
 	if len(line)+2 > commandLimit(verb, arg) {
-		return c.write(reply(500, "5.5.2 Line too long"))
+		return c.rejectOverlong(len(line)+2, "5.5.2 Line too long")
 	}
 
+	quarantine := quarantineReason(line)
+	c.noteCommand(verb, arg, line)
 	st := c.dispatch(verb, arg)
 	if verb == "STARTTLS" && st.valid && c.br.Buffered() > 0 {
 		// CVE-2011-0411: plaintext pipelined behind STARTTLS would otherwise
@@ -158,19 +181,32 @@ func (c *session) command(line string) (open bool) {
 		return false
 	}
 
-	// Redaction must tokenize exactly as cmdAUTH does, or a separator the
-	// parser accepts could carry a payload past it.
-	if fields := strings.Fields(arg); verb == "AUTH" && len(fields) > 1 {
+	if fields := authFields(arg); verb == "AUTH" && len(fields) > 1 {
 		arg = fields[0] + " <redacted>"
 		line = verbText + " " + arg
 	}
-	return c.finish(c.exchange(StageCommand, verb, arg, line), st)
+	return c.finish(c.exchange(StageCommand, verb, arg, line), st, quarantine)
+}
+
+// quarantineReason names the transcript quarantine that a rejection of the
+// raw command line starts. It matches a prefix after leading whitespace,
+// not the parsed verb: " DATA" and "DATA\t" are unknown verbs, yet a client
+// that meant DATA or AUTH still sends its body or credentials next.
+func quarantineReason(line string) string {
+	trimmed := strings.TrimLeftFunc(line, unicode.IsSpace)
+	switch {
+	case len(trimmed) >= 4 && strings.EqualFold(trimmed[:4], "AUTH"):
+		return "rejected AUTH"
+	case len(trimmed) >= 4 && strings.EqualFold(trimmed[:4], "DATA"):
+		return "rejected DATA"
+	}
+	return ""
 }
 
 // splitCommand ends the verb at the first space. AUTH alone also ends at
 // any whitespace, because cmdAUTH and redaction tokenize its argument with
-// strings.Fields, and a separator they accept must not hide a payload
-// inside the verb.
+// authFields, and a separator they accept must not hide a payload inside the
+// verb.
 func splitCommand(line string) (verbText, arg string) {
 	if len(line) > 4 && strings.EqualFold(line[:4], "AUTH") {
 		if r, _ := utf8.DecodeRuneInString(line[4:]); unicode.IsSpace(r) {
@@ -182,17 +218,16 @@ func splitCommand(line string) (verbText, arg string) {
 }
 
 func (c *session) dispatch(verb, arg string) step {
-	handler, known := commands[verb]
-	_, requireTLS := c.srv.policy()
+	cmd, known := commands[verb]
 	switch {
 	case !known && unimplemented[verb]:
 		return reject(502, "5.5.1 Command not implemented")
 	case !known:
 		return reject(500, "5.5.2 Command not recognized")
-	case requireTLS && c.tls == nil && !tlsExempt[verb]:
+	case cmd.gate == gateBeforeDispatch && c.tls == nil && c.srv.tlsRequired():
 		return reject(530, "5.7.0 Must issue a STARTTLS command first")
 	}
-	return handler(c, arg)
+	return cmd.handler(c, arg)
 }
 
 // commandLimit grants the MAIL parameter allowances only for parameter tokens
@@ -241,7 +276,19 @@ func (c *session) exchange(stage Stage, verb, arg, line string) *Exchange {
 	}
 }
 
-func (c *session) finish(ex *Exchange, st step) (open bool) {
+// rejectOverlong quarantines the session, because the discarded line may
+// have been an AUTH or DATA command whose payload follows.
+func (c *session) rejectOverlong(n int, text string) (open bool) {
+	c.notef("C: [line too long, %d bytes]", n)
+	open = c.write(reply(500, text))
+	c.quarantine = "over-long line"
+	return open
+}
+
+// finish replies to ex. quarantine is the reason a rejection starts the
+// transcript quarantine, classified by the caller before the hook can
+// rewrite ex.
+func (c *session) finish(ex *Exchange, st step, quarantine string) (open bool) {
 	seq, hook := c.srv.nextExchange()
 	ex.Seq = seq
 	ex.Reply = st.reply
@@ -259,10 +306,12 @@ func (c *session) finish(ex *Exchange, st step) (open bool) {
 	}
 	switch ex.action {
 	case actDisconnect:
+		c.note("[hook disconnect]")
 		return false
 	case actRaw:
 		_, _ = c.bw.Write(ex.raw)
 		_ = c.bw.Flush()
+		c.notef("S: [raw %d bytes]", len(ex.raw))
 		return false
 	}
 	if err := ex.Reply.validate(); err != nil {
@@ -278,6 +327,9 @@ func (c *session) finish(ex *Exchange, st step) (open bool) {
 	if !c.write(ex.Reply) {
 		return false
 	}
+	if !accepted && quarantine != "" {
+		c.quarantine = quarantine
+	}
 	switch {
 	case accepted:
 		return st.then == nil || st.then()
@@ -288,20 +340,67 @@ func (c *session) finish(ex *Exchange, st step) (open bool) {
 }
 
 func (c *session) write(r Reply) (open bool) {
-	if _, err := c.bw.Write(r.render()); err != nil {
-		return false
+	b := r.render()
+	_, err := c.bw.Write(b)
+	if err == nil {
+		err = c.bw.Flush()
 	}
-	return c.bw.Flush() == nil
+	switch {
+	case c.srv.transcripts == nil:
+		return err == nil
+	case c.quarantine != "":
+		// Reply text can echo client input, such as the EHLO domain.
+		c.notef("S: %d [text redacted]", r.Code)
+	default:
+		for line := range strings.SplitSeq(strings.TrimSuffix(string(b), "\r\n"), "\r\n") {
+			c.note("S: " + escapeNonPrintable(line))
+		}
+	}
+	if err != nil {
+		c.notef("[write failed: %v]", err)
+	}
+	return err == nil
+}
+
+func (c *session) note(entry string) {
+	c.srv.transcripts.add(c.id, entry)
+}
+
+func (c *session) notef(format string, args ...any) {
+	if c.srv.transcripts != nil {
+		c.note(fmt.Sprintf(format, args...))
+	}
+}
+
+func (c *session) noteCommand(verb, arg, line string) {
+	if c.srv.transcripts == nil {
+		return
+	}
+	_, known := commands[verb]
+	switch {
+	case c.quarantine != "":
+		c.notef("C: [%d bytes, redacted after %s]", len(line), c.quarantine)
+	case verb == "AUTH":
+		c.note("C: " + authEntry(arg))
+	case !known:
+		c.notef("C: [unrecognized command, %d bytes]", len(line))
+	case verb == "MAIL":
+		c.note("C: " + escapeNonPrintable(maskAuthValues(line)))
+	default:
+		c.note("C: " + escapeNonPrintable(line))
+	}
 }
 
 func (c *session) handshake() (ok bool) {
 	conn := tls.Server(c.raw, c.srv.tlsConfig)
 	if err := conn.HandshakeContext(c.ctx); err != nil {
+		c.notef("[TLS handshake failed: %v]", err)
 		if c.ctx.Err() == nil {
 			c.srv.logInfo("TLS handshake failed on connection %d from %s: %v", c.id, c.remote, err)
 		}
 		return false
 	}
+	c.notef("[TLS handshake complete: %s]", tls.VersionName(conn.ConnectionState().Version))
 	c.tls = conn
 	c.br = bufio.NewReader(conn)
 	c.bw = bufio.NewWriter(conn)
@@ -366,7 +465,7 @@ func (c *session) cmdMAIL(arg string) step {
 	case phaseMail, phaseRcpt:
 		return reject(503, "5.5.1 Nested MAIL command")
 	}
-	if requireAuth, _ := c.srv.policy(); requireAuth && c.authUser == "" {
+	if c.authUser == "" && c.srv.authRequired() {
 		return reject(530, "5.7.0 Authentication required")
 	}
 	from, params, ok := parsePath(arg, "FROM:")
@@ -477,22 +576,27 @@ func (c *session) cmdDATA(arg string) step {
 func (c *session) receiveData() bool {
 	var data []byte
 	var lineTooLong, tooBig bool
+	var lines, size int
 	for {
-		line, err := readLine(c.br, maxTextLine+1)
+		line, n, err := readLine(c.br, maxTextLine+1)
 		switch {
 		case errors.Is(err, errLineTooLong):
+			lines, size = lines+1, size+n
 			lineTooLong = true
 			continue
 		case errors.Is(err, errBareNewline):
+			c.notef("C: [message data: %d lines, %d bytes, then a bare CR or LF]", lines, size+n)
 			c.srv.logInfo("closing connection %d from %s: bare CR or LF in message", c.id, c.remote)
 			c.write(reply(554, "5.6.0 Bare CR or LF in message"))
 			return false
 		case err != nil:
+			c.notef("C: [message data aborted: %d lines, %d bytes]", lines, size+n)
 			return false
 		}
 		if len(line) == 1 && line[0] == '.' {
 			break
 		}
+		lines, size = lines+1, size+n
 		if len(line) > 0 && line[0] == '.' {
 			line = line[1:]
 		}
@@ -520,9 +624,14 @@ func (c *session) receiveData() bool {
 	case tooBig:
 		st = reject(552, "5.3.4 Message size exceeds fixed limit")
 	}
+	c.notef("C: [message data: %d lines, %d bytes]", lines, size)
 	ex := c.exchange(StageDataEnd, "", "", "")
 	ex.Data = data
-	open := c.finish(ex, st)
+	open := c.finish(ex, st, "")
+	if lineTooLong {
+		// Discarded line content may have been a command or credential.
+		c.quarantine = "over-long line"
+	}
 	c.resetTransaction()
 	return open
 }
@@ -647,16 +756,21 @@ func (c *session) upgrade() bool {
 
 func (c *session) cmdAUTH(arg string) step {
 	switch {
-	case c.phase == phaseInit:
-		return reject(503, "5.5.1 Send EHLO first")
 	case c.authUser != "":
 		return reject(503, "5.5.1 Already authenticated")
 	case c.phase == phaseMail || c.phase == phaseRcpt:
 		return reject(503, "5.5.1 AUTH not permitted during a mail transaction")
+	case c.tls == nil && c.srv.tlsRequired():
+		return reject(530, "5.7.0 Must issue a STARTTLS command first")
+	case c.tls == nil && c.srv.tlsConfig != nil:
+		// RFC 4954 §4: the mechanisms require an encryption layer.
+		return reject(504, "5.5.4 Must issue a STARTTLS command first")
+	case c.phase == phaseInit:
+		return reject(503, "5.5.1 Send EHLO first")
 	case !c.authOffered:
 		return reject(502, "5.5.1 AUTH not available")
 	}
-	fields := strings.Fields(arg)
+	fields := authFields(arg)
 	if len(fields) == 0 || len(fields) > 2 {
 		return reject(501, "5.5.4 Syntax: AUTH mechanism [initial-response]")
 	}
@@ -698,17 +812,19 @@ func (c *session) saslStep(mech saslMechanism, r saslResult) step {
 }
 
 func (c *session) authContinue(mech saslMechanism) bool {
-	line, err := readLine(c.br, maxAuthLine+2)
+	line, n, err := readLine(c.br, maxAuthLine+2)
 	switch {
 	case errors.Is(err, errLineTooLong):
-		return c.write(reply(500, "5.5.6 Authentication exchange line is too long"))
+		return c.rejectOverlong(n, "5.5.6 Authentication exchange line is too long")
 	case errors.Is(err, errBareNewline):
+		c.note("C: [bare CR or LF]")
 		c.srv.logInfo("closing connection %d from %s: bare CR or LF in AUTH response", c.id, c.remote)
 		c.write(reply(500, "5.5.2 Bare CR or LF not allowed"))
 		return false
 	case err != nil:
 		return false
 	}
+	c.note("C: <redacted>")
 	var st step
 	if string(line) == "*" {
 		st = reject(501, "5.0.0 Authentication canceled")
@@ -717,5 +833,5 @@ func (c *session) authContinue(mech saslMechanism) bool {
 	} else {
 		st = c.saslStep(mech, mech.next(resp))
 	}
-	return c.finish(c.exchange(StageAuth, "AUTH", "<redacted>", "<redacted>"), st)
+	return c.finish(c.exchange(StageAuth, "AUTH", "<redacted>", "<redacted>"), st, "rejected AUTH")
 }

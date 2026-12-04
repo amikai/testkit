@@ -19,13 +19,13 @@ import (
 func TestSynctestInMemoryListener(t *testing.T) {
 	t.Run("Plaintext", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			ln := newMemListener()
+			ln := smtptest.NewPipeListener()
 			srv := smtptest.NewUnstartedServer()
 			srv.Listener = ln
 			srv.Start()
 			defer srv.Close()
 
-			conn, err := ln.Dial()
+			conn, err := ln.DialContext(t.Context(), "tcp", srv.Addr)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -52,14 +52,14 @@ func TestSynctestInMemoryListener(t *testing.T) {
 
 	t.Run("STARTTLS", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			ln := newMemListener()
+			ln := smtptest.NewPipeListener()
 			srv := smtptest.NewUnstartedServer()
 			srv.Listener = ln
 			srv.TLS = &tls.Config{}
 			srv.Start()
 			defer srv.Close()
 
-			conn, err := ln.Dial()
+			conn, err := ln.DialContext(t.Context(), "tcp", srv.Addr)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -87,13 +87,13 @@ func TestSynctestInMemoryListener(t *testing.T) {
 
 	t.Run("ImplicitTLS", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			ln := newMemListener()
+			ln := smtptest.NewPipeListener()
 			srv := smtptest.NewUnstartedServer()
 			srv.Listener = ln
 			srv.StartTLS()
 			defer srv.Close()
 
-			conn, err := ln.Dial()
+			conn, err := ln.DialContext(t.Context(), "tcp", srv.Addr)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -118,12 +118,12 @@ func TestSynctestInMemoryListener(t *testing.T) {
 
 	t.Run("CloseInterruptsTLSQuit", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			ln := newMemListener()
+			ln := smtptest.NewPipeListener()
 			srv := smtptest.NewUnstartedServer()
 			srv.Listener = ln
 			srv.StartTLS()
 
-			conn, err := ln.Dial()
+			conn, err := ln.DialContext(t.Context(), "tcp", srv.Addr)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -142,7 +142,7 @@ func TestSynctestInMemoryListener(t *testing.T) {
 
 	t.Run("DelayOnVirtualClock", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			ln := newMemListener()
+			ln := smtptest.NewPipeListener()
 			srv := smtptest.NewUnstartedServer()
 			srv.Listener = ln
 			srv.SetOnExchange(func(ex *smtptest.Exchange) {
@@ -156,7 +156,7 @@ func TestSynctestInMemoryListener(t *testing.T) {
 			srv.Start()
 			defer srv.Close()
 
-			conn, err := ln.Dial()
+			conn, err := ln.DialContext(t.Context(), "tcp", srv.Addr)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -188,12 +188,12 @@ func TestSynctestCloseWhileBlocked(t *testing.T) {
 	for name, start := range cases {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				ln := newMemListener()
+				ln := smtptest.NewPipeListener()
 				srv := smtptest.NewUnstartedServer()
 				srv.Listener = ln
 				start(srv)
 
-				conn, err := ln.Dial()
+				conn, err := ln.DialContext(t.Context(), "tcp", srv.Addr)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -212,13 +212,13 @@ func TestSynctestCloseWhileBlocked(t *testing.T) {
 
 func TestSynctestTLSQuitSendsCloseNotify(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		ln := newMemListener()
+		ln := smtptest.NewPipeListener()
 		srv := smtptest.NewUnstartedServer()
 		srv.Listener = ln
 		srv.StartTLS()
 		defer srv.Close()
 
-		conn, err := ln.Dial()
+		conn, err := ln.DialContext(t.Context(), "tcp", srv.Addr)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -243,10 +243,10 @@ func (noDeadlineConn) SetDeadline(time.Time) error      { return os.ErrNoDeadlin
 func (noDeadlineConn) SetReadDeadline(time.Time) error  { return os.ErrNoDeadline }
 func (noDeadlineConn) SetWriteDeadline(time.Time) error { return os.ErrNoDeadline }
 
-type noDeadlineListener struct{ *memListener }
+type noDeadlineListener struct{ *smtptest.PipeListener }
 
 func (l noDeadlineListener) Accept() (net.Conn, error) {
-	c, err := l.memListener.Accept()
+	c, err := l.PipeListener.Accept()
 	if err != nil {
 		return nil, err
 	}
@@ -255,13 +255,13 @@ func (l noDeadlineListener) Accept() (net.Conn, error) {
 
 func TestSynctestTLSQuitWithoutDeadlineSupport(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		ln := newMemListener()
+		ln := smtptest.NewPipeListener()
 		srv := smtptest.NewUnstartedServer()
 		srv.Listener = noDeadlineListener{ln}
 		srv.StartTLS()
 		defer srv.Close()
 
-		conn, err := ln.Dial()
+		conn, err := ln.DialContext(t.Context(), "tcp", srv.Addr)
 		if err != nil {
 			t.Fatal(err)
 		}

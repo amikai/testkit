@@ -24,35 +24,36 @@ var (
 	errBareNewline = errors.New("smtptest: bare CR or LF")
 )
 
-func readLine(br *bufio.Reader, limit int) ([]byte, error) {
-	var line []byte
-	n := 0
+// consumed counts every byte read on every return path, including bytes
+// discarded past limit and the chunk holding a framing error.
+func readLine(br *bufio.Reader, limit int) (line []byte, consumed int, err error) {
 	prevCR := false
 	for {
-		chunk, err := br.ReadSlice('\n')
+		var chunk []byte
+		chunk, err = br.ReadSlice('\n')
+		consumed += len(chunk)
 		for _, c := range chunk {
 			if prevCR != (c == '\n') {
-				return nil, errBareNewline
+				return nil, consumed, errBareNewline
 			}
 			prevCR = c == '\r'
 		}
-		n += len(chunk)
-		if n <= limit {
+		if consumed <= limit {
 			line = append(line, chunk...)
 		}
 		if err == bufio.ErrBufferFull {
 			continue
 		}
 		if errors.Is(err, io.EOF) && prevCR {
-			return nil, errBareNewline
+			return nil, consumed, errBareNewline
 		}
 		if err != nil {
-			return nil, err
+			return nil, consumed, err
 		}
 		break
 	}
-	if n > limit {
-		return nil, errLineTooLong
+	if consumed > limit {
+		return nil, consumed, errLineTooLong
 	}
-	return line[:len(line)-2], nil
+	return line[:len(line)-2], consumed, nil
 }

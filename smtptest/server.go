@@ -24,9 +24,9 @@ import (
 // SetOnExchange.
 //
 // The New* constructors, and Start or StartTLS with a nil Listener, bind real
-// OS sockets and must not be used inside a testing/synctest bubble. Construct
-// a server with NewUnstartedServer and assign an in-memory Listener inside the
-// bubble before calling Start.
+// OS sockets and must not be used inside a testing/synctest bubble. Inside a
+// bubble, construct a server with NewUnstartedServer, assign a PipeListener to
+// Listener before calling Start, and dial with the listener's DialContext.
 type Server struct {
 	// Addr is the dialable address populated by Start (read-only afterward).
 	// Unspecified IP addresses rewrite to 127.0.0.1:<port> or [::1]:<port>.
@@ -52,7 +52,8 @@ type Server struct {
 	// values panic at Start.
 	MaxMessageSize int64
 
-	t testing.TB
+	t           testing.TB
+	transcripts *transcriptStore
 
 	mu        sync.Mutex
 	started   bool
@@ -72,7 +73,6 @@ type Server struct {
 	maxSize     int64
 
 	users       map[string]string
-	requireAuth bool
 	requireTLS  bool
 	onExchange  func(*Exchange)
 	connSeq     int
@@ -115,10 +115,9 @@ func NewServer() *Server {
 // via t.Errorf. Do not call inside a testing/synctest bubble.
 func NewTestServer(t testing.TB) *Server {
 	t.Helper()
-	s := NewUnstartedServer()
-	s.t = t
+	s := newTestServer(t)
 	s.Start()
-	t.Cleanup(s.Close)
+	t.Cleanup(s.closeTest)
 	return s
 }
 
@@ -136,11 +135,10 @@ func NewSTARTTLSServer() *Server {
 // NewTestServer. Do not call inside a testing/synctest bubble.
 func NewTestSTARTTLSServer(t testing.TB) *Server {
 	t.Helper()
-	s := NewUnstartedServer()
-	s.t = t
+	s := newTestServer(t)
 	s.TLS = &tls.Config{}
 	s.Start()
-	t.Cleanup(s.Close)
+	t.Cleanup(s.closeTest)
 	return s
 }
 
@@ -157,11 +155,24 @@ func NewTLSServer() *Server {
 // NewTestServer. Do not call inside a testing/synctest bubble.
 func NewTestTLSServer(t testing.TB) *Server {
 	t.Helper()
+	s := newTestServer(t)
+	s.StartTLS()
+	t.Cleanup(s.closeTest)
+	return s
+}
+
+func newTestServer(t testing.TB) *Server {
 	s := NewUnstartedServer()
 	s.t = t
-	s.StartTLS()
-	t.Cleanup(s.Close)
+	s.transcripts = &transcriptStore{}
 	return s
+}
+
+func (s *Server) closeTest() {
+	s.Close()
+	if s.t.Failed() {
+		s.transcripts.logTo(s.t)
+	}
 }
 
 // NewUnstartedServer returns an unstarted Server. Configure Listener, TLS,
@@ -340,9 +351,11 @@ func (s *Server) Close() {
 	}
 }
 
-// SetUser registers or replaces a user for AUTH. AUTH is advertised only
-// while at least one user is registered. SetUser panics if username is
-// empty, because an empty authenticated user means "not authenticated".
+// SetUser registers or replaces a user for AUTH. While at least one user is
+// registered, AUTH is advertised and MAIL from an unauthenticated session is
+// rejected with 530. On a STARTTLS server AUTH is advertised and accepted only
+// after STARTTLS. SetUser panics if username is empty, because an empty
+// authenticated user means "not authenticated".
 func (s *Server) SetUser(username, password string) {
 	if username == "" {
 		panic("smtptest: SetUser username must not be empty")
@@ -355,24 +368,18 @@ func (s *Server) SetUser(username, password string) {
 	s.mu.Unlock()
 }
 
-// DeleteUser removes username from the user table.
+// DeleteUser removes username from the user table. Deleting the last user
+// lifts the authentication requirement at the next MAIL. A session that
+// already authenticated stays authenticated.
 func (s *Server) DeleteUser(username string) {
 	s.mu.Lock()
 	delete(s.users, username)
 	s.mu.Unlock()
 }
 
-// SetRequireAuth configures whether MAIL is rejected with 530 until the
-// session authenticates.
-func (s *Server) SetRequireAuth(require bool) {
-	s.mu.Lock()
-	s.requireAuth = require
-	s.mu.Unlock()
-}
-
 // SetRequireTLS configures whether commands other than EHLO, HELO, NOOP,
-// RSET, STARTTLS, and QUIT are rejected with 530 on a plaintext session. AUTH
-// is not advertised before TLS while the requirement is on.
+// RSET, STARTTLS, and QUIT are rejected with 530 on a plaintext session.
+// While TLS is required, EHLO advertises AUTH only after TLS is active.
 func (s *Server) SetRequireTLS(require bool) {
 	s.mu.Lock()
 	s.requireTLS = require
@@ -383,7 +390,9 @@ func (s *Server) SetRequireTLS(require bool) {
 // continuation reply, and end-of-data reply. Framing errors (a bare CR or
 // LF), over-long command and AUTH continuation lines, and the STARTTLS
 // pipelining rejection are answered without consulting the hook. Pass nil to
-// restore default replies. See Exchange for the hook contract.
+// restore default replies. See Exchange for the hook contract. Replies the
+// hook sets appear in the failure transcript as sent, so do not echo
+// credentials or Exchange.Data in them.
 func (s *Server) SetOnExchange(fn func(*Exchange)) {
 	s.mu.Lock()
 	s.onExchange = fn
@@ -599,6 +608,7 @@ func (s *Server) serve(ctx context.Context, ln net.Listener) {
 		s.wg.Add(1)
 		s.mu.Unlock()
 
+		s.transcripts.admit(id, formatRemoteAddr(raw.RemoteAddr()))
 		go s.handleConn(ctx, raw, id)
 	}
 }
@@ -617,7 +627,14 @@ func (s *Server) handleConn(ctx context.Context, raw net.Conn, id int) {
 func (s *Server) authEligible(tlsActive bool) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return len(s.users) > 0 && (!s.requireTLS || tlsActive)
+	tlsNeeded := s.tlsConfig != nil || s.requireTLS
+	return len(s.users) > 0 && (!tlsNeeded || tlsActive)
+}
+
+func (s *Server) authRequired() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.users) > 0
 }
 
 func (s *Server) password(username string) (string, bool) {
@@ -627,10 +644,10 @@ func (s *Server) password(username string) (string, bool) {
 	return p, ok
 }
 
-func (s *Server) policy() (requireAuth, requireTLS bool) {
+func (s *Server) tlsRequired() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.requireAuth, s.requireTLS
+	return s.requireTLS
 }
 
 func (s *Server) nextExchange() (seq int, hook func(*Exchange)) {

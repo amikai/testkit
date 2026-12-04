@@ -368,7 +368,7 @@ func TestHookMultilineReply(t *testing.T) {
 }
 
 func TestHookInvalidReplyReported(t *testing.T) {
-	ft := &fakeTB{TB: t}
+	ft := newFakeTB(t)
 	srv := smtptest.NewTestServer(ft)
 	srv.SetOnExchange(func(ex *smtptest.Exchange) {
 		if ex.Verb == "NOOP" {
@@ -384,7 +384,7 @@ func TestHookInvalidReplyReported(t *testing.T) {
 }
 
 func TestHookPanicReported(t *testing.T) {
-	ft := &fakeTB{TB: t}
+	ft := newFakeTB(t)
 	srv := smtptest.NewTestServer(ft)
 	srv.SetOnExchange(func(ex *smtptest.Exchange) {
 		if ex.Verb == "NOOP" {
@@ -655,10 +655,10 @@ type unhashableConn struct {
 	_ []byte
 }
 
-type unhashableListener struct{ *memListener }
+type unhashableListener struct{ *smtptest.PipeListener }
 
 func (l unhashableListener) Accept() (net.Conn, error) {
-	c, err := l.memListener.Accept()
+	c, err := l.PipeListener.Accept()
 	if err != nil {
 		return nil, err
 	}
@@ -666,13 +666,13 @@ func (l unhashableListener) Accept() (net.Conn, error) {
 }
 
 func TestListenerWithUnhashableConn(t *testing.T) {
-	ln := newMemListener()
+	ln := smtptest.NewPipeListener()
 	srv := smtptest.NewUnstartedServer()
 	srv.Listener = unhashableListener{ln}
 	srv.Start()
 	t.Cleanup(srv.Close)
 
-	conn, err := ln.Dial()
+	conn, err := ln.DialContext(t.Context(), "tcp", srv.Addr)
 	if err != nil {
 		t.Fatal(err)
 	}

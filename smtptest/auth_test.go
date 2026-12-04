@@ -203,8 +203,10 @@ func TestAuthCommandErrors(t *testing.T) {
 		w.cmd("AUTH GSSAPI", 504)
 	})
 	t.Run("DuringTransaction", func(t *testing.T) {
-		_, w := newAuthServer(t)
+		srv := smtptest.NewTestServer(t)
+		w := greet(t, srv)
 		w.cmd("MAIL FROM:<a@example.com>", 250)
+		srv.SetUser("alice", "s3cret")
 		w.cmd("AUTH PLAIN "+b64("\x00alice\x00s3cret"), 503)
 	})
 	t.Run("CredentialsCheckedLive", func(t *testing.T) {
@@ -232,4 +234,12 @@ func TestAuthCommandErrors(t *testing.T) {
 		w.cmd("AUTH PLAIN", 334)
 		w.cmd(b64("\x00alice\x00s3cret"), 235)
 	})
+}
+
+func TestAuthBeforeEHLOOnSTARTTLSServer(t *testing.T) {
+	srv := smtptest.NewTestSTARTTLSServer(t)
+	srv.SetUser("alice", "s3cret")
+	w := dialWire(t, srv)
+	w.expect(220)
+	w.cmd("AUTH LOGIN", 504)
 }

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"slices"
+	"strings"
 	"time"
 	"unicode/utf8"
 )
@@ -22,6 +23,11 @@ func offeredMechanisms(fipsEnforced bool) []string {
 	}
 	return []string{"PLAIN", "LOGIN", "CRAM-MD5"}
 }
+
+// authFields is the one tokenization of an AUTH argument. cmdAUTH, command
+// redaction, and transcript logging must agree on it, or a separator one
+// accepts could carry a payload past another.
+func authFields(arg string) []string { return strings.Fields(arg) }
 
 type saslStatus uint8
 

@@ -124,16 +124,70 @@ func hasLine(msg, line string) bool {
 
 type fakeTB struct {
 	testing.TB
-	mu     sync.Mutex
-	errors []string
+	mu       sync.Mutex
+	errors   []string
+	logs     []string
+	failed   bool
+	cleanups []func()
 }
 
-func (f *fakeTB) Helper()             {}
-func (f *fakeTB) Logf(string, ...any) {}
+func newFakeTB(t *testing.T) *fakeTB {
+	f := &fakeTB{TB: t}
+	t.Cleanup(f.runCleanups)
+	return f
+}
+
+func (f *fakeTB) Helper() {}
+
+func (f *fakeTB) Logf(format string, args ...any) {
+	f.mu.Lock()
+	f.logs = append(f.logs, fmt.Sprintf(format, args...))
+	f.mu.Unlock()
+}
+
 func (f *fakeTB) Errorf(format string, args ...any) {
 	f.mu.Lock()
 	f.errors = append(f.errors, fmt.Sprintf(format, args...))
+	f.failed = true
 	f.mu.Unlock()
+}
+
+func (f *fakeTB) Fail() {
+	f.mu.Lock()
+	f.failed = true
+	f.mu.Unlock()
+}
+
+func (f *fakeTB) Failed() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.failed
+}
+
+func (f *fakeTB) Cleanup(fn func()) {
+	f.mu.Lock()
+	f.cleanups = append(f.cleanups, fn)
+	f.mu.Unlock()
+}
+
+func (f *fakeTB) runCleanups() {
+	for {
+		f.mu.Lock()
+		if len(f.cleanups) == 0 {
+			f.mu.Unlock()
+			return
+		}
+		fn := f.cleanups[len(f.cleanups)-1]
+		f.cleanups = f.cleanups[:len(f.cleanups)-1]
+		f.mu.Unlock()
+		fn()
+	}
+}
+
+func (f *fakeTB) logged() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.logs...)
 }
 
 func (f *fakeTB) hasError(substr string) bool {

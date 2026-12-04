@@ -2,8 +2,11 @@ package smtptest_test
 
 import (
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"net"
+	"net/smtp"
+	"net/textproto"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -241,6 +244,7 @@ func TestBareNewlineClosesConnection(t *testing.T) {
 
 func TestPendingCRAtEOF(t *testing.T) {
 	cases := map[string]struct {
+		users  bool
 		before func(*wire)
 		want   int
 	}{
@@ -254,6 +258,7 @@ func TestPendingCRAtEOF(t *testing.T) {
 			want: 554,
 		},
 		"AuthContinuation": {
+			users:  true,
 			before: func(w *wire) { w.cmd("AUTH LOGIN", 334) },
 			want:   500,
 		},
@@ -261,7 +266,9 @@ func TestPendingCRAtEOF(t *testing.T) {
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			srv := smtptest.NewTestServer(t)
-			srv.SetUser("alice", "s3cret")
+			if tc.users {
+				srv.SetUser("alice", "s3cret")
+			}
 			w := greet(t, srv)
 			if tc.before != nil {
 				tc.before(w)
@@ -415,6 +422,7 @@ func TestMailAuthParameterWhenOffered(t *testing.T) {
 	srv := smtptest.NewTestServer(t)
 	srv.SetUser("alice", "pw")
 	w := greet(t, srv)
+	w.cmd("AUTH PLAIN AGFsaWNlAHB3", 235)
 	w.cmd("MAIL FROM:<a@example.com> AUTH=not=xtext", 501)
 	w.cmd("MAIL FROM:<a@example.com> AUTH=alice+40example.com", 250)
 	w.cmd("RSET", 250)
@@ -423,14 +431,14 @@ func TestMailAuthParameterWhenOffered(t *testing.T) {
 
 func TestSTARTTLSInjectionDefense(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		ln := newMemListener()
+		ln := smtptest.NewPipeListener()
 		srv := smtptest.NewUnstartedServer()
 		srv.Listener = ln
 		srv.TLS = &tls.Config{}
 		srv.Start()
 		defer srv.Close()
 
-		conn, err := ln.Dial()
+		conn, err := ln.DialContext(t.Context(), "tcp", srv.Addr)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -487,6 +495,7 @@ func TestRequireTLS(t *testing.T) {
 	w.cmd("NOOP", 250)
 	w.cmd("RSET", 250)
 	w.cmd("VRFY a", 530)
+	w.cmd("AUTH PLAIN AGFsaWNlAHB3", 530)
 	msg := w.cmd("EHLO client.test", 250)
 	if strings.Contains(msg, "AUTH") {
 		t.Fatalf("AUTH advertised before TLS: %q", msg)
@@ -511,14 +520,93 @@ func TestRequireTLS(t *testing.T) {
 	}
 }
 
-func TestRequireAuth(t *testing.T) {
+func TestRequireTLSWithoutTLSConfigWithholdsAuth(t *testing.T) {
 	srv := smtptest.NewTestServer(t)
 	srv.SetUser("alice", "pw")
-	srv.SetRequireAuth(true)
+	srv.SetRequireTLS(true)
+
 	w := greet(t, srv)
-	w.cmd("MAIL FROM:<a@example.com>", 530)
+	if msg := w.cmd("EHLO client.test", 250); strings.Contains(msg, "AUTH") {
+		t.Fatalf("AUTH advertised while TLS is required but unavailable: %q", msg)
+	}
+	w.cmd("AUTH PLAIN AGFsaWNlAHB3", 530)
+}
+
+func TestAuthRequiredWhileUsersExist(t *testing.T) {
+	srv := smtptest.NewTestServer(t)
+	srv.SetUser("alice", "pw")
+	w := greet(t, srv)
+	if msg := w.cmd("MAIL FROM:<a@example.com>", 530); msg != "5.7.0 Authentication required" {
+		t.Fatalf("unauthenticated MAIL reply = %q", msg)
+	}
+	w.cmd("MAIL FROM:<a@example.com> AUTH=alice", 530)
 	w.cmd("AUTH PLAIN AGFsaWNlAHB3", 235)
 	w.cmd("MAIL FROM:<a@example.com>", 250)
+
+	anon := greet(t, srv)
+	srv.DeleteUser("alice")
+	w.cmd("RSET", 250)
+	w.cmd("MAIL FROM:<a@example.com>", 250)
+	anon.sendMessage("anon@example.com", "b@example.com", "x\r\n.\r\n", 250)
+}
+
+func TestNetSMTPWithoutAuthRejected(t *testing.T) {
+	srv := smtptest.NewTestServer(t)
+	srv.SetUser("alice", "s3cret")
+	err := smtp.SendMail(srv.Addr, nil, "a@example.com", []string{"b@example.com"}, []byte("x\r\n"))
+	var tpErr *textproto.Error
+	if !errors.As(err, &tpErr) || tpErr.Code != 530 {
+		t.Fatalf("SendMail without auth = %v, want 530", err)
+	}
+	if srv.Count() != 0 {
+		t.Fatalf("Count = %d, want 0", srv.Count())
+	}
+}
+
+func TestAuthOnlyAfterSTARTTLS(t *testing.T) {
+	srv := smtptest.NewTestSTARTTLSServer(t)
+	srv.SetUser("alice", "pw")
+
+	w := greet(t, srv)
+	if msg := w.cmd("EHLO client.test", 250); strings.Contains(msg, "AUTH") {
+		t.Fatalf("AUTH advertised before STARTTLS: %q", msg)
+	}
+	if msg := w.cmd("AUTH PLAIN AGFsaWNlAHB3", 504); msg != "5.5.4 Must issue a STARTTLS command first" {
+		t.Fatalf("AUTH before STARTTLS reply = %q", msg)
+	}
+	w.cmd("AUTH LOGIN", 504)
+	w.cmd("MAIL FROM:<a@example.com>", 530)
+	w.cmd("STARTTLS", 220)
+	w.startTLS(srv.ClientTLSConfig())
+	if msg := w.cmd("EHLO client.test", 250); !hasLine(msg, authAdvert()) {
+		t.Fatalf("AUTH not advertised after STARTTLS: %q", msg)
+	}
+	w.cmd("AUTH PLAIN AGFsaWNlAHB3", 235)
+	w.cmd("MAIL FROM:<a@example.com>", 250)
+
+	helo := dialWire(t, srv)
+	helo.expect(220)
+	helo.cmd("HELO client.test", 250)
+	helo.cmd("AUTH PLAIN AGFsaWNlAHB3", 504)
+
+	c, err := smtp.Dial(srv.Addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if err := c.Auth(smtp.PlainAuth("", "alice", "pw", "127.0.0.1")); err == nil {
+		t.Fatal("net/smtp authenticated over plaintext on a STARTTLS server")
+	}
+}
+
+func TestAuthInTransactionBeforeRequireTLSGate(t *testing.T) {
+	srv := smtptest.NewTestSTARTTLSServer(t)
+	w := greet(t, srv)
+	w.cmd("MAIL FROM:<a@example.com>", 250)
+	srv.SetUser("alice", "pw")
+	srv.SetRequireTLS(true)
+	w.cmd("AUTH PLAIN AGFsaWNlAHB3", 503)
+	w.cmd("RCPT TO:<b@example.com>", 530)
 }
 
 func TestTLSHandshakeFailureCloses(t *testing.T) {
