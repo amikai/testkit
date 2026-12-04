@@ -1,0 +1,791 @@
+package smtptest
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"fmt"
+	"log"
+	"net"
+	"net/netip"
+	"strconv"
+	"sync"
+	"testing"
+	"time"
+)
+
+// Server is an in-process SMTP server test double for testing SMTP clients.
+// It accepts mail over plaintext TCP, STARTTLS (RFC 3207), implicit TLS
+// (RFC 8314), or an injected net.Listener, records every accepted message,
+// and offers protocol replies to an OnExchange hook for fault injection.
+// Replies to framing errors and over-long command and AUTH continuation lines
+// bypass the hook; an over-long message line is reported at StageDataEnd. See
+// SetOnExchange.
+//
+// The New* constructors, and Start or StartTLS with a nil Listener, bind real
+// OS sockets and must not be used inside a testing/synctest bubble. Construct
+// a server with NewUnstartedServer and assign an in-memory Listener inside the
+// bubble before calling Start.
+type Server struct {
+	// Addr is the dialable address populated by Start (read-only afterward).
+	// Unspecified IP addresses rewrite to 127.0.0.1:<port> or [::1]:<port>.
+	Addr string
+
+	// Listener is an optional stream endpoint configured before Start. If nil,
+	// Start binds tcp4 127.0.0.1:0 (falling back to tcp6 [::1]:0).
+	Listener net.Listener
+
+	// TLS enables STARTTLS under Start, or implicit TLS under StartTLS. If
+	// Certificates, GetCertificate, and GetConfigForClient are all empty, the
+	// server generates an ephemeral self-signed loopback certificate and
+	// disables TLS session tickets on a cloned config without mutating TLS.
+	TLS *tls.Config
+
+	// Hostname is the domain announced in the greeting and EHLO reply.
+	// Defaults to "localhost". It must be printable ASCII without spaces;
+	// otherwise Start panics.
+	Hostname string
+
+	// MaxMessageSize caps the unstuffed message size in bytes and is
+	// advertised through the SIZE extension. Zero means 10 MiB; negative
+	// values panic at Start.
+	MaxMessageSize int64
+
+	t testing.TB
+
+	mu        sync.Mutex
+	started   bool
+	closed    bool
+	serveErr  error
+	ctx       context.Context
+	cancel    context.CancelFunc
+	done      chan struct{}
+	closeDone chan struct{}
+	wg        sync.WaitGroup
+
+	conns       map[int]net.Conn
+	tlsConfig   *tls.Config
+	implicitTLS bool
+	certDER     []byte
+	hostname    string
+	maxSize     int64
+
+	users       map[string]string
+	requireAuth bool
+	requireTLS  bool
+	onExchange  func(*Exchange)
+	connSeq     int
+	exchangeSeq int
+
+	msgs   []Message
+	seq    int
+	gen    uint64
+	notify chan struct{}
+}
+
+// Message is one accepted mail transaction.
+type Message struct {
+	Seq        int       // 1-based capture sequence, monotonic across Reset
+	ConnID     int       // 1-based connection sequence
+	ReceivedAt time.Time // capture time in UTC
+	RemoteAddr string    // client address
+
+	Helo     string               // EHLO or HELO argument
+	ESMTP    bool                 // session opened with EHLO
+	AuthUser string               // authenticated user, or "" without AUTH
+	TLS      *tls.ConnectionState // non-nil when the session was TLS-protected
+
+	From       string   // reverse-path without angle brackets; "" for the null sender
+	MailParams []string // MAIL FROM parameters as sent, such as "SIZE=123"
+	To         []string // accepted recipients in order
+	Data       []byte   // dot-unstuffed content with CRLF line endings, terminator removed
+}
+
+// NewServer starts and returns a plaintext Server bound to a loopback TCP
+// port. Do not call inside a testing/synctest bubble.
+func NewServer() *Server {
+	s := NewUnstartedServer()
+	s.Start()
+	return s
+}
+
+// NewTestServer starts a plaintext loopback Server bound to t, registers
+// s.Close with t.Cleanup, and reports OnExchange panics and unexpected errors
+// via t.Errorf. Do not call inside a testing/synctest bubble.
+func NewTestServer(t testing.TB) *Server {
+	t.Helper()
+	s := NewUnstartedServer()
+	s.t = t
+	s.Start()
+	t.Cleanup(s.Close)
+	return s
+}
+
+// NewSTARTTLSServer starts and returns a loopback Server that advertises
+// STARTTLS with a generated self-signed loopback certificate. Do not call
+// inside a testing/synctest bubble.
+func NewSTARTTLSServer() *Server {
+	s := NewUnstartedServer()
+	s.TLS = &tls.Config{}
+	s.Start()
+	return s
+}
+
+// NewTestSTARTTLSServer starts a STARTTLS loopback Server bound to t like
+// NewTestServer. Do not call inside a testing/synctest bubble.
+func NewTestSTARTTLSServer(t testing.TB) *Server {
+	t.Helper()
+	s := NewUnstartedServer()
+	s.t = t
+	s.TLS = &tls.Config{}
+	s.Start()
+	t.Cleanup(s.Close)
+	return s
+}
+
+// NewTLSServer starts and returns an implicit-TLS ("smtps") loopback Server
+// with a generated self-signed loopback certificate. Do not call inside a
+// testing/synctest bubble.
+func NewTLSServer() *Server {
+	s := NewUnstartedServer()
+	s.StartTLS()
+	return s
+}
+
+// NewTestTLSServer starts an implicit-TLS loopback Server bound to t like
+// NewTestServer. Do not call inside a testing/synctest bubble.
+func NewTestTLSServer(t testing.TB) *Server {
+	t.Helper()
+	s := NewUnstartedServer()
+	s.t = t
+	s.StartTLS()
+	t.Cleanup(s.Close)
+	return s
+}
+
+// NewUnstartedServer returns an unstarted Server. Configure Listener, TLS,
+// Hostname, and MaxMessageSize before calling Start or StartTLS.
+func NewUnstartedServer() *Server {
+	return &Server{
+		notify: make(chan struct{}),
+		done:   make(chan struct{}),
+	}
+}
+
+// Start begins serving plaintext SMTP, advertising STARTTLS when TLS is
+// non-nil. Start panics if already started, closed, or misconfigured.
+func (s *Server) Start() { s.start(false) }
+
+// StartTLS begins serving implicit-TLS SMTP (RFC 8314), using an empty
+// tls.Config when TLS is nil. StartTLS panics if already started, closed, or
+// misconfigured.
+func (s *Server) StartTLS() { s.start(true) }
+
+func (s *Server) start(implicit bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.started {
+		panic("smtptest: Server already started")
+	}
+	if s.closed {
+		panic("smtptest: Server already closed")
+	}
+	if s.MaxMessageSize < 0 {
+		panic("smtptest: Server.MaxMessageSize must not be negative")
+	}
+	host := s.Hostname
+	if host == "" {
+		host = "localhost"
+	}
+	if !printableToken(host) {
+		panic(fmt.Sprintf("smtptest: Server.Hostname %q must be printable ASCII without spaces", host))
+	}
+	s.hostname = host
+	s.maxSize = s.MaxMessageSize
+	if s.maxSize == 0 {
+		s.maxSize = defaultMaxSize
+	}
+
+	if implicit && s.TLS == nil {
+		s.TLS = &tls.Config{}
+	}
+	if s.TLS != nil {
+		cfg := s.TLS.Clone()
+		if len(cfg.Certificates) == 0 && cfg.GetCertificate == nil && cfg.GetConfigForClient == nil {
+			tlsCert, leaf, err := generateLoopbackCert()
+			if err != nil {
+				panic(err)
+			}
+			cfg.Certificates = []tls.Certificate{tlsCert}
+			cfg.SessionTicketsDisabled = true
+			s.certDER = append([]byte(nil), leaf.Raw...)
+		}
+		s.tlsConfig = cfg
+		s.implicitTLS = implicit
+	}
+
+	if s.notify == nil {
+		s.notify = make(chan struct{})
+	}
+	if s.done == nil {
+		s.done = make(chan struct{})
+	}
+	if s.Listener == nil {
+		s.Listener = listenLoopbackTCP()
+	}
+	localAddr := s.Listener.Addr()
+	if localAddr == nil {
+		panic("smtptest: Server.Listener.Addr returned nil")
+	}
+	s.Addr = dialableAddr(localAddr)
+
+	s.ctx, s.cancel = context.WithCancel(context.Background())
+	s.conns = make(map[int]net.Conn)
+	s.started = true
+
+	s.wg.Add(1)
+	go s.serve(s.ctx, s.Listener)
+}
+
+// Certificate returns a fresh copy of the self-signed certificate generated
+// for a TLS Server, or nil if the Server does not use TLS or uses
+// caller-supplied certificates.
+func (s *Server) Certificate() *x509.Certificate {
+	s.mu.Lock()
+	der := append([]byte(nil), s.certDER...)
+	s.mu.Unlock()
+	if len(der) == 0 {
+		return nil
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		return nil
+	}
+	return cert
+}
+
+// ClientTLSConfig returns a fresh tls.Config that trusts the generated loopback
+// certificate (valid for 127.0.0.1, ::1, and localhost), or nil if
+// Certificate() is nil.
+func (s *Server) ClientTLSConfig() *tls.Config {
+	cert := s.Certificate()
+	if cert == nil {
+		return nil
+	}
+	s.mu.Lock()
+	addr := s.Addr
+	s.mu.Unlock()
+
+	pool := x509.NewCertPool()
+	pool.AddCert(cert)
+	serverName := "localhost"
+	if host, _, err := net.SplitHostPort(addr); err == nil {
+		switch host {
+		case "127.0.0.1", "::1", "localhost":
+			serverName = host
+		}
+	}
+	return &tls.Config{
+		RootCAs:    pool,
+		ServerName: serverName,
+	}
+}
+
+// Close stops accepting connections, closes the listener and active client
+// connections, interrupts hook delays and TLS handshakes, wakes blocked
+// Wait/WaitFor callers, and waits for all server goroutines to exit. Close is
+// idempotent and safe to call on unstarted servers or concurrently from
+// multiple goroutines.
+func (s *Server) Close() {
+	s.mu.Lock()
+	if s.closed {
+		done := s.closeDone
+		s.mu.Unlock()
+		if done != nil {
+			<-done
+		}
+		return
+	}
+	wasStarted := s.started
+	s.closed = true
+	closeDone := make(chan struct{})
+	s.closeDone = closeDone
+
+	cancel := s.cancel
+	ln := s.Listener
+	activeConns := make([]net.Conn, 0, len(s.conns))
+	for _, c := range s.conns {
+		activeConns = append(activeConns, c)
+	}
+	s.broadcastLocked()
+	if s.done != nil {
+		close(s.done)
+	}
+	s.mu.Unlock()
+
+	defer close(closeDone)
+	if cancel != nil {
+		cancel()
+	}
+	if ln != nil {
+		_ = ln.Close()
+	}
+	for _, c := range activeConns {
+		_ = c.Close()
+	}
+	if wasStarted {
+		s.wg.Wait()
+	}
+}
+
+// SetUser registers or replaces a user for AUTH. AUTH is advertised only
+// while at least one user is registered. SetUser panics if username is
+// empty, because an empty authenticated user means "not authenticated".
+func (s *Server) SetUser(username, password string) {
+	if username == "" {
+		panic("smtptest: SetUser username must not be empty")
+	}
+	s.mu.Lock()
+	if s.users == nil {
+		s.users = make(map[string]string)
+	}
+	s.users[username] = password
+	s.mu.Unlock()
+}
+
+// DeleteUser removes username from the user table.
+func (s *Server) DeleteUser(username string) {
+	s.mu.Lock()
+	delete(s.users, username)
+	s.mu.Unlock()
+}
+
+// SetRequireAuth configures whether MAIL is rejected with 530 until the
+// session authenticates.
+func (s *Server) SetRequireAuth(require bool) {
+	s.mu.Lock()
+	s.requireAuth = require
+	s.mu.Unlock()
+}
+
+// SetRequireTLS configures whether commands other than EHLO, HELO, NOOP,
+// RSET, STARTTLS, and QUIT are rejected with 530 on a plaintext session. AUTH
+// is not advertised before TLS while the requirement is on.
+func (s *Server) SetRequireTLS(require bool) {
+	s.mu.Lock()
+	s.requireTLS = require
+	s.mu.Unlock()
+}
+
+// SetOnExchange configures a hook offered every greeting, command reply, AUTH
+// continuation reply, and end-of-data reply. Framing errors (a bare CR or
+// LF), over-long command and AUTH continuation lines, and the STARTTLS
+// pipelining rejection are answered without consulting the hook. Pass nil to
+// restore default replies. See Exchange for the hook contract.
+func (s *Server) SetOnExchange(fn func(*Exchange)) {
+	s.mu.Lock()
+	s.onExchange = fn
+	s.mu.Unlock()
+}
+
+// Messages returns a snapshot copy of all messages accepted since Start or
+// the last Reset.
+func (s *Server) Messages() []Message {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.snapshotLocked()
+}
+
+// Count returns the number of messages accepted since Start or the last Reset.
+func (s *Server) Count() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.msgs)
+}
+
+// Reset clears recorded messages and resets Count to 0. Message.Seq continues
+// increasing monotonically from Start. Reset wakes active Wait/WaitFor callers.
+func (s *Server) Reset() {
+	s.mu.Lock()
+	s.msgs = nil
+	s.gen++
+	s.broadcastLocked()
+	s.mu.Unlock()
+}
+
+// Wait blocks until at least n messages have been accepted since Start or the
+// last Reset, or until ctx is canceled, the Server is closed, or the accept
+// loop terminates unexpectedly. When satisfied, Wait returns a snapshot of all
+// currently captured messages (len >= n). When unmet on cancellation or close,
+// Wait returns the partial snapshot and an error wrapping ctx.Err(),
+// net.ErrClosed, or the terminal accept error.
+func (s *Server) Wait(ctx context.Context, n int) ([]Message, error) {
+	if n <= 0 {
+		return s.Messages(), nil
+	}
+	for {
+		s.mu.Lock()
+		if len(s.msgs) >= n {
+			snap := s.snapshotLocked()
+			s.mu.Unlock()
+			return snap, nil
+		}
+		if s.closed {
+			snap := s.snapshotLocked()
+			s.mu.Unlock()
+			return snap, fmt.Errorf("smtptest: wait for %d messages (got %d): %w", n, len(snap), net.ErrClosed)
+		}
+		if s.serveErr != nil {
+			snap := s.snapshotLocked()
+			err := s.serveErr
+			s.mu.Unlock()
+			return snap, fmt.Errorf("smtptest: wait for %d messages (got %d): %w", n, len(snap), err)
+		}
+		ch, done := s.waitChansLocked()
+		s.mu.Unlock()
+
+		select {
+		case <-ch:
+		case <-done:
+		case <-ctx.Done():
+			s.mu.Lock()
+			snap := s.snapshotLocked()
+			satisfied := len(snap) >= n
+			s.mu.Unlock()
+			if satisfied {
+				return snap, nil
+			}
+			return snap, fmt.Errorf("smtptest: wait for %d messages (got %d): %w", n, len(snap), ctx.Err())
+		}
+	}
+}
+
+// WaitFor blocks until an accepted message satisfies match, or until ctx is
+// canceled, the Server is closed, or the accept loop terminates unexpectedly.
+// Already-captured messages are checked first in arrival order. match is
+// evaluated outside Server's lock on detached Message copies.
+func (s *Server) WaitFor(ctx context.Context, match func(Message) bool) (Message, error) {
+	if match == nil {
+		panic("smtptest: WaitFor match function is nil")
+	}
+
+	scannedIdx := 0
+	var gen uint64
+	haveGen := false
+
+	for {
+		s.mu.Lock()
+		if !haveGen {
+			gen = s.gen
+			haveGen = true
+		} else if s.gen != gen {
+			gen = s.gen
+			scannedIdx = 0
+		}
+
+		var batch []Message
+		if scannedIdx < len(s.msgs) {
+			batch = make([]Message, len(s.msgs)-scannedIdx)
+			for i, m := range s.msgs[scannedIdx:] {
+				batch[i] = cloneMessage(m)
+			}
+			scannedIdx = len(s.msgs)
+		}
+		closed := s.closed
+		serveErr := s.serveErr
+		ch, done := s.waitChansLocked()
+		s.mu.Unlock()
+
+		for _, m := range batch {
+			if match(m) {
+				s.mu.Lock()
+				sameGen := s.gen == gen
+				s.mu.Unlock()
+				if sameGen {
+					return m, nil
+				}
+				break
+			}
+		}
+
+		if closed {
+			return Message{}, fmt.Errorf("smtptest: WaitFor aborted: %w", net.ErrClosed)
+		}
+		if serveErr != nil {
+			return Message{}, fmt.Errorf("smtptest: WaitFor aborted: %w", serveErr)
+		}
+
+		select {
+		case <-ch:
+		case <-done:
+		case <-ctx.Done():
+			return Message{}, fmt.Errorf("smtptest: WaitFor failed: %w", ctx.Err())
+		}
+	}
+}
+
+func (s *Server) waitChansLocked() (notify, done <-chan struct{}) {
+	if s.notify == nil {
+		s.notify = make(chan struct{})
+	}
+	if s.done == nil {
+		s.done = make(chan struct{})
+	}
+	return s.notify, s.done
+}
+
+func (s *Server) broadcastLocked() {
+	if s.notify != nil {
+		close(s.notify)
+		s.notify = make(chan struct{})
+	}
+}
+
+func (s *Server) failServe(err error) {
+	s.mu.Lock()
+	if !s.closed && s.serveErr == nil {
+		s.serveErr = err
+		s.broadcastLocked()
+	}
+	s.mu.Unlock()
+}
+
+func (s *Server) snapshotLocked() []Message {
+	if len(s.msgs) == 0 {
+		return nil
+	}
+	out := make([]Message, len(s.msgs))
+	for i, m := range s.msgs {
+		out[i] = cloneMessage(m)
+	}
+	return out
+}
+
+func (s *Server) record(m Message) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return
+	}
+	s.seq++
+	m.Seq = s.seq
+	s.msgs = append(s.msgs, m)
+	s.broadcastLocked()
+}
+
+func (s *Server) serve(ctx context.Context, ln net.Listener) {
+	defer s.wg.Done()
+	for {
+		raw, err := ln.Accept()
+		if err != nil {
+			if ctx.Err() == nil {
+				s.failServe(err)
+				s.reportError("smtptest: accept loop exited on Accept error: %v", err)
+			}
+			return
+		}
+
+		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			_ = raw.Close()
+			return
+		}
+		s.connSeq++
+		id := s.connSeq
+		s.conns[id] = raw
+		s.wg.Add(1)
+		s.mu.Unlock()
+
+		go s.handleConn(ctx, raw, id)
+	}
+}
+
+func (s *Server) handleConn(ctx context.Context, raw net.Conn, id int) {
+	defer func() {
+		_ = raw.Close()
+		s.mu.Lock()
+		delete(s.conns, id)
+		s.mu.Unlock()
+		s.wg.Done()
+	}()
+	newSession(ctx, s, raw, id).serve()
+}
+
+func (s *Server) authEligible(tlsActive bool) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.users) > 0 && (!s.requireTLS || tlsActive)
+}
+
+func (s *Server) password(username string) (string, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p, ok := s.users[username]
+	return p, ok
+}
+
+func (s *Server) policy() (requireAuth, requireTLS bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.requireAuth, s.requireTLS
+}
+
+func (s *Server) nextExchange() (seq int, hook func(*Exchange)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.exchangeSeq++
+	return s.exchangeSeq, s.onExchange
+}
+
+func (s *Server) invokeHook(fn func(*Exchange), ex *Exchange) (ok bool) {
+	if s.t == nil {
+		fn(ex)
+		return true
+	}
+	normalReturn := false
+	defer func() {
+		if rec := recover(); rec != nil {
+			s.t.Errorf("smtptest: panic in OnExchange: %v", rec)
+			ok = false
+		} else if !normalReturn {
+			s.t.Errorf("smtptest: OnExchange exited via runtime.Goexit")
+			ok = false
+		}
+	}()
+	fn(ex)
+	normalReturn = true
+	return true
+}
+
+func (s *Server) logInfo(format string, args ...any) {
+	if s.t != nil {
+		s.t.Logf("smtptest: "+format, args...)
+	}
+}
+
+func (s *Server) reportError(format string, args ...any) {
+	if s.t != nil {
+		s.t.Errorf(format, args...)
+	} else {
+		log.Printf(format, args...)
+	}
+}
+
+func cloneMessage(m Message) Message {
+	m.MailParams = cloneStrings(m.MailParams)
+	m.To = cloneStrings(m.To)
+	if m.Data != nil {
+		m.Data = append([]byte(nil), m.Data...)
+	}
+	if m.TLS != nil {
+		m.TLS = cloneTLSState(m.TLS)
+	}
+	return m
+}
+
+func cloneStrings(s []string) []string {
+	if s == nil {
+		return nil
+	}
+	return append([]string(nil), s...)
+}
+
+func cloneTLSState(src *tls.ConnectionState) *tls.ConnectionState {
+	cp := *src
+	if src.PeerCertificates != nil {
+		cp.PeerCertificates = append([]*x509.Certificate(nil), src.PeerCertificates...)
+	}
+	if src.VerifiedChains != nil {
+		cp.VerifiedChains = make([][]*x509.Certificate, len(src.VerifiedChains))
+		for i, chain := range src.VerifiedChains {
+			cp.VerifiedChains[i] = append([]*x509.Certificate(nil), chain...)
+		}
+	}
+	cp.SignedCertificateTimestamps = cloneByteSlices(src.SignedCertificateTimestamps)
+	cp.OCSPResponse = bytes.Clone(src.OCSPResponse)
+	cp.TLSUnique = bytes.Clone(src.TLSUnique)
+	// LocalCertificate aliases the listener's certificate DER, so a caller
+	// mutating a shallow copy would break later handshakes.
+	cp.LocalCertificate = cloneByteSlices(src.LocalCertificate)
+	return &cp
+}
+
+func cloneByteSlices(src [][]byte) [][]byte {
+	if src == nil {
+		return nil
+	}
+	out := make([][]byte, len(src))
+	for i, b := range src {
+		out[i] = bytes.Clone(b)
+	}
+	return out
+}
+
+func sleepContext(ctx context.Context, d time.Duration) bool {
+	if d <= 0 {
+		return ctx.Err() == nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func listenLoopbackTCP() net.Listener {
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err == nil {
+		return ln
+	}
+	ln6, err6 := net.Listen("tcp6", "[::1]:0")
+	if err6 == nil {
+		return ln6
+	}
+	panic(fmt.Sprintf("smtptest: failed to listen on loopback TCP: %v; %v", err, err6))
+}
+
+func dialableAddr(addr net.Addr) string {
+	if ap, ok := addrToAddrPort(addr); ok && ap.Addr().IsUnspecified() {
+		host := "::1"
+		if ap.Addr().Is4() {
+			host = "127.0.0.1"
+		}
+		return net.JoinHostPort(host, strconv.Itoa(int(ap.Port())))
+	}
+	return addr.String()
+}
+
+func formatRemoteAddr(addr net.Addr) string {
+	if addr == nil {
+		return ""
+	}
+	if ap, ok := addrToAddrPort(addr); ok {
+		return ap.String()
+	}
+	return addr.String()
+}
+
+func addrToAddrPort(addr net.Addr) (netip.AddrPort, bool) {
+	if addr == nil {
+		return netip.AddrPort{}, false
+	}
+	if a, ok := addr.(*net.TCPAddr); ok {
+		if a != nil {
+			if ap := a.AddrPort(); ap.IsValid() {
+				return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()), true
+			}
+		}
+		return netip.AddrPort{}, false
+	}
+	ap, err := netip.ParseAddrPort(addr.String())
+	if err != nil {
+		return netip.AddrPort{}, false
+	}
+	return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()), true
+}
