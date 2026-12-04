@@ -51,10 +51,16 @@ func newServer(t *testing.T, newSrv func(testing.TB) *smtptest.Server) *smtptest
 	return srv
 }
 
+func splitAddr(t *testing.T, srv *smtptest.Server) (host, port string) {
+	t.Helper()
+	host, port, err := net.SplitHostPort(srv.Addr)
+	require.NoError(t, err)
+	return host, port
+}
+
 func hostPort(t *testing.T, srv *smtptest.Server) (string, int) {
 	t.Helper()
-	host, p, err := net.SplitHostPort(srv.Addr)
-	require.NoError(t, err)
+	host, p := splitAddr(t, srv)
 	port, err := strconv.Atoi(p)
 	require.NoError(t, err)
 	return host, port
@@ -111,25 +117,34 @@ func assertSameMIME(t *testing.T, got, want []byte) {
 	assert.Equal(t, string(wb), string(gb), "body")
 }
 
-// The veto hooks return a counter of the exchanges they rejected, so a test
-// can prove the rejection happened at the intended point.
-func rejectRcpt(srv *smtptest.Server) *atomic.Int32 {
-	var fired atomic.Int32
-	srv.SetOnExchange(func(ex *smtptest.Exchange) {
-		if ex.Verb == "RCPT" && strings.Contains(ex.Arg, "<"+goneRcpt+">") {
-			fired.Add(1)
-			ex.Respond(550, "5.1.1 Mailbox unavailable")
-		}
-	})
-	return &fired
+// veto makes the server reply code to the exchanges match accepts. to is the
+// recipient list a Go client sends so that the veto fires.
+type veto struct {
+	name  string
+	code  int
+	to    []string
+	match func(*smtptest.Exchange) bool
 }
 
-func rejectDataEnd(srv *smtptest.Server) *atomic.Int32 {
+const vetoText = "x.0.0 vetoed by test"
+
+var vetoes = []veto{
+	{"rcpt-550", 550, []string{rcpt, goneRcpt}, func(ex *smtptest.Exchange) bool {
+		return ex.Verb == "RCPT" && strings.Contains(ex.Arg, "<"+goneRcpt+">")
+	}},
+	{"dataend-451", 451, []string{rcpt}, func(ex *smtptest.Exchange) bool {
+		return ex.Stage == smtptest.StageDataEnd && len(ex.Data) > 0
+	}},
+}
+
+// arm installs the veto on srv and returns the count of replies it replaced,
+// so a test can prove the rejection happened at the intended point.
+func (v veto) arm(srv *smtptest.Server) *atomic.Int32 {
 	var fired atomic.Int32
 	srv.SetOnExchange(func(ex *smtptest.Exchange) {
-		if ex.Stage == smtptest.StageDataEnd && len(ex.Data) > 0 {
+		if v.match(ex) {
 			fired.Add(1)
-			ex.Respond(451, "4.3.0 Try again later")
+			ex.Respond(v.code, vetoText)
 		}
 	})
 	return &fired
@@ -145,14 +160,4 @@ func assertVetoed(t *testing.T, srv *smtptest.Server, fired *atomic.Int32, err e
 	require.Error(t, err, "send succeeded")
 	assert.EqualValues(t, 1, fired.Load(), "veto fired count (err: %v)", err)
 	assert.Zero(t, srv.Count(), "server recorded messages")
-}
-
-var vetoes = []struct {
-	name   string
-	code   int
-	to     []string
-	inject func(*smtptest.Server) *atomic.Int32
-}{
-	{"rcpt-550", 550, []string{rcpt, goneRcpt}, rejectRcpt},
-	{"dataend-451", 451, []string{rcpt}, rejectDataEnd},
 }

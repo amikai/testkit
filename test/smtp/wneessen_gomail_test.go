@@ -66,7 +66,7 @@ func TestWneessenGoMailRejected(t *testing.T) {
 	for _, v := range vetoes {
 		t.Run(v.name, func(t *testing.T) {
 			srv := newServer(t, smtptest.NewTestServer)
-			fired := v.inject(srv)
+			fired := v.arm(srv)
 			c := newGoMailClient(t, srv, gomail.WithTLSPolicy(gomail.NoTLS), gomail.WithSMTPAuth(gomail.SMTPAuthPlainNoEnc))
 
 			err := c.DialAndSend(newGoMailMsg(t, v.to...))

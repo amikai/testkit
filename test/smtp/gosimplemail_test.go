@@ -66,7 +66,7 @@ func TestGoSimpleMailRejected(t *testing.T) {
 	for _, v := range vetoes {
 		t.Run(v.name, func(t *testing.T) {
 			srv := newServer(t, smtptest.NewTestServer)
-			fired := v.inject(srv)
+			fired := v.arm(srv)
 			c := connectGoSimpleMail(t, srv, simplemail.EncryptionNone, simplemail.AuthPlain)
 
 			err := newGoSimpleMailMsg(v.to...).Send(c)
