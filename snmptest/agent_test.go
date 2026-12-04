@@ -1,0 +1,953 @@
+package snmptest
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+type spyTB struct {
+	testing.TB
+	mu     sync.Mutex
+	errors []string
+	logs   []string
+}
+
+func (s *spyTB) Helper() {}
+func (s *spyTB) Errorf(format string, args ...any) {
+	s.mu.Lock()
+	s.errors = append(s.errors, fmt.Sprintf(format, args...))
+	s.mu.Unlock()
+}
+func (s *spyTB) Logf(format string, args ...any) {
+	s.mu.Lock()
+	s.logs = append(s.logs, fmt.Sprintf(format, args...))
+	s.mu.Unlock()
+}
+func (s *spyTB) Cleanup(fn func()) {
+	s.TB.Cleanup(fn)
+}
+
+func dialUDP(t *testing.T, addr string) net.Conn {
+	t.Helper()
+	conn, err := net.DialTimeout("udp", addr, time.Second)
+	if err != nil {
+		t.Fatalf("dial %s: %v", addr, err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	return conn
+}
+
+func roundTripPacket(t *testing.T, conn net.Conn, req Packet) Packet {
+	t.Helper()
+	wire, err := MarshalPacket(req)
+	if err != nil {
+		t.Fatalf("MarshalPacket: %v", err)
+	}
+	if err := conn.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatalf("SetDeadline: %v", err)
+	}
+	if _, err := conn.Write(wire); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	buf := make([]byte, readBufferSize)
+	n, err := conn.Read(buf)
+	if err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	resp, err := UnmarshalPacket(buf[:n])
+	if err != nil {
+		t.Fatalf("UnmarshalPacket: %v", err)
+	}
+	return resp
+}
+
+func roundTripV3(t *testing.T, conn net.Conn, req Packet, sendUser *V3User, recvLookup v3UserLookup) Packet {
+	t.Helper()
+	wire, err := encodeV3Message(req, sendUser)
+	if err != nil {
+		t.Fatalf("encodeV3Message: %v", err)
+	}
+	if err := conn.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatalf("SetDeadline: %v", err)
+	}
+	if _, err := conn.Write(wire); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	buf := make([]byte, readBufferSize)
+	n, err := conn.Read(buf)
+	if err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	resp, err := decodeV3Message(buf[:n], recvLookup)
+	if err != nil {
+		t.Fatalf("decodeV3Message: %v", err)
+	}
+	return resp
+}
+
+func expectNoReply(t *testing.T, conn net.Conn, wire []byte) {
+	t.Helper()
+	if _, err := conn.Write(wire); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	if err := conn.SetReadDeadline(time.Now().Add(40 * time.Millisecond)); err != nil {
+		t.Fatalf("SetReadDeadline: %v", err)
+	}
+	buf := make([]byte, 1024)
+	n, err := conn.Read(buf)
+	if !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("expected timeout (no reply), got %d bytes, err=%v", n, err)
+	}
+}
+
+func TestAgentLifecycleAndAddrHelpers(t *testing.T) {
+	unstarted := NewUnstartedAgent()
+	if unstarted.Host() != "" || unstarted.Port() != 0 {
+		t.Fatalf("unstarted Host/Port = (%q, %d), want (\"\", 0)", unstarted.Host(), unstarted.Port())
+	}
+	unstarted.Close()
+	unstarted.Close() // idempotent
+
+	agent := NewTestAgent(t)
+	if agent.Host() != "127.0.0.1" && agent.Host() != "::1" {
+		t.Fatalf("Host() = %q, want loopback", agent.Host())
+	}
+	if agent.Port() == 0 {
+		t.Fatalf("Port() = 0, want non-zero ephemeral port")
+	}
+	agent.Close()
+	agent.Close() // idempotent
+}
+
+func TestAgentV1GetGetNextSetAndCommunity(t *testing.T) {
+	agent := NewTestAgent(t)
+	agent.Set("1.3.6.1.2.1.1.1.0", OctetString("router-v1"))
+	agent.SetReadOnly("1.3.6.1.2.1.1.2.0", ObjectID("1.3.6.1.4.1.8072"))
+	agent.Set("1.3.6.1.2.1.1.10.0", Integer(10))
+
+	conn := dialUDP(t, agent.Addr)
+
+	// Get existing OIDs.
+	resp := roundTripPacket(t, conn, Packet{
+		Version:   Version1,
+		Community: "public",
+		PDUType:   PDUGetRequest,
+		RequestID: 101,
+		VarBinds: []VarBind{
+			{OID: MustParseOID("1.3.6.1.2.1.1.1.0"), Value: Null()},
+			{OID: MustParseOID("1.3.6.1.2.1.1.10.0"), Value: Null()},
+		},
+	})
+	if resp.ErrorStatus != ErrNoError || len(resp.VarBinds) != 2 {
+		t.Fatalf("v1 Get = (%v, len=%d), want noError len=2", resp.ErrorStatus, len(resp.VarBinds))
+	}
+	if resp.VarBinds[0].Value.String() != "router-v1" || resp.VarBinds[1].Value.String() != "10" {
+		t.Fatalf("unexpected v1 Get values: %+v", resp.VarBinds)
+	}
+
+	// Get with missing second OID -> v1 ErrNoSuchName with ErrorIndex=2 and original varbinds.
+	resp = roundTripPacket(t, conn, Packet{
+		Version:   Version1,
+		Community: "public",
+		PDUType:   PDUGetRequest,
+		RequestID: 102,
+		VarBinds: []VarBind{
+			{OID: MustParseOID("1.3.6.1.2.1.1.1.0"), Value: Null()},
+			{OID: MustParseOID("1.3.6.1.2.1.1.99.0"), Value: Null()},
+		},
+	})
+	if resp.ErrorStatus != ErrNoSuchName || resp.ErrorIndex != 2 {
+		t.Fatalf("v1 Get missing = (%v, idx=%d), want (noSuchName, 2)", resp.ErrorStatus, resp.ErrorIndex)
+	}
+	if resp.VarBinds[0].Value.Type() != TypeNull {
+		t.Fatalf("v1 error response should keep original varbinds, got %v", resp.VarBinds[0].Value.Type())
+	}
+
+	// GetNext numeric ordering: 1.1.0 -> 1.2.0 -> 1.10.0 -> ErrNoSuchName.
+	resp = roundTripPacket(t, conn, Packet{
+		Version:   Version1,
+		Community: "public",
+		PDUType:   PDUGetNextRequest,
+		RequestID: 103,
+		VarBinds:  []VarBind{{OID: MustParseOID("1.3.6.1.2.1.1.2.0"), Value: Null()}},
+	})
+	if resp.ErrorStatus != ErrNoError || resp.VarBinds[0].OID.String() != "1.3.6.1.2.1.1.10.0" {
+		t.Fatalf("v1 GetNext = (%v, %v), want 1.3.6.1.2.1.1.10.0", resp.ErrorStatus, resp.VarBinds)
+	}
+
+	resp = roundTripPacket(t, conn, Packet{
+		Version:   Version1,
+		Community: "public",
+		PDUType:   PDUGetNextRequest,
+		RequestID: 104,
+		VarBinds:  []VarBind{{OID: MustParseOID("1.3.6.1.2.1.1.10.0"), Value: Null()}},
+	})
+	if resp.ErrorStatus != ErrNoSuchName || resp.ErrorIndex != 1 {
+		t.Fatalf("v1 GetNext at end = (%v, %d), want (noSuchName, 1)", resp.ErrorStatus, resp.ErrorIndex)
+	}
+
+	// Read with write community succeeds.
+	resp = roundTripPacket(t, conn, Packet{
+		Version:   Version1,
+		Community: "private",
+		PDUType:   PDUGetRequest,
+		RequestID: 105,
+		VarBinds:  []VarBind{{OID: MustParseOID("1.3.6.1.2.1.1.1.0"), Value: Null()}},
+	})
+	if resp.ErrorStatus != ErrNoError || resp.VarBinds[0].Value.String() != "router-v1" {
+		t.Fatalf("v1 Get with write community failed: %+v", resp)
+	}
+
+	// Wrong community silently dropped (and recorded with Authenticated=false).
+	badCommWire, err := MarshalPacket(Packet{
+		Version:   Version1,
+		Community: "wrong",
+		PDUType:   PDUGetRequest,
+		RequestID: 106,
+		VarBinds:  []VarBind{{OID: MustParseOID("1.3.6.1.2.1.1.1.0"), Value: Null()}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	expectNoReply(t, conn, badCommWire)
+
+	// SET with read community silently dropped.
+	readSetWire, err := MarshalPacket(Packet{
+		Version:   Version1,
+		Community: "public",
+		PDUType:   PDUSetRequest,
+		RequestID: 107,
+		VarBinds:  []VarBind{{OID: MustParseOID("1.3.6.1.2.1.1.1.0"), Value: OctetString("blocked")}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	expectNoReply(t, conn, readSetWire)
+
+	// v1 GetBulk silently dropped.
+	v1BulkWire, err := MarshalPacket(Packet{
+		Version:        Version1,
+		Community:      "public",
+		PDUType:        PDUGetBulkRequest,
+		RequestID:      108,
+		MaxRepetitions: 2,
+		VarBinds:       []VarBind{{OID: MustParseOID("1.3.6.1"), Value: Null()}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	expectNoReply(t, conn, v1BulkWire)
+
+	// v1 SET on read-only OID fails with ErrReadOnly and rolls back earlier varbind.
+	resp = roundTripPacket(t, conn, Packet{
+		Version:   Version1,
+		Community: "private",
+		PDUType:   PDUSetRequest,
+		RequestID: 109,
+		VarBinds: []VarBind{
+			{OID: MustParseOID("1.3.6.1.2.1.1.1.0"), Value: OctetString("should-not-commit")},
+			{OID: MustParseOID("1.3.6.1.2.1.1.2.0"), Value: ObjectID("1.3.6.1.4.1.1")},
+		},
+	})
+	if resp.ErrorStatus != ErrReadOnly || resp.ErrorIndex != 2 {
+		t.Fatalf("v1 Set ReadOnly = (%v, %d), want (readOnly, 2)", resp.ErrorStatus, resp.ErrorIndex)
+	}
+	if v, ok := agent.Get("1.3.6.1.2.1.1.1.0"); !ok || v.String() != "router-v1" {
+		t.Fatalf("atomic rollback failed: got (%v, %v)", v, ok)
+	}
+
+	// Valid v1 SET succeeds.
+	resp = roundTripPacket(t, conn, Packet{
+		Version:   Version1,
+		Community: "private",
+		PDUType:   PDUSetRequest,
+		RequestID: 110,
+		VarBinds: []VarBind{
+			{OID: MustParseOID("1.3.6.1.2.1.1.1.0"), Value: OctetString("updated-v1")},
+		},
+	})
+	if resp.ErrorStatus != ErrNoError {
+		t.Fatalf("v1 Set error = %v", resp.ErrorStatus)
+	}
+	if v, ok := agent.Get("1.3.6.1.2.1.1.1.0"); !ok || v.String() != "updated-v1" {
+		t.Fatalf("Agent.Get after SET = (%v, %v)", v, ok)
+	}
+}
+
+func TestAgentV2cGetExceptionsAndDynamicFunc(t *testing.T) {
+	agent := NewTestAgent(t)
+	agent.Set("1.3.6.1.2.1.1.1.0", OctetString("sysdescr"))
+	agent.Set("1.3.6.1.2.1.2.2.1.10.1", Counter32(100))
+	agent.Set("1.3.6.1.2.1.1.8.0", NoSuchObject())
+	agent.Set("1.3.6.1.2.1.1.9.0", NoSuchInstance())
+
+	var ticks atomic.Uint32
+	agent.SetFunc("1.3.6.1.2.1.1.3.0", func() Value {
+		// Verify callback runs outside Agent's mutex by calling Agent.Get.
+		_, _ = agent.Get("1.3.6.1.2.1.1.1.0")
+		return TimeTicks(ticks.Add(10))
+	})
+
+	conn := dialUDP(t, agent.Addr)
+	resp := roundTripPacket(t, conn, Packet{
+		Version:   Version2c,
+		Community: "public",
+		PDUType:   PDUGetRequest,
+		RequestID: 201,
+		VarBinds: []VarBind{
+			{OID: MustParseOID("1.3.6.1.2.1.1.1.0"), Value: Null()},       // exact match
+			{OID: MustParseOID("1.3.6.1.2.1.1.1.1"), Value: Null()},       // sibling scalar -> NoSuchInstance
+			{OID: MustParseOID("1.3.6.1.2.1.1.1"), Value: Null()},         // missing .0 -> NoSuchInstance
+			{OID: MustParseOID("1.3.6.1.2.1.1.1.0.5"), Value: Null()},     // extra arc -> NoSuchInstance
+			{OID: MustParseOID("1.3.6.1.2.1.2.2.1.10.99"), Value: Null()}, // table sibling -> NoSuchInstance
+			{OID: MustParseOID("1.3.6.1.2.1.1.99.0"), Value: Null()},      // unknown object -> NoSuchObject
+			{OID: MustParseOID("1.3.6.1.2.1.1.99"), Value: Null()},        // unknown object under group -> NoSuchObject
+			{OID: MustParseOID("1.3.6.1.2.1.1.8.0"), Value: Null()},       // explicit NoSuchObject
+			{OID: MustParseOID("1.3.6.1.2.1.1.9.0"), Value: Null()},       // explicit NoSuchInstance
+			{OID: MustParseOID("1.3.6.1.2.1.1.3.0"), Value: Null()},       // dynamic SetFunc
+		},
+	})
+	if resp.ErrorStatus != ErrNoError {
+		t.Fatalf("v2c Get ErrorStatus = %v, want noError", resp.ErrorStatus)
+	}
+	wantTypes := []ValueType{
+		TypeOctetString,
+		TypeNoSuchInstance,
+		TypeNoSuchInstance,
+		TypeNoSuchInstance,
+		TypeNoSuchInstance,
+		TypeNoSuchObject,
+		TypeNoSuchObject,
+		TypeNoSuchObject,
+		TypeNoSuchInstance,
+		TypeTimeTicks,
+	}
+	for i, want := range wantTypes {
+		if got := resp.VarBinds[i].Value.Type(); got != want {
+			t.Errorf("varbind[%d] (%s) type = %v, want %v", i, resp.VarBinds[i].OID, got, want)
+		}
+	}
+	if v, ok := resp.VarBinds[9].Value.Uint32(); !ok || v != 10 {
+		t.Fatalf("first SetFunc read = %v, want 10", resp.VarBinds[9].Value)
+	}
+
+	// Second read increments SetFunc.
+	if v, ok := agent.Get("1.3.6.1.2.1.1.3.0"); !ok || v.String() != "20" {
+		t.Fatalf("second SetFunc read = (%v, %v), want 20", v, ok)
+	}
+
+	// SET on SetFunc OID fails with ErrNotWritable in v2c.
+	resp = roundTripPacket(t, conn, Packet{
+		Version:   Version2c,
+		Community: "private",
+		PDUType:   PDUSetRequest,
+		RequestID: 202,
+		VarBinds:  []VarBind{{OID: MustParseOID("1.3.6.1.2.1.1.3.0"), Value: TimeTicks(999)}},
+	})
+	if resp.ErrorStatus != ErrNotWritable || resp.ErrorIndex != 1 {
+		t.Fatalf("v2c Set on SetFunc = (%v, %d), want (notWritable, 1)", resp.ErrorStatus, resp.ErrorIndex)
+	}
+
+	// Overwriting SetFunc with static Set makes it writable, and Delete removes it.
+	agent.Set("1.3.6.1.2.1.1.3.0", TimeTicks(500))
+	resp = roundTripPacket(t, conn, Packet{
+		Version:   Version2c,
+		Community: "private",
+		PDUType:   PDUSetRequest,
+		RequestID: 203,
+		VarBinds:  []VarBind{{OID: MustParseOID("1.3.6.1.2.1.1.3.0"), Value: TimeTicks(600)}},
+	})
+	if resp.ErrorStatus != ErrNoError {
+		t.Fatalf("v2c Set after overwrite = %v", resp.ErrorStatus)
+	}
+	agent.Delete("1.3.6.1.2.1.1.3.0")
+	if _, ok := agent.Get("1.3.6.1.2.1.1.3.0"); ok {
+		t.Fatal("OID still present after Delete")
+	}
+}
+
+func TestAgentV2cGetNextAndGetBulk(t *testing.T) {
+	agent := NewTestAgent(t)
+	agent.Set("1.3.6.1.2.1.1.1.0", OctetString("descr"))
+	agent.Set("1.3.6.1.2.1.2.2.1.1.1", Integer(1))
+	agent.Set("1.3.6.1.2.1.2.2.1.1.2", Integer(2))
+	agent.Set("1.3.6.1.2.1.2.2.1.1.10", Integer(10))
+	agent.Set("1.3.6.1.2.1.2.2.1.2.1", OctetString("eth0"))
+	agent.Set("1.3.6.1.2.1.2.2.1.2.2", OctetString("eth1"))
+	agent.Set("1.3.6.1.2.1.2.2.1.2.10", OctetString("eth10"))
+
+	conn := dialUDP(t, agent.Addr)
+
+	// GetNext end-of-MIB returns EndOfMibView with original OID.
+	resp := roundTripPacket(t, conn, Packet{
+		Version:   Version2c,
+		Community: "public",
+		PDUType:   PDUGetNextRequest,
+		RequestID: 301,
+		VarBinds:  []VarBind{{OID: MustParseOID("1.3.6.1.2.1.2.2.1.2.10"), Value: Null()}},
+	})
+	if resp.ErrorStatus != ErrNoError || len(resp.VarBinds) != 1 || resp.VarBinds[0].Value.Type() != TypeEndOfMibView {
+		t.Fatalf("v2c GetNext end = %+v", resp)
+	}
+
+	// GetBulk: 1 non-repeater (sysDescr) + 2 repeaters (ifIndex, ifDescr), maxRep=3.
+	resp = roundTripPacket(t, conn, Packet{
+		Version:        Version2c,
+		Community:      "public",
+		PDUType:        PDUGetBulkRequest,
+		RequestID:      302,
+		NonRepeaters:   1,
+		MaxRepetitions: 3,
+		VarBinds: []VarBind{
+			{OID: MustParseOID("1.3.6.1.2.1.1"), Value: Null()},
+			{OID: MustParseOID("1.3.6.1.2.1.2.2.1.1"), Value: Null()},
+			{OID: MustParseOID("1.3.6.1.2.1.2.2.1.2"), Value: Null()},
+		},
+	})
+	if resp.ErrorStatus != ErrNoError || len(resp.VarBinds) != 7 {
+		t.Fatalf("GetBulk got status=%v len=%d, want noError len=7", resp.ErrorStatus, len(resp.VarBinds))
+	}
+	wantOIDs := []string{
+		"1.3.6.1.2.1.1.1.0",
+		"1.3.6.1.2.1.2.2.1.1.1",
+		"1.3.6.1.2.1.2.2.1.2.1",
+		"1.3.6.1.2.1.2.2.1.1.2",
+		"1.3.6.1.2.1.2.2.1.2.2",
+		"1.3.6.1.2.1.2.2.1.1.10",
+		"1.3.6.1.2.1.2.2.1.2.10",
+	}
+	for i, want := range wantOIDs {
+		if got := resp.VarBinds[i].OID.String(); got != want {
+			t.Errorf("GetBulk[%d] OID = %s, want %s", i, got, want)
+		}
+	}
+
+	// GetBulk stops after emitting a single all-EndOfMibView row even if MaxRepetitions is huge.
+	resp = roundTripPacket(t, conn, Packet{
+		Version:        Version2c,
+		Community:      "public",
+		PDUType:        PDUGetBulkRequest,
+		RequestID:      303,
+		NonRepeaters:   0,
+		MaxRepetitions: 500,
+		VarBinds: []VarBind{
+			{OID: MustParseOID("1.3.6.1.2.1.2.2.1.2.2"), Value: Null()},
+		},
+	})
+	if len(resp.VarBinds) != 2 {
+		t.Fatalf("GetBulk near end len = %d, want 2 (1 value + 1 EndOfMibView)", len(resp.VarBinds))
+	}
+	if resp.VarBinds[0].OID.String() != "1.3.6.1.2.1.2.2.1.2.10" || resp.VarBinds[1].Value.Type() != TypeEndOfMibView {
+		t.Fatalf("unexpected GetBulk near-end varbinds: %+v", resp.VarBinds)
+	}
+}
+
+func TestAgentV3USMDiscoveryAuthPrivAndReports(t *testing.T) {
+	agent := NewTestAgent(t)
+	agent.Set("1.3.6.1.2.1.1.1.0", OctetString("v3-device"))
+	agent.SetEngineBoots(7)
+
+	noAuthUser := V3User{Name: "guest"}
+	authOnlyUser := V3User{
+		Name:         "monitor",
+		AuthProtocol: AuthSHA1,
+		AuthPass:     "monitorpass1",
+	}
+	aesUser := V3User{
+		Name:         "admin",
+		AuthProtocol: AuthSHA256,
+		AuthPass:     "adminauth123",
+		PrivProtocol: PrivAES128,
+		PrivPass:     "adminpriv123",
+	}
+	desUser := V3User{
+		Name:         "legacy",
+		AuthProtocol: AuthMD5,
+		AuthPass:     "legacyauth12",
+		PrivProtocol: PrivDES,
+		PrivPass:     "legacypriv12",
+	}
+	agent.SetUser(noAuthUser)
+	agent.SetUser(authOnlyUser)
+	agent.SetUser(aesUser)
+	agent.SetUser(desUser)
+
+	conn := dialUDP(t, agent.Addr)
+
+	// 1. Engine discovery probe (empty EngineID, reportable=1).
+	discResp := roundTripV3(t, conn, Packet{
+		Version:   Version3,
+		PDUType:   PDUGetRequest,
+		RequestID: 1,
+		V3: &V3Header{
+			MsgID: 1001,
+			Flags: v3FlagReportable,
+		},
+	}, nil, nil)
+	if discResp.PDUType != PDUReport || discResp.RequestID != 1 || discResp.V3.MsgID != 1001 {
+		t.Fatalf("discovery Report = %+v", discResp)
+	}
+	if !bytes.Equal(discResp.V3.EngineID, agent.EngineID()) || discResp.V3.EngineBoots != 7 {
+		t.Fatalf("discovery EngineID/Boots = (%x, %d), want (%x, 7)", discResp.V3.EngineID, discResp.V3.EngineBoots, agent.EngineID())
+	}
+	if len(discResp.VarBinds) != 1 || !discResp.VarBinds[0].OID.Equal(oidUsmStatsUnknownEngineIDs) {
+		t.Fatalf("discovery Report varbinds = %+v, want usmStatsUnknownEngineIDs", discResp.VarBinds)
+	}
+	reqs := agent.Requests()
+	if len(reqs) != 1 || !reqs[0].IsDiscovery || reqs[0].Authenticated {
+		t.Fatalf("discovery RecordedRequest = %+v", reqs)
+	}
+
+	engID := discResp.V3.EngineID
+	boots := discResp.V3.EngineBoots
+	engTime := discResp.V3.EngineTime
+
+	lookupFor := func(u V3User) v3UserLookup {
+		return func(name string, _ []byte) (V3User, bool) {
+			if name == u.Name {
+				return u, true
+			}
+			return V3User{}, false
+		}
+	}
+
+	// 2. noAuthNoPriv Get.
+	resp := roundTripV3(t, conn, Packet{
+		Version:   Version3,
+		PDUType:   PDUGetRequest,
+		RequestID: 2,
+		VarBinds:  []VarBind{{OID: MustParseOID("1.3.6.1.2.1.1.1.0"), Value: Null()}},
+		V3: &V3Header{
+			MsgID:       1002,
+			Flags:       v3FlagReportable,
+			EngineID:    engID,
+			EngineBoots: boots,
+			EngineTime:  engTime,
+			UserName:    noAuthUser.Name,
+		},
+	}, &noAuthUser, lookupFor(noAuthUser))
+	if resp.PDUType != PDUGetResponse || resp.VarBinds[0].Value.String() != "v3-device" {
+		t.Fatalf("noAuthNoPriv Get = %+v", resp)
+	}
+	if resp.V3.Flags&v3FlagReportable != 0 {
+		t.Fatalf("response must clear reportable flag, got 0x%02x", resp.V3.Flags)
+	}
+
+	// 3. authPriv AES-128 Get & Set, and DES Get.
+	for idx, u := range []V3User{aesUser, desUser} {
+		r := roundTripV3(t, conn, Packet{
+			Version:   Version3,
+			PDUType:   PDUGetRequest,
+			RequestID: int32(10 + idx),
+			VarBinds:  []VarBind{{OID: MustParseOID("1.3.6.1.2.1.1.1.0"), Value: Null()}},
+			V3: &V3Header{
+				MsgID:       int32(2000 + idx),
+				Flags:       v3FlagAuth | v3FlagPriv | v3FlagReportable,
+				EngineID:    engID,
+				EngineBoots: boots,
+				EngineTime:  engTime,
+				UserName:    u.Name,
+			},
+		}, &u, lookupFor(u))
+		if r.PDUType != PDUGetResponse || r.VarBinds[0].Value.String() != "v3-device" {
+			t.Fatalf("%s Get = %+v", u.Name, r)
+		}
+	}
+
+	// 4. Unknown user -> usmStatsUnknownUserNames.
+	rep := roundTripV3(t, conn, Packet{
+		Version:   Version3,
+		PDUType:   PDUGetRequest,
+		RequestID: 20,
+		V3: &V3Header{
+			MsgID:       2020,
+			Flags:       v3FlagReportable,
+			EngineID:    engID,
+			EngineBoots: boots,
+			EngineTime:  engTime,
+			UserName:    "nobody",
+		},
+	}, nil, nil)
+	if rep.PDUType != PDUReport || !rep.VarBinds[0].OID.Equal(oidUsmStatsUnknownUserNames) {
+		t.Fatalf("unknown user Report = %+v", rep)
+	}
+
+	// 5. Wrong digest -> usmStatsWrongDigests.
+	wrongAuth := aesUser
+	wrongAuth.AuthPass = "wrongpassword"
+	rep = roundTripV3(t, conn, Packet{
+		Version:   Version3,
+		PDUType:   PDUGetRequest,
+		RequestID: 21,
+		VarBinds:  []VarBind{{OID: MustParseOID("1.3.6.1.2.1.1.1.0"), Value: Null()}},
+		V3: &V3Header{
+			MsgID:       2021,
+			Flags:       v3FlagAuth | v3FlagPriv | v3FlagReportable,
+			EngineID:    engID,
+			EngineBoots: boots,
+			EngineTime:  engTime,
+			UserName:    aesUser.Name,
+		},
+	}, &wrongAuth, nil)
+	if rep.PDUType != PDUReport || !rep.VarBinds[0].OID.Equal(oidUsmStatsWrongDigests) {
+		t.Fatalf("wrong digest Report = %+v", rep)
+	}
+
+	// 6. Out-of-time-window (even as authNoPriv probe for an authPriv user) -> authenticated usmStatsNotInTimeWindows Report.
+	rep = roundTripV3(t, conn, Packet{
+		Version:   Version3,
+		PDUType:   PDUGetRequest,
+		RequestID: 22,
+		V3: &V3Header{
+			MsgID:       2022,
+			Flags:       v3FlagAuth | v3FlagReportable,
+			EngineID:    engID,
+			EngineBoots: 0,
+			EngineTime:  0,
+			UserName:    aesUser.Name,
+		},
+	}, &aesUser, lookupFor(aesUser))
+	if rep.PDUType != PDUReport || !rep.VarBinds[0].OID.Equal(oidUsmStatsNotInTimeWindows) {
+		t.Fatalf("notInTimeWindows Report = %+v", rep)
+	}
+	if rep.V3.Flags != v3FlagAuth || rep.V3.EngineBoots != 7 {
+		t.Fatalf("notInTimeWindows must be authNoPriv with boots=7, got flags=0x%02x boots=%d", rep.V3.Flags, rep.V3.EngineBoots)
+	}
+
+	// 7. In-window authNoPriv for authPriv user -> usmStatsUnsupportedSecLevels.
+	rep = roundTripV3(t, conn, Packet{
+		Version:   Version3,
+		PDUType:   PDUGetRequest,
+		RequestID: 23,
+		V3: &V3Header{
+			MsgID:       2023,
+			Flags:       v3FlagAuth | v3FlagReportable,
+			EngineID:    engID,
+			EngineBoots: boots,
+			EngineTime:  engTime,
+			UserName:    aesUser.Name,
+		},
+	}, &aesUser, nil)
+	if rep.PDUType != PDUReport || !rep.VarBinds[0].OID.Equal(oidUsmStatsUnsupportedSecLevels) {
+		t.Fatalf("unsupportedSecLevels Report = %+v", rep)
+	}
+
+	// 8. Wrong priv pass (valid HMAC, bad ciphertext) -> usmStatsDecryptionErrors.
+	wrongPriv := aesUser
+	wrongPriv.PrivPass = "wrongprivpass"
+	rep = roundTripV3(t, conn, Packet{
+		Version:   Version3,
+		PDUType:   PDUGetRequest,
+		RequestID: 24,
+		VarBinds:  []VarBind{{OID: MustParseOID("1.3.6.1.2.1.1.1.0"), Value: Null()}},
+		V3: &V3Header{
+			MsgID:       2024,
+			Flags:       v3FlagAuth | v3FlagPriv | v3FlagReportable,
+			EngineID:    engID,
+			EngineBoots: boots,
+			EngineTime:  engTime,
+			UserName:    aesUser.Name,
+		},
+	}, &wrongPriv, nil)
+	if rep.PDUType != PDUReport || !rep.VarBinds[0].OID.Equal(oidUsmStatsDecryptionErrors) {
+		t.Fatalf("decryptionErrors Report = %+v", rep)
+	}
+
+	// 9. Non-reportable unknown-user request must NOT send a Report.
+	unreportableWire, err := encodeV3Message(Packet{
+		Version:   Version3,
+		PDUType:   PDUGetRequest,
+		RequestID: 25,
+		V3: &V3Header{
+			MsgID:       2025,
+			Flags:       0,
+			EngineID:    engID,
+			EngineBoots: boots,
+			EngineTime:  engTime,
+			UserName:    "nobody",
+		},
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expectNoReply(t, conn, unreportableWire)
+}
+
+func TestAgentOnPacketFaultInjectionAndSetVeto(t *testing.T) {
+	agent := NewTestAgent(t)
+	agent.Set("1.3.6.1.2.1.1.1.0", OctetString("initial"))
+	conn := dialUDP(t, agent.Addr)
+
+	// Script: seq 1 Drop SET (veto), seq 2 SetError on SET (veto), seq 3 SendRaw on SET (veto), seq 4 allow SET.
+	agent.SetOnPacket(func(ex *Exchange) {
+		switch ex.Seq {
+		case 1:
+			ex.SetError(ErrGenErr, 1)
+			ex.Drop() // last call wins
+		case 2:
+			ex.Drop()
+			ex.SetError(ErrNoAccess, 1) // last call wins
+		case 3:
+			ex.SendRaw([]byte{0xDE, 0xAD, 0xBE, 0xEF})
+		}
+	})
+
+	setReq := func(id int32, val string) Packet {
+		return Packet{
+			Version:   Version2c,
+			Community: "private",
+			PDUType:   PDUSetRequest,
+			RequestID: id,
+			VarBinds:  []VarBind{{OID: MustParseOID("1.3.6.1.2.1.1.1.0"), Value: OctetString(val)}},
+		}
+	}
+
+	// Seq 1: Dropped.
+	w1, _ := MarshalPacket(setReq(1, "v1"))
+	expectNoReply(t, conn, w1)
+	if v, _ := agent.Get("1.3.6.1.2.1.1.1.0"); v.String() != "initial" {
+		t.Fatalf("Drop should veto SET, got %q", v.String())
+	}
+
+	// Seq 2: SetError.
+	r2 := roundTripPacket(t, conn, setReq(2, "v2"))
+	if r2.ErrorStatus != ErrNoAccess || r2.ErrorIndex != 1 {
+		t.Fatalf("Seq 2 = (%v, %d), want (noAccess, 1)", r2.ErrorStatus, r2.ErrorIndex)
+	}
+	if v, _ := agent.Get("1.3.6.1.2.1.1.1.0"); v.String() != "initial" {
+		t.Fatalf("SetError should veto SET, got %q", v.String())
+	}
+
+	// Seq 3: SendRaw.
+	w3, _ := MarshalPacket(setReq(3, "v3"))
+	if err := conn.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Write(w3); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 64)
+	n, err := conn.Read(buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(buf[:n], []byte{0xDE, 0xAD, 0xBE, 0xEF}) {
+		t.Fatalf("Seq 3 raw = %x, want deadbeef", buf[:n])
+	}
+	if v, _ := agent.Get("1.3.6.1.2.1.1.1.0"); v.String() != "initial" {
+		t.Fatalf("SendRaw should veto SET, got %q", v.String())
+	}
+
+	// Seq 4: Succeeds.
+	r4 := roundTripPacket(t, conn, setReq(4, "committed"))
+	if r4.ErrorStatus != ErrNoError {
+		t.Fatalf("Seq 4 = %v, want noError", r4.ErrorStatus)
+	}
+	if v, _ := agent.Get("1.3.6.1.2.1.1.1.0"); v.String() != "committed" {
+		t.Fatalf("Seq 4 did not commit SET, got %q", v.String())
+	}
+}
+
+func TestAgentWaitForRequestAndReset(t *testing.T) {
+	agent := NewTestAgent(t)
+	agent.Set("1.3.6.1.2.1.1.1.0", OctetString("ok"))
+	conn := dialUDP(t, agent.Addr)
+
+	// Send first request before WaitForRequest.
+	_ = roundTripPacket(t, conn, Packet{
+		Version:   Version2c,
+		Community: "public",
+		PDUType:   PDUGetRequest,
+		RequestID: 501,
+		VarBinds:  []VarBind{{OID: MustParseOID("1.3.6.1.2.1.1.1.0"), Value: Null()}},
+	})
+
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	got, err := agent.WaitForRequest(ctx, func(r RecordedRequest) bool {
+		return r.Packet.RequestID == 501
+	})
+	if err != nil || got.Seq != 1 || !got.Authenticated {
+		t.Fatalf("WaitForRequest existing = (%+v, %v)", got, err)
+	}
+
+	// ResetRequests clears snapshot while keeping Seq monotonic.
+	agent.ResetRequests()
+	if len(agent.Requests()) != 0 {
+		t.Fatalf("Requests after Reset = %d, want 0", len(agent.Requests()))
+	}
+
+	// WaitForRequest blocks until arrival.
+	done := make(chan RecordedRequest, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		req, err := agent.WaitForRequest(ctx, func(r RecordedRequest) bool {
+			return r.Packet.RequestID == 502
+		})
+		if err != nil {
+			errCh <- err
+			return
+		}
+		done <- req
+	}()
+
+	_ = roundTripPacket(t, conn, Packet{
+		Version:   Version2c,
+		Community: "public",
+		PDUType:   PDUGetRequest,
+		RequestID: 502,
+		VarBinds:  []VarBind{{OID: MustParseOID("1.3.6.1.2.1.1.1.0"), Value: Null()}},
+	})
+
+	select {
+	case req := <-done:
+		if req.Seq != 2 {
+			t.Fatalf("Seq after Reset = %d, want 2", req.Seq)
+		}
+	case err := <-errCh:
+		t.Fatalf("WaitForRequest async failed: %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("WaitForRequest timed out")
+	}
+
+	// Closing agent wakes blocked WaitForRequest with ErrClosed.
+	closeErrCh := make(chan error, 1)
+	go func() {
+		_, err := agent.WaitForRequest(t.Context(), func(RecordedRequest) bool { return false })
+		closeErrCh <- err
+	}()
+	time.Sleep(10 * time.Millisecond)
+	agent.Close()
+	if err := <-closeErrCh; !errors.Is(err, ErrClosed) {
+		t.Fatalf("WaitForRequest on Close = %v, want ErrClosed", err)
+	}
+}
+
+func TestAgentOnPacketPanicReported(t *testing.T) {
+	spy := &spyTB{TB: t}
+	agent := NewTestAgent(spy)
+	agent.Set("1.3.6.1.2.1.1.1.0", OctetString("x"))
+	agent.SetOnPacket(func(*Exchange) {
+		panic("boom")
+	})
+
+	conn := dialUDP(t, agent.Addr)
+	wire, _ := MarshalPacket(Packet{
+		Version:   Version2c,
+		Community: "public",
+		PDUType:   PDUGetRequest,
+		RequestID: 1,
+		VarBinds:  []VarBind{{OID: MustParseOID("1.3.6.1.2.1.1.1.0"), Value: Null()}},
+	})
+	expectNoReply(t, conn, wire)
+	agent.Close()
+
+	spy.mu.Lock()
+	defer spy.mu.Unlock()
+	if len(spy.errors) != 1 {
+		t.Fatalf("expected 1 reported panic error, got %v", spy.errors)
+	}
+}
+
+func TestAgentConcurrentClients(t *testing.T) {
+	agent := NewTestAgent(t)
+	agent.Set("1.3.6.1.2.1.1.1.0", OctetString("concurrent"))
+	u := V3User{
+		Name:         "worker",
+		AuthProtocol: AuthSHA256,
+		AuthPass:     "workerauth12",
+		PrivProtocol: PrivAES128,
+		PrivPass:     "workerpriv12",
+	}
+	agent.SetUser(u)
+
+	engID := agent.EngineID()
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			conn, err := net.DialTimeout("udp", agent.Addr, time.Second)
+			if err != nil {
+				t.Errorf("dial: %v", err)
+				return
+			}
+			defer conn.Close()
+			if err := conn.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+				t.Errorf("SetDeadline: %v", err)
+				return
+			}
+			for j := range 5 {
+				var wire []byte
+				var err error
+				if id%2 == 0 {
+					wire, err = MarshalPacket(Packet{
+						Version:   Version2c,
+						Community: "public",
+						PDUType:   PDUGetRequest,
+						RequestID: int32(id*100 + j),
+						VarBinds:  []VarBind{{OID: MustParseOID("1.3.6.1.2.1.1.1.0"), Value: Null()}},
+					})
+				} else {
+					wire, err = encodeV3Message(Packet{
+						Version:   Version3,
+						PDUType:   PDUGetRequest,
+						RequestID: int32(id*100 + j),
+						VarBinds:  []VarBind{{OID: MustParseOID("1.3.6.1.2.1.1.1.0"), Value: Null()}},
+						V3: &V3Header{
+							MsgID:       int32(id*100 + j),
+							Flags:       v3FlagAuth | v3FlagPriv | v3FlagReportable,
+							EngineID:    engID,
+							EngineBoots: 1,
+							EngineTime:  0,
+							UserName:    u.Name,
+						},
+					}, &u)
+				}
+				if err != nil {
+					t.Errorf("encode: %v", err)
+					return
+				}
+				if _, err := conn.Write(wire); err != nil {
+					t.Errorf("write: %v", err)
+					return
+				}
+				buf := make([]byte, readBufferSize)
+				n, err := conn.Read(buf)
+				if err != nil {
+					t.Errorf("read: %v", err)
+					return
+				}
+				var resp Packet
+				if id%2 == 0 {
+					resp, err = UnmarshalPacket(buf[:n])
+				} else {
+					resp, err = decodeV3Message(buf[:n], func(name string, _ []byte) (V3User, bool) {
+						return u, name == u.Name
+					})
+				}
+				if err != nil {
+					t.Errorf("decode: %v", err)
+					return
+				}
+				if resp.ErrorStatus != ErrNoError || resp.VarBinds[0].Value.String() != "concurrent" {
+					t.Errorf("unexpected resp: %+v", resp)
+					return
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	if got := len(agent.Requests()); got != 40 {
+		t.Fatalf("recorded requests = %d, want 40", got)
+	}
+}
