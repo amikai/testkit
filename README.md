@@ -202,7 +202,7 @@ synctest.Test(t, func(t *testing.T) {
 
 ### Client interop
 
-The `smtptest` tests send mail through Python `smtplib`, curl, swaks, msmtp, and Ruby `net/smtp` over plaintext, STARTTLS, and implicit TLS, and skip a client that is not installed unless `CI` is set to a value other than empty, `false`, or `0`. The Ruby case needs `net-smtp` 0.3.1 or later (Ubuntu 24.04 ships 0.3.4) and skips or fails like a missing client when the installed one is older. The `test/smtp/` directory drives the same modes and rejected-command replies with the Go clients `github.com/wneessen/go-mail`, `github.com/emersion/go-smtp`, `gopkg.in/gomail.v2`, and `github.com/xhit/go-simple-mail/v2`; run it with `cd test && go test ./...`. `test/` is a separate Go module, so projects that import testkit never download these clients.
+The `test/smtp/` suite tests plaintext, STARTTLS, implicit TLS, and rejected-command replies through the Go clients `github.com/wneessen/go-mail`, `github.com/emersion/go-smtp`, `gopkg.in/gomail.v2`, and `github.com/xhit/go-simple-mail/v2` and through Python `smtplib`, curl, swaks, msmtp, and Ruby `net/smtp`. Because `test/` is a separate Go module (`cd test && go test ./smtp`), projects that import testkit never download third-party clients and the root module requires only the Go toolchain. Missing CLI clients skip locally and fail when `CI` is set to anything other than empty, `false`, or `0`. The Ruby test requires `net-smtp` 0.3.1 or later (Ubuntu 24.04 ships 0.3.4) and treats an older version as missing.
 
 ## syslogtest
 
@@ -233,14 +233,20 @@ Only transport framing bytes are stripped. `Message.Raw` holds the deframed wire
 
 ## Testing
 
-Run the unit suite (including `syslogtest` interop tests against Go `log/syslog` and installed `python3`, `perl`, and `openssl` binaries, and `smtptest` interop tests against installed `python3`, `curl`, `swaks`, `msmtp`, and `ruby` binaries on Unix) with the race detector:
+Run the hermetic root suite (including `syslogtest` interop against Go `log/syslog` on Unix) with only the Go toolchain and the race detector:
 
 ```sh
 go test -race ./...
 ```
 
-On macOS, run the live `/usr/bin/sntp` interop test suite (binds `0.0.0.0:123` and filters non-loopback packets):
+Run the external-client interop suite in `test/` (`./smtp`, `./syslog`, `./ntp`) against third-party Go clients and installed CLI binaries (`python3`, `curl`, `swaks`, `msmtp`, `ruby`, `perl`, and `openssl` on Unix):
 
 ```sh
-NTPTEST_SNTP=1 go test -v -race -run TestMacOSSNTPInterop ./ntptest
+cd test && go test -race ./...
+```
+
+Missing CLI clients skip locally and fail when `CI` is set to anything other than empty, `false`, or `0`. On macOS, run the live `/usr/bin/sntp` interop test suite (binds `0.0.0.0:123` and filters non-loopback packets):
+
+```sh
+cd test && NTPTEST_SNTP=1 go test -v -race -run TestMacOSSNTPInterop ./ntp
 ```

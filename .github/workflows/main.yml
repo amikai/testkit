@@ -19,7 +19,11 @@ jobs:
           go-version-file: go.mod
           cache-dependency-path: test/go.sum
 
-      - name: Install SMTP interop clients
+      - name: Test and lint
+        run: |
+          go run gotest.tools/gotestsum@v1.13.0 --format testname -- -v -count=1 -race -vet=all ./...
+
+      - name: Install external interop clients
         run: |
           sudo apt-get update
           # Answer the msmtp AppArmor debconf question up front so the install never prompts.
@@ -34,11 +38,7 @@ jobs:
             exit 1
           fi
 
-      - name: Test and lint
-        run: |
-          go run gotest.tools/gotestsum@v1.13.0 --format testname -- -v -count=1 -race -vet=all ./...
-
-      - name: Test client interop module
+      - name: Test external client interop module
         working-directory: test
         run: |
           go run gotest.tools/gotestsum@v1.13.0 --format testname -- -v -count=1 -race -vet=all ./...
