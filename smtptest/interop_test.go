@@ -6,6 +6,8 @@ import (
 	"context"
 	"encoding/pem"
 	"errors"
+	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -68,10 +70,15 @@ func childEnv() []string {
 }
 
 func runCmdTimeout(t *testing.T, timeout time.Duration, name string, args ...string) ([]byte, error) {
+	return runCmdWith(t, timeout, childEnv(), nil, name, args...)
+}
+
+func runCmdWith(t *testing.T, timeout time.Duration, env []string, stdin io.Reader, name string, args ...string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(t.Context(), timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, name, args...)
-	cmd.Env = childEnv()
+	cmd.Env = env
+	cmd.Stdin = stdin
 	return cmd.CombinedOutput()
 }
 
@@ -121,6 +128,12 @@ func (v veto) arm(srv *smtptest.Server) *atomic.Int32 {
 func runVetoed(t *testing.T, srv *smtptest.Server, fired *atomic.Int32, name string, args ...string) string {
 	t.Helper()
 	out, err := runCmd(t, name, args...)
+	return checkVetoed(t, srv, fired, name, out, err)
+}
+
+// checkVetoed applies the runVetoed checks to a finished client run.
+func checkVetoed(t *testing.T, srv *smtptest.Server, fired *atomic.Int32, name string, out []byte, err error) string {
+	t.Helper()
 	ee, ok := errors.AsType[*exec.ExitError](err)
 	if !ok || !ee.Exited() || ee.ExitCode() <= 0 {
 		t.Fatalf("%s: err = %v, want a nonzero exit status\n%s", filepath.Base(name), err, out)
@@ -403,6 +416,124 @@ func TestSwaksInterop(t *testing.T) {
 			// swaks prefixes unexpected server replies with "<** ".
 			if got, want := onlyLine(t, out, "<** "), "<** "+strconv.Itoa(v.code)+" "; !strings.HasPrefix(got, want) {
 				t.Fatalf("reply line = %q, want prefix %q", got, want)
+			}
+		})
+	}
+}
+
+// msmtpEnv points every msmtp config and credential source at hostile
+// scratch locations. --file replaces only the user config. msmtp still loads
+// the system msmtprc, but an account in the user config replaces a system
+// account of the same name, so msmtpConfig names its own account.
+func msmtpEnv(t *testing.T) []string {
+	home := t.TempDir()
+	// A default account that points nowhere, in every user config location
+	// msmtp knows, so a read of any of them fails the test.
+	hostile := "defaults\nauth on\nuser nobody\npassword nope\nhost 127.0.0.1\nport 1\naccount default\naccount interop\n"
+	for _, p := range []string{".msmtprc", ".config/msmtp/config", "xdg/msmtp/config"} {
+		p = filepath.Join(home, p)
+		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(hostile), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	env := slices.DeleteFunc(os.Environ(), func(kv string) bool {
+		k, _, _ := strings.Cut(kv, "=")
+		switch k {
+		case "HOME", "XDG_CONFIG_HOME", "USER", "LOGNAME", "EMAIL", "SMTPSERVER", "LANG", "LANGUAGE":
+			return true
+		}
+		return strings.HasPrefix(k, "LC_") || strings.HasPrefix(k, "GNUTLS_")
+	})
+	return append(env,
+		"HOME="+home, "XDG_CONFIG_HOME="+filepath.Join(home, "xdg"),
+		"USER=tester", "LOGNAME=tester", "LC_ALL=C")
+}
+
+// msmtpConfig returns a mode 0600 config file for the account "interop".
+// tlsMode is "off", "starttls", or "smtps".
+func msmtpConfig(t *testing.T, srv *smtptest.Server, tlsMode, auth string) string {
+	host, port, _ := net.SplitHostPort(srv.Addr)
+	tlsOpts := "tls off\n"
+	if tlsMode != "off" {
+		starttls := "off"
+		if tlsMode == "starttls" {
+			starttls = "on"
+		}
+		tlsOpts = fmt.Sprintf("tls on\ntls_starttls %s\ntls_certcheck on\ntls_trust_file %q\n", starttls, writeCAFile(t, srv))
+	}
+	return writeFile(t, "msmtprc", fmt.Appendf(nil, `defaults
+account interop
+protocol smtp
+host %s
+port %s
+domain client.test
+from msmtp@example.com
+auth %s
+user alice
+password s3cret
+%s`, host, port, auth, tlsOpts))
+}
+
+func TestMSMTPInterop(t *testing.T) {
+	msmtp := lookPath(t, "msmtp")
+	// The message carries every header msmtp would otherwise add, so it
+	// transmits the mail unaltered apart from CRLF line endings and dot
+	// stuffing.
+	body := "From: msmtp@example.com\nTo: rcpt@example.com\nDate: Thu, 01 Jan 2026 00:00:00 +0000\n" +
+		"Message-ID: <interop@client.test>\nSubject: from msmtp\n\nhello from msmtp\n.leading dot\n"
+	runMSMTP := func(t *testing.T, srv *smtptest.Server, tlsMode, auth string, rcpts ...string) ([]byte, error) {
+		args := append([]string{"--file", msmtpConfig(t, srv, tlsMode, auth), "--account", "interop", "--"}, rcpts...)
+		return runCmdWith(t, 20*time.Second, msmtpEnv(t), strings.NewReader(body), msmtp, args...)
+	}
+	cases := map[string]struct {
+		newServer func(testing.TB) *smtptest.Server
+		tlsMode   string
+		auth      string
+	}{
+		"plain":    {smtptest.NewTestServer, "off", "login"},
+		"starttls": {smtptest.NewTestSTARTTLSServer, "starttls", "plain"},
+		"smtps":    {smtptest.NewTestTLSServer, "smtps", "plain"},
+	}
+	for mode, tc := range cases {
+		t.Run(mode, func(t *testing.T) {
+			srv := tc.newServer(t)
+			srv.SetUser("alice", "s3cret")
+			out, err := runMSMTP(t, srv, tc.tlsMode, tc.auth, "rcpt@example.com")
+			if err != nil {
+				t.Fatalf("msmtp failed: %v\n%s", err, out)
+			}
+			m := onlyMessage(t, srv)
+			if want := strings.ReplaceAll(body, "\n", "\r\n"); string(m.Data) != want {
+				t.Fatalf("Data = %q, want %q", m.Data, want)
+			}
+			if m.AuthUser != "alice" || m.Helo != "client.test" || m.From != "msmtp@example.com" || !slices.Equal(m.To, []string{"rcpt@example.com"}) {
+				t.Fatalf("message = %+v", m)
+			}
+			if (m.TLS != nil) != (srv.Certificate() != nil) {
+				t.Fatalf("TLS = %v", m.TLS != nil)
+			}
+		})
+	}
+	// msmtp exits with sysexits.h codes: EX_DATAERR for a rejected recipient
+	// and EX_UNAVAILABLE for a refused message.
+	exitCodes := map[string]int{"rcpt-550": 65, "dataend-451": 69}
+	for _, v := range vetoes {
+		t.Run(v.name, func(t *testing.T) {
+			srv := smtptest.NewTestServer(t)
+			srv.SetUser("alice", "s3cret")
+			fired := v.arm(srv)
+			// msmtp still delivers to the accepted recipients when only some
+			// are rejected, so give it just the rejected one.
+			out, err := runMSMTP(t, srv, "off", "plain", "gone@example.com")
+			if ee, ok := errors.AsType[*exec.ExitError](err); !ok || ee.ExitCode() != exitCodes[v.name] {
+				t.Fatalf("err = %v, want exit status %d\n%s", err, exitCodes[v.name], out)
+			}
+			got := checkVetoed(t, srv, fired, "msmtp", out, err)
+			if line, want := onlyLine(t, got, "msmtp: server message: "), "msmtp: server message: "+strconv.Itoa(v.code)+" x.0.0 vetoed by test"; line != want {
+				t.Fatalf("reply line = %q, want %q", line, want)
 			}
 		})
 	}
