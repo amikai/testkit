@@ -4,7 +4,9 @@ package syslog_test
 
 import (
 	"fmt"
+	"net"
 	"net/netip"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -37,16 +39,21 @@ func TestLoggenInterop(t *testing.T) {
 		return append(args, host, port)
 	}
 
+	// loggen 4.3.1 caps wire buffers at 8192 bytes; 8187 is the largest payload whose "8187 " prefix fits without truncating the frame.
+	const loggenMaxOctetPayload = 8187
+	loggenMaxOctetPayloadArg := strconv.Itoa(loggenMaxOctetPayload)
+
 	cases := []struct {
-		name         string
-		setup        func(*testing.T) (*syslogtest.Server, []string)
-		wantCount    int
-		wantConns    int
-		wantFormat   syslogtest.Format
-		wantFraming  syslogtest.Framing
-		wantTLS      bool
-		wantParseErr error
-		wantSD       []syslogtest.SDElement
+		name          string
+		setup         func(*testing.T) (*syslogtest.Server, []string)
+		wantCount     int
+		wantConns     int
+		wantFormat    syslogtest.Format
+		wantFraming   syslogtest.Framing
+		wantTLS       bool
+		wantParseErr  error
+		wantSD        []syslogtest.SDElement
+		wantMinRawLen int
 	}{
 		{
 			name: "udp_rfc5424_sd",
@@ -152,6 +159,52 @@ func TestLoggenInterop(t *testing.T) {
 			wantFormat:  syslogtest.FormatRFC5424,
 			wantFraming: syslogtest.FramingOctetCounting,
 		},
+		{
+			name: "tcp_large_octet_counting",
+			setup: func(t *testing.T) (*syslogtest.Server, []string) {
+				srv := syslogtest.NewTestTCPServer(t)
+				host, port := splitAddr(t, srv)
+				return srv, inetArgs(host, port, "-S", "-P", "-s", loggenMaxOctetPayloadArg, "-n", "5", "-Q")
+			},
+			wantCount:     5,
+			wantConns:     1,
+			wantFormat:    syslogtest.FormatRFC5424,
+			wantFraming:   syslogtest.FramingOctetCounting,
+			wantMinRawLen: loggenMaxOctetPayload,
+		},
+		{
+			name: "tls_large_octet_counting",
+			setup: func(t *testing.T) (*syslogtest.Server, []string) {
+				srv := syslogtest.NewTestTLSServer(t)
+				host, port := splitAddr(t, srv)
+				return srv, tlsArgs(host, port, "-P", "-s", loggenMaxOctetPayloadArg, "-n", "5", "-Q")
+			},
+			wantCount:     5,
+			wantConns:     1,
+			wantFormat:    syslogtest.FormatRFC5424,
+			wantFraming:   syslogtest.FramingOctetCounting,
+			wantTLS:       true,
+			wantMinRawLen: loggenMaxOctetPayload,
+		},
+		{
+			name: "tcp6_loopback_rfc5424",
+			setup: func(t *testing.T) (*syslogtest.Server, []string) {
+				ln, err := net.Listen("tcp6", "[::1]:0")
+				if err != nil {
+					t.Skipf("IPv6 loopback unavailable: %v", err)
+				}
+				srv := syslogtest.NewUnstartedServer()
+				srv.Listener = ln
+				srv.Start()
+				t.Cleanup(srv.Close)
+				host, port := splitAddr(t, srv)
+				return srv, inetArgs(host, port, "-S", "-P", "-n", "2", "-Q")
+			},
+			wantCount:   2,
+			wantConns:   1,
+			wantFormat:  syslogtest.FormatRFC5424,
+			wantFraming: syslogtest.FramingOctetCounting,
+		},
 	}
 
 	for _, tc := range cases {
@@ -182,6 +235,7 @@ func TestLoggenInterop(t *testing.T) {
 				}
 
 				require.NoError(t, m.ParseErr, "msg[%d] raw=%q", i, m.Raw)
+				assert.GreaterOrEqual(t, len(m.Raw), tc.wantMinRawLen, "msg[%d]", i)
 				assert.False(t, m.Timestamp.IsZero())
 				assert.Equal(t, "localhost", m.Hostname)
 				assert.Equal(t, "prg00000", m.AppName)

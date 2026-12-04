@@ -31,6 +31,7 @@ func requireUtilLinuxLogger(t testing.TB) string {
 func TestUtilLinuxLoggerInterop(t *testing.T) {
 	logger := requireUtilLinuxLogger(t)
 	env := clitest.Env(dropLocale, "LC_ALL=C")
+	large4K := strings.Repeat("L", 4096)
 
 	cases := []struct {
 		name         string
@@ -164,6 +165,31 @@ func TestUtilLinuxLoggerInterop(t *testing.T) {
 			wantApp:      "ustream",
 			wantMsgID:    "UX1",
 			wantMsg:      "hello unixstream",
+		},
+		{
+			name: "tcp_octet_counting_escaped_sd_and_large",
+			setup: func(t *testing.T) (*syslogtest.Server, []string) {
+				srv := syslogtest.NewTestTCPServer(t)
+				host, port := splitAddr(t, srv)
+				return srv, []string{
+					"-T", "--octet-count", "-n", host, "-P", port,
+					"--rfc5424", "--msgid", "ESC8K",
+					"--sd-id", "meta@32473",
+					"--sd-param", `esc="quote=\"a\" slash=\\ end=\]"`,
+					"-S", "8192",
+					"-p", "local4.warning", "-t", "bigtag", "--id=777",
+					large4K,
+				}
+			},
+			wantFormat:   syslogtest.FormatRFC5424,
+			wantFraming:  syslogtest.FramingOctetCounting,
+			wantFacility: syslogtest.FacLocal4,
+			wantSeverity: syslogtest.SevWarning,
+			wantApp:      "bigtag",
+			wantProcID:   "777",
+			wantMsgID:    "ESC8K",
+			wantSD:       map[string]string{"esc": `quote="a" slash=\ end=]`},
+			wantMsg:      large4K,
 		},
 	}
 
