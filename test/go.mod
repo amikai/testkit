@@ -11,6 +11,7 @@ require (
 	github.com/crewjam/rfc5424 v0.1.0
 	github.com/emersion/go-sasl v0.0.0-20241020182733-b788ff22d5a6
 	github.com/emersion/go-smtp v0.26.0
+	github.com/gosnmp/gosnmp v1.47.0
 	github.com/stretchr/testify v1.12.1
 	github.com/wneessen/go-mail v0.8.2
 	github.com/xhit/go-simple-mail/v2 v2.17.0
