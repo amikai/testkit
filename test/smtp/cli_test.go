@@ -3,7 +3,6 @@
 package smtp_test
 
 import (
-	"crypto/fips140"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -19,13 +18,6 @@ import (
 	"github.com/amikai/testkit/smtptest"
 	"github.com/amikai/testkit/test/internal/clitest"
 )
-
-func skipCRAMMD5UnderFIPS(t testing.TB) {
-	t.Helper()
-	if fips140.Enforced() {
-		t.Skip("CRAM-MD5 is not offered under fips140=only")
-	}
-}
 
 func runVetoed(t *testing.T, cmd clitest.Cmd, srv *smtptest.Server, fired *atomic.Int32, name string, args ...string) (string, int) {
 	t.Helper()
@@ -186,18 +178,23 @@ func TestCurlInterop(t *testing.T) {
 	})
 }
 
-func TestSwaksInterop(t *testing.T) {
-	swaks := clitest.LookPath(t, "swaks")
+func newSwaksCmd(t *testing.T) clitest.Cmd {
+	t.Helper()
 	hostile := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(hostile, ".swaksrc"), []byte("quit-after rcpt\n"), 0o600))
 	// swaks evaluates SWAKS_OPT_* variables after config files, and --config
 	// does not disable them.
-	swaksCmd := clitest.Cmd{
+	return clitest.Cmd{
 		Env: clitest.Env(
 			func(k string) bool { return strings.HasPrefix(k, "SWAKS_OPT_") || k == "SWAKS_HOME" },
 			"SWAKS_HOME="+hostile,
 		),
 	}
+}
+
+func TestSwaksInterop(t *testing.T) {
+	swaks := clitest.LookPath(t, "swaks")
+	swaksCmd := newSwaksCmd(t)
 	const want = "Subject: from swaks\r\n\r\nhello from swaks\r\n.leading dot\r\n"
 	swaksArgs := func(t *testing.T, srv *smtptest.Server, to string, extra ...string) []string {
 		host, port := splitAddr(t, srv)
@@ -340,4 +337,97 @@ func TestMSMTPInterop(t *testing.T) {
 			assert.Equal(t, "msmtp: server message: "+strconv.Itoa(v.code)+" "+vetoText, onlyLine(t, out, "msmtp: server message: "))
 		})
 	}
+}
+
+func TestSMTPSpecialCLIEdges(t *testing.T) {
+	t.Run("swaks_helo_plain_no_auth", func(t *testing.T) {
+		swaks := clitest.LookPath(t, "swaks")
+		srv := smtptest.NewTestServer(t)
+		host, port := splitAddr(t, srv)
+		const want = "Subject: from swaks helo\r\n\r\nplain helo body\r\n"
+
+		newSwaksCmd(t).Run(t, swaks,
+			"--config",
+			"--protocol", "SMTP",
+			"--server", host, "--port", port,
+			"--helo", "client.test",
+			"--from", sender,
+			"--to", rcpt,
+			"--data", "@"+clitest.WriteFile(t, "mail.eml", []byte(strings.TrimSuffix(want, "\r\n"))),
+		)
+
+		m := waitMessages(t, srv, 1)[0]
+		assert.Equal(t, "client.test", m.Helo)
+		assert.False(t, m.ESMTP)
+		assert.Empty(t, m.AuthUser)
+		assert.Equal(t, sender, m.From)
+		assert.Equal(t, []string{rcpt}, m.To)
+		assert.Equal(t, want, string(m.Data))
+	})
+
+	t.Run("swaks_null_reverse_path", func(t *testing.T) {
+		swaks := clitest.LookPath(t, "swaks")
+		srv := smtptest.NewTestServer(t)
+		host, port := splitAddr(t, srv)
+		const want = "Subject: bounce\r\n\r\nnull sender body\r\n"
+
+		newSwaksCmd(t).Run(t, swaks,
+			"--config",
+			"--server", host, "--port", port,
+			"--helo", "client.test",
+			"--from", "<>",
+			"--to", rcpt,
+			"--data", "@"+clitest.WriteFile(t, "mail.eml", []byte(strings.TrimSuffix(want, "\r\n"))),
+		)
+
+		m := waitMessages(t, srv, 1)[0]
+		assert.Empty(t, m.From)
+		assert.Equal(t, []string{rcpt}, m.To)
+		assert.Equal(t, want, string(m.Data))
+	})
+
+	t.Run("swaks_require_tls_without_tls", func(t *testing.T) {
+		swaks := clitest.LookPath(t, "swaks")
+		srv := smtptest.NewTestSTARTTLSServer(t)
+		srv.SetRequireTLS(true)
+		host, port := splitAddr(t, srv)
+
+		res := newSwaksCmd(t).Exec(t, swaks,
+			"--config",
+			"--server", host, "--port", port,
+			"--helo", "client.test",
+			"--from", sender,
+			"--to", rcpt,
+			"--data", "Subject: blocked\r\n\r\nplaintext\r\n",
+		)
+		require.Greater(t, res.ExitCode, 0, "swaks exit code = %d, want nonzero\n%s", res.ExitCode, res.Output)
+		assert.True(t, strings.HasPrefix(onlyLine(t, res.Output, "<** "), "<** 530 "), "reply line in:\n%s", res.Output)
+		assert.Zero(t, srv.Count())
+	})
+
+	t.Run("msmtp_max_message_size", func(t *testing.T) {
+		msmtp := clitest.LookPath(t, "msmtp")
+		srv := newSizedServer(t, 512)
+		host, port := splitAddr(t, srv)
+		cfg := clitest.WriteFile(t, "msmtprc", fmt.Appendf(nil, `defaults
+account interop
+protocol smtp
+host %s
+port %s
+domain client.test
+from %s
+auth off
+tls off
+`, host, port, sender))
+		rawMsg := "From: " + sender + "\nTo: " + rcpt + "\nDate: Thu, 01 Jan 2026 00:00:00 +0000\n" +
+			"Message-ID: <oversized@client.test>\nSubject: oversized\n\n" +
+			strings.Repeat(strings.Repeat("b", 64)+"\n", 32)
+		require.Greater(t, len(rawMsg), 2048)
+
+		cmd := clitest.Cmd{Env: msmtpEnv(t), Stdin: strings.NewReader(rawMsg)}
+		res := cmd.Exec(t, msmtp, "--file", cfg, "--account", "interop", "--", rcpt)
+		require.Greater(t, res.ExitCode, 0, "msmtp exit code = %d, want nonzero\n%s", res.ExitCode, res.Output)
+		assert.True(t, strings.HasPrefix(onlyLine(t, res.Output, "msmtp: server message: "), "msmtp: server message: 552 "), "reply line in:\n%s", res.Output)
+		assert.Zero(t, srv.Count())
+	})
 }

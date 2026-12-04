@@ -3,6 +3,7 @@ package smtp_test
 import (
 	"bytes"
 	"context"
+	"crypto/fips140"
 	"crypto/tls"
 	"io"
 	"net"
@@ -92,14 +93,26 @@ func localhostTLSConfig(srv *smtptest.Server) *tls.Config {
 	return cfg
 }
 
-func onlyMessage(t *testing.T, srv *smtptest.Server) smtptest.Message {
+func skipCRAMMD5UnderFIPS(t testing.TB) {
+	t.Helper()
+	if fips140.Enforced() {
+		t.Skip("CRAM-MD5 is not offered under fips140=only")
+	}
+}
+
+func waitMessages(t *testing.T, srv *smtptest.Server, n int) []smtptest.Message {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	msgs, err := srv.Wait(ctx, 1)
+	msgs, err := srv.Wait(ctx, n)
 	require.NoError(t, err)
-	require.Len(t, msgs, 1)
-	m := msgs[0]
+	require.Len(t, msgs, n)
+	return msgs
+}
+
+func onlyMessage(t *testing.T, srv *smtptest.Server) smtptest.Message {
+	t.Helper()
+	m := waitMessages(t, srv, 1)[0]
 	assert.Equal(t, user, m.AuthUser)
 	assert.Equal(t, sender, m.From)
 	assert.Equal(t, []string{rcpt}, m.To)
