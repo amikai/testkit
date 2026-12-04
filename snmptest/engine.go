@@ -62,8 +62,10 @@ type authoritativeV3Result struct {
 	malformed   bool
 }
 
-// verifyAuthoritativeV3 runs RFC 3414 §3.2 USM processing for an authoritative
-// SNMPv3 engine (used by both Agent and TrapReceiver Inform handling).
+func (r authoritativeV3Result) isHandshake() bool {
+	return r.isEngineErr || r.isTimeSync
+}
+
 func (p *usmProcessor) verifyAuthoritativeV3(
 	raw []byte,
 	parsed parsedV3Raw,
@@ -108,7 +110,6 @@ func (p *usmProcessor) verifyAuthoritativeV3(
 		}
 	}
 
-	// RFC 3414 §3.2 step 3: authoritative EngineID check.
 	if len(h.EngineID) == 0 || !bytes.Equal(h.EngineID, engineID) {
 		count := stats.unknownEngineIDs.Add(1)
 		res := makeReport(oidUsmStatsUnknownEngineIDs, count, errors.New("snmptest: unknown SNMPv3 engine ID"), nil)
@@ -117,13 +118,11 @@ func (p *usmProcessor) verifyAuthoritativeV3(
 		return res
 	}
 
-	// RFC 3414 §3.2 step 4: user lookup.
 	if !hasUser {
 		count := stats.unknownUserNames.Add(1)
 		return makeReport(oidUsmStatsUnknownUserNames, count, ErrUnknownUserName, nil)
 	}
 
-	// RFC 3414 §3.2 step 5 (pre-auth): invalid flags or security level mismatch.
 	if (priv && !auth) ||
 		(auth && user.AuthProtocol == AuthNone) ||
 		(priv && user.PrivProtocol == PrivNone) ||
@@ -132,7 +131,6 @@ func (p *usmProcessor) verifyAuthoritativeV3(
 		return makeReport(oidUsmStatsUnsupportedSecLevels, count, ErrUnsupportedSecurityLevel, nil)
 	}
 
-	// RFC 3414 §3.2 step 6: HMAC verification.
 	if auth {
 		authKul, kerr := p.localizedKey(user.AuthProtocol, user.AuthPass, engineID)
 		if kerr != nil {
@@ -145,7 +143,6 @@ func (p *usmProcessor) verifyAuthoritativeV3(
 			return makeReport(oidUsmStatsWrongDigests, count, ErrAuthenticationFailure, nil)
 		}
 
-		// RFC 3414 §3.2 step 7: timeliness check (reply with authenticated Report).
 		if boots == math.MaxInt32 || h.EngineBoots != boots || !inTimeWindow(h.EngineTime, engTime) {
 			count := stats.notInTimeWindows.Add(1)
 			u := user
@@ -162,7 +159,6 @@ func (p *usmProcessor) verifyAuthoritativeV3(
 		return makeReport(oidUsmStatsUnsupportedSecLevels, count, ErrUnsupportedSecurityLevel, nil)
 	}
 
-	// RFC 3414 §3.2 step 8: decryption and ScopedPDU parsing.
 	if priv {
 		if !parsed.encrypted {
 			count := stats.decryptionErrors.Add(1)

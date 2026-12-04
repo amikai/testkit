@@ -180,7 +180,6 @@ func authDigestLen(proto AuthProtocol) int {
 
 const usmPasswordExpandLen = 1 << 20
 
-// passwordToKey implements the RFC 3414 §2.6 / RFC 7860 §9.3 password-to-key algorithm (Ku).
 func passwordToKey(proto AuthProtocol, password string) ([]byte, error) {
 	if password == "" {
 		return nil, errors.New("snmptest: empty USM passphrase")
@@ -208,7 +207,6 @@ func passwordToKey(proto AuthProtocol, password string) ([]byte, error) {
 	return h.Sum(nil), nil
 }
 
-// localizeKey implements RFC 3414 §2.6 / RFC 7860 §9.3 key localization (Kul = H(Ku || engineID || Ku)).
 func localizeKey(proto AuthProtocol, ku []byte, engineID []byte) ([]byte, error) {
 	newHash, err := authHashFunc(proto)
 	if err != nil {
@@ -415,7 +413,6 @@ func decryptAES128(privKul []byte, engineBoots, engineTime int32, salt []byte, c
 	return out, nil
 }
 
-// cfb128Crypt implements RFC 3826 CFB128 mode over a 16-byte block cipher.
 func cfb128Crypt(block cipher.Block, iv []byte, dst, src []byte, decrypt bool) {
 	var feedback, keystream, next [16]byte
 	copy(feedback[:], iv)
@@ -439,83 +436,94 @@ func cfb128Crypt(block cipher.Block, iv []byte, dst, src []byte, decrypt bool) {
 type v3UserLookup func(userName string, engineID []byte) (V3User, bool)
 
 func (p *usmProcessor) decodeV3Message(raw []byte, lookup v3UserLookup) (Packet, error) {
+	pkt, _, err := p.decodeV3MessageWithUser(raw, lookup, false)
+	return pkt, err
+}
+
+func (p *usmProcessor) decodeV3MessageWithUser(raw []byte, lookup v3UserLookup, requireUserPriv bool) (Packet, *V3User, error) {
 	parsed, err := parseV3Raw(raw)
 	if err != nil {
-		return Packet{}, err
+		return Packet{}, nil, err
 	}
 	h := parsed.header
 	auth := h.Flags&v3FlagAuth != 0
 	priv := h.Flags&v3FlagPriv != 0
 
 	if priv && !auth {
-		return Packet{}, ErrUnsupportedSecurityLevel
+		return Packet{}, nil, ErrUnsupportedSecurityLevel
 	}
 
 	if !auth && !priv {
 		if parsed.encrypted {
-			return Packet{}, ErrDecryptionFailure
+			return Packet{}, nil, ErrDecryptionFailure
 		}
+		var matched *V3User
 		if lookup != nil && h.UserName != "" {
 			user, ok := lookup(h.UserName, h.EngineID)
 			if !ok {
-				return Packet{}, ErrUnknownUserName
+				return Packet{}, nil, ErrUnknownUserName
 			}
 			if user.AuthProtocol != AuthNone {
-				return Packet{}, ErrUnsupportedSecurityLevel
+				return Packet{}, nil, ErrUnsupportedSecurityLevel
 			}
+			u := user
+			matched = &u
 		}
 		ctxEngineID, ctxName, pkt, err := unmarshalScopedPDU(parsed.msgDataTLV, false)
 		if err != nil {
-			return Packet{}, err
+			return Packet{}, nil, err
 		}
 		h.ContextEngineID = ctxEngineID
 		h.ContextName = ctxName
 		pkt.Version = Version3
 		pkt.V3 = h
-		return pkt, nil
+		return pkt, matched, nil
 	}
 
 	if lookup == nil {
-		return Packet{}, ErrUnknownUserName
+		return Packet{}, nil, ErrUnknownUserName
 	}
 	user, ok := lookup(h.UserName, h.EngineID)
 	if !ok {
-		return Packet{}, ErrUnknownUserName
+		return Packet{}, nil, ErrUnknownUserName
 	}
 	if err := user.Validate(); err != nil {
-		return Packet{}, err
+		return Packet{}, nil, err
 	}
 	if user.AuthProtocol == AuthNone {
-		return Packet{}, ErrUnsupportedSecurityLevel
+		return Packet{}, nil, ErrUnsupportedSecurityLevel
 	}
 	if priv && user.PrivProtocol == PrivNone {
-		return Packet{}, ErrUnsupportedSecurityLevel
+		return Packet{}, nil, ErrUnsupportedSecurityLevel
+	}
+	if requireUserPriv && !priv && user.PrivProtocol != PrivNone {
+		return Packet{}, nil, ErrUnsupportedSecurityLevel
 	}
 	if len(h.EngineID) == 0 {
-		return Packet{}, ErrAuthenticationFailure
+		return Packet{}, nil, ErrAuthenticationFailure
 	}
 
 	authKul, err := p.localizedKey(user.AuthProtocol, user.AuthPass, h.EngineID)
 	if err != nil {
-		return Packet{}, err
+		return Packet{}, nil, err
 	}
 	expectedMAC, err := computeUSMMAC(user.AuthProtocol, authKul, raw, parsed.authOffset, parsed.authLen)
 	if err != nil {
-		return Packet{}, err
+		return Packet{}, nil, err
 	}
 	if subtle.ConstantTimeCompare(h.AuthParams, expectedMAC) != 1 {
-		return Packet{}, ErrAuthenticationFailure
+		return Packet{}, nil, ErrAuthenticationFailure
 	}
 
 	var scopedBytes []byte
 	allowPadding := false
 	if priv {
 		if !parsed.encrypted {
-			return Packet{}, ErrDecryptionFailure
+			return Packet{}, nil, ErrDecryptionFailure
 		}
 		privKul, err := p.localizedKey(user.AuthProtocol, user.PrivPass, h.EngineID)
 		if err != nil {
-			return Packet{}, err
+			return Packet{}, nil, err
 		}
 		switch user.PrivProtocol {
 		case PrivDES:
@@ -524,14 +532,14 @@ func (p *usmProcessor) decodeV3Message(raw []byte, lookup v3UserLookup) (Packet,
 		case PrivAES128:
 			scopedBytes, err = decryptAES128(privKul, h.EngineBoots, h.EngineTime, h.PrivParams, parsed.msgDataContent)
 		default:
-			return Packet{}, ErrUnsupportedSecurityLevel
+			return Packet{}, nil, ErrUnsupportedSecurityLevel
 		}
 		if err != nil {
-			return Packet{}, err
+			return Packet{}, nil, err
 		}
 	} else {
 		if parsed.encrypted {
-			return Packet{}, ErrDecryptionFailure
+			return Packet{}, nil, ErrDecryptionFailure
 		}
 		scopedBytes = parsed.msgDataTLV
 	}
@@ -539,15 +547,16 @@ func (p *usmProcessor) decodeV3Message(raw []byte, lookup v3UserLookup) (Packet,
 	ctxEngineID, ctxName, pkt, err := unmarshalScopedPDU(scopedBytes, allowPadding)
 	if err != nil {
 		if priv {
-			return Packet{}, fmt.Errorf("%w: %v", ErrDecryptionFailure, err)
+			return Packet{}, nil, fmt.Errorf("%w: %v", ErrDecryptionFailure, err)
 		}
-		return Packet{}, err
+		return Packet{}, nil, err
 	}
 	h.ContextEngineID = ctxEngineID
 	h.ContextName = ctxName
 	pkt.Version = Version3
 	pkt.V3 = h
-	return pkt, nil
+	u := user
+	return pkt, &u, nil
 }
 
 func (p *usmProcessor) encodeV3Message(pkt Packet, user *V3User) ([]byte, error) {

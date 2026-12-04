@@ -773,8 +773,6 @@ func (a *Agent) finishExchange(
 		return
 	}
 
-	// Commit SET mutations atomically only after OnPacket succeeds without
-	// dropping, sending raw bytes, or returning an error status.
 	if req.PDUType == PDUSetRequest && setValid && ex.Authenticated && ex.action == actionReply && ex.Response.ErrorStatus == ErrNoError {
 		a.mu.Lock()
 		status, idx := validateSet(a.mib.entries, req.Version, req.VarBinds)

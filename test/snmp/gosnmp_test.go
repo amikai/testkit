@@ -120,7 +120,6 @@ func TestGoSNMPAgentV1(t *testing.T) {
 		require.True(t, ok)
 		assert.Equal(t, "router-v1", v.String())
 
-		// Write community is also accepted for reads.
 		readWithWrite, err := wc.Get([]string{oidSysName})
 		require.NoError(t, err)
 		assert.Equal(t, gosnmp.NoError, readWithWrite.Error)
@@ -152,7 +151,6 @@ func TestGoSNMPAgentV1(t *testing.T) {
 	t.Run("community_enforcement", func(t *testing.T) {
 		agent := newPopulatedAgent(t)
 
-		// Read community cannot SET (agent drops unauthorized SET requests).
 		readOnlyClient := dialGoSNMP(t, &gosnmp.GoSNMP{
 			Target:    agent.Host(),
 			Port:      agent.Port(),
@@ -169,7 +167,6 @@ func TestGoSNMPAgentV1(t *testing.T) {
 		require.True(t, ok)
 		assert.Equal(t, "router-01", v.String())
 
-		// Wrong community times out on GET.
 		wrongComm := dialGoSNMP(t, &gosnmp.GoSNMP{
 			Target:    agent.Host(),
 			Port:      agent.Port(),
@@ -264,7 +261,6 @@ func TestGoSNMPAgentV2c(t *testing.T) {
 		require.Len(t, next.Variables, 1)
 		assert.Equal(t, oidTable3, trimDot(next.Variables[0].Name))
 
-		// NonRepeaters=1 (sysDescr -> sysObjectID) + MaxRepetitions=3 over table root.
 		bulk, err := c.GetBulk([]string{oidSysDescr, oidTableRoot}, 1, 3)
 		require.NoError(t, err)
 		assert.Equal(t, gosnmp.NoError, bulk.Error)
@@ -315,7 +311,6 @@ func TestGoSNMPAgentV2c(t *testing.T) {
 		require.True(t, ok)
 		assert.Equal(t, int32(777), gotInt)
 
-		// Second varbind is read-only: entire SET must fail with NotWritable and leave first varbind untouched.
 		failResp, err := wc.Set([]gosnmp.SnmpPDU{
 			{Name: oidSysContact, Type: gosnmp.OctetString, Value: "should-rollback"},
 			{Name: oidSysDescr, Type: gosnmp.OctetString, Value: "read-only-target"},
@@ -432,7 +427,6 @@ func TestGoSNMPAgentV3(t *testing.T) {
 				PrivacyPassphrase:        testPrivPass,
 			}, 2*time.Second, 0)
 
-			// Get
 			pkt, err := c.Get([]string{oidSysDescr, oidTypeIP})
 			require.NoError(t, err)
 			assert.Equal(t, gosnmp.NoError, pkt.Error)
@@ -440,21 +434,18 @@ func TestGoSNMPAgentV3(t *testing.T) {
 			assert.Equal(t, []byte("testkit-snmp-agent"), pkt.Variables[0].Value)
 			assert.Equal(t, "192.0.2.10", pkt.Variables[1].Value)
 
-			// Walk
 			walked, err := c.WalkAll(oidTableRoot)
 			require.NoError(t, err)
 			require.Len(t, walked, 5)
 			assert.Equal(t, oidTable2, trimDot(walked[1].Name))
 			assert.Equal(t, oidTable10, trimDot(walked[3].Name))
 
-			// BulkWalk
 			c.MaxRepetitions = 3
 			bulkWalked, err := c.BulkWalkAll(oidTableRoot)
 			require.NoError(t, err)
 			require.Len(t, bulkWalked, 5)
 			assert.Equal(t, []byte("row-10"), bulkWalked[3].Value)
 
-			// Set
 			wantName := "v3-" + tc.name
 			setResp, err := c.Set([]gosnmp.SnmpPDU{
 				{Name: oidSysName, Type: gosnmp.OctetString, Value: wantName},
@@ -505,8 +496,7 @@ func TestGoSNMPAgentV3(t *testing.T) {
 				AuthenticationPassphrase: testAuthPass,
 			}, 500*time.Millisecond, 0)
 			pkt, err := c.Get([]string{oidSysDescr})
-			// usmStatsUnknownUserNames: 1.3.6.1.6.3.15.1.1.3.0
-			assertV3Rejected(t, agent, pkt, err, "1.3.6.1.6.3.15.1.1.3")
+			assertV3Rejected(t, agent, pkt, err, oidUsmStatsUnknownUserNamesPrefix)
 		})
 
 		t.Run("wrong_auth_password", func(t *testing.T) {
@@ -522,8 +512,7 @@ func TestGoSNMPAgentV3(t *testing.T) {
 				AuthenticationPassphrase: "wrong-auth-password",
 			}, 500*time.Millisecond, 0)
 			pkt, err := c.Get([]string{oidSysDescr})
-			// usmStatsWrongDigests: 1.3.6.1.6.3.15.1.1.5.0
-			assertV3Rejected(t, agent, pkt, err, "1.3.6.1.6.3.15.1.1.5")
+			assertV3Rejected(t, agent, pkt, err, oidUsmStatsWrongDigestsPrefix)
 		})
 
 		t.Run("wrong_priv_password", func(t *testing.T) {
@@ -543,8 +532,7 @@ func TestGoSNMPAgentV3(t *testing.T) {
 				PrivacyPassphrase:        "wrong-priv-password",
 			}, 500*time.Millisecond, 0)
 			pkt, err := c.Get([]string{oidSysDescr})
-			// usmStatsDecryptionErrors: 1.3.6.1.6.3.15.1.1.6.0
-			assertV3Rejected(t, agent, pkt, err, "1.3.6.1.6.3.15.1.1.6")
+			assertV3Rejected(t, agent, pkt, err, oidUsmStatsDecryptionErrorsPrefix)
 		})
 
 		t.Run("security_level_mismatch", func(t *testing.T) {
@@ -560,8 +548,7 @@ func TestGoSNMPAgentV3(t *testing.T) {
 				UserName: "privonly",
 			}, 500*time.Millisecond, 0)
 			pkt, err := c.Get([]string{oidSysDescr})
-			// usmStatsUnsupportedSecLevels: 1.3.6.1.6.3.15.1.1.1.0
-			assertV3Rejected(t, agent, pkt, err, "1.3.6.1.6.3.15.1.1.1")
+			assertV3Rejected(t, agent, pkt, err, oidUsmStatsUnsupportedSecLevelsPrefix)
 		})
 	})
 }
@@ -702,7 +689,6 @@ func TestGoSNMPTrapReceiver(t *testing.T) {
 			Timeout:   2 * time.Second,
 		})
 
-		// Generic linkDown trap (GenericTrap=2 -> RFC 3584 TrapOID 1.3.6.1.6.3.1.1.5.3).
 		_, err := sender.SendTrap(gosnmp.SnmpTrap{
 			Enterprise:   oidEnterpriseTest,
 			AgentAddress: "192.0.2.50",
@@ -715,7 +701,6 @@ func TestGoSNMPTrapReceiver(t *testing.T) {
 		})
 		require.NoError(t, err)
 
-		// Enterprise-specific trap (GenericTrap=6, SpecificTrap=7 -> 1.3.6.1.4.1.99999.0.7).
 		_, err = sender.SendTrap(gosnmp.SnmpTrap{
 			Enterprise:   oidEnterpriseTest,
 			AgentAddress: "192.0.2.51",
@@ -807,7 +792,6 @@ func TestGoSNMPTrapReceiver(t *testing.T) {
 			Retries:   2,
 		})
 
-		// First inform: auto ACK succeeds.
 		ack, err := sender.SendTrap(gosnmp.SnmpTrap{
 			IsInform: true,
 			Variables: []gosnmp.SnmpPDU{
@@ -820,7 +804,6 @@ func TestGoSNMPTrapReceiver(t *testing.T) {
 		require.NotNil(t, ack)
 		assert.Equal(t, gosnmp.NoError, ack.Error)
 
-		// Drop first ACK on the next inform: gosnmp retries and succeeds on attempt 2.
 		var attempts atomic.Int32
 		recv.SetOnTrap(func(ex *snmptest.TrapExchange) {
 			if attempts.Add(1) == 1 {

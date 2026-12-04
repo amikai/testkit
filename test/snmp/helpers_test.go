@@ -42,6 +42,11 @@ const (
 	oidTrapDetail     = "1.3.6.1.4.1.99999.10.1.0"
 	oidTrapCode       = "1.3.6.1.4.1.99999.10.2.0"
 
+	oidUsmStatsUnsupportedSecLevelsPrefix = "1.3.6.1.6.3.15.1.1.1"
+	oidUsmStatsUnknownUserNamesPrefix     = "1.3.6.1.6.3.15.1.1.3"
+	oidUsmStatsWrongDigestsPrefix         = "1.3.6.1.6.3.15.1.1.5"
+	oidUsmStatsDecryptionErrorsPrefix     = "1.3.6.1.6.3.15.1.1.6"
+
 	testReadCommunity  = "public"
 	testWriteCommunity = "private"
 	testAuthPass       = "authpass1234"
@@ -77,7 +82,6 @@ func newPopulatedAgent(t *testing.T) *snmptest.Agent {
 	agent.Set(oidTypeCnt64, snmptest.Counter64(123456789012345))
 	agent.Set(oidTypeNull, snmptest.Null())
 
-	// Populate table entries out of order to verify numeric OID ordering (.2 before .10).
 	agent.Set(oidTable20, snmptest.OctetString("row-20"))
 	agent.Set(oidTable10, snmptest.OctetString("row-10"))
 	agent.Set(oidTable2, snmptest.OctetString("row-2"))

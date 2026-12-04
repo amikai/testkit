@@ -316,7 +316,6 @@ func TestNetSNMPSetInterop(t *testing.T) {
 		require.True(t, ok)
 		assert.Equal(t, "cli-v1-router", gotName.String())
 
-		// Read-only OID fails.
 		roRes := runSNMPCmd(t, bin,
 			"-v", "1", "-c", testWriteCommunity, "-On", "-r", "0", "-t", "1",
 			snmpTarget(agent.Addr),
@@ -327,7 +326,6 @@ func TestNetSNMPSetInterop(t *testing.T) {
 		require.True(t, ok)
 		assert.Equal(t, "testkit-snmp-agent", gotDescr.String())
 
-		// Read community cannot SET.
 		commRes := runSNMPCmd(t, bin,
 			"-v", "1", "-c", testReadCommunity, "-On", "-r", "0", "-t", "1",
 			snmpTarget(agent.Addr),
@@ -498,7 +496,6 @@ func TestNetSNMPTrapAndInformInterop(t *testing.T) {
 	t.Run("snmpinform_v2c_and_drop_retry", func(t *testing.T) {
 		recv := snmptest.NewTestTrapReceiver(t)
 
-		// First inform: automatic ACK succeeds on attempt 1.
 		okRes := runSNMPCmd(t, informBin,
 			"-v", "2c", "-c", "cli-v2-inform",
 			"-r", "0", "-t", "1",
@@ -509,7 +506,6 @@ func TestNetSNMPTrapAndInformInterop(t *testing.T) {
 		assert.Equal(t, 0, okRes.ExitCode, okRes.Output)
 		assert.Equal(t, 1, recv.Count())
 
-		// Second inform: drop first ACK so snmpinform retries and succeeds on attempt 2.
 		var attempts atomic.Int32
 		recv.SetOnTrap(func(ex *snmptest.TrapExchange) {
 			if attempts.Add(1) == 1 {

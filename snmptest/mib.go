@@ -23,8 +23,6 @@ func (e mibEntry) eval() Value {
 	return e.value.Clone()
 }
 
-// mibStore holds OID entries sorted lexicographically by OID.Compare.
-// Callers serialize mutations with an external mutex.
 type mibStore struct {
 	entries []mibEntry
 }
@@ -102,50 +100,56 @@ func nextEntry(entries []mibEntry, oid OID) (mibEntry, bool) {
 	return entries[idx], true
 }
 
-// isNoSuchInstance reports whether reqOID addresses an unknown instance of an
-// object already present in entries (as opposed to an unknown object).
 func isNoSuchInstance(entries []mibEntry, reqOID OID) bool {
 	if len(entries) == 0 || len(reqOID) == 0 {
 		return false
 	}
+	if hasSiblingInstance(entries, reqOID) {
+		return true
+	}
+	idx, _ := searchEntries(entries, reqOID)
+	return hasChildInstance(entries, idx, reqOID) || hasAncestorInstance(entries, idx, reqOID)
+}
 
-	// Case 1: sibling instance under the same parent object (e.g. sysDescr.1
-	// when sysDescr.0 exists, or ifInOctets.99 when ifInOctets.1 exists).
-	if len(reqOID) >= 2 {
-		parent := reqOID[:len(reqOID)-1]
-		idx, _ := searchEntries(entries, parent)
-		for i := idx; i < len(entries); i++ {
-			if !entries[i].oid.HasPrefix(parent) {
-				break
-			}
-			if len(entries[i].oid) == len(reqOID) {
-				return true
-			}
+func hasSiblingInstance(entries []mibEntry, reqOID OID) bool {
+	if len(reqOID) < 2 {
+		return false
+	}
+	parent := reqOID[:len(reqOID)-1]
+	idx, _ := searchEntries(entries, parent)
+	for i := idx; i < len(entries); i++ {
+		if !entries[i].oid.HasPrefix(parent) {
+			return false
+		}
+		if len(entries[i].oid) == len(reqOID) {
+			return true
 		}
 	}
+	return false
+}
 
-	// Case 2: object OID without instance arc (e.g. sysDescr when sysDescr.0 exists).
-	idx, _ := searchEntries(entries, reqOID)
+func hasChildInstance(entries []mibEntry, idx int, reqOID OID) bool {
 	for i := idx; i < len(entries); i++ {
 		if !entries[i].oid.HasPrefix(reqOID) {
-			break
+			return false
 		}
 		if len(entries[i].oid) == len(reqOID)+1 {
 			return true
 		}
 	}
+	return false
+}
 
-	// Case 3: extra sub-identifier after an existing instance (e.g. sysDescr.0.1).
+func hasAncestorInstance(entries []mibEntry, idx int, reqOID OID) bool {
 	for i := idx - 1; i >= 0; i-- {
 		e := entries[i]
 		if len(e.oid) < len(reqOID) && reqOID.HasPrefix(e.oid) {
 			return true
 		}
 		if len(e.oid) < 2 || e.oid[0] != reqOID[0] || e.oid[1] != reqOID[1] {
-			break
+			return false
 		}
 	}
-
 	return false
 }
 

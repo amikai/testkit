@@ -597,16 +597,7 @@ func (r *TrapReceiver) handleV3(ctx context.Context, conn net.PacketConn, raw []
 		return
 	}
 
-	// Unconfirmed SNMPv3 Trap: sender is authoritative.
-	pkt, err := r.usm.decodeV3Message(raw, r.lookupUser)
-	if err == nil {
-		priv := h.Flags&v3FlagPriv != 0
-		if h.UserName != "" && !priv {
-			if user, ok := r.lookupUser(h.UserName, h.EngineID); ok && user.PrivProtocol != PrivNone {
-				err = ErrUnsupportedSecurityLevel
-			}
-		}
-	}
+	pkt, matchedUser, err := r.usm.decodeV3MessageWithUser(raw, r.lookupUser, true)
 	if err != nil {
 		t, onTrap := r.recordTrap(Trap{
 			RemoteAddr:    remoteAP,
@@ -649,9 +640,7 @@ func (r *TrapReceiver) handleV3(ctx context.Context, conn net.PacketConn, raw []
 			},
 		}
 		if pkt.V3.Flags&(v3FlagAuth|v3FlagPriv) != 0 {
-			if u, ok := r.lookupUser(pkt.V3.UserName, pkt.V3.EngineID); ok {
-				respUser = &u
-			}
+			respUser = matchedUser
 		}
 	}
 
@@ -660,8 +649,6 @@ func (r *TrapReceiver) handleV3(ctx context.Context, conn net.PacketConn, raw []
 	r.finishTrapExchange(ctx, conn, addr, ex, respUser, onTrap)
 }
 
-// handleV3Reportable implements the receiver-authoritative USM flow for SNMPv3
-// engine discovery probes, time-window synchronization, and InformRequests.
 func (r *TrapReceiver) handleV3Reportable(ctx context.Context, conn net.PacketConn, raw []byte, addr net.Addr, remoteAP netip.AddrPort, parsed parsedV3Raw) {
 	h := parsed.header
 
@@ -684,8 +671,7 @@ func (r *TrapReceiver) handleV3Reportable(ctx context.Context, conn net.PacketCo
 				r.writeWire(ctx, conn, addr, wire)
 			}
 		}
-		// Do not pollute Traps() with routine discovery or time-sync handshakes.
-		if !res.isEngineErr && !res.isTimeSync {
+		if !res.isHandshake() {
 			t, onTrap := r.recordTrap(Trap{
 				RemoteAddr:    remoteAP,
 				Version:       Version3,
