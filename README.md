@@ -8,6 +8,7 @@
 go get github.com/amikai/testkit/ntptest
 go get github.com/amikai/testkit/radiustest
 go get github.com/amikai/testkit/smtptest
+go get github.com/amikai/testkit/snmptest
 go get github.com/amikai/testkit/syslogtest
 ```
 
@@ -204,6 +205,69 @@ synctest.Test(t, func(t *testing.T) {
 
 The `test/smtp/` suite tests plaintext, STARTTLS, implicit TLS, and rejected-command replies through the Go clients `github.com/wneessen/go-mail`, `github.com/emersion/go-smtp`, `gopkg.in/gomail.v2`, and `github.com/xhit/go-simple-mail/v2` and through Python `smtplib`, curl, swaks, msmtp, and Ruby `net/smtp`. Because `test/` is a separate Go module (`cd test && go test ./smtp`), projects that import testkit never download third-party clients and the root module requires only the Go toolchain. Missing CLI clients skip locally and fail when `CI` is set to anything other than empty, `false`, or `0`. The Ruby test requires `net-smtp` 0.3.1 or later (Ubuntu 24.04 ships 0.3.4) and treats an older version as missing.
 
+## snmptest
+
+Start an in-process SNMP agent or trap receiver on a loopback UDP port to test SNMPv1, SNMPv2c, and SNMPv3 clients.
+
+```go
+func TestSNMPClient(t *testing.T) {
+	agent := snmptest.NewTestAgent(t)
+	agent.SetReadOnly("1.3.6.1.2.1.1.1.0", snmptest.OctetString("edge-router-1"))
+	agent.Set("1.3.6.1.2.1.1.5.0", snmptest.OctetString("router-01"))
+	agent.SetUser(snmptest.V3User{
+		Name:         "ops",
+		AuthProtocol: snmptest.AuthSHA256,
+		AuthPass:     "authpass123",
+		PrivProtocol: snmptest.PrivAES128,
+		PrivPass:     "privpass123",
+	})
+	// Point your SNMP client at agent.Addr (or agent.Host() and agent.Port()).
+
+	recv := snmptest.NewTestTrapReceiver(t)
+	// Configure your application to emit traps or informs to recv.Addr.
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	trap, err := recv.WaitFor(ctx, func(tr snmptest.Trap) bool {
+		return tr.TrapOID.String() == "1.3.6.1.6.3.1.1.5.3"
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = trap
+}
+```
+
+Use `SetFunc` for dynamic MIB values, `SetReadCommunity` and `SetWriteCommunity` to split community access, and `Requests` or `WaitForRequest` to inspect received requests. `TrapReceiver` acknowledges SNMPv2c and SNMPv3 Inform requests automatically and records malformed datagrams or failed SNMPv3 trap authentications with `ParseErr` populated.
+
+### Fault injection
+
+Use `Agent.SetOnPacket` to drop requests, inject SNMP error statuses, return raw bytes, or add per-packet delay on top of `Agent.SetDelay`.
+
+```go
+agent.SetOnPacket(func(ex *snmptest.Exchange) {
+	switch ex.Seq {
+	case 1:
+		ex.Drop()
+	case 2:
+		ex.SetError(snmptest.ErrNoAccess, 1)
+	default:
+		ex.Delay = 50 * time.Millisecond
+	}
+})
+```
+
+A dropped request, raw response, or non-zero error status skips SET mutations. Use `TrapReceiver.SetOnTrap` to drop, delay, or replace SNMPv2c and SNMPv3 Inform acknowledgments. Hooks run concurrently across per-packet goroutines. Do not block, call `Close()`, or retain `*Exchange` or `*TrapExchange` inside a hook.
+
+### Protocol scope
+
+`snmptest.Agent` serves `Get`, `GetNext`, `GetBulk`, and atomic two-phase `Set` over UDP for SNMPv1 (RFC 1157), SNMPv2c (RFC 3416), and SNMPv3 USM (RFC 3412, RFC 3414, RFC 3826, and RFC 7860) with MD5, SHA-1, SHA-224, SHA-256, SHA-384, and SHA-512 authentication and DES and AES-128 privacy. It handles SNMPv3 engine discovery and timeliness Report PDUs automatically. `snmptest.TrapReceiver` captures SNMPv1 traps (mapping `TrapOID` per RFC 3584), SNMPv2c traps and informs, and SNMPv3 traps and informs. MIB file parsing, VACM view-based access control, AES-192, AES-256, and SNMP over TCP or DTLS are out of scope.
+
+`NewAgent`, `NewTestAgent`, `NewTrapReceiver`, and `NewTestTrapReceiver` bind real UDP sockets and must not run inside a `testing/synctest` bubble. Construct an agent or trap receiver with `NewUnstartedAgent` or `NewUnstartedTrapReceiver` and assign an in-memory `net.PacketConn` to `Conn` before calling `Start` for deterministic virtual-clock tests.
+
+### Client interop
+
+The `test/snmp/` suite exercises SNMPv1, SNMPv2c, and SNMPv3 agent and trap receiver flows against `github.com/gosnmp/gosnmp` and the Net-SNMP CLI tools (`snmpget`, `snmpwalk`, `snmpbulkwalk`, `snmpset`, `snmptrap`, and `snmpinform`). Missing CLI binaries skip locally and fail when `CI` is set to anything other than empty, `false`, or `0`. The `snmpget` SHA-256 check also skips locally on older Net-SNMP builds without SHA-2 support (such as macOS Net-SNMP 5.6) and fails when `CI` is set.
+
 ## syslogtest
 
 Start an in-process syslog collector over UDP (RFC 5426), TCP (RFC 6587), or TLS (RFC 5425) and wait for application log messages without `time.Sleep`.
@@ -239,7 +303,7 @@ Run the hermetic root suite (including `syslogtest` interop against Go `log/sysl
 go test -race ./...
 ```
 
-Run the external-client interop suite in `test/` (`./ntp`, `./radius`, `./smtp`, `./syslog`) against third-party Go clients (`github.com/beevik/ntp`, `layeh.com/radius`, `github.com/RackSec/srslog`, `github.com/crewjam/rfc5424`, `github.com/wneessen/go-mail`, `github.com/emersion/go-smtp`, `gopkg.in/gomail.v2`, and `github.com/xhit/go-simple-mail/v2`) and installed CLI binaries (`chronyd`, `radclient`, `radtest`, `util-linux` `logger`, `loggen`, `python3`, `curl`, `swaks`, `msmtp`, `ruby`, `perl`, and `openssl` on Unix):
+Run the external-client interop suite in `test/` (`./ntp`, `./radius`, `./smtp`, `./snmp`, `./syslog`) against third-party Go clients (`github.com/beevik/ntp`, `layeh.com/radius`, `github.com/RackSec/srslog`, `github.com/crewjam/rfc5424`, `github.com/gosnmp/gosnmp`, `github.com/wneessen/go-mail`, `github.com/emersion/go-smtp`, `gopkg.in/gomail.v2`, and `github.com/xhit/go-simple-mail/v2`) and installed CLI binaries (`chronyd`, `radclient`, `radtest`, `snmpget`, `snmpwalk`, `snmpbulkwalk`, `snmpset`, `snmptrap`, `snmpinform`, `util-linux` `logger`, `loggen`, `python3`, `curl`, `swaks`, `msmtp`, `ruby`, `perl`, and `openssl` on Unix):
 
 ```sh
 cd test && go test -race ./...
