@@ -239,13 +239,13 @@ Run the hermetic root suite (including `syslogtest` interop against Go `log/sysl
 go test -race ./...
 ```
 
-Run the external-client interop suite in `test/` (`./smtp`, `./syslog`, `./ntp`) against third-party Go clients and installed CLI binaries (`python3`, `curl`, `swaks`, `msmtp`, `ruby`, `perl`, and `openssl` on Unix):
+Run the external-client interop suite in `test/` (`./ntp`, `./radius`, `./smtp`, `./syslog`) against third-party Go clients (`github.com/beevik/ntp`, `layeh.com/radius`, `github.com/RackSec/srslog`, `github.com/wneessen/go-mail`, `github.com/emersion/go-smtp`, `gopkg.in/gomail.v2`, and `github.com/xhit/go-simple-mail/v2`) and installed CLI binaries (`chronyd`, `radclient`, `radtest`, `util-linux` `logger`, `python3`, `curl`, `swaks`, `msmtp`, `ruby`, `perl`, and `openssl` on Unix):
 
 ```sh
 cd test && go test -race ./...
 ```
 
-Missing CLI clients skip locally and fail when `CI` is set to anything other than empty, `false`, or `0`. On Debian and Ubuntu, `TestMSMTPInterop` requires `msmtp`'s AppArmor profile to be unloaded because the distro profile blocks nested `t.TempDir()` paths. On macOS, run the live `/usr/bin/sntp` interop test suite (binds `0.0.0.0:123` and filters non-loopback packets):
+Missing CLI clients skip locally and fail when `CI` is set to anything other than empty, `false`, or `0`. `TestUtilLinuxLoggerInterop` checks `logger --version` for `util-linux` and treats BSD `logger` on macOS as missing. On Debian and Ubuntu, `TestMSMTPInterop` and `TestChronyInterop` require unloading the `msmtp` and `chronyd` AppArmor profiles because both distro profiles block nested `t.TempDir()` paths. On macOS, run the live `/usr/bin/sntp` interop test suite (binds `0.0.0.0:123` and filters non-loopback packets):
 
 ```sh
 cd test && NTPTEST_SNTP=1 go test -v -race -run TestMacOSSNTPInterop ./ntp
