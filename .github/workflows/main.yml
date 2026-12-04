@@ -22,7 +22,17 @@ jobs:
       - name: Install SMTP interop clients
         run: |
           sudo apt-get update
-          sudo apt-get install -y swaks
+          # Answer the msmtp AppArmor debconf question up front so the install never prompts.
+          echo "msmtp msmtp/apparmor boolean false" | sudo debconf-set-selections
+          sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y swaks msmtp
+          # The package can still load its AppArmor profile on install. That profile
+          # allows only /tmp/* files, so it would block the per-test config and CA
+          # files under nested t.TempDir() paths. Unload it and fail if it stays loaded.
+          sudo apparmor_parser -R /etc/apparmor.d/usr.bin.msmtp 2>/dev/null || true
+          if sudo grep -q '^msmtp ' /sys/kernel/security/apparmor/profiles 2>/dev/null; then
+            echo "msmtp AppArmor profile is still loaded" >&2
+            exit 1
+          fi
 
       - name: Test and lint
         run: |
