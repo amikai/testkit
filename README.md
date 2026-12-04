@@ -7,6 +7,7 @@
 ```sh
 go get github.com/amikai/testkit/ntptest
 go get github.com/amikai/testkit/radiustest
+go get github.com/amikai/testkit/smtptest
 go get github.com/amikai/testkit/syslogtest
 ```
 
@@ -93,6 +94,67 @@ Hooks run concurrently across per-packet goroutines. Do not block, call `srv.Clo
 
 `NewServer` and `NewTestServer` bind real UDP sockets and must not run inside a `testing/synctest` bubble. Construct a server with `NewUnstartedServer` and assign an in-memory `net.PacketConn` to `Server.Conn` before calling `Start` for deterministic virtual-clock tests.
 
+## smtptest
+
+Start an in-process SMTP server, send mail with your client, and assert on the captured envelope and content without `time.Sleep`.
+
+```go
+func TestSignupEmail(t *testing.T) {
+	srv := smtptest.NewTestServer(t)
+	srv.SetUser("alice", "s3cret")
+	// Configure your mailer with srv.Addr and PLAIN credentials alice:s3cret.
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	msg, err := srv.WaitFor(ctx, func(m smtptest.Message) bool {
+		return slices.Contains(m.To, "bob@example.com")
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if msg.AuthUser != "alice" || !bytes.Contains(msg.Data, []byte("Subject: Welcome")) {
+		t.Fatalf("unexpected message: %+v", msg)
+	}
+}
+```
+
+`Message.Data` holds the dot-unstuffed content with CRLF line endings. `Message.From`, `Message.To`, `Message.MailParams`, `Message.AuthUser`, and `Message.TLS` record the envelope and session.
+
+### TLS modes
+
+Use `NewTestServer` for plaintext without STARTTLS, `NewTestSTARTTLSServer` for plaintext with STARTTLS (RFC 3207), and `NewTestTLSServer` for implicit TLS from the first byte (RFC 8314, "smtps"). TLS servers use an ephemeral loopback certificate. Pass `srv.ClientTLSConfig()` to `smtp.Client.StartTLS` or `tls.Dial`. `smtp.SendMail` upgrades whenever STARTTLS is advertised and verifies against the system roots, so pair it with `NewTestServer`.
+
+If plaintext is already buffered behind STARTTLS when the server processes it, the server replies `554 5.5.1` and closes the connection (CVE-2011-0411). Bytes that arrive later are read as TLS handshake data, so the handshake fails and the connection closes.
+
+Use `SetRequireTLS(true)` to reject commands before STARTTLS with 530 and hide AUTH until TLS is active. Use `SetRequireAuth(true)` to reject MAIL until the client authenticates. AUTH supports PLAIN, LOGIN, and CRAM-MD5 and is advertised only while at least one user is registered. Set `MaxMessageSize` before `Start` to change the 10 MiB SIZE limit.
+
+### Fault injection
+
+Use `SetOnExchange` to replace any reply, delay it, drop the connection, or write raw bytes. The hook sees the greeting, command replies, AUTH continuation replies, and the final reply after DATA, except the framing replies listed below.
+
+```go
+srv.SetOnExchange(func(ex *smtptest.Exchange) {
+	switch {
+	case ex.Stage == smtptest.StageGreeting && ex.ConnID == 1:
+		ex.Respond(421, "4.3.2 Service not available")
+	case ex.Verb == "RCPT" && strings.Contains(ex.Arg, "<gone@"):
+		ex.Respond(550, "5.1.1 Mailbox unavailable")
+	case ex.Stage == smtptest.StageDataEnd:
+		ex.Delay = 2 * time.Second
+	case ex.Verb == "QUIT":
+		ex.Disconnect()
+	}
+})
+```
+
+A 4xx or 5xx reply vetoes the command: a rejected RCPT is not added, and a rejected end of data records nothing. A 421 reply closes the connection after it is sent. `SendRaw` writes malformed bytes and then closes the connection. The hook is not consulted for framing errors (a bare CR or LF), over-long command and AUTH continuation lines, or the STARTTLS pipelining rejection; an over-long message line or an oversized message is still reported through `StageDataEnd`. Hooks run synchronously per connection and concurrently across connections. Do not block, call `srv.Close()`, or retain `*Exchange` inside a hook.
+
+### Protocol scope
+
+`smtptest.Server` implements RFC 5321 (EHLO, HELO, MAIL, RCPT, DATA, RSET, NOOP, QUIT, VRFY, HELP) with SIZE (RFC 1870), 8BITMIME (RFC 6152), STARTTLS (RFC 3207), and AUTH (RFC 4954) with PLAIN (RFC 4616), LOGIN, and CRAM-MD5 (RFC 2195). Framing is strict: a bare CR or LF closes the connection, command lines are limited to 512 octets (plus 26 for a MAIL `SIZE=` parameter and 500 for a MAIL `AUTH=` parameter), and message lines to 1000 octets. A transaction accepts at most 1000 recipients; each further RCPT gets `452 4.5.3`. PIPELINING, SMTPUTF8, ENHANCEDSTATUSCODES, CHUNKING/BDAT (RFC 3030), DSN (RFC 3461), LMTP, relaying, XOAUTH2, and SCRAM are out of scope.
+
+The `New*` constructors bind real TCP sockets and must not run inside a `testing/synctest` bubble. Construct a server with `NewUnstartedServer` and assign an in-memory `net.Listener` to `Server.Listener` before calling `Start` or `StartTLS` for deterministic virtual-clock tests.
+
 ## syslogtest
 
 Start an in-process syslog collector over UDP (RFC 5426), TCP (RFC 6587), or TLS (RFC 5425) and wait for application log messages without `time.Sleep`.
@@ -122,7 +184,7 @@ Only transport framing bytes are stripped. `Message.Raw` holds the deframed wire
 
 ## Testing
 
-Run the unit suite (including `syslogtest` interop tests against Go `log/syslog` and installed `python3`, `perl`, and `openssl` binaries on Unix) with the race detector:
+Run the unit suite (including `syslogtest` interop tests against Go `log/syslog` and installed `python3`, `perl`, and `openssl` binaries, and `smtptest` interop tests against installed `python3` and `curl` binaries on Unix) with the race detector:
 
 ```sh
 go test -race ./...
