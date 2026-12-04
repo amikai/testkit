@@ -2,11 +2,12 @@ package test_test
 
 import (
 	"bytes"
-	"errors"
 	"net/smtp"
 	"net/textproto"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"gopkg.in/gomail.v2"
 
 	"github.com/amikai/testkit/smtptest"
@@ -37,13 +38,10 @@ func TestGomailV2(t *testing.T) {
 			}
 			msg := newGomailV2Msg(rcpt)
 			var want bytes.Buffer
-			if _, err := msg.WriteTo(&want); err != nil {
-				t.Fatal(err)
-			}
+			_, err := msg.WriteTo(&want)
+			require.NoError(t, err)
 
-			if err := d.DialAndSend(msg); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, d.DialAndSend(msg))
 
 			m := onlyMessage(t, srv)
 			assertSameMIME(t, m.Data, want.Bytes())
@@ -58,20 +56,17 @@ func TestGomailV2Rejected(t *testing.T) {
 			fired := v.inject(srv)
 			host, port := localhostPort(t, srv)
 			s, err := gomail.NewDialer(host, port, user, pass).Dial()
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			defer s.Close()
 
 			// gomail.Send flattens the error with %v; SendCloser.Send keeps
 			// the *textproto.Error from net/smtp.
 			err = s.Send(sender, v.to, newGomailV2Msg(v.to...))
 
-			code := 0
-			if tpe, ok := errors.AsType[*textproto.Error](err); ok {
-				code = tpe.Code
-			}
-			assertVetoed(t, srv, fired, err, code, v.code)
+			assertVetoed(t, srv, fired, err)
+			var tpe *textproto.Error
+			require.ErrorAs(t, err, &tpe)
+			assert.Equal(t, v.code, tpe.Code)
 		})
 	}
 }

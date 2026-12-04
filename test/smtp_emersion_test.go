@@ -1,12 +1,13 @@
 package test_test
 
 import (
-	"errors"
 	"strings"
 	"testing"
 
 	"github.com/emersion/go-sasl"
 	"github.com/emersion/go-smtp"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/amikai/testkit/smtptest"
 )
@@ -40,24 +41,14 @@ func TestEmersionGoSMTP(t *testing.T) {
 			srv := newServer(t, md.newServer)
 			tc := cases[md.name]
 			c, err := tc.dial(srv)
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			defer c.Close()
-			if err := c.Auth(tc.auth); err != nil {
-				t.Fatal(err)
-			}
-			if err := c.SendMail(sender, []string{rcpt}, strings.NewReader(emersionData)); err != nil {
-				t.Fatal(err)
-			}
-			if err := c.Quit(); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, c.Auth(tc.auth))
+			require.NoError(t, c.SendMail(sender, []string{rcpt}, strings.NewReader(emersionData)))
+			require.NoError(t, c.Quit())
 
 			m := onlyMessage(t, srv)
-			if string(m.Data) != emersionData {
-				t.Fatalf("Data = %q, want %q", m.Data, emersionData)
-			}
+			assert.Equal(t, emersionData, string(m.Data))
 		})
 	}
 }
@@ -70,21 +61,16 @@ func TestEmersionGoSMTPRejected(t *testing.T) {
 			// The package-level smtp.SendMail requires STARTTLS, so drive the
 			// client directly over plaintext.
 			c, err := smtp.Dial(srv.Addr)
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			defer c.Close()
-			if err := c.Auth(sasl.NewPlainClient("", user, pass)); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, c.Auth(sasl.NewPlainClient("", user, pass)))
 
 			err = c.SendMail(sender, v.to, strings.NewReader(emersionData))
 
-			code := 0
-			if se, ok := errors.AsType[*smtp.SMTPError](err); ok {
-				code = se.Code
-			}
-			assertVetoed(t, srv, fired, err, code, v.code)
+			assertVetoed(t, srv, fired, err)
+			var se *smtp.SMTPError
+			require.ErrorAs(t, err, &se)
+			assert.Equal(t, v.code, se.Code)
 		})
 	}
 }

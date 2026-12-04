@@ -2,9 +2,10 @@ package test_test
 
 import (
 	"bytes"
-	"errors"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	gomail "github.com/wneessen/go-mail"
 
 	"github.com/amikai/testkit/smtptest"
@@ -13,12 +14,8 @@ import (
 func newGoMailMsg(t *testing.T, to ...string) *gomail.Msg {
 	t.Helper()
 	m := gomail.NewMsg()
-	if err := m.From(sender); err != nil {
-		t.Fatal(err)
-	}
-	if err := m.To(to...); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, m.From(sender))
+	require.NoError(t, m.To(to...))
 	m.Subject("from go-mail")
 	m.SetDateWithValue(fixedDate)
 	m.SetMessageIDWithValue("go-mail@example.com")
@@ -35,9 +32,7 @@ func newGoMailClient(t *testing.T, srv *smtptest.Server, opts ...gomail.Option) 
 		gomail.WithPassword(pass),
 	}, opts...)
 	c, err := gomail.NewClient(host, opts...)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	return c
 }
 
@@ -56,18 +51,13 @@ func TestWneessenGoMail(t *testing.T) {
 			}
 			msg := newGoMailMsg(t, rcpt)
 			var want bytes.Buffer
-			if _, err := msg.WriteTo(&want); err != nil {
-				t.Fatal(err)
-			}
+			_, err := msg.WriteTo(&want)
+			require.NoError(t, err)
 
-			if err := newGoMailClient(t, srv, opts...).DialAndSend(msg); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, newGoMailClient(t, srv, opts...).DialAndSend(msg))
 
 			m := onlyMessage(t, srv)
-			if !bytes.Equal(m.Data, want.Bytes()) {
-				t.Fatalf("Data = %q, want %q", m.Data, want.Bytes())
-			}
+			assert.Equal(t, want.String(), string(m.Data))
 		})
 	}
 }
@@ -81,11 +71,10 @@ func TestWneessenGoMailRejected(t *testing.T) {
 
 			err := c.DialAndSend(newGoMailMsg(t, v.to...))
 
-			code := 0
-			if se, ok := errors.AsType[*gomail.SendError](err); ok {
-				code = se.ErrorCode()
-			}
-			assertVetoed(t, srv, fired, err, code, v.code)
+			assertVetoed(t, srv, fired, err)
+			var se *gomail.SendError
+			require.ErrorAs(t, err, &se)
+			assert.Equal(t, v.code, se.ErrorCode())
 		})
 	}
 }

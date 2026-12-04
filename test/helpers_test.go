@@ -5,15 +5,16 @@ import (
 	"context"
 	"crypto/tls"
 	"io"
-	"maps"
 	"net"
 	"net/mail"
-	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/amikai/testkit/smtptest"
 )
@@ -53,13 +54,9 @@ func newServer(t *testing.T, newSrv func(testing.TB) *smtptest.Server) *smtptest
 func hostPort(t *testing.T, srv *smtptest.Server) (string, int) {
 	t.Helper()
 	host, p, err := net.SplitHostPort(srv.Addr)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	port, err := strconv.Atoi(p)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	return host, port
 }
 
@@ -89,22 +86,14 @@ func onlyMessage(t *testing.T, srv *smtptest.Server) smtptest.Message {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	msgs, err := srv.Wait(ctx, 1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(msgs) != 1 {
-		t.Fatalf("captured %d messages, want 1", len(msgs))
-	}
+	require.NoError(t, err)
+	require.Len(t, msgs, 1)
 	m := msgs[0]
-	if m.AuthUser != user || m.From != sender || !slices.Equal(m.To, []string{rcpt}) {
-		t.Fatalf("AuthUser=%q From=%q To=%q", m.AuthUser, m.From, m.To)
-	}
-	if (m.TLS != nil) != (srv.Certificate() != nil) {
-		t.Fatalf("TLS = %v, server TLS = %v", m.TLS != nil, srv.Certificate() != nil)
-	}
-	if !bytes.Contains(m.Data, []byte("\r\n.leading dot\r\n")) {
-		t.Fatalf("Data lost the leading-dot line: %q", m.Data)
-	}
+	assert.Equal(t, user, m.AuthUser)
+	assert.Equal(t, sender, m.From)
+	assert.Equal(t, []string{rcpt}, m.To)
+	assert.Equal(t, srv.Certificate() != nil, m.TLS != nil, "session TLS state")
+	assert.Contains(t, string(m.Data), "\r\n.leading dot\r\n", "Data lost the leading-dot line")
 	return m
 }
 
@@ -113,21 +102,13 @@ func onlyMessage(t *testing.T, srv *smtptest.Server) smtptest.Message {
 func assertSameMIME(t *testing.T, got, want []byte) {
 	t.Helper()
 	gm, err := mail.ReadMessage(bytes.NewReader(got))
-	if err != nil {
-		t.Fatalf("parse captured data: %v\n%q", err, got)
-	}
+	require.NoError(t, err, "parse captured data %q", got)
 	wm, err := mail.ReadMessage(bytes.NewReader(want))
-	if err != nil {
-		t.Fatalf("parse rendered message: %v\n%q", err, want)
-	}
-	if !maps.EqualFunc(gm.Header, wm.Header, slices.Equal) {
-		t.Fatalf("headers = %q, want %q", gm.Header, wm.Header)
-	}
+	require.NoError(t, err, "parse rendered message %q", want)
+	assert.Equal(t, wm.Header, gm.Header)
 	gb, _ := io.ReadAll(gm.Body)
 	wb, _ := io.ReadAll(wm.Body)
-	if !bytes.Equal(gb, wb) {
-		t.Fatalf("body = %q, want %q", gb, wb)
-	}
+	assert.Equal(t, string(wb), string(gb), "body")
 }
 
 // The veto hooks return a counter of the exchanges they rejected, so a test
@@ -154,24 +135,16 @@ func rejectDataEnd(srv *smtptest.Server) *atomic.Int32 {
 	return &fired
 }
 
-// assertVetoed checks that the intended hook rejected exactly one exchange,
-// that the client surfaced the rejection, and that srv recorded nothing. The
+// assertVetoed checks that the client surfaced an error, that the intended
+// hook rejected exactly one exchange, and that srv recorded nothing. The
 // server records a message before it sends the final reply, so the count is
-// settled once the client has returned.
-func assertVetoed(t *testing.T, srv *smtptest.Server, fired *atomic.Int32, err error, gotCode, wantCode int) {
+// settled once the client has returned. The caller still checks the reply
+// code, which each client exposes through its own error type.
+func assertVetoed(t *testing.T, srv *smtptest.Server, fired *atomic.Int32, err error) {
 	t.Helper()
-	if err == nil {
-		t.Fatal("send succeeded, want an error")
-	}
-	if n := fired.Load(); n != 1 {
-		t.Fatalf("veto fired %d times, want 1 (err: %v)", n, err)
-	}
-	if gotCode != wantCode {
-		t.Fatalf("reply code = %d, want %d (err: %v)", gotCode, wantCode, err)
-	}
-	if n := srv.Count(); n != 0 {
-		t.Fatalf("server recorded %d messages, want 0", n)
-	}
+	require.Error(t, err, "send succeeded")
+	assert.EqualValues(t, 1, fired.Load(), "veto fired count (err: %v)", err)
+	assert.Zero(t, srv.Count(), "server recorded messages")
 }
 
 var vetoes = []struct {

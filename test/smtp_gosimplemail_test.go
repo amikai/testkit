@@ -1,11 +1,12 @@
 package test_test
 
 import (
-	"errors"
 	"net/textproto"
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	simplemail "github.com/xhit/go-simple-mail/v2"
 
 	"github.com/amikai/testkit/smtptest"
@@ -31,9 +32,7 @@ func connectGoSimpleMail(t *testing.T, srv *smtptest.Server, enc simplemail.Encr
 	s.TLSConfig = localhostTLSConfig(srv)
 	s.ConnectTimeout, s.SendTimeout = 5*time.Second, 5*time.Second
 	c, err := s.Connect()
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	t.Cleanup(func() { c.Close() })
 	return c
 }
@@ -53,13 +52,9 @@ func TestGoSimpleMail(t *testing.T) {
 			tc := cases[md.name]
 			c := connectGoSimpleMail(t, srv, tc.enc, tc.auth)
 			msg := newGoSimpleMailMsg(rcpt)
-			if err := msg.GetError(); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, msg.GetError())
 
-			if err := msg.Send(c); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, msg.Send(c))
 
 			m := onlyMessage(t, srv)
 			assertSameMIME(t, m.Data, []byte(msg.GetMessage()))
@@ -76,11 +71,10 @@ func TestGoSimpleMailRejected(t *testing.T) {
 
 			err := newGoSimpleMailMsg(v.to...).Send(c)
 
-			code := 0
-			if tpe, ok := errors.AsType[*textproto.Error](err); ok {
-				code = tpe.Code
-			}
-			assertVetoed(t, srv, fired, err, code, v.code)
+			assertVetoed(t, srv, fired, err)
+			var tpe *textproto.Error
+			require.ErrorAs(t, err, &tpe)
+			assert.Equal(t, v.code, tpe.Code)
 		})
 	}
 }
