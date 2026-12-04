@@ -126,7 +126,15 @@ Use `NewTestServer` for plaintext without STARTTLS, `NewTestSTARTTLSServer` for 
 
 If plaintext is already buffered behind STARTTLS when the server processes it, the server replies `554 5.5.1` and closes the connection (CVE-2011-0411). Bytes that arrive later are read as TLS handshake data, so the handshake fails and the connection closes.
 
-Use `SetRequireTLS(true)` to reject commands before STARTTLS with 530 and hide AUTH until TLS is active. Use `SetRequireAuth(true)` to reject MAIL until the client authenticates. AUTH supports PLAIN, LOGIN, and CRAM-MD5 and is advertised only while at least one user is registered. Set `MaxMessageSize` before `Start` to change the 10 MiB SIZE limit.
+### AUTH rules
+
+AUTH supports PLAIN, LOGIN, and CRAM-MD5 and is advertised only while at least one user is registered. The rules make a client bug fail the test instead of passing unnoticed:
+
+- While at least one user is registered, MAIL from a session that has not authenticated gets `530 5.7.0 Authentication required`. A MAIL `AUTH=` parameter does not count. Deleting the last user lifts the requirement at the next MAIL.
+- On a STARTTLS server, AUTH is advertised and accepted only after STARTTLS. AUTH before STARTTLS gets `504 5.5.4 Must issue a STARTTLS command first`, so a client that skips STARTTLS fails instead of authenticating in cleartext. The server cannot stop a client from sending an initial response on the AUTH line itself; that response is rejected and the transcript redacts it. An implicit-TLS server needs no STARTTLS, but AUTH still requires EHLO, and MAIL requires EHLO or HELO.
+- A plaintext server without TLS offers AUTH in cleartext, because `net/smtp` permits PLAIN on localhost.
+
+Use `SetRequireTLS(true)` to reject commands other than EHLO, HELO, NOOP, RSET, STARTTLS, and QUIT with 530 before STARTTLS. EHLO does not advertise AUTH until TLS is active. For AUTH, only the 503 replies for an open mail transaction and an authenticated session come before that check. Set `MaxMessageSize` before `Start` to change the 10 MiB SIZE limit.
 
 ### Fault injection
 
@@ -147,13 +155,50 @@ srv.SetOnExchange(func(ex *smtptest.Exchange) {
 })
 ```
 
-A 4xx or 5xx reply vetoes the command: a rejected RCPT is not added, and a rejected end of data records nothing. A 421 reply closes the connection after it is sent. `SendRaw` writes malformed bytes and then closes the connection. The hook is not consulted for framing errors (a bare CR or LF), over-long command and AUTH continuation lines, or the STARTTLS pipelining rejection; an over-long message line or an oversized message is still reported through `StageDataEnd`. Hooks run synchronously per connection and concurrently across connections. Do not block, call `srv.Close()`, or retain `*Exchange` inside a hook.
+A 4xx or 5xx reply vetoes the command: a rejected RCPT is not added, and a rejected end of data records nothing. A 421 reply closes the connection after it is sent. `SendRaw` writes malformed bytes and then closes the connection. The hook is not consulted for framing errors (a bare CR or LF), over-long command and AUTH continuation lines, or the STARTTLS pipelining rejection; an over-long message line or an oversized message is still reported through `StageDataEnd`. Hooks run synchronously per connection and concurrently across connections. Do not block, call `srv.Close()`, or retain `*Exchange` inside a hook. Replies set with `Respond` appear in the failure transcript as sent, so do not echo credentials or `ex.Data` in them.
+
+### Failure transcript
+
+A server from `NewTestServer`, `NewTestSTARTTLSServer`, or `NewTestTLSServer` records each connection's SMTP exchange. If the test has failed when the server's cleanup runs, the cleanup logs the transcripts with `t.Logf`:
+
+```text
+smtptest: transcript of connection 1 from 127.0.0.1:50961:
+S: 220 localhost ESMTP smtptest ready
+C: EHLO localhost
+S: 250-localhost greets localhost
+S: 250-SIZE 10485760
+S: 250-8BITMIME
+S: 250 STARTTLS
+C: AUTH PLAIN <redacted>
+S: 504 5.5.4 Must issue a STARTTLS command first
+```
+
+A passing test does not log transcripts, though the server may still log connection events such as a failed TLS handshake with `t.Logf`. The transcript shows commands after STARTTLS in plaintext and records events such as TLS handshakes, framing errors, and hook disconnects. AUTH payloads and continuation lines are replaced with `<redacted>`. In a MAIL line, the value after every `AUTH=`, wherever it appears, is masked through the next space or tab. Message content appears only as a line and byte count, `SendRaw` bytes as a byte count, and unrecognized and unimplemented commands as their length. After an AUTH exchange ends without success, a command line starting with AUTH or DATA after any leading whitespace (whatever follows, such as `DATA<TAB>`) is rejected, or a command or message line is too long, every later client line on that connection is logged only as its length, such as `C: [12 bytes, redacted after rejected AUTH]`, because a client that misses the rejection keeps sending credentials or message content that can parse as commands. Later replies are logged as their code only, such as `S: 250 [text redacted]`, because reply text such as the EHLO greeting can echo client input. The reply that starts the quarantine is logged in full. Envelope addresses, EHLO names, and other command arguments are visible. The server keeps the transcripts of the 32 most recent connections, up to 64 KiB each. For a server created in a parent test, the transcript is logged after its parallel subtests finish.
 
 ### Protocol scope
 
 `smtptest.Server` implements RFC 5321 (EHLO, HELO, MAIL, RCPT, DATA, RSET, NOOP, QUIT, VRFY, HELP) with SIZE (RFC 1870), 8BITMIME (RFC 6152), STARTTLS (RFC 3207), and AUTH (RFC 4954) with PLAIN (RFC 4616), LOGIN, and CRAM-MD5 (RFC 2195). Framing is strict: a bare CR or LF closes the connection, command lines are limited to 512 octets (plus 26 for a MAIL `SIZE=` parameter and 500 for a MAIL `AUTH=` parameter), and message lines to 1000 octets. A transaction accepts at most 1000 recipients; each further RCPT gets `452 4.5.3`. PIPELINING, SMTPUTF8, ENHANCEDSTATUSCODES, CHUNKING/BDAT (RFC 3030), DSN (RFC 3461), LMTP, relaying, XOAUTH2, and SCRAM are out of scope.
 
-The `New*` constructors bind real TCP sockets and must not run inside a `testing/synctest` bubble. Construct a server with `NewUnstartedServer` and assign an in-memory `net.Listener` to `Server.Listener` before calling `Start` or `StartTLS` for deterministic virtual-clock tests.
+The `New*` constructors bind real TCP sockets and must not run inside a `testing/synctest` bubble. For deterministic virtual-clock tests, create a `PipeListener` and a server inside the bubble, and dial with the listener's `DialContext`:
+
+```go
+synctest.Test(t, func(t *testing.T) {
+	ln := smtptest.NewPipeListener()
+	srv := smtptest.NewUnstartedServer()
+	srv.Listener = ln
+	srv.Start()
+	defer srv.Close()
+
+	conn, err := ln.DialContext(t.Context(), "tcp", srv.Addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := smtp.NewClient(conn, "localhost")
+	// ...
+})
+```
+
+`PipeListener.Accept` and `DialContext` wait only on channels, so the bubble's fake clock advances while they block. Pass `ln.DialContext` to clients that take a dial function. For implicit TLS the dialed connection is raw; wrap it with `tls.Client` and `srv.ClientTLSConfig()`. Servers from `NewUnstartedServer` record no transcript.
 
 ## syslogtest
 
