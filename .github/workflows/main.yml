@@ -17,7 +17,18 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+          cache-dependency-path: test/go.sum
+
+      - name: Install SMTP interop clients
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y swaks
 
       - name: Test and lint
         run: |
-          go run gotest.tools/gotestsum@v1.13.0 --format testname -- -v -race -vet=all ./...
+          go run gotest.tools/gotestsum@v1.13.0 --format testname -- -v -count=1 -race -vet=all ./...
+
+      - name: Test client interop module
+        working-directory: test
+        run: |
+          go run gotest.tools/gotestsum@v1.13.0 --format testname -- -v -count=1 -race -vet=all ./...
