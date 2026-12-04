@@ -17,13 +17,26 @@ import (
 	"github.com/amikai/testkit/test/internal/clitest"
 )
 
+func splitAddr(t *testing.T, srv *syslogtest.Server) (host, port string) {
+	t.Helper()
+	host, port, err := net.SplitHostPort(srv.Addr)
+	require.NoError(t, err)
+	return host, port
+}
+
+func waitCtx(t *testing.T) context.Context {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	t.Cleanup(cancel)
+	return ctx
+}
+
 func TestPythonSysLogHandlerInterop(t *testing.T) {
 	py := clitest.LookPath(t, "python3")
 
 	t.Run("TCP_NUL_Framed_RFC3164_And_Default", func(t *testing.T) {
 		srv := syslogtest.NewTestTCPServer(t)
-		host, port, err := net.SplitHostPort(srv.Addr)
-		require.NoError(t, err)
+		host, port := splitAddr(t, srv)
 
 		script := fmt.Sprintf(`
 import logging, logging.handlers, socket
@@ -45,12 +58,9 @@ l2.error("hello rfc3164")
 h2.close()
 `, host, port, host, port)
 
-		out, err := clitest.Output(t, 10*time.Second, nil, nil, py, "-c", script)
-		require.NoError(t, err, "python3 failed:\n%s", out)
+		(clitest.Cmd{Timeout: 10 * time.Second}).Run(t, py, "-c", script)
 
-		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-		defer cancel()
-
+		ctx := waitCtx(t)
 		mDefault, err := srv.WaitFor(ctx, func(m syslogtest.Message) bool {
 			return m.Facility == syslogtest.FacLocal1
 		})
@@ -75,8 +85,7 @@ h2.close()
 
 	t.Run("TLS_RFC5425_OctetCounting_ViaPythonSSL", func(t *testing.T) {
 		srv := syslogtest.NewTestTLSServer(t)
-		host, port, err := net.SplitHostPort(srv.Addr)
-		require.NoError(t, err)
+		host, port := splitAddr(t, srv)
 
 		caFile := clitest.WriteCAFile(t, srv.Certificate())
 		script := fmt.Sprintf(`
@@ -89,12 +98,9 @@ with socket.create_connection((%q, %s), timeout=5) as raw:
         s.sendall(frame)
 `, caFile, host, port)
 
-		out, err := clitest.Output(t, 10*time.Second, nil, nil, py, "-c", script)
-		require.NoError(t, err, "python3 TLS client failed:\n%s", out)
+		(clitest.Cmd{Timeout: 10 * time.Second}).Run(t, py, "-c", script)
 
-		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-		defer cancel()
-		msg, err := srv.WaitFor(ctx, func(m syslogtest.Message) bool { return m.MsgID == "PY_TLS" })
+		msg, err := srv.WaitFor(waitCtx(t), func(m syslogtest.Message) bool { return m.MsgID == "PY_TLS" })
 		require.NoError(t, err)
 		require.NoError(t, msg.ParseErr, "raw=%q", msg.Raw)
 		assert.Equal(t, syslogtest.FramingOctetCounting, msg.Framing)
@@ -107,13 +113,12 @@ with socket.create_connection((%q, %s), timeout=5) as raw:
 
 func TestPerlSysSyslogInterop(t *testing.T) {
 	perl := clitest.LookPath(t, "perl")
-	if out, err := clitest.Output(t, 5*time.Second, nil, nil, perl, "-MSys::Syslog", "-e", "1"); err != nil {
-		clitest.Unavailable(t, "perl Sys::Syslog module not available: %v\n%s", err, out)
+	if out, err := (clitest.Cmd{Timeout: 5 * time.Second}).Output(t, perl, "-MSys::Syslog", "-e", "1"); err != nil {
+		clitest.SkipOrFailInCI(t, "perl Sys::Syslog module not available: %v\n%s", err, out)
 	}
 
 	srv := syslogtest.NewTestUDPServer(t)
-	host, port, err := net.SplitHostPort(srv.Addr)
-	require.NoError(t, err)
+	host, port := splitAddr(t, srv)
 
 	script := fmt.Sprintf(`
 use strict;
@@ -125,12 +130,9 @@ syslog(LOG_NOTICE, "hello from perl");
 closelog();
 `, host, port)
 
-	out, err := clitest.Output(t, 10*time.Second, nil, nil, perl, "-e", script)
-	require.NoError(t, err, "perl Sys::Syslog failed:\n%s", out)
+	(clitest.Cmd{Timeout: 10 * time.Second}).Run(t, perl, "-e", script)
 
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	defer cancel()
-	msgs, err := srv.Wait(ctx, 1)
+	msgs, err := srv.Wait(waitCtx(t), 1)
 	require.NoError(t, err)
 	m := msgs[0]
 	require.NoError(t, m.ParseErr, "raw=%q", m.Raw)
@@ -149,7 +151,7 @@ func TestOpenSSLSClientTLSInterop(t *testing.T) {
 	payload := `<14>1 2026-12-02T19:45:00Z opensslhost sclient - OSSL1 - verified by openssl`
 	frame := fmt.Sprintf("%d %s", len(payload), payload)
 
-	out, err := clitest.Output(t, 10*time.Second, nil, strings.NewReader(frame), openssl, "s_client",
+	(clitest.Cmd{Timeout: 10 * time.Second, Stdin: strings.NewReader(frame)}).Run(t, openssl, "s_client",
 		"-connect", srv.Addr,
 		"-CAfile", caFile,
 		"-verify_ip", "127.0.0.1",
@@ -157,11 +159,8 @@ func TestOpenSSLSClientTLSInterop(t *testing.T) {
 		"-quiet",
 		"-no_ign_eof",
 	)
-	require.NoError(t, err, "openssl s_client failed:\n%s", out)
 
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	defer cancel()
-	msg, err := srv.WaitFor(ctx, func(m syslogtest.Message) bool { return m.MsgID == "OSSL1" })
+	msg, err := srv.WaitFor(waitCtx(t), func(m syslogtest.Message) bool { return m.MsgID == "OSSL1" })
 	require.NoError(t, err)
 	require.NoError(t, msg.ParseErr, "raw=%q", msg.Raw)
 	assert.Equal(t, syslogtest.FramingOctetCounting, msg.Framing)

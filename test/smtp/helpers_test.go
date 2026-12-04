@@ -26,22 +26,33 @@ const (
 	rcpt     = "rcpt@example.com"
 	goneRcpt = "gone@example.com"
 
-	// body has a line starting with '.', so the client must dot-stuff it on
-	// the wire and the server must unstuff it.
 	body = "hello\r\n.leading dot\r\n"
 )
 
 var fixedDate = time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 
-type mode struct {
-	name      string
-	newServer func(testing.TB) *smtptest.Server
+type byMode[T any] struct {
+	plain    T
+	starttls T
+	smtps    T
 }
 
-var modes = []mode{
-	{"plain", smtptest.NewTestServer},
-	{"starttls", smtptest.NewTestSTARTTLSServer},
-	{"smtps", smtptest.NewTestTLSServer},
+func forEachMode[T any](t *testing.T, cases byMode[T], fn func(t *testing.T, srv *smtptest.Server, tc T)) {
+	t.Helper()
+	modes := []struct {
+		name      string
+		newServer func(testing.TB) *smtptest.Server
+		tc        T
+	}{
+		{"plain", smtptest.NewTestServer, cases.plain},
+		{"starttls", smtptest.NewTestSTARTTLSServer, cases.starttls},
+		{"smtps", smtptest.NewTestTLSServer, cases.smtps},
+	}
+	for _, md := range modes {
+		t.Run(md.name, func(t *testing.T) {
+			fn(t, newServer(t, md.newServer), md.tc)
+		})
+	}
 }
 
 func newServer(t *testing.T, newSrv func(testing.TB) *smtptest.Server) *smtptest.Server {
@@ -66,17 +77,13 @@ func hostPort(t *testing.T, srv *smtptest.Server) (string, int) {
 	return host, port
 }
 
-// localhostPort is hostPort for clients that join host and port without
-// brackets, which breaks when srv.Addr holds an IPv6 literal. The generated
-// certificate covers "localhost", so TLS verification still applies.
+// go-simple-mail/v2 joins host and port without brackets, which breaks IPv6 literals.
 func localhostPort(t *testing.T, srv *smtptest.Server) (string, int) {
 	t.Helper()
 	_, port := hostPort(t, srv)
 	return "localhost", port
 }
 
-// localhostTLSConfig is srv.ClientTLSConfig pinned to the "localhost" name
-// that localhostPort dials, or nil for a plaintext server.
 func localhostTLSConfig(srv *smtptest.Server) *tls.Config {
 	cfg := srv.ClientTLSConfig()
 	if cfg != nil {
@@ -85,8 +92,6 @@ func localhostTLSConfig(srv *smtptest.Server) *tls.Config {
 	return cfg
 }
 
-// onlyMessage waits for the single message on srv and checks the session and
-// envelope every client scenario shares.
 func onlyMessage(t *testing.T, srv *smtptest.Server) smtptest.Message {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -103,8 +108,6 @@ func onlyMessage(t *testing.T, srv *smtptest.Server) smtptest.Message {
 	return m
 }
 
-// assertSameMIME compares two messages whose header order is not
-// deterministic: the header sets must match and the bodies must be identical.
 func assertSameMIME(t *testing.T, got, want []byte) {
 	t.Helper()
 	gm, err := mail.ReadMessage(bytes.NewReader(got))
@@ -117,28 +120,25 @@ func assertSameMIME(t *testing.T, got, want []byte) {
 	assert.Equal(t, string(wb), string(gb), "body")
 }
 
-// veto makes the server reply code to the exchanges match accepts. to is the
-// recipient list a Go client sends so that the veto fires.
 type veto struct {
-	name  string
-	code  int
-	to    []string
-	match func(*smtptest.Exchange) bool
+	name     string
+	code     int
+	to       []string
+	singleTo string
+	match    func(*smtptest.Exchange) bool
 }
 
 const vetoText = "x.0.0 vetoed by test"
 
 var vetoes = []veto{
-	{"rcpt-550", 550, []string{rcpt, goneRcpt}, func(ex *smtptest.Exchange) bool {
+	{"rcpt-550", 550, []string{rcpt, goneRcpt}, goneRcpt, func(ex *smtptest.Exchange) bool {
 		return ex.Verb == "RCPT" && strings.Contains(ex.Arg, "<"+goneRcpt+">")
 	}},
-	{"dataend-451", 451, []string{rcpt}, func(ex *smtptest.Exchange) bool {
+	{"dataend-451", 451, []string{rcpt}, rcpt, func(ex *smtptest.Exchange) bool {
 		return ex.Stage == smtptest.StageDataEnd && len(ex.Data) > 0
 	}},
 }
 
-// arm installs the veto on srv and returns the count of replies it replaced,
-// so a test can prove the rejection happened at the intended point.
 func (v veto) arm(srv *smtptest.Server) *atomic.Int32 {
 	var fired atomic.Int32
 	srv.SetOnExchange(func(ex *smtptest.Exchange) {
@@ -150,11 +150,6 @@ func (v veto) arm(srv *smtptest.Server) *atomic.Int32 {
 	return &fired
 }
 
-// assertVetoed checks that the client surfaced an error, that the intended
-// hook rejected exactly one exchange, and that srv recorded nothing. The
-// server records a message before it sends the final reply, so the count is
-// settled once the client has returned. The caller still checks the reply
-// code, which each client exposes through its own error type.
 func assertVetoed(t *testing.T, srv *smtptest.Server, fired *atomic.Int32, err error) {
 	t.Helper()
 	require.Error(t, err, "send succeeded")

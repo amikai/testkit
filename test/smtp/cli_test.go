@@ -4,12 +4,10 @@ package smtp_test
 
 import (
 	"crypto/fips140"
-	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -23,8 +21,6 @@ import (
 	"github.com/amikai/testkit/test/internal/clitest"
 )
 
-// skipCRAMMD5UnderFIPS skips tests that need CRAM-MD5, which the server
-// withholds when fips140=only forbids MD5.
 func skipCRAMMD5UnderFIPS(t testing.TB) {
 	t.Helper()
 	if fips140.Enforced() {
@@ -32,35 +28,16 @@ func skipCRAMMD5UnderFIPS(t testing.TB) {
 	}
 }
 
-// childEnv is the test environment minus the SWAKS_OPT_* variables, which
-// swaks reads as option sources that --config does not disable.
-func childEnv() []string {
-	return slices.DeleteFunc(os.Environ(), func(kv string) bool {
-		return strings.HasPrefix(kv, "SWAKS_OPT_")
-	})
-}
-
-func runCLI(t *testing.T, name string, args ...string) {
+func runVetoed(t *testing.T, cmd clitest.Cmd, srv *smtptest.Server, fired *atomic.Int32, name string, args ...string) (string, int) {
 	t.Helper()
-	out, err := clitest.Output(t, 20*time.Second, childEnv(), nil, name, args...)
-	require.NoError(t, err, "%s failed:\n%s", filepath.Base(name), out)
-}
-
-func runVetoed(t *testing.T, srv *smtptest.Server, fired *atomic.Int32, name string, args ...string) string {
-	t.Helper()
-	out, err := clitest.Output(t, 20*time.Second, childEnv(), nil, name, args...)
-	return checkVetoed(t, srv, fired, name, out, err)
-}
-
-func checkVetoed(t *testing.T, srv *smtptest.Server, fired *atomic.Int32, name string, out []byte, err error) string {
-	t.Helper()
-	ee, ok := errors.AsType[*exec.ExitError](err)
-	require.True(t, ok && ee.Exited() && ee.ExitCode() > 0, "%s: err = %v, want a nonzero exit status\n%s", filepath.Base(name), err, out)
+	out, err := cmd.Output(t, name, args...)
+	var ee *exec.ExitError
+	require.ErrorAs(t, err, &ee, "%s output:\n%s", filepath.Base(name), out)
+	require.True(t, ee.Exited() && ee.ExitCode() > 0, "%s: err = %v, want nonzero exit status\n%s", filepath.Base(name), err, out)
 	assertVetoed(t, srv, fired, err)
-	return string(out)
+	return string(out), ee.ExitCode()
 }
 
-// onlyLine returns the single line of out that starts with prefix.
 func onlyLine(t *testing.T, out, prefix string) string {
 	t.Helper()
 	var found []string
@@ -92,20 +69,18 @@ s.quit()
 func TestPythonSMTPLibInterop(t *testing.T) {
 	py := clitest.LookPath(t, "python3")
 	const want = "Subject: from python\r\n\r\nhello from smtplib\r\n.leading dot\r\n"
-	for _, md := range modes {
-		t.Run(md.name, func(t *testing.T) {
-			srv := newServer(t, md.newServer)
-			cafile := ""
-			if srv.Certificate() != nil {
-				cafile = clitest.WriteCAFile(t, srv.Certificate())
-			}
-			host, port := splitAddr(t, srv)
-			runCLI(t, py, "-I", "-c", pythonSMTPLib, host, port, md.name, sender, rcpt, user, pass, cafile)
+	modes := byMode[string]{plain: "plain", starttls: "starttls", smtps: "smtps"}
+	forEachMode(t, modes, func(t *testing.T, srv *smtptest.Server, mode string) {
+		cafile := ""
+		if srv.Certificate() != nil {
+			cafile = clitest.WriteCAFile(t, srv.Certificate())
+		}
+		host, port := splitAddr(t, srv)
+		clitest.Cmd{}.Run(t, py, "-I", "-c", pythonSMTPLib, host, port, mode, sender, rcpt, user, pass, cafile)
 
-			m := onlyMessage(t, srv)
-			assert.Equal(t, want, string(m.Data))
-		})
-	}
+		m := onlyMessage(t, srv)
+		assert.Equal(t, want, string(m.Data))
+	})
 }
 
 const rubyNetSMTP = `
@@ -131,37 +106,38 @@ func TestRubyNetSMTPInterop(t *testing.T) {
 	// net/smtp is a bundled gem since Ruby 3.1, and the tls, starttls, and
 	// ssl_context_params keywords need net-smtp 0.3.1 or later.
 	probe := `require "net/smtp"; Net::SMTP.new("localhost", 25, tls: false, starttls: :always, ssl_context_params: {})`
-	if out, err := clitest.Output(t, 10*time.Second, childEnv(), nil, ruby, "--disable=rubyopt", "-e", probe); err != nil {
-		clitest.Unavailable(t, "ruby net/smtp (>= 0.3.1) unusable: %v\n%s", err, out)
+	if out, err := (clitest.Cmd{Timeout: 10 * time.Second}).Output(t, ruby, "--disable=rubyopt", "-e", probe); err != nil {
+		clitest.SkipOrFailInCI(t, "ruby net/smtp (>= 0.3.1) unusable: %v\n%s", err, out)
 	}
-	auths := map[string]string{
-		"plain":    "login",
-		"starttls": "plain",
-		"smtps":    "login",
+	type modeCase struct {
+		mode string
+		auth string
+	}
+	cases := byMode[modeCase]{
+		plain:    modeCase{"plain", "login"},
+		starttls: modeCase{"starttls", "plain"},
+		smtps:    modeCase{"smtps", "login"},
 	}
 	const want = "Subject: from ruby\r\n\r\nhello from net/smtp\r\n.leading dot\r\n"
-	for _, md := range modes {
-		t.Run(md.name, func(t *testing.T) {
-			srv := newServer(t, md.newServer)
-			cafile := ""
-			if srv.Certificate() != nil {
-				cafile = clitest.WriteCAFile(t, srv.Certificate())
-			}
-			host, port := splitAddr(t, srv)
-			runCLI(t, ruby, "--disable=rubyopt", "-e", rubyNetSMTP, host, port, md.name, sender, user, pass, cafile, auths[md.name], rcpt)
+	forEachMode(t, cases, func(t *testing.T, srv *smtptest.Server, tc modeCase) {
+		cafile := ""
+		if srv.Certificate() != nil {
+			cafile = clitest.WriteCAFile(t, srv.Certificate())
+		}
+		host, port := splitAddr(t, srv)
+		clitest.Cmd{}.Run(t, ruby, "--disable=rubyopt", "-e", rubyNetSMTP, host, port, tc.mode, sender, user, pass, cafile, tc.auth, rcpt)
 
-			m := onlyMessage(t, srv)
-			assert.Equal(t, want, string(m.Data))
-			assert.Equal(t, "client.test", m.Helo)
-		})
-	}
+		m := onlyMessage(t, srv)
+		assert.Equal(t, want, string(m.Data))
+		assert.Equal(t, "client.test", m.Helo)
+	})
 	for _, v := range vetoes {
 		t.Run(v.name, func(t *testing.T) {
 			srv := newServer(t, smtptest.NewTestServer)
 			fired := v.arm(srv)
 			host, port := splitAddr(t, srv)
 			args := append([]string{"--disable=rubyopt", "-e", rubyNetSMTP, host, port, "plain", sender, user, pass, "", "plain"}, v.to...)
-			out := runVetoed(t, srv, fired, ruby, args...)
+			out, _ := runVetoed(t, clitest.Cmd{}, srv, fired, ruby, args...)
 			assert.Equal(t, "SMTP-STATUS: "+strconv.Itoa(v.code), onlyLine(t, out, "SMTP-STATUS: "))
 		})
 	}
@@ -171,51 +147,60 @@ func TestCurlInterop(t *testing.T) {
 	curl := clitest.LookPath(t, "curl")
 	hostile := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(hostile, ".curlrc"), []byte("connect-to = \"::127.0.0.1:1\"\n"), 0o600))
-	t.Setenv("CURL_HOME", hostile)
-	t.Setenv("ALL_PROXY", "socks5h://127.0.0.1:1")
+	curlCmd := clitest.Cmd{
+		Env: clitest.Env(
+			func(k string) bool { return k == "CURL_HOME" || k == "ALL_PROXY" },
+			"CURL_HOME="+hostile,
+			"ALL_PROXY=socks5h://127.0.0.1:1",
+		),
+	}
 	const want = "Subject: from curl\r\n\r\nhello from curl\r\n.leading dot\r\n"
-	cases := map[string]struct {
+	type modeCase struct {
 		scheme  string
 		args    []string
 		cramMD5 bool
-	}{
-		"plain":    {scheme: "smtp", args: []string{"--login-options", "AUTH=LOGIN"}},
-		"starttls": {scheme: "smtp", args: []string{"--ssl-reqd", "--login-options", "AUTH=PLAIN"}},
-		"smtps":    {scheme: "smtps", args: []string{"--login-options", "AUTH=CRAM-MD5"}, cramMD5: true},
 	}
-	for _, md := range modes {
-		tc := cases[md.name]
-		t.Run(md.name, func(t *testing.T) {
-			if tc.cramMD5 {
-				skipCRAMMD5UnderFIPS(t)
-			}
-			srv := newServer(t, md.newServer)
-			args := append([]string{
-				"-q", "--noproxy", "*",
-				"--silent", "--show-error",
-				"--url", tc.scheme + "://" + srv.Addr + "/client.test",
-				"--mail-from", sender,
-				"--mail-rcpt", rcpt,
-				"--user", user + ":" + pass,
-				"--upload-file", clitest.WriteFile(t, "mail.eml", []byte(want)),
-			}, tc.args...)
-			if srv.Certificate() != nil {
-				args = append(args, "--cacert", clitest.WriteCAFile(t, srv.Certificate()))
-			}
-			runCLI(t, curl, args...)
+	cases := byMode[modeCase]{
+		plain:    modeCase{scheme: "smtp", args: []string{"--login-options", "AUTH=LOGIN"}},
+		starttls: modeCase{scheme: "smtp", args: []string{"--ssl-reqd", "--login-options", "AUTH=PLAIN"}},
+		smtps:    modeCase{scheme: "smtps", args: []string{"--login-options", "AUTH=CRAM-MD5"}, cramMD5: true},
+	}
+	forEachMode(t, cases, func(t *testing.T, srv *smtptest.Server, tc modeCase) {
+		if tc.cramMD5 {
+			skipCRAMMD5UnderFIPS(t)
+		}
+		args := append([]string{
+			"-q", "--noproxy", "*",
+			"--silent", "--show-error",
+			"--url", tc.scheme + "://" + srv.Addr + "/client.test",
+			"--mail-from", sender,
+			"--mail-rcpt", rcpt,
+			"--user", user + ":" + pass,
+			"--upload-file", clitest.WriteFile(t, "mail.eml", []byte(want)),
+		}, tc.args...)
+		if srv.Certificate() != nil {
+			args = append(args, "--cacert", clitest.WriteCAFile(t, srv.Certificate()))
+		}
+		curlCmd.Run(t, curl, args...)
 
-			m := onlyMessage(t, srv)
-			assert.Equal(t, want, string(m.Data))
-			assert.Equal(t, "client.test", m.Helo)
-		})
-	}
+		m := onlyMessage(t, srv)
+		assert.Equal(t, want, string(m.Data))
+		assert.Equal(t, "client.test", m.Helo)
+	})
 }
 
 func TestSwaksInterop(t *testing.T) {
 	swaks := clitest.LookPath(t, "swaks")
 	hostile := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(hostile, ".swaksrc"), []byte("quit-after rcpt\n"), 0o600))
-	t.Setenv("SWAKS_HOME", hostile)
+	// swaks evaluates SWAKS_OPT_* variables after config files, and --config
+	// does not disable them.
+	swaksCmd := clitest.Cmd{
+		Env: clitest.Env(
+			func(k string) bool { return strings.HasPrefix(k, "SWAKS_OPT_") || k == "SWAKS_HOME" },
+			"SWAKS_HOME="+hostile,
+		),
+	}
 	const want = "Subject: from swaks\r\n\r\nhello from swaks\r\n.leading dot\r\n"
 	swaksArgs := func(t *testing.T, srv *smtptest.Server, to string, extra ...string) []string {
 		host, port := splitAddr(t, srv)
@@ -235,82 +220,72 @@ func TestSwaksInterop(t *testing.T) {
 		}
 		return args
 	}
-	cases := map[string]struct {
+	type modeCase struct {
 		args    []string
 		cramMD5 bool
-	}{
-		"plain":    {args: []string{"--auth", "LOGIN"}},
-		"starttls": {args: []string{"--tls", "--auth", "PLAIN"}},
-		"smtps":    {args: []string{"--tls-on-connect", "--auth", "CRAM-MD5"}, cramMD5: true},
 	}
-	for _, md := range modes {
-		tc := cases[md.name]
-		t.Run(md.name, func(t *testing.T) {
-			if tc.cramMD5 {
-				skipCRAMMD5UnderFIPS(t)
-			}
-			srv := newServer(t, md.newServer)
-			runCLI(t, swaks, swaksArgs(t, srv, rcpt, tc.args...)...)
+	cases := byMode[modeCase]{
+		plain:    modeCase{args: []string{"--auth", "LOGIN"}},
+		starttls: modeCase{args: []string{"--tls", "--auth", "PLAIN"}},
+		smtps:    modeCase{args: []string{"--tls-on-connect", "--auth", "CRAM-MD5"}, cramMD5: true},
+	}
+	forEachMode(t, cases, func(t *testing.T, srv *smtptest.Server, tc modeCase) {
+		if tc.cramMD5 {
+			skipCRAMMD5UnderFIPS(t)
+		}
+		swaksCmd.Run(t, swaks, swaksArgs(t, srv, rcpt, tc.args...)...)
 
-			m := onlyMessage(t, srv)
-			assert.Equal(t, want, string(m.Data))
-			assert.Equal(t, "client.test", m.Helo)
-		})
-	}
+		m := onlyMessage(t, srv)
+		assert.Equal(t, want, string(m.Data))
+		assert.Equal(t, "client.test", m.Helo)
+	})
 	for _, v := range vetoes {
 		t.Run(v.name, func(t *testing.T) {
 			srv := newServer(t, smtptest.NewTestServer)
 			fired := v.arm(srv)
 			// swaks still delivers to the accepted recipients when only some
 			// are rejected, so give it just the rejected one.
-			to := rcpt
-			if v.code == 550 {
-				to = goneRcpt
-			}
-			out := runVetoed(t, srv, fired, swaks, swaksArgs(t, srv, to, "--auth", "PLAIN")...)
-			// swaks prefixes unexpected server replies with "<** ".
+			out, _ := runVetoed(t, swaksCmd, srv, fired, swaks, swaksArgs(t, srv, v.singleTo, "--auth", "PLAIN")...)
 			assert.True(t, strings.HasPrefix(onlyLine(t, out, "<** "), "<** "+strconv.Itoa(v.code)+" "), "reply line in:\n%s", out)
 		})
 	}
 }
 
-// msmtpEnv points every msmtp config and credential source at hostile
-// scratch locations. --file replaces only the user config. msmtp still loads
-// the system msmtprc, but an account in the user config replaces a system
-// account of the same name, so msmtpConfig names its own account.
+// msmtp --file replaces only the user config and still reads SYSCONFDIR/msmtprc,
+// where user accounts override system accounts of the same name.
 func msmtpEnv(t *testing.T) []string {
 	home := t.TempDir()
-	// A default account that points nowhere, in every user config location
-	// msmtp knows, so a read of any of them fails the test.
 	hostile := "defaults\nauth on\nuser nobody\npassword nope\nhost 127.0.0.1\nport 1\naccount default\naccount interop\n"
 	for _, p := range []string{".msmtprc", ".config/msmtp/config", "xdg/msmtp/config"} {
 		p = filepath.Join(home, p)
 		require.NoError(t, os.MkdirAll(filepath.Dir(p), 0o700))
 		require.NoError(t, os.WriteFile(p, []byte(hostile), 0o600))
 	}
-	env := slices.DeleteFunc(os.Environ(), func(kv string) bool {
-		k, _, _ := strings.Cut(kv, "=")
-		switch k {
-		case "HOME", "XDG_CONFIG_HOME", "USER", "LOGNAME", "EMAIL", "SMTPSERVER", "LANG", "LANGUAGE":
-			return true
-		}
-		return strings.HasPrefix(k, "LC_") || strings.HasPrefix(k, "GNUTLS_")
-	})
-	return append(env,
-		"HOME="+home, "XDG_CONFIG_HOME="+filepath.Join(home, "xdg"),
-		"USER=tester", "LOGNAME=tester", "LC_ALL=C")
+	return clitest.Env(
+		func(k string) bool {
+			switch k {
+			case "HOME", "XDG_CONFIG_HOME", "USER", "LOGNAME", "EMAIL", "SMTPSERVER", "LANG", "LANGUAGE":
+				return true
+			}
+			return strings.HasPrefix(k, "LC_") || strings.HasPrefix(k, "GNUTLS_")
+		},
+		"HOME="+home,
+		"XDG_CONFIG_HOME="+filepath.Join(home, "xdg"),
+		"USER=tester",
+		"LOGNAME=tester",
+		"LC_ALL=C",
+	)
 }
 
-// msmtpConfig returns a mode 0600 config file for the account "interop".
-func msmtpConfig(t *testing.T, srv *smtptest.Server, mode, auth string) string {
+func msmtpConfig(t *testing.T, srv *smtptest.Server, starttls bool, auth string) string {
 	host, port := splitAddr(t, srv)
 	tlsOpts := "tls off\n"
-	if mode != "plain" {
-		starttls := "off"
-		if mode == "starttls" {
-			starttls = "on"
+	if srv.Certificate() != nil {
+		st := "off"
+		if starttls {
+			st = "on"
 		}
-		tlsOpts = fmt.Sprintf("tls on\ntls_starttls %s\ntls_certcheck on\ntls_trust_file %q\n", starttls, clitest.WriteCAFile(t, srv.Certificate()))
+		tlsOpts = fmt.Sprintf("tls on\ntls_starttls %s\ntls_certcheck on\ntls_trust_file %q\n", st, clitest.WriteCAFile(t, srv.Certificate()))
 	}
 	return clitest.WriteFile(t, "msmtprc", fmt.Appendf(nil, `defaults
 account interop
@@ -327,51 +302,45 @@ password %s
 
 func TestMSMTPInterop(t *testing.T) {
 	msmtp := clitest.LookPath(t, "msmtp")
-	// The message carries every header msmtp would otherwise add, so it
-	// transmits the mail unaltered apart from CRLF line endings and dot
-	// stuffing.
+	// Supply every header msmtp defaults to adding so the body passes unaltered
+	// apart from CRLF conversion and dot-stuffing.
 	rawMsg := "From: " + sender + "\nTo: " + rcpt + "\nDate: Thu, 01 Jan 2026 00:00:00 +0000\n" +
 		"Message-ID: <interop@client.test>\nSubject: from msmtp\n\nhello from msmtp\n.leading dot\n"
-	runMSMTP := func(t *testing.T, srv *smtptest.Server, mode, auth string, rcpts ...string) ([]byte, error) {
-		args := append([]string{"--file", msmtpConfig(t, srv, mode, auth), "--account", "interop", "--"}, rcpts...)
-		return clitest.Output(t, 20*time.Second, msmtpEnv(t), strings.NewReader(rawMsg), msmtp, args...)
+	msmtpCmd := func(t *testing.T) clitest.Cmd {
+		return clitest.Cmd{Env: msmtpEnv(t), Stdin: strings.NewReader(rawMsg)}
 	}
-	auths := map[string]string{
-		"plain":    "login",
-		"starttls": "plain",
-		"smtps":    "plain",
+	msmtpArgs := func(t *testing.T, srv *smtptest.Server, starttls bool, auth string, rcpts ...string) []string {
+		return append([]string{"--file", msmtpConfig(t, srv, starttls, auth), "--account", "interop", "--"}, rcpts...)
+	}
+	type modeCase struct {
+		starttls bool
+		auth     string
+	}
+	cases := byMode[modeCase]{
+		plain:    modeCase{false, "login"},
+		starttls: modeCase{true, "plain"},
+		smtps:    modeCase{false, "plain"},
 	}
 	want := strings.ReplaceAll(rawMsg, "\n", "\r\n")
-	for _, md := range modes {
-		t.Run(md.name, func(t *testing.T) {
-			srv := newServer(t, md.newServer)
-			out, err := runMSMTP(t, srv, md.name, auths[md.name], rcpt)
-			require.NoError(t, err, "msmtp failed:\n%s", out)
+	forEachMode(t, cases, func(t *testing.T, srv *smtptest.Server, tc modeCase) {
+		msmtpCmd(t).Run(t, msmtp, msmtpArgs(t, srv, tc.starttls, tc.auth, rcpt)...)
 
-			m := onlyMessage(t, srv)
-			assert.Equal(t, want, string(m.Data))
-			assert.Equal(t, "client.test", m.Helo)
-		})
-	}
-	// msmtp exits with sysexits.h codes: EX_DATAERR for a rejected recipient
-	// and EX_UNAVAILABLE for a refused message.
+		m := onlyMessage(t, srv)
+		assert.Equal(t, want, string(m.Data))
+		assert.Equal(t, "client.test", m.Helo)
+	})
+	// msmtp exits with sysexits.h codes: EX_DATAERR (65) for a rejected
+	// recipient and EX_UNAVAILABLE (69) for a refused message.
 	exitCodes := map[string]int{"rcpt-550": 65, "dataend-451": 69}
 	for _, v := range vetoes {
 		t.Run(v.name, func(t *testing.T) {
 			srv := newServer(t, smtptest.NewTestServer)
 			fired := v.arm(srv)
-			// msmtp still delivers to the accepted recipients when only some
-			// are rejected, so give it just the rejected one.
-			to := rcpt
-			if v.code == 550 {
-				to = goneRcpt
-			}
-			out, err := runMSMTP(t, srv, "plain", "plain", to)
-			got := checkVetoed(t, srv, fired, "msmtp", out, err)
-			var ee *exec.ExitError
-			require.ErrorAs(t, err, &ee)
-			assert.Equal(t, exitCodes[v.name], ee.ExitCode(), "output:\n%s", out)
-			assert.Equal(t, "msmtp: server message: "+strconv.Itoa(v.code)+" "+vetoText, onlyLine(t, got, "msmtp: server message: "))
+			// msmtp still delivers to accepted recipients when only some are
+			// rejected, so give it just the rejected one.
+			out, code := runVetoed(t, msmtpCmd(t), srv, fired, msmtp, msmtpArgs(t, srv, false, "plain", v.singleTo)...)
+			assert.Equal(t, exitCodes[v.name], code, "output:\n%s", out)
+			assert.Equal(t, "msmtp: server message: "+strconv.Itoa(v.code)+" "+vetoText, onlyLine(t, out, "msmtp: server message: "))
 		})
 	}
 }

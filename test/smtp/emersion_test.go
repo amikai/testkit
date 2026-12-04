@@ -15,42 +15,39 @@ import (
 const emersionData = "Subject: from go-smtp\r\n\r\n" + body
 
 func TestEmersionGoSMTP(t *testing.T) {
-	cases := map[string]struct {
+	type modeCase struct {
 		dial func(srv *smtptest.Server) (*smtp.Client, error)
 		auth sasl.Client
-	}{
-		"plain": {
+	}
+	cases := byMode[modeCase]{
+		plain: modeCase{
 			dial: func(srv *smtptest.Server) (*smtp.Client, error) { return smtp.Dial(srv.Addr) },
 			auth: sasl.NewPlainClient("", user, pass),
 		},
-		"starttls": {
+		starttls: modeCase{
 			dial: func(srv *smtptest.Server) (*smtp.Client, error) {
 				return smtp.DialStartTLS(srv.Addr, srv.ClientTLSConfig())
 			},
 			auth: sasl.NewLoginClient(user, pass),
 		},
-		"smtps": {
+		smtps: modeCase{
 			dial: func(srv *smtptest.Server) (*smtp.Client, error) {
 				return smtp.DialTLS(srv.Addr, srv.ClientTLSConfig())
 			},
 			auth: sasl.NewPlainClient("", user, pass),
 		},
 	}
-	for _, md := range modes {
-		t.Run(md.name, func(t *testing.T) {
-			srv := newServer(t, md.newServer)
-			tc := cases[md.name]
-			c, err := tc.dial(srv)
-			require.NoError(t, err)
-			defer c.Close()
-			require.NoError(t, c.Auth(tc.auth))
-			require.NoError(t, c.SendMail(sender, []string{rcpt}, strings.NewReader(emersionData)))
-			require.NoError(t, c.Quit())
+	forEachMode(t, cases, func(t *testing.T, srv *smtptest.Server, tc modeCase) {
+		c, err := tc.dial(srv)
+		require.NoError(t, err)
+		defer c.Close()
+		require.NoError(t, c.Auth(tc.auth))
+		require.NoError(t, c.SendMail(sender, []string{rcpt}, strings.NewReader(emersionData)))
+		require.NoError(t, c.Quit())
 
-			m := onlyMessage(t, srv)
-			assert.Equal(t, emersionData, string(m.Data))
-		})
-	}
+		m := onlyMessage(t, srv)
+		assert.Equal(t, emersionData, string(m.Data))
+	})
 }
 
 func TestEmersionGoSMTPRejected(t *testing.T) {

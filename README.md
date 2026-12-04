@@ -245,7 +245,7 @@ Run the external-client interop suite in `test/` (`./smtp`, `./syslog`, `./ntp`)
 cd test && go test -race ./...
 ```
 
-Missing CLI clients skip locally and fail when `CI` is set to anything other than empty, `false`, or `0`. On macOS, run the live `/usr/bin/sntp` interop test suite (binds `0.0.0.0:123` and filters non-loopback packets):
+Missing CLI clients skip locally and fail when `CI` is set to anything other than empty, `false`, or `0`. On Debian and Ubuntu, `TestMSMTPInterop` requires `msmtp`'s AppArmor profile to be unloaded because the distro profile blocks nested `t.TempDir()` paths. On macOS, run the live `/usr/bin/sntp` interop test suite (binds `0.0.0.0:123` and filters non-loopback packets):
 
 ```sh
 cd test && NTPTEST_SNTP=1 go test -v -race -run TestMacOSSNTPInterop ./ntp

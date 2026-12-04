@@ -5,7 +5,6 @@ package ntp_test
 import (
 	"errors"
 	"net"
-	"net/netip"
 	"os"
 	"os/exec"
 	"regexp"
@@ -28,20 +27,6 @@ var (
 	sntpCompactOffsetPattern = regexp.MustCompile(`(?m)^([-+]?[0-9]+\.[0-9]+)\s+\+/-\s+`)
 )
 
-func isLoopbackAddr(addr net.Addr) bool {
-	if udp, ok := addr.(*net.UDPAddr); ok && udp != nil {
-		ap := udp.AddrPort()
-		return ap.IsValid() && ap.Addr().Unmap().IsLoopback()
-	}
-	if addr == nil {
-		return false
-	}
-	ap, err := netip.ParseAddrPort(addr.String())
-	return err == nil && ap.Addr().Unmap().IsLoopback()
-}
-
-// loopbackOnlyConn wraps a wildcard PacketConn so non-loopback LAN packets
-// are silently discarded before reaching Server.
 type loopbackOnlyConn struct {
 	net.PacketConn
 }
@@ -52,7 +37,7 @@ func (c loopbackOnlyConn) ReadFrom(p []byte) (int, net.Addr, error) {
 		if err != nil {
 			return n, addr, err
 		}
-		if isLoopbackAddr(addr) {
+		if udp, ok := addr.(*net.UDPAddr); ok && udp != nil && udp.IP.IsLoopback() {
 			return n, addr, nil
 		}
 	}
@@ -63,27 +48,22 @@ func runSafeSNTP(t *testing.T, sntpPath string, args ...string) (out string, exi
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		switch arg {
-		case "-S", "-s":
-			t.Fatalf("refusing to invoke sntp with clock-mutating flag %q", arg)
-		case "-r":
-			t.Fatalf("refusing to invoke sntp with reserved source-port flag %q", arg)
-		case "-z":
-			t.Fatalf("refusing to invoke sntp with state-dump file flag %q", arg)
-		case "-d":
+		case "-S", "-s", "-r", "-z":
+			require.FailNowf(t, "disallowed sntp flag", "refusing to invoke sntp with flag %q", arg)
+		case "-d", "127.0.0.1":
 		case "-t", "-n":
 			require.Less(t, i+1, len(args), "sntp flag %q missing value", arg)
 			i++
 			val, err := strconv.Atoi(args[i])
 			require.NoError(t, err, "invalid value %q for sntp flag %q", args[i], arg)
 			require.Greater(t, val, 0, "invalid value %q for sntp flag %q", args[i], arg)
-		case "127.0.0.1":
 		default:
-			t.Fatalf("disallowed sntp argument %q", arg)
+			require.FailNowf(t, "disallowed sntp argument", "disallowed sntp argument %q", arg)
 		}
 	}
 
 	start := time.Now()
-	outBytes, err := clitest.Output(t, 10*time.Second, nil, nil, sntpPath, args...)
+	outBytes, err := (clitest.Cmd{Timeout: 10 * time.Second}).Output(t, sntpPath, args...)
 	elapsed = time.Since(start)
 	out = string(outBytes)
 
@@ -104,7 +84,7 @@ func TestMacOSSNTPInterop(t *testing.T) {
 		sntpPath = "/usr/bin/sntp"
 	}
 	if _, err := os.Stat(sntpPath); err != nil {
-		clitest.Unavailable(t, "sntp binary %q not available: %v", sntpPath, err)
+		t.Skipf("sntp binary %q not available: %v", sntpPath, err)
 	}
 
 	rawConn, err := net.ListenPacket("udp4", "0.0.0.0:123")
@@ -176,19 +156,33 @@ func TestMacOSSNTPInterop(t *testing.T) {
 		assert.EqualValues(t, 1, srv.RequestCount()-before)
 	})
 
-	t.Run("kod_RATE", func(t *testing.T) {
-		resetServer()
-		srv.SetOnPacket(func(ex *ntptest.Exchange) {
-			ex.Kiss("RATE")
-		})
-		before := srv.RequestCount()
+	rejectCases := []struct {
+		name      string
+		hook      func(*ntptest.Exchange)
+		wantMatch string
+		lowerOut  bool
+	}{
+		{"kod_RATE", func(ex *ntptest.Exchange) { ex.Kiss("RATE") }, "Server not synchronized", false},
+		{"leap_alarm", func(ex *ntptest.Exchange) { ex.Response.Leap = ntptest.LeapAlarm }, "header: e4", true},
+		{"spoofed_origin", func(ex *ntptest.Exchange) { ex.Response.OriginTime ^= 1 }, "T1 mismatch", false},
+	}
+	for _, tc := range rejectCases {
+		t.Run(tc.name, func(t *testing.T) {
+			resetServer()
+			srv.SetOnPacket(tc.hook)
+			before := srv.RequestCount()
 
-		out, code, _ := runSafeSNTP(t, sntpPath, "-d", "-t", "2", "127.0.0.1")
-		assert.Equal(t, 69, code, "output:\n%s", out)
-		assert.NotContains(t, out, "result: 6 (Timeout)")
-		assert.Contains(t, out, "Server not synchronized")
-		assert.GreaterOrEqual(t, srv.RequestCount()-before, int64(1))
-	})
+			out, code, _ := runSafeSNTP(t, sntpPath, "-d", "-t", "2", "127.0.0.1")
+			assert.Equal(t, 69, code, "output:\n%s", out)
+			assert.NotContains(t, out, "result: 6 (Timeout)")
+			checkedOut := out
+			if tc.lowerOut {
+				checkedOut = strings.ToLower(out)
+			}
+			assert.Contains(t, checkedOut, tc.wantMatch)
+			assert.GreaterOrEqual(t, srv.RequestCount()-before, int64(1))
+		})
+	}
 
 	t.Run("stratum_16", func(t *testing.T) {
 		resetServer()
@@ -199,34 +193,6 @@ func TestMacOSSNTPInterop(t *testing.T) {
 		out, code, _ := runSafeSNTP(t, sntpPath, "-d", "-t", "2", "127.0.0.1")
 		assert.Contains(t, out, "stratum: 10 (16)")
 		assert.Contains(t, []int{0, 69}, code, "output:\n%s", out)
-	})
-
-	t.Run("leap_alarm", func(t *testing.T) {
-		resetServer()
-		srv.SetOnPacket(func(ex *ntptest.Exchange) {
-			ex.Response.Leap = ntptest.LeapAlarm
-		})
-		before := srv.RequestCount()
-
-		out, code, _ := runSafeSNTP(t, sntpPath, "-d", "-t", "2", "127.0.0.1")
-		assert.Equal(t, 69, code, "output:\n%s", out)
-		assert.NotContains(t, out, "result: 6 (Timeout)")
-		assert.Contains(t, strings.ToLower(out), "header: e4")
-		assert.GreaterOrEqual(t, srv.RequestCount()-before, int64(1))
-	})
-
-	t.Run("spoofed_origin", func(t *testing.T) {
-		resetServer()
-		srv.SetOnPacket(func(ex *ntptest.Exchange) {
-			ex.Response.OriginTime ^= 1
-		})
-		before := srv.RequestCount()
-
-		out, code, _ := runSafeSNTP(t, sntpPath, "-d", "-t", "2", "127.0.0.1")
-		assert.Equal(t, 69, code, "output:\n%s", out)
-		assert.NotContains(t, out, "result: 6 (Timeout)")
-		assert.Contains(t, out, "T1 mismatch")
-		assert.GreaterOrEqual(t, srv.RequestCount()-before, int64(1))
 	})
 
 	t.Run("drop_timeout", func(t *testing.T) {

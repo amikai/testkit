@@ -5,7 +5,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	simplemail "github.com/xhit/go-simple-mail/v2"
 
@@ -38,28 +37,25 @@ func connectGoSimpleMail(t *testing.T, srv *smtptest.Server, enc simplemail.Encr
 }
 
 func TestGoSimpleMail(t *testing.T) {
-	cases := map[string]struct {
+	type modeCase struct {
 		enc  simplemail.Encryption
 		auth simplemail.AuthType
-	}{
-		"plain":    {simplemail.EncryptionNone, simplemail.AuthPlain},
-		"starttls": {simplemail.EncryptionSTARTTLS, simplemail.AuthLogin},
-		"smtps":    {simplemail.EncryptionSSLTLS, simplemail.AuthPlain},
 	}
-	for _, md := range modes {
-		t.Run(md.name, func(t *testing.T) {
-			srv := newServer(t, md.newServer)
-			tc := cases[md.name]
-			c := connectGoSimpleMail(t, srv, tc.enc, tc.auth)
-			msg := newGoSimpleMailMsg(rcpt)
-			require.NoError(t, msg.GetError())
-
-			require.NoError(t, msg.Send(c))
-
-			m := onlyMessage(t, srv)
-			assertSameMIME(t, m.Data, []byte(msg.GetMessage()))
-		})
+	cases := byMode[modeCase]{
+		plain:    modeCase{simplemail.EncryptionNone, simplemail.AuthPlain},
+		starttls: modeCase{simplemail.EncryptionSTARTTLS, simplemail.AuthLogin},
+		smtps:    modeCase{simplemail.EncryptionSSLTLS, simplemail.AuthPlain},
 	}
+	forEachMode(t, cases, func(t *testing.T, srv *smtptest.Server, tc modeCase) {
+		c := connectGoSimpleMail(t, srv, tc.enc, tc.auth)
+		msg := newGoSimpleMailMsg(rcpt)
+		require.NoError(t, msg.GetError())
+
+		require.NoError(t, msg.Send(c))
+
+		m := onlyMessage(t, srv)
+		assertSameMIME(t, m.Data, []byte(msg.GetMessage()))
+	})
 }
 
 func TestGoSimpleMailRejected(t *testing.T) {
@@ -74,7 +70,7 @@ func TestGoSimpleMailRejected(t *testing.T) {
 			assertVetoed(t, srv, fired, err)
 			var tpe *textproto.Error
 			require.ErrorAs(t, err, &tpe)
-			assert.Equal(t, v.code, tpe.Code)
+			require.Equal(t, v.code, tpe.Code)
 		})
 	}
 }

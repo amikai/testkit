@@ -37,29 +37,25 @@ func newGoMailClient(t *testing.T, srv *smtptest.Server, opts ...gomail.Option) 
 }
 
 func TestWneessenGoMail(t *testing.T) {
-	cases := map[string][]gomail.Option{
-		"plain":    {gomail.WithTLSPolicy(gomail.NoTLS), gomail.WithSMTPAuth(gomail.SMTPAuthPlainNoEnc)},
-		"starttls": {gomail.WithTLSPolicy(gomail.TLSMandatory), gomail.WithSMTPAuth(gomail.SMTPAuthLogin)},
-		"smtps":    {gomail.WithSSL(), gomail.WithSMTPAuth(gomail.SMTPAuthPlain)},
+	cases := byMode[[]gomail.Option]{
+		plain:    []gomail.Option{gomail.WithTLSPolicy(gomail.NoTLS), gomail.WithSMTPAuth(gomail.SMTPAuthPlainNoEnc)},
+		starttls: []gomail.Option{gomail.WithTLSPolicy(gomail.TLSMandatory), gomail.WithSMTPAuth(gomail.SMTPAuthLogin)},
+		smtps:    []gomail.Option{gomail.WithSSL(), gomail.WithSMTPAuth(gomail.SMTPAuthPlain)},
 	}
-	for _, md := range modes {
-		t.Run(md.name, func(t *testing.T) {
-			srv := newServer(t, md.newServer)
-			opts := cases[md.name]
-			if cfg := srv.ClientTLSConfig(); cfg != nil {
-				opts = append(opts, gomail.WithTLSConfig(cfg))
-			}
-			msg := newGoMailMsg(t, rcpt)
-			var want bytes.Buffer
-			_, err := msg.WriteTo(&want)
-			require.NoError(t, err)
+	forEachMode(t, cases, func(t *testing.T, srv *smtptest.Server, opts []gomail.Option) {
+		if cfg := srv.ClientTLSConfig(); cfg != nil {
+			opts = append(opts, gomail.WithTLSConfig(cfg))
+		}
+		msg := newGoMailMsg(t, rcpt)
+		var want bytes.Buffer
+		_, err := msg.WriteTo(&want)
+		require.NoError(t, err)
 
-			require.NoError(t, newGoMailClient(t, srv, opts...).DialAndSend(msg))
+		require.NoError(t, newGoMailClient(t, srv, opts...).DialAndSend(msg))
 
-			m := onlyMessage(t, srv)
-			assert.Equal(t, want.String(), string(m.Data))
-		})
-	}
+		m := onlyMessage(t, srv)
+		assert.Equal(t, want.String(), string(m.Data))
+	})
 }
 
 func TestWneessenGoMailRejected(t *testing.T) {

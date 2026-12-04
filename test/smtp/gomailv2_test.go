@@ -24,29 +24,35 @@ func newGomailV2Msg(to ...string) *gomail.Message {
 }
 
 func TestGomailV2(t *testing.T) {
-	for _, md := range modes {
-		t.Run(md.name, func(t *testing.T) {
-			srv := newServer(t, md.newServer)
-			host, port := localhostPort(t, srv)
-			d := gomail.NewDialer(host, port, user, pass)
-			d.TLSConfig = localhostTLSConfig(srv)
-			d.SSL = md.name == "smtps"
-			if md.name == "plain" {
-				// With Auth unset, gomail picks CRAM-MD5 whenever it is
-				// advertised; the TLS modes cover that default.
-				d.Auth = smtp.PlainAuth("", user, pass, host)
-			}
-			msg := newGomailV2Msg(rcpt)
-			var want bytes.Buffer
-			_, err := msg.WriteTo(&want)
-			require.NoError(t, err)
-
-			require.NoError(t, d.DialAndSend(msg))
-
-			m := onlyMessage(t, srv)
-			assertSameMIME(t, m.Data, want.Bytes())
-		})
+	type modeCase struct {
+		ssl       bool
+		plainAuth bool
 	}
+	cases := byMode[modeCase]{
+		plain:    modeCase{plainAuth: true},
+		starttls: modeCase{},
+		smtps:    modeCase{ssl: true},
+	}
+	forEachMode(t, cases, func(t *testing.T, srv *smtptest.Server, tc modeCase) {
+		host, port := localhostPort(t, srv)
+		d := gomail.NewDialer(host, port, user, pass)
+		d.TLSConfig = localhostTLSConfig(srv)
+		d.SSL = tc.ssl
+		if tc.plainAuth {
+			// With Auth unset, gomail picks CRAM-MD5 whenever it is
+			// advertised; the TLS modes cover that default.
+			d.Auth = smtp.PlainAuth("", user, pass, host)
+		}
+		msg := newGomailV2Msg(rcpt)
+		var want bytes.Buffer
+		_, err := msg.WriteTo(&want)
+		require.NoError(t, err)
+
+		require.NoError(t, d.DialAndSend(msg))
+
+		m := onlyMessage(t, srv)
+		assertSameMIME(t, m.Data, want.Bytes())
+	})
 }
 
 func TestGomailV2Rejected(t *testing.T) {

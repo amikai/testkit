@@ -25,3 +25,12 @@ func TestCIEnabled(t *testing.T) {
 		})
 	}
 }
+
+func TestEnv(t *testing.T) {
+	t.Setenv("CLITEST_DROP_ME", "1")
+	t.Setenv("CLITEST_KEEP_ME", "2")
+	env := Env(func(k string) bool { return k == "CLITEST_DROP_ME" }, "CLITEST_EXTRA=3")
+	assert.NotContains(t, env, "CLITEST_DROP_ME=1")
+	assert.Contains(t, env, "CLITEST_KEEP_ME=2")
+	assert.Contains(t, env, "CLITEST_EXTRA=3")
+}
