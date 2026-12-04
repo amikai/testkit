@@ -202,7 +202,7 @@ synctest.Test(t, func(t *testing.T) {
 
 ### Client interop
 
-The `smtptest` tests send mail through Python `smtplib`, curl, swaks, and Ruby `net/smtp` over plaintext, STARTTLS, and implicit TLS, and skip a client that is not installed unless `CI` is set to a value other than empty, `false`, or `0`. The Ruby case needs `net-smtp` 0.3.1 or later (Ubuntu 24.04 ships 0.3.4) and skips or fails like a missing client when the installed one is older. The `test/` directory drives the same modes and rejected-command replies with the Go clients `github.com/wneessen/go-mail`, `github.com/emersion/go-smtp`, `gopkg.in/gomail.v2`, and `github.com/xhit/go-simple-mail/v2`; run it with `cd test && go test ./...`. `test/` is a separate Go module, so projects that import testkit never download these clients.
+The `smtptest` tests send mail through Python `smtplib`, curl, swaks, and Ruby `net/smtp` over plaintext, STARTTLS, and implicit TLS, and skip a client that is not installed unless `CI` is set to a value other than empty, `false`, or `0`. The Ruby case needs `net-smtp` 0.3.1 or later (Ubuntu 24.04 ships 0.3.4) and skips or fails like a missing client when the installed one is older. The `test/smtp/` directory drives the same modes and rejected-command replies with the Go clients `github.com/wneessen/go-mail`, `github.com/emersion/go-smtp`, `gopkg.in/gomail.v2`, and `github.com/xhit/go-simple-mail/v2`; run it with `cd test && go test ./...`. `test/` is a separate Go module, so projects that import testkit never download these clients.
 
 ## syslogtest
 
