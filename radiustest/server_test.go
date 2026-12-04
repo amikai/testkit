@@ -1,0 +1,782 @@
+package radiustest
+
+import (
+	"bytes"
+	"crypto/hmac"
+	"crypto/md5"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"net"
+	"net/netip"
+	"os"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"testing/synctest"
+	"time"
+)
+
+func exchangeUDP(t testing.TB, addr string, wire []byte) []byte {
+	t.Helper()
+	conn, err := net.DialTimeout("udp", addr, time.Second)
+	if err != nil {
+		t.Fatalf("dial %s: %v", addr, err)
+	}
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatalf("set deadline: %v", err)
+	}
+	if _, err := conn.Write(wire); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	buf := make([]byte, MaxPacketLength)
+	n, err := conn.Read(buf)
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	return append([]byte(nil), buf[:n]...)
+}
+
+func verifyResponseWire(t testing.TB, respWire []byte, reqAuth [16]byte, secret string, expectMA bool) Packet {
+	t.Helper()
+	p, err := ParsePacket(respWire)
+	if err != nil {
+		t.Fatalf("ParsePacket(resp): %v", err)
+	}
+	h := md5.New()
+	h.Write(respWire[:4])
+	h.Write(reqAuth[:])
+	h.Write(respWire[HeaderSize:])
+	h.Write([]byte(secret))
+	if !bytes.Equal(respWire[4:20], h.Sum(nil)) {
+		t.Fatalf("Response Authenticator mismatch")
+	}
+
+	_, hasMA := p.Get(AttrMessageAuthenticator)
+	if expectMA != hasMA {
+		t.Fatalf("has Message-Authenticator = %v, want %v", hasMA, expectMA)
+	}
+	if expectMA {
+		if len(p.Attributes) == 0 || p.Attributes[0].Type != AttrMessageAuthenticator {
+			t.Fatalf("Message-Authenticator must be first attribute, got %+v", p.Attributes)
+		}
+		check := append([]byte(nil), respWire...)
+		copy(check[4:20], reqAuth[:])
+		clear(check[HeaderSize+2 : HeaderSize+18])
+		mac := hmac.New(md5.New, []byte(secret))
+		mac.Write(check)
+		if !bytes.Equal(respWire[HeaderSize+2:HeaderSize+18], mac.Sum(nil)) {
+			t.Fatal("Response Message-Authenticator invalid")
+		}
+	}
+	return p
+}
+
+func buildPAPWire(t testing.TB, id uint8, reqAuth [16]byte, secret, user, pass string, extra ...Attribute) []byte {
+	t.Helper()
+	enc, err := EncryptUserPassword(pass, reqAuth, secret)
+	if err != nil {
+		t.Fatalf("EncryptUserPassword: %v", err)
+	}
+	attrs := []Attribute{
+		StringAttr(AttrUserName, user),
+		{Type: AttrUserPassword, Value: enc},
+	}
+	attrs = append(attrs, extra...)
+	wire, err := (Packet{
+		Code:          CodeAccessRequest,
+		Identifier:    id,
+		Authenticator: reqAuth,
+		Attributes:    attrs,
+	}).MarshalBinary()
+	if err != nil {
+		t.Fatalf("MarshalBinary: %v", err)
+	}
+	return wire
+}
+
+func startMemServer(t *testing.T, secret string) (*Server, *memConn) {
+	t.Helper()
+	srvConn, cliConn := newMemConnPair()
+	srv := NewUnstartedServer(secret)
+	srv.t = t
+	srv.Conn = srvConn
+	srv.Start()
+	t.Cleanup(func() {
+		srv.Close()
+		_ = cliConn.Close()
+	})
+	return srv, cliConn
+}
+
+func TestEndToEndPAPReplyAttributesProxyStateAndUserMutations(t *testing.T) {
+	const secret = "testing123"
+	srv := NewTestServer(t, secret)
+
+	replyBuf := []byte("admins")
+	srv.SetUser("alice", "s3cr3t",
+		Attribute{Type: AttrFilterID, Value: replyBuf},
+		StringAttr(AttrReplyMessage, "welcome"),
+		VSA(9, VendorAttribute{Type: 1, Value: []byte("role=ops")}),
+	)
+	replyBuf[0] = 'X'
+
+	reqAuth := [16]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
+	wire := buildPAPWire(t, 10, reqAuth, secret, "alice", "s3cr3t",
+		StringAttr(AttrProxyState, "proxy-a"),
+		StringAttr(AttrProxyState, "proxy-b"),
+	)
+	respWire := exchangeUDP(t, srv.Addr, wire)
+	resp := verifyResponseWire(t, respWire, reqAuth, secret, false)
+
+	if resp.Code != CodeAccessAccept || resp.Identifier != 10 {
+		t.Fatalf("resp = %v id=%d, want Access-Accept id=10", resp.Code, resp.Identifier)
+	}
+	if v, ok := resp.GetString(AttrFilterID); !ok || v != "admins" {
+		t.Fatalf("Filter-Id = %q (%v), want admins", v, ok)
+	}
+	if v, ok := resp.GetString(AttrReplyMessage); !ok || v != "welcome" {
+		t.Fatalf("Reply-Message = %q (%v), want welcome", v, ok)
+	}
+	if v, ok := resp.GetVSA(9, 1); !ok || string(v) != "role=ops" {
+		t.Fatalf("VSA(9,1) = %q (%v), want role=ops", v, ok)
+	}
+	states := resp.GetAll(AttrProxyState)
+	if len(states) != 2 || string(states[0]) != "proxy-a" || string(states[1]) != "proxy-b" {
+		t.Fatalf("Proxy-State = %q, want [proxy-a proxy-b]", states)
+	}
+
+	badWire := buildPAPWire(t, 11, reqAuth, secret, "alice", "wrong", StringAttr(AttrProxyState, "p1"))
+	badResp := verifyResponseWire(t, exchangeUDP(t, srv.Addr, badWire), reqAuth, secret, false)
+	if badResp.Code != CodeAccessReject {
+		t.Fatalf("wrong pw code = %v, want Access-Reject", badResp.Code)
+	}
+	if _, ok := badResp.Get(AttrFilterID); ok {
+		t.Fatal("reject should not carry user reply attributes")
+	}
+	if ps, ok := badResp.GetString(AttrProxyState); !ok || ps != "p1" {
+		t.Fatalf("reject Proxy-State = %q (%v), want p1", ps, ok)
+	}
+
+	srv.SetUser("bob", "pw")
+	srv.DeleteUser("alice")
+	delResp := verifyResponseWire(t, exchangeUDP(t, srv.Addr, wire), reqAuth, secret, false)
+	if delResp.Code != CodeAccessReject {
+		t.Fatalf("after DeleteUser code = %v, want Access-Reject", delResp.Code)
+	}
+	srv.ClearUsers()
+	bobWire := buildPAPWire(t, 12, reqAuth, secret, "bob", "pw")
+	bobResp := verifyResponseWire(t, exchangeUDP(t, srv.Addr, bobWire), reqAuth, secret, false)
+	if bobResp.Code != CodeAccessReject {
+		t.Fatalf("after ClearUsers code = %v, want Access-Reject", bobResp.Code)
+	}
+}
+
+func TestEndToEndCHAPAndMSCHAPv2(t *testing.T) {
+	const secret = "radius-secret"
+	srv := NewTestServer(t, secret)
+	srv.SetUser("User", "clientPass", StringAttr(AttrReplyMessage, "authed"))
+
+	reqAuth := [16]byte{9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 1, 2, 3, 4, 5, 6}
+	chapChall := []byte("0123456789abcdef")
+	h := md5.New()
+	h.Write([]byte{0x07})
+	h.Write([]byte("clientPass"))
+	h.Write(chapChall)
+	chapVal := append([]byte{0x07}, h.Sum(nil)...)
+	chapWire, _ := (Packet{
+		Code:          CodeAccessRequest,
+		Identifier:    20,
+		Authenticator: reqAuth,
+		Attributes: []Attribute{
+			StringAttr(AttrUserName, "User"),
+			{Type: AttrCHAPPassword, Value: chapVal},
+			{Type: AttrCHAPChallenge, Value: chapChall},
+		},
+	}).MarshalBinary()
+
+	chapResp := verifyResponseWire(t, exchangeUDP(t, srv.Addr, chapWire), reqAuth, secret, false)
+	if chapResp.Code != CodeAccessAccept {
+		t.Fatalf("CHAP code = %v, want Access-Accept", chapResp.Code)
+	}
+
+	mustHex := func(s string) []byte {
+		b, err := hex.DecodeString(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	authCh := mustHex("5b5d7c7d7b3f2f3e3c2c602132262628")
+	peerCh := mustHex("21402324255e262a28295f2b3a337c7e")
+	ntResp := mustHex("82309ecd8d708b5ea08faa3981cd83544233114a3d85d6df")
+	msResp := make([]byte, 50)
+	msResp[0] = 0x05
+	copy(msResp[2:18], peerCh)
+	copy(msResp[26:50], ntResp)
+
+	msWire, _ := (Packet{
+		Code:          CodeAccessRequest,
+		Identifier:    21,
+		Authenticator: reqAuth,
+		Attributes: []Attribute{
+			StringAttr(AttrUserName, "User"),
+			VSA(VendorMicrosoft,
+				VendorAttribute{Type: msAttrCHAPChallenge, Value: authCh},
+				VendorAttribute{Type: msAttrCHAP2Response, Value: msResp},
+			),
+		},
+	}).MarshalBinary()
+
+	msReply := verifyResponseWire(t, exchangeUDP(t, srv.Addr, msWire), reqAuth, secret, false)
+	if msReply.Code != CodeAccessAccept {
+		t.Fatalf("MS-CHAPv2 code = %v, want Access-Accept", msReply.Code)
+	}
+	successVal, ok := msReply.GetVSA(VendorMicrosoft, msAttrCHAP2Success)
+	if !ok {
+		t.Fatal("missing MS-CHAP2-Success VSA in Access-Accept")
+	}
+	const wantSuccess = "S=407A5589115FD0D6209F510FE9C04566932CDA56"
+	if len(successVal) != 1+len(wantSuccess) || successVal[0] != 0x05 || string(successVal[1:]) != wantSuccess {
+		t.Fatalf("MS-CHAP2-Success = ident=%#x str=%q", successVal[0], successVal[1:])
+	}
+}
+
+func TestAccountingAndRequireMessageAuthenticator(t *testing.T) {
+	const secret = "blast-secret"
+	srv := NewTestServer(t, secret)
+	srv.SetUser("alice", "pw")
+	srv.SetRequireMessageAuthenticator(true)
+
+	reqAuth := [16]byte{0x11, 0x22, 0x33, 0x44, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
+	noMA := buildPAPWire(t, 1, reqAuth, secret, "alice", "pw")
+	conn, err := net.DialTimeout("udp", srv.Addr, time.Second)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer conn.Close()
+	if _, err := conn.Write(noMA); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(40 * time.Millisecond))
+	buf := make([]byte, MaxPacketLength)
+	if _, err := conn.Read(buf); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("expected timeout for missing MA, got err=%v", err)
+	}
+
+	enc, _ := EncryptUserPassword("pw", reqAuth, secret)
+	withMA := signAccessRequestMA(t, Packet{
+		Code:          CodeAccessRequest,
+		Identifier:    2,
+		Authenticator: reqAuth,
+		Attributes: []Attribute{
+			StringAttr(AttrUserName, "alice"),
+			{Type: AttrUserPassword, Value: enc},
+			{Type: AttrMessageAuthenticator, Value: make([]byte, 16)},
+		},
+	}, secret)
+	resp := verifyResponseWire(t, exchangeUDP(t, srv.Addr, withMA), reqAuth, secret, true)
+	if resp.Code != CodeAccessAccept || resp.Identifier != 2 {
+		t.Fatalf("resp = %v id=%d, want Access-Accept id=2", resp.Code, resp.Identifier)
+	}
+
+	acctPkt := Packet{
+		Code:       CodeAccountingRequest,
+		Identifier: 3,
+		Attributes: []Attribute{
+			Uint32Attr(AttrAcctStatusType, 1),
+			StringAttr(AttrAcctSessionID, "acct-42"),
+			StringAttr(AttrProxyState, "acct-ps"),
+		},
+	}
+	acctWire := signAccountingRequest(t, acctPkt, secret)
+	var acctAuth [16]byte
+	copy(acctAuth[:], acctWire[4:20])
+	acctResp := verifyResponseWire(t, exchangeUDP(t, srv.Addr, acctWire), acctAuth, secret, false)
+	if acctResp.Code != CodeAccountingResponse || acctResp.Identifier != 3 {
+		t.Fatalf("acctResp = %v id=%d, want Accounting-Response id=3", acctResp.Code, acctResp.Identifier)
+	}
+	if ps, ok := acctResp.GetString(AttrProxyState); !ok || ps != "acct-ps" {
+		t.Fatalf("Accounting-Response Proxy-State = %q (%v), want acct-ps", ps, ok)
+	}
+}
+
+func TestOnPacketOverridesAndFaultInjection(t *testing.T) {
+	const secret = "hook-secret"
+	srv := NewTestServer(t, secret)
+	reqAuth := [16]byte{0xde, 0xad, 0xbe, 0xef, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}
+
+	srv.SetOnPacket(func(ex *Exchange) {
+		switch ex.Seq {
+		case 1:
+			ex.Accept(StringAttr(AttrReplyMessage, "ignored"))
+			ex.Drop()
+		case 2:
+			ex.Drop()
+			ex.Challenge([]byte("otp-state"), StringAttr(AttrReplyMessage, "OTP?"))
+		case 3:
+			if ex.UserName == "bob" && ex.Password == "magic" {
+				ex.Accept(StringAttr(AttrReplyMessage, "hook-ok"))
+			}
+		case 4:
+			ex.Reject(StringAttr(AttrReplyMessage, "blocked"))
+		case 5:
+			ex.SendRaw([]byte("not-a-radius-packet"))
+		case 6:
+			ex.Accept()
+			ex.ResponseSecret = "mismatched-secret"
+		}
+	})
+
+	wire := buildPAPWire(t, 1, reqAuth, secret, "bob", "magic", StringAttr(AttrProxyState, "ps-hook"))
+
+	conn, err := net.DialTimeout("udp", srv.Addr, time.Second)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer conn.Close()
+	if _, err := conn.Write(wire); err != nil {
+		t.Fatalf("write seq 1: %v", err)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(40 * time.Millisecond))
+	buf := make([]byte, MaxPacketLength)
+	if _, err := conn.Read(buf); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("seq 1 expected timeout, got %v", err)
+	}
+
+	r2 := verifyResponseWire(t, exchangeUDP(t, srv.Addr, wire), reqAuth, secret, false)
+	if r2.Code != CodeAccessChallenge {
+		t.Fatalf("seq 2 code = %v, want Access-Challenge", r2.Code)
+	}
+	if st, ok := r2.Get(AttrState); !ok || string(st) != "otp-state" {
+		t.Fatalf("seq 2 State = %q (%v), want otp-state", st, ok)
+	}
+	if ps, ok := r2.GetString(AttrProxyState); !ok || ps != "ps-hook" {
+		t.Fatalf("seq 2 Proxy-State = %q (%v), want ps-hook", ps, ok)
+	}
+
+	r3 := verifyResponseWire(t, exchangeUDP(t, srv.Addr, wire), reqAuth, secret, false)
+	if r3.Code != CodeAccessAccept {
+		t.Fatalf("seq 3 code = %v, want Access-Accept", r3.Code)
+	}
+	if msg, _ := r3.GetString(AttrReplyMessage); msg != "hook-ok" {
+		t.Fatalf("seq 3 Reply-Message = %q, want hook-ok", msg)
+	}
+	if ps, _ := r3.GetString(AttrProxyState); ps != "ps-hook" {
+		t.Fatalf("seq 3 Proxy-State = %q, want ps-hook", ps)
+	}
+
+	r4 := verifyResponseWire(t, exchangeUDP(t, srv.Addr, wire), reqAuth, secret, false)
+	if r4.Code != CodeAccessReject {
+		t.Fatalf("seq 4 code = %v, want Access-Reject", r4.Code)
+	}
+	if msg, _ := r4.GetString(AttrReplyMessage); msg != "blocked" {
+		t.Fatalf("seq 4 Reply-Message = %q, want blocked", msg)
+	}
+
+	r5Raw := exchangeUDP(t, srv.Addr, wire)
+	if string(r5Raw) != "not-a-radius-packet" {
+		t.Fatalf("seq 5 raw = %q, want not-a-radius-packet", r5Raw)
+	}
+
+	r6Raw := exchangeUDP(t, srv.Addr, wire)
+	_ = verifyResponseWire(t, r6Raw, reqAuth, "mismatched-secret", false)
+	h := md5.New()
+	h.Write(r6Raw[:4])
+	h.Write(reqAuth[:])
+	h.Write(r6Raw[HeaderSize:])
+	h.Write([]byte(secret))
+	if bytes.Equal(r6Raw[4:20], h.Sum(nil)) {
+		t.Fatal("seq 6 unexpectedly validated under original secret")
+	}
+}
+
+type recordingTB struct {
+	testing.TB
+	mu     sync.Mutex
+	errors []string
+	logs   []string
+}
+
+func (r *recordingTB) Helper() {}
+func (r *recordingTB) Errorf(format string, args ...any) {
+	r.mu.Lock()
+	r.errors = append(r.errors, fmt.Sprintf(format, args...))
+	r.mu.Unlock()
+}
+func (r *recordingTB) Logf(format string, args ...any) {
+	r.mu.Lock()
+	r.logs = append(r.logs, fmt.Sprintf(format, args...))
+	r.mu.Unlock()
+}
+
+func TestOnPacketPanicAndGoexitRecovery(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		rec := &recordingTB{TB: t}
+		srvConn, cliConn := newMemConnPair()
+		srv := NewUnstartedServer("secret")
+		srv.t = rec
+		srv.Conn = srvConn
+		srv.Start()
+		defer func() {
+			srv.Close()
+			_ = cliConn.Close()
+		}()
+
+		srv.SetOnPacket(func(ex *Exchange) {
+			switch ex.Seq {
+			case 1:
+				panic("boom-hook")
+			case 2:
+				runtime.Goexit()
+			}
+		})
+
+		reqAuth := [16]byte{1}
+		wire := buildPAPWire(t, 1, reqAuth, "secret", "u", "p")
+		for range 3 {
+			if _, err := cliConn.Write(wire); err != nil {
+				t.Fatalf("write: %v", err)
+			}
+		}
+		buf := make([]byte, MaxPacketLength)
+		n, err := cliConn.Read(buf)
+		if err != nil {
+			t.Fatalf("read seq 3: %v", err)
+		}
+		_ = verifyResponseWire(t, buf[:n], reqAuth, "secret", false)
+
+		srv.Close()
+		rec.mu.Lock()
+		defer rec.mu.Unlock()
+		if len(rec.errors) != 2 {
+			t.Fatalf("recorded errors = %v, want 2", rec.errors)
+		}
+		joined := strings.Join(rec.errors, "\n")
+		if !strings.Contains(joined, "boom-hook") || !strings.Contains(joined, "runtime.Goexit") {
+			t.Fatalf("errors = %v, want panic and Goexit reports", rec.errors)
+		}
+	})
+}
+
+func TestMalformedAndUnsupportedPacketsDiscardedAndCounted(t *testing.T) {
+	srv := NewTestServer(t, "secret")
+
+	var (
+		mu      sync.Mutex
+		gotRaw  []byte
+		gotAddr netip.AddrPort
+	)
+	srv.SetOnPacket(func(ex *Exchange) {
+		mu.Lock()
+		gotRaw = append([]byte(nil), ex.RequestRaw...)
+		gotAddr = ex.RemoteAddr
+		mu.Unlock()
+	})
+
+	reqAuth := [16]byte{5, 6, 7}
+	validWire := buildPAPWire(t, 1, reqAuth, "secret", "alice", "pw")
+	trailing := []byte{0xca, 0xfe, 0xba, 0xbe}
+	_ = verifyResponseWire(t, exchangeUDP(t, srv.Addr, append(append([]byte(nil), validWire...), trailing...)), reqAuth, "secret", false)
+
+	mu.Lock()
+	if len(gotRaw) != len(validWire)+len(trailing) || !bytes.Equal(gotRaw[len(validWire):], trailing) {
+		t.Fatalf("RequestRaw trailing mismatch: got %x", gotRaw)
+	}
+	if !gotAddr.IsValid() || !gotAddr.Addr().IsLoopback() {
+		t.Fatalf("RemoteAddr = %v, want valid loopback", gotAddr)
+	}
+	mu.Unlock()
+
+	synctest.Test(t, func(t *testing.T) {
+		rec := &recordingTB{TB: t}
+		srvConn, cliConn := newMemConnPair()
+		memSrv := NewUnstartedServer("secret")
+		memSrv.t = rec
+		memSrv.Conn = srvConn
+		memSrv.Start()
+		defer func() {
+			memSrv.Close()
+			_ = cliConn.Close()
+		}()
+
+		var hookCalls atomic.Int32
+		memSrv.SetOnPacket(func(*Exchange) { hookCalls.Add(1) })
+
+		unsupportedCode, _ := (Packet{Code: CodeAccessAccept, Identifier: 1}).MarshalBinary()
+		badAcct := signAccountingRequest(t, Packet{Code: CodeAccountingRequest, Identifier: 2}, "wrong")
+		badPayloads := [][]byte{
+			make([]byte, 10),
+			unsupportedCode,
+			badAcct,
+		}
+		for _, p := range badPayloads {
+			if _, err := cliConn.Write(p); err != nil {
+				t.Fatalf("write bad payload: %v", err)
+			}
+		}
+		if _, err := cliConn.Write(validWire); err != nil {
+			t.Fatalf("write valid payload: %v", err)
+		}
+
+		buf := make([]byte, MaxPacketLength)
+		n, err := cliConn.Read(buf)
+		if err != nil {
+			t.Fatalf("read valid reply: %v", err)
+		}
+		_ = verifyResponseWire(t, buf[:n], reqAuth, "secret", false)
+
+		if hookCalls.Load() != 1 {
+			t.Fatalf("hookCalls = %d, want 1", hookCalls.Load())
+		}
+		if got, want := memSrv.RequestCount(), len(badPayloads)+1; got != want {
+			t.Fatalf("RequestCount = %d, want %d", got, want)
+		}
+		rec.mu.Lock()
+		logCount := len(rec.logs)
+		rec.mu.Unlock()
+		if logCount != len(badPayloads) {
+			t.Fatalf("discard logs = %d, want %d", logCount, len(badPayloads))
+		}
+	})
+}
+
+func TestSynctestDelaysAndCloseCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const secret = "sync-secret"
+		srv, cli := startMemServer(t, secret)
+		srv.SetUser("alice", "pw")
+		srv.SetDelay(150 * time.Millisecond)
+		srv.SetOnPacket(func(ex *Exchange) {
+			ex.ProcessingDelay = 50 * time.Millisecond
+		})
+
+		reqAuth := [16]byte{1, 2, 3, 4}
+		wire := buildPAPWire(t, 1, reqAuth, secret, "alice", "pw")
+
+		start := time.Now()
+		if _, err := cli.Write(wire); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		buf := make([]byte, MaxPacketLength)
+		n, err := cli.Read(buf)
+		if err != nil {
+			t.Fatalf("read: %v", err)
+		}
+		elapsed := time.Since(start)
+		if elapsed != 200*time.Millisecond {
+			t.Fatalf("elapsed = %v, want 200ms (50ms ProcessingDelay + 150ms server delay)", elapsed)
+		}
+		resp := verifyResponseWire(t, buf[:n], reqAuth, secret, false)
+		if resp.Code != CodeAccessAccept {
+			t.Fatalf("code = %v, want Access-Accept", resp.Code)
+		}
+
+		srv.SetDelay(-5 * time.Second)
+		srv.SetOnPacket(nil)
+		start = time.Now()
+		if _, err := cli.Write(wire); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		if _, err := cli.Read(buf); err != nil {
+			t.Fatalf("read: %v", err)
+		}
+		if elapsed := time.Since(start); elapsed != 0 {
+			t.Fatalf("clamped negative delay elapsed = %v, want 0", elapsed)
+		}
+
+		srv.SetDelay(10 * time.Second)
+		if _, err := cli.Write(wire); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		synctest.Wait()
+
+		closeStart := time.Now()
+		var wg sync.WaitGroup
+		for range 4 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				srv.Close()
+			}()
+		}
+		wg.Wait()
+		if elapsed := time.Since(closeStart); elapsed != 0 {
+			t.Fatalf("Close took %v, want 0", elapsed)
+		}
+	})
+}
+
+func TestLifecycleAndEdgeCases(t *testing.T) {
+	srv := NewServer("secret")
+	if srv.Addr == "" {
+		t.Fatal("Addr empty after Start")
+	}
+	reqAuth := [16]byte{7}
+	_ = verifyResponseWire(t, exchangeUDP(t, srv.Addr, buildPAPWire(t, 1, reqAuth, "secret", "x", "y")), reqAuth, "secret", false)
+	srv.Close()
+	srv.Close()
+
+	unstarted := NewUnstartedServer("secret")
+	unstarted.Close()
+	unstarted.Close()
+
+	assertPanics := func(name string, fn func()) {
+		t.Helper()
+		t.Run(name, func(t *testing.T) {
+			defer func() {
+				if recover() == nil {
+					t.Fatalf("%s did not panic", name)
+				}
+			}()
+			fn()
+		})
+	}
+
+	assertPanics("empty_secret", func() { NewServer("") })
+	assertPanics("double_start", func() {
+		s := NewServer("secret")
+		defer s.Close()
+		s.Start()
+	})
+	assertPanics("start_after_close", func() {
+		s := NewUnstartedServer("secret")
+		s.Close()
+		s.Start()
+	})
+	assertPanics("nil_local_addr", func() {
+		s := NewUnstartedServer("secret")
+		s.Conn = nilAddrConn{}
+		s.Start()
+	})
+
+	for _, tc := range []struct {
+		local *net.UDPAddr
+		want  string
+	}{
+		{&net.UDPAddr{IP: net.IPv4zero, Port: 18120}, "127.0.0.1:18120"},
+		{&net.UDPAddr{IP: net.IPv6unspecified, Port: 18121}, "[::1]:18121"},
+	} {
+		srvConn, cliConn := newMemConnPair()
+		srvConn.localAddr = tc.local
+		s := NewUnstartedServer("secret")
+		s.Conn = srvConn
+		s.Start()
+		if s.Addr != tc.want {
+			s.Close()
+			_ = cliConn.Close()
+			t.Fatalf("Addr for %v = %q, want %q", tc.local, s.Addr, tc.want)
+		}
+		s.Close()
+		_ = cliConn.Close()
+	}
+
+	rec := &recordingTB{TB: t}
+	fc := &failingReadConn{err: errors.New("boom read"), readCh: make(chan struct{})}
+	fs := NewUnstartedServer("secret")
+	fs.t = rec
+	fs.Conn = fc
+	fs.Start()
+	<-fc.readCh
+	fs.Close()
+	if fc.calls.Load() != 1 {
+		t.Fatalf("ReadFrom calls = %d, want 1", fc.calls.Load())
+	}
+	rec.mu.Lock()
+	if len(rec.errors) != 1 || !strings.Contains(rec.errors[0], "boom read") {
+		t.Fatalf("errors = %v, want 1 error containing 'boom read'", rec.errors)
+	}
+	rec.mu.Unlock()
+}
+
+func TestConcurrentRequestsAndRequestRawIsolation(t *testing.T) {
+	const secret = "concurrent-secret"
+	srv := NewTestServer(t, secret)
+	srv.SetUser("alice", "pw")
+
+	var mismatches atomic.Int32
+	srv.SetOnPacket(func(ex *Exchange) {
+		wire, err := ex.Request.MarshalBinary()
+		if err != nil || !bytes.Equal(ex.RequestRaw, wire) {
+			mismatches.Add(1)
+		}
+	})
+
+	const workers = 8
+	const perWorker = 10
+	var wg sync.WaitGroup
+	for w := range workers {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := range perWorker {
+				var reqAuth [16]byte
+				reqAuth[0] = byte(id + 1)
+				reqAuth[1] = byte(i + 1)
+				wire := buildPAPWire(t, byte(i), reqAuth, secret, "alice", "pw")
+				resp := verifyResponseWire(t, exchangeUDP(t, srv.Addr, wire), reqAuth, secret, false)
+				if resp.Code != CodeAccessAccept || resp.Identifier != byte(i) {
+					mismatches.Add(1)
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	if mismatches.Load() != 0 {
+		t.Fatalf("mismatches = %d, want 0", mismatches.Load())
+	}
+	if srv.RequestCount() != workers*perWorker {
+		t.Fatalf("RequestCount = %d, want %d", srv.RequestCount(), workers*perWorker)
+	}
+}
+
+func TestNoGoroutineLeak(t *testing.T) {
+	runtime.GC()
+	base := runtime.NumGoroutine()
+
+	reqAuth := [16]byte{3, 1, 4}
+	for range 5 {
+		srv := NewServer("secret")
+		_ = exchangeUDP(t, srv.Addr, buildPAPWire(t, 1, reqAuth, "secret", "u", "p"))
+		srv.Close()
+	}
+
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		runtime.GC()
+		if runtime.NumGoroutine() <= base+2 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("goroutines = %d, baseline = %d", runtime.NumGoroutine(), base)
+}
+
+type nilAddrConn struct{ net.PacketConn }
+
+func (nilAddrConn) LocalAddr() net.Addr { return nil }
+func (nilAddrConn) Close() error        { return nil }
+
+type failingReadConn struct {
+	err    error
+	calls  atomic.Int32
+	readCh chan struct{}
+	once   sync.Once
+}
+
+func (c *failingReadConn) ReadFrom([]byte) (int, net.Addr, error) {
+	c.calls.Add(1)
+	c.once.Do(func() { close(c.readCh) })
+	return 0, nil, c.err
+}
+func (c *failingReadConn) WriteTo(p []byte, _ net.Addr) (int, error) { return len(p), nil }
+func (c *failingReadConn) Close() error                              { return nil }
+func (c *failingReadConn) LocalAddr() net.Addr {
+	return &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 18199}
+}
+func (c *failingReadConn) SetDeadline(time.Time) error      { return nil }
+func (c *failingReadConn) SetReadDeadline(time.Time) error  { return nil }
+func (c *failingReadConn) SetWriteDeadline(time.Time) error { return nil }
