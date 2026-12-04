@@ -1,0 +1,205 @@
+//go:build !windows && !plan9
+
+package ntp_test
+
+import (
+	"fmt"
+	"net"
+	"net/netip"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/amikai/testkit/ntptest"
+	"github.com/amikai/testkit/test/internal/clitest"
+)
+
+var chronyOffsetPattern = regexp.MustCompile(`System clock wrong by ([+-]?[0-9]+(?:\.[0-9]+)?) seconds`)
+
+type chronyOutcome uint8
+
+const (
+	chronyMeasured chronyOutcome = iota
+	chronyRejected
+)
+
+type chronyClient struct {
+	bin string
+}
+
+func newChronyClient(t *testing.T) chronyClient {
+	t.Helper()
+	return chronyClient{bin: clitest.LookPath(t, "chronyd")}
+}
+
+func dropLocale(key string) bool {
+	return key == "LANG" || key == "LANGUAGE" || strings.HasPrefix(key, "LC_")
+}
+
+func (c chronyClient) query(t *testing.T, addr string, timeoutSec, maxSamples int) (clitest.ExecResult, float64, bool) {
+	t.Helper()
+	host, port, err := net.SplitHostPort(addr)
+	require.NoError(t, err)
+	ip, err := netip.ParseAddr(host)
+	require.NoError(t, err)
+
+	ipFlag := "-4"
+	if ip.Is6() {
+		ipFlag = "-6"
+	}
+
+	args := []string{
+		ipFlag,
+		"-Q",
+		"-U",
+		"-x",
+		"-d",
+		"-f", "/dev/null",
+		"-t", strconv.Itoa(timeoutSec),
+		fmt.Sprintf("server %s port %s iburst maxsamples %d", host, port, maxSamples),
+		fmt.Sprintf("pidfile %s", filepath.Join(t.TempDir(), "chronyd.pid")),
+		"cmdport 0",
+	}
+
+	res := (clitest.Cmd{
+		Timeout: time.Duration(timeoutSec+10) * time.Second,
+		Env:     clitest.Env(dropLocale, "LC_ALL=C"),
+	}).Exec(t, c.bin, args...)
+
+	if m := chronyOffsetPattern.FindStringSubmatch(res.Output); len(m) >= 2 {
+		offset, err := strconv.ParseFloat(m[1], 64)
+		require.NoError(t, err)
+		return res, offset, true
+	}
+	return res, 0, false
+}
+
+func TestChronyInterop(t *testing.T) {
+	client := newChronyClient(t)
+
+	chronyCases := []struct {
+		name        string
+		setup       func(*ntptest.Server)
+		maxSamples  int
+		timeoutSec  int
+		outcome     chronyOutcome
+		wantOffset  float64
+		minRequests int
+		minElapsed  time.Duration
+	}{
+		{
+			name:        "offset_+5s",
+			setup:       func(s *ntptest.Server) { s.SetOffset(5 * time.Second) },
+			maxSamples:  1,
+			timeoutSec:  4,
+			outcome:     chronyMeasured,
+			wantOffset:  5.0,
+			minRequests: 1,
+		},
+		{
+			name:        "offset_-5s",
+			setup:       func(s *ntptest.Server) { s.SetOffset(-5 * time.Second) },
+			maxSamples:  1,
+			timeoutSec:  4,
+			outcome:     chronyMeasured,
+			wantOffset:  -5.0,
+			minRequests: 1,
+		},
+		{
+			name:        "network_delay",
+			setup:       func(s *ntptest.Server) { s.SetNetworkDelay(25*time.Millisecond, 35*time.Millisecond) },
+			maxSamples:  2,
+			timeoutSec:  5,
+			outcome:     chronyMeasured,
+			wantOffset:  0.0,
+			minRequests: 2,
+		},
+		{
+			name: "kod_RATE",
+			setup: func(s *ntptest.Server) {
+				s.SetOnPacket(func(ex *ntptest.Exchange) { ex.Kiss("RATE") })
+			},
+			maxSamples:  1,
+			timeoutSec:  2,
+			outcome:     chronyRejected,
+			minRequests: 1,
+		},
+		{
+			name: "leap_alarm",
+			setup: func(s *ntptest.Server) {
+				s.SetOnPacket(func(ex *ntptest.Exchange) { ex.Response.Leap = ntptest.LeapAlarm })
+			},
+			maxSamples:  1,
+			timeoutSec:  2,
+			outcome:     chronyRejected,
+			minRequests: 1,
+		},
+		{
+			name: "stratum_16",
+			setup: func(s *ntptest.Server) {
+				s.SetOnPacket(func(ex *ntptest.Exchange) { ex.Response.Stratum = 16 })
+			},
+			maxSamples:  1,
+			timeoutSec:  2,
+			outcome:     chronyRejected,
+			minRequests: 1,
+		},
+		{
+			name: "spoofed_origin",
+			setup: func(s *ntptest.Server) {
+				s.SetOnPacket(func(ex *ntptest.Exchange) { ex.Response.OriginTime ^= 1 })
+			},
+			maxSamples:  1,
+			timeoutSec:  2,
+			outcome:     chronyRejected,
+			minRequests: 1,
+		},
+		{
+			name: "drop_timeout",
+			setup: func(s *ntptest.Server) {
+				s.SetOnPacket(func(ex *ntptest.Exchange) { ex.Drop() })
+			},
+			maxSamples:  1,
+			timeoutSec:  2,
+			outcome:     chronyRejected,
+			minRequests: 1,
+			minElapsed:  1500 * time.Millisecond,
+		},
+	}
+
+	for _, tc := range chronyCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.outcome == chronyRejected {
+				t.Parallel()
+			}
+			srv := ntptest.NewTestServer(t)
+			if tc.setup != nil {
+				tc.setup(srv)
+			}
+
+			res, offset, hasOffset := client.query(t, srv.Addr, tc.timeoutSec, tc.maxSamples)
+			switch tc.outcome {
+			case chronyMeasured:
+				require.Equal(t, 0, res.ExitCode, "output:\n%s", res.Output)
+				require.True(t, hasOffset, "missing clock offset in chronyd output:\n%s", res.Output)
+				assert.InDelta(t, tc.wantOffset, offset, 0.5, "output:\n%s", res.Output)
+			case chronyRejected:
+				assert.False(t, hasOffset, "unexpected clock offset in chronyd output:\n%s", res.Output)
+				assert.True(t, strings.Contains(res.Output, "No suitable source") || res.ExitCode != 0,
+					"expected chronyd rejection, exit=%d output:\n%s", res.ExitCode, res.Output)
+			}
+			if tc.minRequests > 0 {
+				assert.GreaterOrEqual(t, srv.RequestCount(), tc.minRequests)
+			}
+			if tc.minElapsed > 0 {
+				assert.GreaterOrEqual(t, res.Elapsed, tc.minElapsed)
+			}
+		})
+	}
+}
