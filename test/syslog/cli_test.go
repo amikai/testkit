@@ -3,9 +3,7 @@
 package syslog_test
 
 import (
-	"context"
 	"fmt"
-	"net"
 	"strings"
 	"testing"
 	"time"
@@ -16,20 +14,6 @@ import (
 	"github.com/amikai/testkit/syslogtest"
 	"github.com/amikai/testkit/test/internal/clitest"
 )
-
-func splitAddr(t *testing.T, srv *syslogtest.Server) (host, port string) {
-	t.Helper()
-	host, port, err := net.SplitHostPort(srv.Addr)
-	require.NoError(t, err)
-	return host, port
-}
-
-func waitCtx(t *testing.T) context.Context {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	t.Cleanup(cancel)
-	return ctx
-}
 
 func TestPythonSysLogHandlerInterop(t *testing.T) {
 	py := clitest.LookPath(t, "python3")
