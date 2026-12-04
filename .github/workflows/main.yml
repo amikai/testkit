@@ -27,7 +27,7 @@ jobs:
         run: |
           sudo apt-get update
           echo "msmtp msmtp/apparmor boolean false" | sudo debconf-set-selections
-          sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y swaks msmtp chrony freeradius-utils
+          sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y swaks msmtp chrony freeradius-utils syslog-ng-core
           # The msmtp and chrony packages can still load AppArmor profiles on
           # install that block per-test config, CA, and pidfile paths under
           # nested t.TempDir() directories. Unload both and fail if either stays

@@ -239,7 +239,7 @@ Run the hermetic root suite (including `syslogtest` interop against Go `log/sysl
 go test -race ./...
 ```
 
-Run the external-client interop suite in `test/` (`./ntp`, `./radius`, `./smtp`, `./syslog`) against third-party Go clients (`github.com/beevik/ntp`, `layeh.com/radius`, `github.com/RackSec/srslog`, `github.com/wneessen/go-mail`, `github.com/emersion/go-smtp`, `gopkg.in/gomail.v2`, and `github.com/xhit/go-simple-mail/v2`) and installed CLI binaries (`chronyd`, `radclient`, `radtest`, `util-linux` `logger`, `python3`, `curl`, `swaks`, `msmtp`, `ruby`, `perl`, and `openssl` on Unix):
+Run the external-client interop suite in `test/` (`./ntp`, `./radius`, `./smtp`, `./syslog`) against third-party Go clients (`github.com/beevik/ntp`, `layeh.com/radius`, `github.com/RackSec/srslog`, `github.com/crewjam/rfc5424`, `github.com/wneessen/go-mail`, `github.com/emersion/go-smtp`, `gopkg.in/gomail.v2`, and `github.com/xhit/go-simple-mail/v2`) and installed CLI binaries (`chronyd`, `radclient`, `radtest`, `util-linux` `logger`, `loggen`, `python3`, `curl`, `swaks`, `msmtp`, `ruby`, `perl`, and `openssl` on Unix):
 
 ```sh
 cd test && go test -race ./...
