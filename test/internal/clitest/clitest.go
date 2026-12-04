@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -28,9 +29,29 @@ func SkipOrFailInCI(t testing.TB, format string, args ...any) {
 	t.Skipf(format, args...)
 }
 
+var defaultSbinDirs = []string{"/usr/sbin", "/sbin", "/usr/local/sbin"}
+
+func lookPath(name string, sbinDirs []string) (string, error) {
+	p, err := exec.LookPath(name)
+	if err == nil {
+		return p, nil
+	}
+	if runtime.GOOS == "windows" || runtime.GOOS == "plan9" || name == "" || strings.ContainsRune(name, '/') {
+		return "", err
+	}
+	for _, dir := range sbinDirs {
+		candidate := filepath.Join(dir, name)
+		info, statErr := os.Stat(candidate)
+		if statErr == nil && !info.IsDir() && info.Mode().IsRegular() && info.Mode()&0o111 != 0 {
+			return candidate, nil
+		}
+	}
+	return "", err
+}
+
 func LookPath(t testing.TB, name string) string {
 	t.Helper()
-	p, err := exec.LookPath(name)
+	p, err := lookPath(name, defaultSbinDirs)
 	if err != nil {
 		SkipOrFailInCI(t, "%s not available", name)
 	}
@@ -79,6 +100,26 @@ func (c Cmd) Output(t testing.TB, name string, args ...string) ([]byte, error) {
 	cmd.Env = c.Env
 	cmd.Stdin = c.Stdin
 	return cmd.CombinedOutput()
+}
+
+type ExecResult struct {
+	Output   string
+	ExitCode int
+	Elapsed  time.Duration
+}
+
+func (c Cmd) Exec(t testing.TB, name string, args ...string) ExecResult {
+	t.Helper()
+	start := time.Now()
+	out, err := c.Output(t, name, args...)
+	elapsed := time.Since(start)
+	if err == nil {
+		return ExecResult{Output: string(out), ExitCode: 0, Elapsed: elapsed}
+	}
+	var ee *exec.ExitError
+	require.ErrorAs(t, err, &ee, "%s failed:\n%s", filepath.Base(name), out)
+	require.True(t, ee.Exited(), "%s terminated abnormally (%v):\n%s", filepath.Base(name), err, out)
+	return ExecResult{Output: string(out), ExitCode: ee.ExitCode(), Elapsed: elapsed}
 }
 
 func (c Cmd) Run(t testing.TB, name string, args ...string) {

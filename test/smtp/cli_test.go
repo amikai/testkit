@@ -6,7 +6,6 @@ import (
 	"crypto/fips140"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -30,12 +29,10 @@ func skipCRAMMD5UnderFIPS(t testing.TB) {
 
 func runVetoed(t *testing.T, cmd clitest.Cmd, srv *smtptest.Server, fired *atomic.Int32, name string, args ...string) (string, int) {
 	t.Helper()
-	out, err := cmd.Output(t, name, args...)
-	var ee *exec.ExitError
-	require.ErrorAs(t, err, &ee, "%s output:\n%s", filepath.Base(name), out)
-	require.True(t, ee.Exited() && ee.ExitCode() > 0, "%s: err = %v, want nonzero exit status\n%s", filepath.Base(name), err, out)
-	assertVetoed(t, srv, fired, err)
-	return string(out), ee.ExitCode()
+	res := cmd.Exec(t, name, args...)
+	require.Greater(t, res.ExitCode, 0, "%s: exit code = %d, want nonzero\n%s", filepath.Base(name), res.ExitCode, res.Output)
+	assertVetoed(t, srv, fired, fmt.Errorf("exit status %d", res.ExitCode))
+	return res.Output, res.ExitCode
 }
 
 func onlyLine(t *testing.T, out, prefix string) string {

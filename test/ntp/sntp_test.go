@@ -6,7 +6,6 @@ import (
 	"errors"
 	"net"
 	"os"
-	"os/exec"
 	"regexp"
 	"strconv"
 	"strings"
@@ -62,17 +61,8 @@ func runSafeSNTP(t *testing.T, sntpPath string, args ...string) (out string, exi
 		}
 	}
 
-	start := time.Now()
-	outBytes, err := (clitest.Cmd{Timeout: 10 * time.Second}).Output(t, sntpPath, args...)
-	elapsed = time.Since(start)
-	out = string(outBytes)
-
-	if err == nil {
-		return out, 0, elapsed
-	}
-	var exitErr *exec.ExitError
-	require.ErrorAs(t, err, &exitErr, "exec %s %v failed:\n%s", sntpPath, args, out)
-	return out, exitErr.ExitCode(), elapsed
+	res := (clitest.Cmd{Timeout: 10 * time.Second}).Exec(t, sntpPath, args...)
+	return res.Output, res.ExitCode, res.Elapsed
 }
 
 func TestMacOSSNTPInterop(t *testing.T) {
