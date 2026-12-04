@@ -1,0 +1,506 @@
+package snmptest
+
+import (
+	"bytes"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"sync"
+	"testing"
+)
+
+func mustHex(t *testing.T, s string) []byte {
+	t.Helper()
+	b, err := hex.DecodeString(s)
+	if err != nil {
+		t.Fatalf("hex.DecodeString(%q): %v", s, err)
+	}
+	return b
+}
+
+func TestUSMEnumStringsAndValidation(t *testing.T) {
+	for _, p := range []AuthProtocol{AuthNone, AuthMD5, AuthSHA1, AuthSHA224, AuthSHA256, AuthSHA384, AuthSHA512} {
+		if p.String() == "" {
+			t.Errorf("empty AuthProtocol.String() for %d", p)
+		}
+	}
+	if AuthProtocol(99).String() != "AuthProtocol(99)" {
+		t.Fatalf("AuthProtocol(99).String() = %q", AuthProtocol(99).String())
+	}
+	for _, p := range []PrivProtocol{PrivNone, PrivDES, PrivAES128} {
+		if p.String() == "" {
+			t.Errorf("empty PrivProtocol.String() for %d", p)
+		}
+	}
+	if PrivProtocol(99).String() != "PrivProtocol(99)" {
+		t.Fatalf("PrivProtocol(99).String() = %q", PrivProtocol(99).String())
+	}
+
+	if got := (V3User{Name: "u"}).SecurityLevel(); got != SecNoAuthNoPriv {
+		t.Errorf("SecurityLevel = %v, want noAuthNoPriv", got)
+	}
+	if got := (V3User{Name: "u", AuthProtocol: AuthSHA1, AuthPass: "p"}).SecurityLevel(); got != SecAuthNoPriv {
+		t.Errorf("SecurityLevel = %v, want authNoPriv", got)
+	}
+	if got := (V3User{Name: "u", AuthProtocol: AuthSHA1, AuthPass: "p", PrivProtocol: PrivAES128, PrivPass: "q"}).SecurityLevel(); got != SecAuthPriv {
+		t.Errorf("SecurityLevel = %v, want authPriv", got)
+	}
+
+	badUsers := []V3User{
+		{},
+		{Name: "u", PrivProtocol: PrivAES128, PrivPass: "secret"},
+		{Name: "u", AuthProtocol: AuthSHA256},
+		{Name: "u", AuthProtocol: AuthSHA256, AuthPass: "secret", PrivProtocol: PrivAES128},
+		{Name: "u", AuthProtocol: AuthProtocol(99), AuthPass: "secret"},
+		{Name: "u", AuthProtocol: AuthSHA256, AuthPass: "secret", PrivProtocol: PrivProtocol(99), PrivPass: "secret"},
+	}
+	for i, u := range badUsers {
+		if err := u.Validate(); !errors.Is(err, ErrInvalidUser) {
+			t.Errorf("badUsers[%d].Validate() = %v, want ErrInvalidUser", i, err)
+		}
+	}
+}
+
+// RFC 3414 Appendix A.3.1 (MD5) & A.3.2 (SHA-1) official key localization vectors,
+// plus RFC 7860 §9.3 SHA-2 key derivation verification.
+func TestUSMKeyLocalizationVectors(t *testing.T) {
+	engineID := mustHex(t, "000000000000000000000002")
+
+	// RFC 3414 Appendix A.3.1: MD5
+	md5Ku, err := passwordToKey(AuthMD5, "maplesyrup")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantMD5Ku := mustHex(t, "9faf3283884e92834ebc9847d8edd963")
+	if !bytes.Equal(md5Ku, wantMD5Ku) {
+		t.Errorf("MD5 Ku  = %x, want %x", md5Ku, wantMD5Ku)
+	}
+	md5Kul, err := localizeKey(AuthMD5, md5Ku, engineID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantMD5Kul := mustHex(t, "526f5eed9fcce26f8964c2930787d82b")
+	if !bytes.Equal(md5Kul, wantMD5Kul) {
+		t.Errorf("MD5 Kul = %x, want %x", md5Kul, wantMD5Kul)
+	}
+
+	// RFC 3414 Appendix A.3.2: SHA-1
+	sha1Ku, err := passwordToKey(AuthSHA1, "maplesyrup")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantSHA1Ku := mustHex(t, "9fb5cc0381497b3793528939ff788d5d79145211")
+	if !bytes.Equal(sha1Ku, wantSHA1Ku) {
+		t.Errorf("SHA1 Ku  = %x, want %x", sha1Ku, wantSHA1Ku)
+	}
+	sha1Kul, err := localizeKey(AuthSHA1, sha1Ku, engineID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantSHA1Kul := mustHex(t, "6695febc9288e36282235fc7151f128497b38f3f")
+	if !bytes.Equal(sha1Kul, wantSHA1Kul) {
+		t.Errorf("SHA1 Kul = %x, want %x", sha1Kul, wantSHA1Kul)
+	}
+
+	// RFC 7860 §9.3: SHA-256 reference cross-check against direct 1 MiB expansion.
+	expanded := make([]byte, 1<<20)
+	pw := []byte("maplesyrup")
+	for i := range expanded {
+		expanded[i] = pw[i%len(pw)]
+	}
+	refKu := sha256.Sum256(expanded)
+	h := sha256.New()
+	h.Write(refKu[:])
+	h.Write(engineID)
+	h.Write(refKu[:])
+	refKul := h.Sum(nil)
+
+	sha256Ku, err := passwordToKey(AuthSHA256, "maplesyrup")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(sha256Ku, refKu[:]) {
+		t.Errorf("SHA256 Ku = %x, want %x", sha256Ku, refKu[:])
+	}
+	sha256Kul, err := localizeKey(AuthSHA256, sha256Ku, engineID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(sha256Kul, refKul) {
+		t.Errorf("SHA256 Kul = %x, want %x", sha256Kul, refKul)
+	}
+
+	// Verify key lengths for all SHA-2 variants.
+	expectedLen := map[AuthProtocol]int{
+		AuthSHA224: 28,
+		AuthSHA256: 32,
+		AuthSHA384: 48,
+		AuthSHA512: 64,
+	}
+	for proto, wantLen := range expectedLen {
+		ku, err := passwordToKey(proto, "maplesyrup")
+		if err != nil || len(ku) != wantLen {
+			t.Errorf("%v Ku: len=%d err=%v, want len %d", proto, len(ku), err, wantLen)
+		}
+		kul, err := localizeKey(proto, ku, engineID)
+		if err != nil || len(kul) != wantLen {
+			t.Errorf("%v Kul: len=%d err=%v, want len %d", proto, len(kul), err, wantLen)
+		}
+	}
+}
+
+func TestCFB128MatchesStdlib(t *testing.T) {
+	key := mustHex(t, "00112233445566778899aabbccddeeff")
+	iv := mustHex(t, "0102030405060708090a0b0c0d0e0f10")
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, n := range []int{1, 7, 15, 16, 17, 31, 32, 33, 100} {
+		plain := make([]byte, n)
+		for i := range plain {
+			plain[i] = byte(i*7 + 3)
+		}
+
+		gotCT := make([]byte, n)
+		cfb128Crypt(block, iv, gotCT, plain, false)
+
+		wantCT := make([]byte, n)
+		cipher.NewCFBEncrypter(block, iv).XORKeyStream(wantCT, plain)
+		if !bytes.Equal(gotCT, wantCT) {
+			t.Fatalf("len=%d encrypt mismatch:\n got  %x\n want %x", n, gotCT, wantCT)
+		}
+
+		gotPT := make([]byte, n)
+		cfb128Crypt(block, iv, gotPT, gotCT, true)
+		if !bytes.Equal(gotPT, plain) {
+			t.Fatalf("len=%d decrypt mismatch", n)
+		}
+	}
+}
+
+func TestUSMRoundTripAllAuthAndPrivCombinations(t *testing.T) {
+	engineID := []byte{0x80, 0x00, 0x1f, 0x88, 0x80, 0x01, 0x02, 0x03, 0x04}
+	proc := newUSMProcessor()
+
+	basePkt := func(payload string) Packet {
+		return Packet{
+			Version:   Version3,
+			PDUType:   PDUGetResponse,
+			RequestID: 4242,
+			VarBinds: []VarBind{
+				{OID: MustParseOID("1.3.6.1.2.1.1.1.0"), Value: OctetString(payload)},
+				{OID: MustParseOID("1.3.6.1.2.1.1.3.0"), Value: TimeTicks(12345)},
+			},
+			V3: &V3Header{
+				MsgID:           99,
+				MaxSize:         65507,
+				Flags:           v3FlagReportable,
+				SecurityModel:   3,
+				EngineID:        engineID,
+				EngineBoots:     7,
+				EngineTime:      3600,
+				ContextEngineID: engineID,
+				ContextName:     "default",
+			},
+		}
+	}
+
+	// 1. Discovery (empty engineID and userName, noAuthNoPriv)
+	t.Run("discovery", func(t *testing.T) {
+		disc := Packet{
+			Version:   Version3,
+			PDUType:   PDUGetRequest,
+			RequestID: 1,
+			V3: &V3Header{
+				MsgID:         1,
+				MaxSize:       65507,
+				Flags:         v3FlagReportable,
+				SecurityModel: 3,
+			},
+		}
+		raw, err := proc.encodeV3Message(disc, nil)
+		if err != nil {
+			t.Fatalf("encode discovery: %v", err)
+		}
+		got, err := proc.decodeV3Message(raw, func(string, []byte) (V3User, bool) {
+			return V3User{}, false
+		})
+		if err != nil {
+			t.Fatalf("decode discovery: %v", err)
+		}
+		assertPacketsEqual(t, got, disc)
+	})
+
+	// 2. Named noAuthNoPriv user
+	t.Run("noAuthNoPriv", func(t *testing.T) {
+		user := V3User{Name: "guest"}
+		pkt := basePkt("hello")
+		raw, err := proc.encodeV3Message(pkt, &user)
+		if err != nil {
+			t.Fatalf("encode: %v", err)
+		}
+		got, err := proc.decodeV3Message(raw, func(name string, _ []byte) (V3User, bool) {
+			if name == user.Name {
+				return user, true
+			}
+			return V3User{}, false
+		})
+		if err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		if got.V3.UserName != "guest" || got.V3.Flags != v3FlagReportable {
+			t.Fatalf("unexpected v3 header: %+v", got.V3)
+		}
+		if got.VarBinds[0].Value.String() != "hello" {
+			t.Fatalf("varbind mismatch: %s", got.VarBinds[0].Value)
+		}
+	})
+
+	// 3. All 6 auth protocols x all 3 priv protocols (None, DES, AES128),
+	// with both short payload and >128-byte payload (exercises multi-byte BER length offsets).
+	authProtos := []AuthProtocol{AuthMD5, AuthSHA1, AuthSHA224, AuthSHA256, AuthSHA384, AuthSHA512}
+	privProtos := []PrivProtocol{PrivNone, PrivDES, PrivAES128}
+	payloads := []string{"short", string(bytes.Repeat([]byte("X"), 180))}
+
+	for _, auth := range authProtos {
+		for _, priv := range privProtos {
+			user := V3User{
+				Name:         "user-" + auth.String() + "-" + priv.String(),
+				AuthProtocol: auth,
+				AuthPass:     "authpass1234",
+				PrivProtocol: priv,
+				PrivPass:     "privpass5678",
+			}
+			t.Run(auth.String()+"/"+priv.String(), func(t *testing.T) {
+				for _, payload := range payloads {
+					pkt := basePkt(payload)
+					raw, err := proc.encodeV3Message(pkt, &user)
+					if err != nil {
+						t.Fatalf("encode error: %v", err)
+					}
+
+					// Verify UnmarshalPacket recognizes encrypted messages as ErrEncryptedPDU.
+					if priv != PrivNone {
+						if _, err := UnmarshalPacket(raw); !errors.Is(err, ErrEncryptedPDU) {
+							t.Fatalf("UnmarshalPacket on encrypted msg = %v, want ErrEncryptedPDU", err)
+						}
+					}
+
+					got, err := proc.decodeV3Message(raw, func(name string, _ []byte) (V3User, bool) {
+						if name == user.Name {
+							return user, true
+						}
+						return V3User{}, false
+					})
+					if err != nil {
+						t.Fatalf("decode error: %v", err)
+					}
+					if len(got.V3.AuthParams) != authDigestLen(auth) {
+						t.Errorf("AuthParams len = %d, want %d", len(got.V3.AuthParams), authDigestLen(auth))
+					}
+					if priv != PrivNone && len(got.V3.PrivParams) != 8 {
+						t.Errorf("PrivParams len = %d, want 8", len(got.V3.PrivParams))
+					}
+					if got.RequestID != pkt.RequestID || got.VarBinds[0].Value.String() != payload {
+						t.Fatalf("decoded payload mismatch")
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestUSMSecurityRejections(t *testing.T) {
+	engineID := []byte{0x80, 0x00, 0x1f, 0x88, 0x04, 0xaa, 0xbb}
+	user := V3User{
+		Name:         "admin",
+		AuthProtocol: AuthSHA256,
+		AuthPass:     "authsecret",
+		PrivProtocol: PrivAES128,
+		PrivPass:     "privsecret",
+	}
+	authOnlyUser := V3User{
+		Name:         "authonly",
+		AuthProtocol: AuthSHA1,
+		AuthPass:     "authsecret",
+	}
+	lookup := func(name string, _ []byte) (V3User, bool) {
+		switch name {
+		case user.Name:
+			return user, true
+		case authOnlyUser.Name:
+			return authOnlyUser, true
+		default:
+			return V3User{}, false
+		}
+	}
+
+	pkt := Packet{
+		Version:   Version3,
+		PDUType:   PDUGetRequest,
+		RequestID: 10,
+		VarBinds:  []VarBind{{OID: MustParseOID("1.3.6.1.2.1.1.1.0"), Value: Null()}},
+		V3: &V3Header{
+			MsgID:           10,
+			MaxSize:         65507,
+			Flags:           v3FlagReportable,
+			SecurityModel:   3,
+			EngineID:        engineID,
+			EngineBoots:     1,
+			EngineTime:      50,
+			ContextEngineID: engineID,
+		},
+	}
+
+	raw, err := encodeV3Message(pkt, &user)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Tampered byte -> ErrAuthenticationFailure
+	tampered := bytes.Clone(raw)
+	tampered[len(tampered)-1] ^= 0x01
+	if _, err := decodeV3Message(tampered, lookup); !errors.Is(err, ErrAuthenticationFailure) {
+		t.Errorf("tampered packet err = %v, want ErrAuthenticationFailure", err)
+	}
+
+	// Wrong auth password -> ErrAuthenticationFailure
+	wrongAuth := user
+	wrongAuth.AuthPass = "wrongpass"
+	if _, err := decodeV3Message(raw, func(string, []byte) (V3User, bool) { return wrongAuth, true }); !errors.Is(err, ErrAuthenticationFailure) {
+		t.Errorf("wrong auth pass err = %v, want ErrAuthenticationFailure", err)
+	}
+
+	// Wrong priv password (valid auth, bad decrypt) -> ErrDecryptionFailure
+	wrongPriv := user
+	wrongPriv.PrivPass = "wrongpriv"
+	if _, err := decodeV3Message(raw, func(string, []byte) (V3User, bool) { return wrongPriv, true }); !errors.Is(err, ErrDecryptionFailure) {
+		t.Errorf("wrong priv pass err = %v, want ErrDecryptionFailure", err)
+	}
+
+	// Unknown user -> ErrUnknownUserName
+	if _, err := decodeV3Message(raw, func(string, []byte) (V3User, bool) { return V3User{}, false }); !errors.Is(err, ErrUnknownUserName) {
+		t.Errorf("unknown user err = %v, want ErrUnknownUserName", err)
+	}
+
+	// Unauthenticated packet claiming auth user -> ErrUnsupportedSecurityLevel
+	noAuthPkt := pkt.Clone()
+	noAuthPkt.V3.UserName = user.Name
+	noAuthRaw, err := encodeV3Message(noAuthPkt, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := decodeV3Message(noAuthRaw, lookup); !errors.Is(err, ErrUnsupportedSecurityLevel) {
+		t.Errorf("unauthenticated packet for auth user err = %v, want ErrUnsupportedSecurityLevel", err)
+	}
+
+	// priv flag without auth flag -> ErrUnsupportedSecurityLevel
+	badFlagsRaw, _, _, err := marshalV3Envelope(&V3Header{
+		MsgID:         1,
+		MaxSize:       65507,
+		Flags:         v3FlagPriv,
+		SecurityModel: 3,
+		EngineID:      engineID,
+		UserName:      user.Name,
+	}, appendBEROctetString(nil, berTagOctetString, []byte{1, 2, 3, 4}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := decodeV3Message(badFlagsRaw, lookup); !errors.Is(err, ErrUnsupportedSecurityLevel) {
+		t.Errorf("priv-without-auth err = %v, want ErrUnsupportedSecurityLevel", err)
+	}
+
+	// authPriv packet against authNoPriv user -> ErrUnsupportedSecurityLevel
+	authPrivToAuthOnly := pkt.Clone()
+	authPrivToAuthOnly.V3.UserName = authOnlyUser.Name
+	spoofUser := V3User{
+		Name:         authOnlyUser.Name,
+		AuthProtocol: AuthSHA1,
+		AuthPass:     authOnlyUser.AuthPass,
+		PrivProtocol: PrivAES128,
+		PrivPass:     "anything",
+	}
+	spoofRaw, err := encodeV3Message(authPrivToAuthOnly, &spoofUser)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := decodeV3Message(spoofRaw, lookup); !errors.Is(err, ErrUnsupportedSecurityLevel) {
+		t.Errorf("authPriv against authNoPriv user err = %v, want ErrUnsupportedSecurityLevel", err)
+	}
+
+	// authNoPriv Report for authPriv user -> succeeds (RFC 3414 §3.2 notInTimeWindows report)
+	reportPkt := pkt.Clone()
+	reportPkt.PDUType = PDUReport
+	reportPkt.V3.Flags = v3FlagAuth
+	reportRaw, err := encodeV3Message(reportPkt, &user)
+	if err != nil {
+		t.Fatalf("encode authNoPriv report for authPriv user: %v", err)
+	}
+	gotReport, err := decodeV3Message(reportRaw, lookup)
+	if err != nil {
+		t.Fatalf("decode authNoPriv report for authPriv user: %v", err)
+	}
+	if gotReport.PDUType != PDUReport {
+		t.Fatalf("got PDUType %v, want Report", gotReport.PDUType)
+	}
+}
+
+func TestUSMConcurrentKeyCache(t *testing.T) {
+	proc := newUSMProcessor()
+	engineID := []byte{0x80, 0x00, 0x1f, 0x88, 0x01, 0x02}
+	user := V3User{
+		Name:         "concurrent",
+		AuthProtocol: AuthSHA256,
+		AuthPass:     "authpass",
+		PrivProtocol: PrivAES128,
+		PrivPass:     "privpass",
+	}
+	lookup := func(name string, _ []byte) (V3User, bool) {
+		if name == user.Name {
+			return user, true
+		}
+		return V3User{}, false
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(id int32) {
+			defer wg.Done()
+			pkt := Packet{
+				Version:   Version3,
+				PDUType:   PDUGetRequest,
+				RequestID: id,
+				VarBinds:  []VarBind{{OID: MustParseOID("1.3.6.1.2.1.1.1.0"), Value: Null()}},
+				V3: &V3Header{
+					MsgID:           id,
+					MaxSize:         65507,
+					Flags:           v3FlagReportable,
+					SecurityModel:   3,
+					EngineID:        engineID,
+					EngineBoots:     1,
+					EngineTime:      100,
+					ContextEngineID: engineID,
+				},
+			}
+			raw, err := proc.encodeV3Message(pkt, &user)
+			if err != nil {
+				t.Errorf("encode(%d): %v", id, err)
+				return
+			}
+			got, err := proc.decodeV3Message(raw, lookup)
+			if err != nil {
+				t.Errorf("decode(%d): %v", id, err)
+				return
+			}
+			if got.RequestID != id {
+				t.Errorf("RequestID = %d, want %d", got.RequestID, id)
+			}
+		}(int32(i + 1))
+	}
+	wg.Wait()
+}
