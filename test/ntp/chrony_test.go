@@ -82,14 +82,23 @@ func (c chronyClient) query(t *testing.T, addr string, timeoutSec, maxSamples in
 
 func TestChronyInterop(t *testing.T) {
 	client := newChronyClient(t)
+	era2036Target := time.Date(2036, 2, 8, 12, 0, 0, 0, time.UTC)
+
+	const (
+		asymmetricToServer   = 80 * time.Millisecond
+		asymmetricToClient   = 20 * time.Millisecond
+		asymmetricProcessing = 30 * time.Millisecond
+	)
 
 	chronyCases := []struct {
 		name        string
+		listen      func(*testing.T) net.PacketConn
 		setup       func(*ntptest.Server)
 		maxSamples  int
 		timeoutSec  int
 		outcome     chronyOutcome
-		wantOffset  float64
+		wantOffset  func() float64
+		tolerance   float64
 		minRequests int
 		minElapsed  time.Duration
 	}{
@@ -99,7 +108,7 @@ func TestChronyInterop(t *testing.T) {
 			maxSamples:  1,
 			timeoutSec:  4,
 			outcome:     chronyMeasured,
-			wantOffset:  5.0,
+			wantOffset:  func() float64 { return 5.0 },
 			minRequests: 1,
 		},
 		{
@@ -108,7 +117,33 @@ func TestChronyInterop(t *testing.T) {
 			maxSamples:  1,
 			timeoutSec:  4,
 			outcome:     chronyMeasured,
-			wantOffset:  -5.0,
+			wantOffset:  func() float64 { return -5.0 },
+			minRequests: 1,
+		},
+		{
+			name: "ipv6_loopback",
+			listen: func(t *testing.T) net.PacketConn {
+				conn, err := net.ListenPacket("udp6", "[::1]:0")
+				if err != nil {
+					t.Skipf("IPv6 loopback unavailable: %v", err)
+				}
+				return conn
+			},
+			setup:       func(s *ntptest.Server) { s.SetOffset(5 * time.Second) },
+			maxSamples:  1,
+			timeoutSec:  4,
+			outcome:     chronyMeasured,
+			wantOffset:  func() float64 { return 5.0 },
+			minRequests: 1,
+		},
+		{
+			name:        "era_2036_rollover",
+			setup:       func(s *ntptest.Server) { s.SetTime(era2036Target) },
+			maxSamples:  1,
+			timeoutSec:  4,
+			outcome:     chronyMeasured,
+			wantOffset:  func() float64 { return time.Until(era2036Target).Seconds() },
+			tolerance:   2.0,
 			minRequests: 1,
 		},
 		{
@@ -117,8 +152,24 @@ func TestChronyInterop(t *testing.T) {
 			maxSamples:  2,
 			timeoutSec:  5,
 			outcome:     chronyMeasured,
-			wantOffset:  0.0,
+			wantOffset:  func() float64 { return 0.0 },
 			minRequests: 2,
+		},
+		{
+			name: "asymmetric_delay_and_processing",
+			setup: func(s *ntptest.Server) {
+				s.SetNetworkDelay(asymmetricToServer, asymmetricToClient)
+				s.SetOnPacket(func(ex *ntptest.Exchange) {
+					ex.ProcessingDelay = asymmetricProcessing
+				})
+			},
+			maxSamples:  2,
+			timeoutSec:  5,
+			outcome:     chronyMeasured,
+			wantOffset:  func() float64 { return ((asymmetricToServer - asymmetricToClient) / 2).Seconds() },
+			tolerance:   0.012,
+			minRequests: 2,
+			minElapsed:  asymmetricToServer + asymmetricToClient + asymmetricProcessing,
 		},
 		{
 			name: "kod_RATE",
@@ -178,7 +229,15 @@ func TestChronyInterop(t *testing.T) {
 			if tc.outcome == chronyRejected {
 				t.Parallel()
 			}
-			srv := ntptest.NewTestServer(t)
+			var srv *ntptest.Server
+			if tc.listen != nil {
+				srv = ntptest.NewUnstartedServer()
+				srv.Conn = tc.listen(t)
+				srv.Start()
+				t.Cleanup(srv.Close)
+			} else {
+				srv = ntptest.NewTestServer(t)
+			}
 			if tc.setup != nil {
 				tc.setup(srv)
 			}
@@ -188,7 +247,11 @@ func TestChronyInterop(t *testing.T) {
 			case chronyMeasured:
 				require.Equal(t, 0, res.ExitCode, "output:\n%s", res.Output)
 				require.True(t, hasOffset, "missing clock offset in chronyd output:\n%s", res.Output)
-				assert.InDelta(t, tc.wantOffset, offset, 0.5, "output:\n%s", res.Output)
+				tol := tc.tolerance
+				if tol == 0 {
+					tol = 0.5
+				}
+				assert.InDelta(t, tc.wantOffset(), offset, tol, "output:\n%s", res.Output)
 			case chronyRejected:
 				assert.False(t, hasOffset, "unexpected clock offset in chronyd output:\n%s", res.Output)
 				assert.True(t, strings.Contains(res.Output, "No suitable source") || res.ExitCode != 0,
