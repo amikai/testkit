@@ -5,6 +5,7 @@ import (
 	"crypto/hmac"
 	"crypto/md5"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"net/netip"
 	"strings"
@@ -152,6 +153,88 @@ func TestVSAEncodeDecode(t *testing.T) {
 		if _, _, ok := ParseVSA(bad); ok {
 			t.Errorf("ParseVSA(%+v) unexpectedly succeeded", bad)
 		}
+	}
+
+	assertVSAPanics := func(name string, fn func()) {
+		t.Helper()
+		t.Run(name, func(t *testing.T) {
+			defer func() {
+				if recover() == nil {
+					t.Fatalf("VSA(%s) did not panic", name)
+				}
+			}()
+			fn()
+		})
+	}
+	assertVSAPanics("no_sub_attrs", func() { _ = VSA(VendorMicrosoft) })
+	assertVSAPanics("aggregate_over_253", func() {
+		_ = VSA(VendorMicrosoft, VendorAttribute{Type: 1, Value: make([]byte, 248)})
+	})
+	assertVSAPanics("multi_sub_attrs_over_253", func() {
+		_ = VSA(VendorMicrosoft,
+			VendorAttribute{Type: 1, Value: make([]byte, 130)},
+			VendorAttribute{Type: 2, Value: make([]byte, 120)},
+		)
+	})
+}
+
+func TestRFC2865Section71GoldenVector(t *testing.T) {
+	mustHex := func(s string) []byte {
+		b, err := hex.DecodeString(strings.ReplaceAll(s, " ", ""))
+		if err != nil {
+			t.Fatalf("hex: %v", err)
+		}
+		return b
+	}
+
+	const secret = "xyzzy5461"
+	reqWire := mustHex(
+		"01 00 00 38 0f 40 3f 94 73 97 80 57 bd 83 d5 cb " +
+			"98 f4 22 7a 01 06 6e 65 6d 6f 02 12 0d be 70 8d " +
+			"93 d4 13 ce 31 96 e4 3f 78 2a 0a ee 04 06 c0 a8 " +
+			"01 10 05 06 00 00 00 03",
+	)
+	wantRespWire := mustHex(
+		"02 00 00 26 86 fe 22 0e 76 24 ba 2a 10 05 f6 bf " +
+			"9b 55 e0 b2 06 06 00 00 00 01 0f 06 00 00 00 00 " +
+			"0e 06 c0 a8 01 03",
+	)
+
+	req, err := ParsePacket(reqWire)
+	if err != nil {
+		t.Fatalf("ParsePacket(RFC 2865 §7.1): %v", err)
+	}
+	if user, _ := req.GetString(AttrUserName); user != "nemo" {
+		t.Fatalf("User-Name = %q, want nemo", user)
+	}
+	encPW, ok := req.Get(AttrUserPassword)
+	if !ok {
+		t.Fatal("missing User-Password in RFC 2865 §7.1 vector")
+	}
+	gotPW, err := DecryptUserPassword(encPW, req.Authenticator, secret)
+	if err != nil || gotPW != "arctangent" {
+		t.Fatalf("DecryptUserPassword = (%q, %v), want arctangent", gotPW, err)
+	}
+	reEnc, err := EncryptUserPassword("arctangent", req.Authenticator, secret)
+	if err != nil || !bytes.Equal(reEnc, encPW) {
+		t.Fatalf("EncryptUserPassword = (%x, %v), want %x", reEnc, err, encPW)
+	}
+
+	resp := Packet{
+		Code:       CodeAccessAccept,
+		Identifier: req.Identifier,
+		Attributes: []Attribute{
+			Uint32Attr(AttrServiceType, 1),
+			Uint32Attr(15, 0),
+			IPv4Attr(14, netip.MustParseAddr("192.168.1.3")),
+		},
+	}
+	gotRespWire, err := resp.SignResponse(req.Authenticator, secret, false)
+	if err != nil {
+		t.Fatalf("SignResponse: %v", err)
+	}
+	if !bytes.Equal(gotRespWire, wantRespWire) {
+		t.Fatalf("Access-Accept wire =\n%x\nwant\n%x", gotRespWire, wantRespWire)
 	}
 }
 
@@ -345,6 +428,31 @@ func TestSignResponseAndVerifyRequest(t *testing.T) {
 	if err := VerifyRequest(acctWire, "wrong"); !errors.Is(err, ErrBadAuthenticator) {
 		t.Fatalf("VerifyRequest bad Accounting-Request = %v, want ErrBadAuthenticator", err)
 	}
+
+	acctMA := Packet{
+		Code:       CodeAccountingRequest,
+		Identifier: 12,
+		Attributes: []Attribute{
+			Uint32Attr(AttrAcctStatusType, 1),
+			StringAttr(AttrAcctSessionID, "sess-ma"),
+			{Type: AttrMessageAuthenticator, Value: make([]byte, 16)},
+		},
+	}
+	acctMAWire := signAccountingRequestMA(t, acctMA, secret)
+	if err := VerifyRequest(acctMAWire, secret); err != nil {
+		t.Fatalf("VerifyRequest valid Accounting-Request with MA: %v", err)
+	}
+	tampered := append([]byte(nil), acctMAWire...)
+	tampered[len(tampered)-1] ^= 0x01
+	h2 := md5.New()
+	h2.Write(tampered[:4])
+	h2.Write(make([]byte, 16))
+	h2.Write(tampered[HeaderSize:])
+	h2.Write([]byte(secret))
+	copy(tampered[4:20], h2.Sum(nil))
+	if err := VerifyRequest(tampered, secret); !errors.Is(err, ErrBadMessageAuthenticator) {
+		t.Fatalf("VerifyRequest tampered Accounting-Request MA = %v, want ErrBadMessageAuthenticator", err)
+	}
 }
 
 func signAccessRequestMA(t testing.TB, p Packet, secret string) []byte {
@@ -374,6 +482,36 @@ func signAccountingRequest(t testing.TB, p Packet, secret string) []byte {
 	wire, err := p.MarshalBinary()
 	if err != nil {
 		t.Fatalf("MarshalBinary: %v", err)
+	}
+	h := md5.New()
+	h.Write(wire)
+	h.Write([]byte(secret))
+	copy(wire[4:20], h.Sum(nil))
+	return wire
+}
+
+func signAccountingRequestMA(t testing.TB, p Packet, secret string) []byte {
+	t.Helper()
+	p.Authenticator = [16]byte{}
+	wire, err := p.MarshalBinary()
+	if err != nil {
+		t.Fatalf("MarshalBinary: %v", err)
+	}
+	found := false
+	for off := HeaderSize; off < len(wire); {
+		attrLen := int(wire[off+1])
+		if AttrType(wire[off]) == AttrMessageAuthenticator {
+			clear(wire[off+2 : off+18])
+			mac := hmac.New(md5.New, []byte(secret))
+			mac.Write(wire)
+			copy(wire[off+2:off+18], mac.Sum(nil))
+			found = true
+			break
+		}
+		off += attrLen
+	}
+	if !found {
+		t.Fatal("signAccountingRequestMA: packet missing AttrMessageAuthenticator")
 	}
 	h := md5.New()
 	h.Write(wire)

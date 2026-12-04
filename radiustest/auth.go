@@ -57,7 +57,7 @@ type authResult struct {
 	msSuccess     *Attribute
 }
 
-func authenticateRequest(req Packet, secret, userName string, user User, hasUser bool) authResult {
+func authenticateRequest(req Packet, secret, userName string, u user, hasUser bool) authResult {
 	var (
 		msChallenges [][]byte
 		msResponses  [][]byte
@@ -123,7 +123,7 @@ func authenticateRequest(req Packet, secret, userName string, user User, hasUser
 		if err != nil {
 			return authResult{method: AuthPAP}
 		}
-		ok := hasUser && subtle.ConstantTimeCompare([]byte(plain), []byte(user.Password)) == 1
+		ok := hasUser && subtle.ConstantTimeCompare([]byte(plain), []byte(u.Password)) == 1
 		return authResult{
 			method:        AuthPAP,
 			password:      plain,
@@ -154,7 +154,7 @@ func authenticateRequest(req Packet, secret, userName string, user User, hasUser
 		digest := chapPasswords[0][1:17]
 		h := md5.New()
 		h.Write([]byte{ident})
-		h.Write([]byte(user.Password))
+		h.Write([]byte(u.Password))
 		h.Write(challenge)
 		ok := subtle.ConstantTimeCompare(h.Sum(nil), digest) == 1
 		return authResult{
@@ -177,11 +177,12 @@ func authenticateRequest(req Packet, secret, userName string, user User, hasUser
 		ident := resp[0]
 		peerChallenge := resp[2:18]
 		ntResp := resp[26:50]
-		expected := generateNTResponse(authChallenge, peerChallenge, []byte(userName), []byte(user.Password))
+		bareUser := []byte(userName[strings.LastIndexByte(userName, '\\')+1:])
+		expected := generateNTResponse(authChallenge, peerChallenge, bareUser, []byte(u.Password))
 		if subtle.ConstantTimeCompare(expected[:], ntResp) != 1 {
 			return authResult{method: AuthMSCHAPv2}
 		}
-		authResp := generateAuthenticatorResponse([]byte(user.Password), expected[:], peerChallenge, authChallenge, []byte(userName))
+		authResp := generateAuthenticatorResponse([]byte(u.Password), expected[:], peerChallenge, authChallenge, bareUser)
 		val := make([]byte, 1+len(authResp))
 		val[0] = ident
 		copy(val[1:], authResp)

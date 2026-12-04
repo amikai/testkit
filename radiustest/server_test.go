@@ -302,6 +302,23 @@ func TestAccountingAndRequireMessageAuthenticator(t *testing.T) {
 	if ps, ok := acctResp.GetString(AttrProxyState); !ok || ps != "acct-ps" {
 		t.Fatalf("Accounting-Response Proxy-State = %q (%v), want acct-ps", ps, ok)
 	}
+
+	acctMAPkt := Packet{
+		Code:       CodeAccountingRequest,
+		Identifier: 4,
+		Attributes: []Attribute{
+			Uint32Attr(AttrAcctStatusType, 1),
+			StringAttr(AttrAcctSessionID, "acct-43"),
+			{Type: AttrMessageAuthenticator, Value: make([]byte, 16)},
+		},
+	}
+	acctMAWire := signAccountingRequestMA(t, acctMAPkt, secret)
+	var acctMAAuth [16]byte
+	copy(acctMAAuth[:], acctMAWire[4:20])
+	acctMAResp := verifyResponseWire(t, exchangeUDP(t, srv.Addr, acctMAWire), acctMAAuth, secret, true)
+	if acctMAResp.Code != CodeAccountingResponse || acctMAResp.Identifier != 4 {
+		t.Fatalf("acctMAResp = %v id=%d, want Accounting-Response id=4", acctMAResp.Code, acctMAResp.Identifier)
+	}
 }
 
 func TestOnPacketOverridesAndFaultInjection(t *testing.T) {
@@ -399,13 +416,21 @@ type recordingTB struct {
 	mu     sync.Mutex
 	errors []string
 	logs   []string
+	errCh  chan struct{}
 }
 
 func (r *recordingTB) Helper() {}
 func (r *recordingTB) Errorf(format string, args ...any) {
 	r.mu.Lock()
 	r.errors = append(r.errors, fmt.Sprintf(format, args...))
+	ch := r.errCh
 	r.mu.Unlock()
+	if ch != nil {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
 }
 func (r *recordingTB) Logf(format string, args ...any) {
 	r.mu.Lock()
@@ -674,13 +699,13 @@ func TestLifecycleAndEdgeCases(t *testing.T) {
 		_ = cliConn.Close()
 	}
 
-	rec := &recordingTB{TB: t}
-	fc := &failingReadConn{err: errors.New("boom read"), readCh: make(chan struct{})}
+	rec := &recordingTB{TB: t, errCh: make(chan struct{}, 1)}
+	fc := &failingReadConn{err: errors.New("boom read")}
 	fs := NewUnstartedServer("secret")
 	fs.t = rec
 	fs.Conn = fc
 	fs.Start()
-	<-fc.readCh
+	<-rec.errCh
 	fs.Close()
 	if fc.calls.Load() != 1 {
 		t.Fatalf("ReadFrom calls = %d, want 1", fc.calls.Load())
@@ -761,15 +786,12 @@ func (nilAddrConn) LocalAddr() net.Addr { return nil }
 func (nilAddrConn) Close() error        { return nil }
 
 type failingReadConn struct {
-	err    error
-	calls  atomic.Int32
-	readCh chan struct{}
-	once   sync.Once
+	err   error
+	calls atomic.Int32
 }
 
 func (c *failingReadConn) ReadFrom([]byte) (int, net.Addr, error) {
 	c.calls.Add(1)
-	c.once.Do(func() { close(c.readCh) })
 	return 0, nil, c.err
 }
 func (c *failingReadConn) WriteTo(p []byte, _ net.Addr) (int, error) { return len(p), nil }

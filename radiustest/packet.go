@@ -132,15 +132,21 @@ func IPv4Attr(t AttrType, ip netip.Addr) Attribute {
 }
 
 // VSA builds a Vendor-Specific (type 26) Attribute containing vendorID followed
-// by RFC 2865 §5.26 vendor sub-attributes. Panics if any sub-attribute value
-// exceeds 253 bytes.
+// by one or more RFC 2865 §5.26 vendor sub-attributes. Panics if subAttrs is
+// empty or if the encoded VSA value exceeds 253 bytes.
 func VSA(vendorID uint32, subAttrs ...VendorAttribute) Attribute {
+	if len(subAttrs) == 0 {
+		panic("radiustest: VSA requires at least one sub-attribute")
+	}
 	total := 4
 	for _, sa := range subAttrs {
 		if len(sa.Value) > maxAttrValueLen {
 			panic(fmt.Sprintf("radiustest: VSA sub-attribute %d value length %d exceeds %d", sa.Type, len(sa.Value), maxAttrValueLen))
 		}
 		total += 2 + len(sa.Value)
+	}
+	if total > maxAttrValueLen {
+		panic(fmt.Sprintf("radiustest: VSA encoded value length %d exceeds %d", total, maxAttrValueLen))
 	}
 	val := make([]byte, total)
 	binary.BigEndian.PutUint32(val[:4], vendorID)
@@ -241,7 +247,8 @@ func (p *Packet) Add(a Attribute) {
 	p.Attributes = append(p.Attributes, cloneAttr(a))
 }
 
-// Set replaces all existing attributes of type a.Type with a defensive copy of a.
+// Set replaces all existing attributes of type a.Type with a defensive copy of a,
+// mutating p.Attributes in place.
 func (p *Packet) Set(a Attribute) {
 	cloned := cloneAttr(a)
 	dst := p.Attributes[:0]
@@ -258,11 +265,13 @@ func (p *Packet) Set(a Attribute) {
 	}
 	if !replaced {
 		dst = append(dst, cloned)
+	} else {
+		clear(p.Attributes[len(dst):])
 	}
 	p.Attributes = dst
 }
 
-// Del removes all attributes with type t.
+// Del removes all attributes with type t, mutating p.Attributes in place.
 func (p *Packet) Del(t AttrType) {
 	dst := p.Attributes[:0]
 	for _, cur := range p.Attributes {
@@ -304,7 +313,9 @@ func (p Packet) MarshalBinary() ([]byte, error) {
 // SignResponse encodes p as a RADIUS response signed against reqAuth and secret.
 // When withMessageAuth is true, Message-Authenticator is placed as the first
 // attribute (draft-ietf-radext-deprecating-radius) and computed with HMAC-MD5
-// before the Response Authenticator.
+// before the Response Authenticator. When withMessageAuth is false, any
+// caller-supplied AttrMessageAuthenticator in p.Attributes is preserved verbatim
+// for fault-injection tests.
 func (p Packet) SignResponse(reqAuth [16]byte, secret string, withMessageAuth bool) ([]byte, error) {
 	out := Packet{
 		Code:          p.Code,
@@ -424,7 +435,13 @@ func VerifyRequest(raw []byte, secret string) error {
 
 	if maValOff != -1 {
 		mac := hmac.New(md5.New, []byte(secret))
-		mac.Write(pkt[:maValOff])
+		if Code(pkt[0]) == CodeAccountingRequest {
+			mac.Write(pkt[:4])
+			mac.Write(zeros[:])
+			mac.Write(pkt[HeaderSize:maValOff])
+		} else {
+			mac.Write(pkt[:maValOff])
+		}
 		mac.Write(zeros[:])
 		mac.Write(pkt[maValOff+16:])
 		if subtle.ConstantTimeCompare(mac.Sum(nil), pkt[maValOff:maValOff+16]) != 1 {

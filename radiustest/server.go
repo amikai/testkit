@@ -24,8 +24,7 @@ const (
 	actionRaw
 )
 
-// User holds credentials and reply attributes registered on a Server.
-type User struct {
+type user struct {
 	Password string
 	Reply    []Attribute
 }
@@ -34,7 +33,7 @@ type serverConfig struct {
 	delay              time.Duration
 	requireMessageAuth bool
 	onPacket           func(*Exchange)
-	users              map[string]User
+	users              map[string]user
 }
 
 // Exchange describes a received RADIUS request and its mutable reply plan
@@ -62,7 +61,8 @@ type Exchange struct {
 
 	// SignMessageAuth controls whether Response includes Message-Authenticator.
 	// Defaults to true when the request contained Message-Authenticator or when
-	// the server requires it on Access-Request packets.
+	// the server requires it on Access-Request packets. Hooks may set it to true
+	// to emit draft-ietf-radext-deprecating-radius replies for unsigned requests.
 	SignMessageAuth bool
 
 	// ProcessingDelay adds a close-aware wait before transmitting the reply.
@@ -81,7 +81,9 @@ func (e *Exchange) Drop() {
 }
 
 // Accept replaces Response with an Access-Accept carrying attrs plus echoed
-// Proxy-State attributes from the request.
+// Proxy-State attributes from the request. It clears any default attributes,
+// including generated MS-CHAP2-Success; use ex.Response.Add to extend an
+// already-accepted reply instead.
 // The last call among Accept, Reject, Challenge, Drop, and SendRaw wins.
 func (e *Exchange) Accept(attrs ...Attribute) {
 	e.setResponse(CodeAccessAccept, attrs)
@@ -273,13 +275,13 @@ func (s *Server) Close() {
 // SetUser registers or replaces a user with password and optional Access-Accept
 // reply attributes. Attribute slices are copied defensively.
 func (s *Server) SetUser(username, password string, reply ...Attribute) {
-	u := User{
+	u := user{
 		Password: password,
 		Reply:    cloneAttrs(reply),
 	}
 	s.mu.Lock()
 	if s.cfg.users == nil {
-		s.cfg.users = make(map[string]User)
+		s.cfg.users = make(map[string]user)
 	}
 	s.cfg.users[username] = u
 	s.mu.Unlock()
@@ -412,7 +414,7 @@ type packetInput struct {
 	raw             []byte
 	secret          string
 	userName        string
-	user            User
+	user            user
 	hasUser         bool
 	signMessageAuth bool
 	delay           time.Duration

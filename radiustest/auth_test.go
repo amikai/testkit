@@ -101,7 +101,7 @@ func TestMSCHAPv2RFC2759Vector(t *testing.T) {
 			),
 		},
 	}
-	res := authenticateRequest(req, "secret", "User", User{Password: "clientPass"}, true)
+	res := authenticateRequest(req, "secret", "User", user{Password: "clientPass"}, true)
 	if res.method != AuthMSCHAPv2 || !res.authenticated || res.msSuccess == nil {
 		t.Fatalf("authenticateRequest(MS-CHAPv2) = %+v", res)
 	}
@@ -112,12 +112,31 @@ func TestMSCHAPv2RFC2759Vector(t *testing.T) {
 	if subs[0].Value[0] != 0x2a || string(subs[0].Value[1:]) != wantAuthResponse {
 		t.Fatalf("MS-CHAP2-Success = ident=%#x str=%q, want ident=0x2a str=%q", subs[0].Value[0], subs[0].Value[1:], wantAuthResponse)
 	}
+
+	domainReq := Packet{
+		Code: CodeAccessRequest,
+		Attributes: []Attribute{
+			StringAttr(AttrUserName, `CORP\User`),
+			VSA(VendorMicrosoft,
+				VendorAttribute{Type: msAttrCHAPChallenge, Value: authChallenge},
+				VendorAttribute{Type: msAttrCHAP2Response, Value: msResp},
+			),
+		},
+	}
+	domainRes := authenticateRequest(domainReq, "secret", `CORP\User`, user{Password: "clientPass"}, true)
+	if domainRes.method != AuthMSCHAPv2 || !domainRes.authenticated || domainRes.msSuccess == nil {
+		t.Fatalf("authenticateRequest(CORP\\User) = %+v", domainRes)
+	}
+	_, dSubs, dOK := ParseVSA(*domainRes.msSuccess)
+	if !dOK || len(dSubs) != 1 || string(dSubs[0].Value[1:]) != wantAuthResponse {
+		t.Fatalf("domain MS-CHAP2-Success = %+v, want %q", dSubs, wantAuthResponse)
+	}
 }
 
 func TestAuthenticateRequestPAPCHAPAndEdgeCases(t *testing.T) {
 	secret := "shared"
 	reqAuth := [16]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
-	user := User{Password: "hunter2"}
+	u := user{Password: "hunter2"}
 
 	encOK, _ := EncryptUserPassword("hunter2", reqAuth, secret)
 	papReq := Packet{
@@ -125,17 +144,17 @@ func TestAuthenticateRequestPAPCHAPAndEdgeCases(t *testing.T) {
 		Authenticator: reqAuth,
 		Attributes:    []Attribute{StringAttr(AttrUserName, "alice"), {Type: AttrUserPassword, Value: encOK}},
 	}
-	if res := authenticateRequest(papReq, secret, "alice", user, true); res.method != AuthPAP || !res.authenticated || res.password != "hunter2" {
+	if res := authenticateRequest(papReq, secret, "alice", u, true); res.method != AuthPAP || !res.authenticated || res.password != "hunter2" {
 		t.Fatalf("PAP valid = %+v", res)
 	}
-	if res := authenticateRequest(papReq, secret, "alice", User{}, false); res.method != AuthPAP || res.authenticated || res.password != "hunter2" {
+	if res := authenticateRequest(papReq, secret, "alice", user{}, false); res.method != AuthPAP || res.authenticated || res.password != "hunter2" {
 		t.Fatalf("PAP unknown user = %+v", res)
 	}
-	if res := authenticateRequest(papReq, secret, "alice", User{Password: "wrong"}, true); res.method != AuthPAP || res.authenticated || res.password != "hunter2" {
+	if res := authenticateRequest(papReq, secret, "alice", user{Password: "wrong"}, true); res.method != AuthPAP || res.authenticated || res.password != "hunter2" {
 		t.Fatalf("PAP wrong pw = %+v", res)
 	}
 	badPAP := Packet{Code: CodeAccessRequest, Authenticator: reqAuth, Attributes: []Attribute{{Type: AttrUserPassword, Value: []byte("short")}}}
-	if res := authenticateRequest(badPAP, secret, "alice", user, true); res.method != AuthPAP || res.authenticated || res.password != "" {
+	if res := authenticateRequest(badPAP, secret, "alice", u, true); res.method != AuthPAP || res.authenticated || res.password != "" {
 		t.Fatalf("PAP malformed = %+v", res)
 	}
 
@@ -155,7 +174,7 @@ func TestAuthenticateRequestPAPCHAPAndEdgeCases(t *testing.T) {
 			{Type: AttrCHAPChallenge, Value: challenge},
 		},
 	}
-	if res := authenticateRequest(chapExplicit, secret, "alice", user, true); res.method != AuthCHAP || !res.authenticated {
+	if res := authenticateRequest(chapExplicit, secret, "alice", u, true); res.method != AuthCHAP || !res.authenticated {
 		t.Fatalf("CHAP explicit = %+v", res)
 	}
 
@@ -164,15 +183,15 @@ func TestAuthenticateRequestPAPCHAPAndEdgeCases(t *testing.T) {
 		Authenticator: reqAuth,
 		Attributes:    []Attribute{{Type: AttrCHAPPassword, Value: chapHash(6, "hunter2", reqAuth[:])}},
 	}
-	if res := authenticateRequest(chapFallback, secret, "alice", user, true); res.method != AuthCHAP || !res.authenticated {
+	if res := authenticateRequest(chapFallback, secret, "alice", u, true); res.method != AuthCHAP || !res.authenticated {
 		t.Fatalf("CHAP fallback = %+v", res)
 	}
-	if res := authenticateRequest(chapFallback, secret, "alice", User{Password: "other"}, true); res.method != AuthCHAP || res.authenticated {
+	if res := authenticateRequest(chapFallback, secret, "alice", user{Password: "other"}, true); res.method != AuthCHAP || res.authenticated {
 		t.Fatalf("CHAP wrong pw = %+v", res)
 	}
 
 	badCHAP := Packet{Code: CodeAccessRequest, Attributes: []Attribute{{Type: AttrCHAPPassword, Value: make([]byte, 16)}}}
-	if res := authenticateRequest(badCHAP, secret, "alice", user, true); res.method != AuthCHAP || res.authenticated {
+	if res := authenticateRequest(badCHAP, secret, "alice", u, true); res.method != AuthCHAP || res.authenticated {
 		t.Fatalf("CHAP malformed = %+v", res)
 	}
 	emptyChallCHAP := Packet{
@@ -182,7 +201,7 @@ func TestAuthenticateRequestPAPCHAPAndEdgeCases(t *testing.T) {
 			{Type: AttrCHAPChallenge, Value: []byte{}},
 		},
 	}
-	if res := authenticateRequest(emptyChallCHAP, secret, "alice", user, true); res.method != AuthCHAP || res.authenticated {
+	if res := authenticateRequest(emptyChallCHAP, secret, "alice", u, true); res.method != AuthCHAP || res.authenticated {
 		t.Fatalf("CHAP empty challenge = %+v", res)
 	}
 	dupChallCHAP := Packet{
@@ -193,7 +212,7 @@ func TestAuthenticateRequestPAPCHAPAndEdgeCases(t *testing.T) {
 			{Type: AttrCHAPChallenge, Value: challenge},
 		},
 	}
-	if res := authenticateRequest(dupChallCHAP, secret, "alice", user, true); res.method != AuthCHAP || res.authenticated {
+	if res := authenticateRequest(dupChallCHAP, secret, "alice", u, true); res.method != AuthCHAP || res.authenticated {
 		t.Fatalf("CHAP duplicate challenge = %+v", res)
 	}
 
@@ -227,7 +246,7 @@ func TestAuthenticateRequestPAPCHAPAndEdgeCases(t *testing.T) {
 		},
 	}
 	for i, pkt := range badMSCases {
-		if res := authenticateRequest(pkt, secret, "alice", user, true); res.method != AuthMSCHAPv2 || res.authenticated {
+		if res := authenticateRequest(pkt, secret, "alice", u, true); res.method != AuthMSCHAPv2 || res.authenticated {
 			t.Fatalf("bad MS-CHAPv2 case %d = %+v, want unauthenticated MS-CHAPv2", i, res)
 		}
 	}
@@ -240,12 +259,12 @@ func TestAuthenticateRequestPAPCHAPAndEdgeCases(t *testing.T) {
 			{Type: AttrCHAPPassword, Value: chapHash(6, "hunter2", reqAuth[:])},
 		},
 	}
-	if res := authenticateRequest(conflict, secret, "alice", user, true); res.method != AuthCHAP || res.authenticated {
+	if res := authenticateRequest(conflict, secret, "alice", u, true); res.method != AuthCHAP || res.authenticated {
 		t.Fatalf("conflict CHAP+PAP = %+v, want CHAP unauthenticated", res)
 	}
 
 	noneReq := Packet{Code: CodeAccessRequest, Attributes: []Attribute{StringAttr(AttrUserName, "alice")}}
-	if res := authenticateRequest(noneReq, secret, "alice", user, true); res.method != AuthNone || res.authenticated {
+	if res := authenticateRequest(noneReq, secret, "alice", u, true); res.method != AuthNone || res.authenticated {
 		t.Fatalf("AuthNone = %+v", res)
 	}
 }

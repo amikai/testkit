@@ -38,8 +38,10 @@
 // Proxy-State, and Vendor-Specific attributes), MS-CHAPv2 (RFC 2548 and
 // RFC 2759 Microsoft VSA 311 sub-attributes 11, 25, and 26), Accounting-Request
 // (RFC 2866), and Message-Authenticator verification and response signing
-// (RFC 3579 and draft-ietf-radext-deprecating-radius). EAP, CoA and Disconnect
-// (RFC 5176), and RadSec (TCP/TLS) are out of scope.
+// (RFC 3579 and draft-ietf-radext-deprecating-radius). SetUser matches the full
+// User-Name attribute; MS-CHAPv2 strips any leading DOMAIN\ prefix when hashing
+// per RFC 2759 §8.2. EAP, CoA and Disconnect (RFC 5176), and RadSec (TCP/TLS)
+// are out of scope.
 //
 // # Concurrency and synctest
 //
