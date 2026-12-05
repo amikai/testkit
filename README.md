@@ -15,6 +15,7 @@ Zero-dependency Go test doubles for network protocols, in the style of `net/http
 | [`smtptest`](./smtptest) | SMTP / ESMTP | Plaintext, STARTTLS, implicit TLS, PLAIN/LOGIN/CRAM-MD5 AUTH, failure transcripts, `WaitFor` |
 | [`snmptest`](./snmptest) | SNMP v1/v2c/v3 (UDP) | Agent (`Get`/`GetNext`/`GetBulk`/`Set`) & trap/inform receiver, USM auth/priv, fault hooks |
 | [`syslogtest`](./syslogtest) | Syslog (UDP/TCP/TLS) | RFC 5424 & RFC 3164 collector, auto-framing, `WaitFor`, preserves `ParseErr` on malformed frames |
+| [`wiretest`](./wiretest) | Virtual net (UDP/TCP) | In-memory `PacketConn` & `PipeListener`, deterministic delay, jitter, drop, MTU, and disconnect faults for `testing/synctest` |
 
 ## Quick start
 
@@ -76,12 +77,38 @@ msg, err := srv.WaitFor(ctx, func(m syslogtest.Message) bool {
 })
 ```
 
+### wiretest
+
+```go
+synctest.Test(t, func(t *testing.T) {
+	srvConn, cliConn := wiretest.NewPacketPair(12301, 12302)
+	defer cliConn.Close()
+
+	srv := ntptest.NewUnstartedServer()
+	srv.Conn = wiretest.WrapPacketConn(srvConn, wiretest.PacketFault{
+		DropFirst: 1,
+		Delay:     50 * time.Millisecond,
+		Direction: wiretest.Inbound,
+	})
+	srv.Start()
+	defer srv.Close()
+
+	// Stream protocols use wiretest.NewPipeListener and wiretest.WrapListener.
+	pipe := wiretest.NewPipeListener()
+	ln := wiretest.WrapListener(pipe, wiretest.StreamFault{
+		Delay:      20 * time.Millisecond,
+		MaxSegment: 8,
+	})
+	defer ln.Close()
+})
+```
+
 ## Design notes
 
 - **Zero dependencies**: the root module uses only the Go standard library.
 - **Automatic cleanup**: `NewTest*` constructors bind loopback ports and register `t.Cleanup`.
 - **Fault injection**: use `SetOnPacket` / `SetOnExchange` to drop packets, add latency, override replies, or send raw bytes.
-- **`testing/synctest` ready**: use `NewUnstarted*` with an in-memory `net.PacketConn` or `net.Listener` (such as `smtptest.NewPipeListener`) for virtual-clock tests.
+- **`testing/synctest` ready.** Use `NewUnstarted*` with `wiretest.NewPacketPair` or `wiretest.NewPipeListener` for virtual-clock tests. Wrap them with `wiretest.WrapPacketConn` or `wiretest.WrapListener` to inject deterministic network faults.
 
 See each package's GoDoc (`go doc github.com/amikai/testkit/<pkg>`) for full API details, protocol scope, and hook rules.
 

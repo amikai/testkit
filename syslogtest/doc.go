@@ -64,6 +64,8 @@
 // NewUDPServer, NewTCPServer, NewTLSServer, their NewTest*Server variants, and
 // Start with no injected endpoint bind real OS sockets and must not be used
 // inside a testing/synctest bubble. For deterministic virtual-clock tests,
-// create the server, channels, and an in-memory net.PacketConn or net.Listener
-// inside the bubble with NewUnstartedServer before calling Start.
+// create the server with NewUnstartedServer and assign a wiretest.NewPacketPair
+// endpoint to PacketConn or a wiretest.NewPipeListener to Listener inside the
+// bubble before calling Start. Wrap them with wiretest.WrapPacketConn or
+// wiretest.WrapListener to inject deterministic network faults.
 package syslogtest

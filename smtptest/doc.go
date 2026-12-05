@@ -182,11 +182,11 @@
 //
 // The New* constructors and Start with no Listener bind real OS sockets and
 // must not be used inside a testing/synctest bubble. For deterministic
-// virtual-clock tests, create a PipeListener and a server inside the bubble
-// and dial with the listener's DialContext:
+// virtual-clock tests, create a wiretest.PipeListener and a server inside the
+// bubble and dial with the listener's DialContext:
 //
 //	synctest.Test(t, func(t *testing.T) {
-//		ln := smtptest.NewPipeListener()
+//		ln := wiretest.NewPipeListener()
 //		srv := smtptest.NewUnstartedServer()
 //		srv.Listener = ln
 //		srv.Start()
@@ -200,8 +200,9 @@
 //		// ...
 //	})
 //
-// Pass ln.DialContext to clients that take a dial function. For implicit
-// TLS the dialed connection is raw, so wrap it with tls.Client and
-// srv.ClientTLSConfig(). A server from NewUnstartedServer has no test bound
-// to it and records no transcript.
+// Wrap the listener with wiretest.WrapListener to inject deterministic stream
+// delay, segmentation, or mid-connection disconnects. Pass ln.DialContext to
+// clients that take a dial function. For implicit TLS the dialed connection is
+// raw, so wrap it with tls.Client and srv.ClientTLSConfig(). A server from
+// NewUnstartedServer has no test bound to it and records no transcript.
 package smtptest

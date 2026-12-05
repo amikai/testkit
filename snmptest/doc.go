@@ -82,6 +82,8 @@
 // NewAgent, NewTestAgent, NewTrapReceiver, NewTestTrapReceiver, and Start with
 // a nil Conn bind real UDP sockets and must not be used inside a
 // testing/synctest bubble. For deterministic virtual-clock tests, construct an
-// unstarted Agent or TrapReceiver and assign an in-memory net.PacketConn to
-// Conn before calling Start.
+// unstarted Agent or TrapReceiver and assign an endpoint from
+// wiretest.NewPacketPair to Conn inside the bubble before calling Start. Wrap
+// Conn with wiretest.WrapPacketConn to inject deterministic delay, jitter,
+// drops, or MTU truncation.
 package snmptest

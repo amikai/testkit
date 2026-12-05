@@ -47,6 +47,8 @@
 //
 // NewServer and NewTestServer bind real UDP sockets and must not be used inside
 // a testing/synctest bubble. For deterministic virtual-clock tests, construct a
-// server with NewUnstartedServer and assign an in-memory net.PacketConn to Conn
-// before calling Start.
+// server with NewUnstartedServer and assign an endpoint from
+// wiretest.NewPacketPair to Conn inside the bubble before calling Start. Wrap
+// Conn with wiretest.WrapPacketConn to inject deterministic delay, jitter,
+// drops, or MTU truncation.
 package ntptest
