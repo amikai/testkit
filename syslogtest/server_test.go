@@ -734,7 +734,6 @@ func TestSynctestWireFaultStream(t *testing.T) {
 			t.Fatalf("unexpected FRAG1 msg: %+v", got1)
 		}
 
-		// Second frame exceeds DisconnectAfterBytes and disconnects mid-frame.
 		if _, err := c1.Write([]byte(frame2)); err == nil {
 			t.Fatal("expected write error on mid-frame disconnect, got nil")
 		}
@@ -744,7 +743,6 @@ func TestSynctestWireFaultStream(t *testing.T) {
 			t.Fatalf("Count after mid-frame disconnect = %d, want 1", got)
 		}
 
-		// Clear fault and deliver cleanly on a reconnected stream.
 		fln.SetFault(wiretest.StreamFault{})
 		c2, err := pipe.DialContext(t.Context(), "tcp", srv.Addr)
 		if err != nil {

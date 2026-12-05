@@ -276,7 +276,6 @@ func TestPacketConnShortReadTruncationAndZoneCopy(t *testing.T) {
 		defer srv.Close()
 		defer cli.Close()
 
-		// Mutating input addresses must not affect stored endpoint addresses.
 		cliAddr.Port = 9999
 		cliAddr.Zone = "mutated"
 

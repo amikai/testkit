@@ -108,7 +108,7 @@ synctest.Test(t, func(t *testing.T) {
 - **Zero dependencies**: the root module uses only the Go standard library.
 - **Automatic cleanup**: `NewTest*` constructors bind loopback ports and register `t.Cleanup`.
 - **Fault injection**: use `SetOnPacket` / `SetOnExchange` to drop packets, add latency, override replies, or send raw bytes.
-- **`testing/synctest` ready.** Use `NewUnstarted*` with `wiretest.NewPacketPair` or `wiretest.NewPipeListener` for virtual-clock tests. Wrap them with `wiretest.WrapPacketConn` or `wiretest.WrapListener` to inject deterministic network faults.
+- **`testing/synctest` ready**: use `NewUnstarted*` with `wiretest.NewPacketPair` or `wiretest.NewPipeListener` for virtual-clock tests, and wrap them with `wiretest.WrapPacketConn` or `wiretest.WrapListener` for deterministic network faults.
 
 See each package's GoDoc (`go doc github.com/amikai/testkit/<pkg>`) for full API details, protocol scope, and hook rules.
 

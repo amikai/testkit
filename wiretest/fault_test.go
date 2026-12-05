@@ -1242,7 +1242,6 @@ func TestFaultWrappersConcurrentRace(t *testing.T) {
 				_ = w.Close()
 			}()
 
-			// Drain srv so writers never stall on full ring buffer.
 			drainDone := make(chan struct{})
 			go func() {
 				defer close(drainDone)

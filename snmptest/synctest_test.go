@@ -347,7 +347,6 @@ func TestSynctestWireFaultRetryAndMTU(t *testing.T) {
 			t.Fatalf("retry GET response = (%+v, %v)", resp, err)
 		}
 
-		// Truncate a SET datagram via MTU; agent ignores malformed BER without mutating MIB.
 		faulty.SetFault(wiretest.PacketFault{
 			MTU:       12,
 			Direction: wiretest.Inbound,
@@ -370,7 +369,6 @@ func TestSynctestWireFaultRetryAndMTU(t *testing.T) {
 			t.Fatalf("truncated SET err = %v, want os.ErrDeadlineExceeded", err)
 		}
 
-		// Clear fault and confirm agent is healthy and MIB value is unchanged.
 		faulty.SetFault(wiretest.PacketFault{})
 		if _, err := cliConn.Write(getWire); err != nil {
 			t.Fatal(err)
