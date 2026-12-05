@@ -25,8 +25,9 @@ import (
 //
 // The New* constructors, and Start or StartTLS with a nil Listener, bind real
 // OS sockets and must not be used inside a testing/synctest bubble. Inside a
-// bubble, construct a server with NewUnstartedServer, assign a PipeListener to
-// Listener before calling Start, and dial with the listener's DialContext.
+// bubble, construct a server with NewUnstartedServer, assign a
+// wiretest.PipeListener (aliased as PipeListener) to Listener before calling
+// Start, and dial with the listener's DialContext.
 type Server struct {
 	// Addr is the dialable address populated by Start (read-only afterward).
 	// Unspecified IP addresses rewrite to 127.0.0.1:<port> or [::1]:<port>.

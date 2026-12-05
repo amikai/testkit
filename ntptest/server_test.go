@@ -15,7 +15,7 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/amikai/testkit/internal/memconn"
+	"github.com/amikai/testkit/wiretest"
 )
 
 type ntpResult struct {
@@ -131,9 +131,9 @@ func validateNormalReply(t testing.TB, res ntpResult) {
 	}
 }
 
-func startMemServer(t *testing.T) (*Server, *memconn.Conn) {
+func startMemServer(t *testing.T) (*Server, *wiretest.PacketConn) {
 	t.Helper()
-	srvConn, cliConn := memconn.NewPair(12301, 12302)
+	srvConn, cliConn := wiretest.NewPacketPair(12301, 12302)
 	srv := NewUnstartedServer()
 	srv.t = t
 	srv.Conn = srvConn
@@ -340,6 +340,66 @@ func TestSynctestProcessingAndAsymmetricNetworkDelay(t *testing.T) {
 		srv.Close()
 		if elapsed := time.Since(startClose); elapsed != 0 {
 			t.Fatalf("Close after drop took %v, want 0 (Drop must skip delays)", elapsed)
+		}
+	})
+}
+
+func TestSynctestWireFaultRetryAndDelay(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		srvConn, cliConn := wiretest.NewPacketPair(12301, 12302)
+		defer cliConn.Close()
+
+		faulty := wiretest.WrapPacketConn(srvConn, wiretest.PacketFault{
+			DropFirst: 2,
+			Delay:     50 * time.Millisecond,
+			Direction: wiretest.Inbound,
+		})
+		srv := NewUnstartedServer()
+		srv.t = t
+		srv.Conn = faulty
+		srv.Start()
+		defer srv.Close()
+
+		const nonce Timestamp = 0x1122334455667788
+		wire, err := (Packet{Version: 4, Mode: ModeClient, TransmitTime: nonce}).MarshalBinary()
+		if err != nil {
+			t.Fatalf("marshal request: %v", err)
+		}
+
+		const attemptTimeout = 100 * time.Millisecond
+		buf := make([]byte, 2048)
+		start := time.Now()
+
+		for attempt := 1; attempt <= 2; attempt++ {
+			if _, err := cliConn.Write(wire); err != nil {
+				t.Fatalf("attempt %d write: %v", attempt, err)
+			}
+			_ = cliConn.SetReadDeadline(time.Now().Add(attemptTimeout))
+			if _, err := cliConn.Read(buf); !errors.Is(err, os.ErrDeadlineExceeded) {
+				t.Fatalf("attempt %d read err = %v, want os.ErrDeadlineExceeded", attempt, err)
+			}
+		}
+
+		if _, err := cliConn.Write(wire); err != nil {
+			t.Fatalf("attempt 3 write: %v", err)
+		}
+		_ = cliConn.SetReadDeadline(time.Now().Add(attemptTimeout))
+		n, err := cliConn.Read(buf)
+		if err != nil {
+			t.Fatalf("attempt 3 read: %v", err)
+		}
+		if elapsed := time.Since(start); elapsed != 2*attemptTimeout+50*time.Millisecond {
+			t.Fatalf("total elapsed = %v, want %v", elapsed, 2*attemptTimeout+50*time.Millisecond)
+		}
+		resp, err := ParsePacket(buf[:n])
+		if err != nil {
+			t.Fatalf("parse response: %v", err)
+		}
+		if resp.Mode != ModeServer || resp.OriginTime != nonce {
+			t.Fatalf("unexpected response: %+v", resp)
+		}
+		if got := srv.RequestCount(); got != 1 {
+			t.Fatalf("RequestCount = %d, want 1", got)
 		}
 	})
 }
@@ -653,7 +713,7 @@ func TestLifecycleCloseEdgeCasesAndZeroValue(t *testing.T) {
 		{&net.UDPAddr{IP: net.IPv4zero, Port: 12345}, "127.0.0.1:12345"},
 		{&net.UDPAddr{IP: net.IPv6unspecified, Port: 12346}, "[::1]:12346"},
 	} {
-		srvConn, cliConn := memconn.NewPairWithAddrs(tc.local, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1).To4(), Port: 12302})
+		srvConn, cliConn := wiretest.NewPacketPairWithAddrs(tc.local, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1).To4(), Port: 12302})
 		s := NewUnstartedServer()
 		s.Conn = srvConn
 		s.Start()

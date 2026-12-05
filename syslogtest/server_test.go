@@ -22,7 +22,7 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/amikai/testkit/internal/memconn"
+	"github.com/amikai/testkit/wiretest"
 )
 
 func TestServerUDP(t *testing.T) {
@@ -591,7 +591,7 @@ func TestServerMismatchedProtocolLogsWithoutFailing(t *testing.T) {
 func TestServerSynctestDeterministic(t *testing.T) {
 	t.Run("UDP_TimeoutArrivalResetAndPartialClose", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			srvConn, cliConn := memconn.NewPair(51401, 51402)
+			srvConn, cliConn := wiretest.NewPacketPair(51401, 51402)
 			srv := NewUnstartedServer()
 			srv.PacketConn = srvConn
 			srv.Start()
@@ -657,7 +657,7 @@ func TestServerSynctestDeterministic(t *testing.T) {
 			clientPool := x509.NewCertPool()
 			clientPool.AddCert(clientLeaf)
 
-			ln := newMemListener()
+			ln := wiretest.NewPipeListener()
 			srv := NewUnstartedServer()
 			srv.Listener = ln
 			srv.TLS = &tls.Config{
@@ -667,7 +667,7 @@ func TestServerSynctestDeterministic(t *testing.T) {
 			srv.Start()
 			defer srv.Close()
 
-			rawCli, err := ln.Dial()
+			rawCli, err := ln.DialContext(t.Context(), "tcp", srv.Addr)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -696,6 +696,77 @@ func TestServerSynctestDeterministic(t *testing.T) {
 
 			srv.Close()
 		})
+	})
+}
+
+func TestSynctestWireFaultStream(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		msg1 := "<14>1 2000-01-01T00:00:00Z host app - FRAG1 - fragmented-ok"
+		frame1 := fmt.Sprintf("%d %s", len(msg1), msg1)
+		msg2 := "<14>1 2000-01-01T00:00:00Z host app - CUT1 - mid-frame-cut"
+		frame2 := fmt.Sprintf("%d %s", len(msg2), msg2)
+		cutLimit := int64(len(frame1) + len(frame2)/2)
+
+		pipe := wiretest.NewPipeListener()
+		fln := wiretest.WrapListener(pipe, wiretest.StreamFault{
+			MaxSegment:           7,
+			DisconnectAfterBytes: cutLimit,
+		})
+		srv := NewUnstartedServer()
+		srv.Listener = fln
+		srv.Start()
+		defer srv.Close()
+
+		c1, err := pipe.DialContext(t.Context(), "tcp", srv.Addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c1.Write([]byte(frame1)); err != nil {
+			t.Fatalf("write frame1: %v", err)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		got1, err := srv.WaitFor(ctx, func(m Message) bool { return m.MsgID == "FRAG1" })
+		if err != nil {
+			t.Fatalf("WaitFor FRAG1: %v", err)
+		}
+		if got1.ParseErr != nil || got1.Framing != FramingOctetCounting || got1.Msg != "fragmented-ok" {
+			t.Fatalf("unexpected FRAG1 msg: %+v", got1)
+		}
+
+		// Second frame exceeds DisconnectAfterBytes and disconnects mid-frame.
+		if _, err := c1.Write([]byte(frame2)); err == nil {
+			t.Fatal("expected write error on mid-frame disconnect, got nil")
+		}
+		_ = c1.Close()
+		synctest.Wait()
+		if got := srv.Count(); got != 1 {
+			t.Fatalf("Count after mid-frame disconnect = %d, want 1", got)
+		}
+
+		// Clear fault and deliver cleanly on a reconnected stream.
+		fln.SetFault(wiretest.StreamFault{})
+		c2, err := pipe.DialContext(t.Context(), "tcp", srv.Addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c2.Close()
+
+		msg3 := "<14>1 2000-01-01T00:00:00Z host app - RECONN - clean-after-reconnect"
+		frame3 := fmt.Sprintf("%d %s", len(msg3), msg3)
+		if _, err := c2.Write([]byte(frame3)); err != nil {
+			t.Fatalf("write frame3: %v", err)
+		}
+		got3, err := srv.WaitFor(ctx, func(m Message) bool { return m.MsgID == "RECONN" })
+		if err != nil {
+			t.Fatalf("WaitFor RECONN: %v", err)
+		}
+		if got3.ParseErr != nil || got3.Framing != FramingOctetCounting || got3.Msg != "clean-after-reconnect" {
+			t.Fatalf("unexpected RECONN msg: %+v", got3)
+		}
+		if got := srv.Count(); got != 2 {
+			t.Fatalf("final Count = %d, want 2", got)
+		}
 	})
 }
 

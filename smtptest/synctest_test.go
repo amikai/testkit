@@ -9,11 +9,13 @@ import (
 	"net/smtp"
 	"net/textproto"
 	"os"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/amikai/testkit/smtptest"
+	"github.com/amikai/testkit/wiretest"
 )
 
 func TestSynctestInMemoryListener(t *testing.T) {
@@ -289,6 +291,57 @@ func TestSynctestTLSQuitWithoutDeadlineSupport(t *testing.T) {
 		}
 		if d := time.Since(start); d > time.Second {
 			t.Fatalf("server held the connection for %v after QUIT", d)
+		}
+	})
+}
+
+func TestSynctestWireFaultMidStreamDisconnect(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pipe := wiretest.NewPipeListener()
+		fln := wiretest.WrapListener(pipe, wiretest.StreamFault{
+			Delay:                20 * time.Millisecond,
+			DisconnectAfterBytes: 350,
+		})
+		srv := smtptest.NewUnstartedServer()
+		srv.Listener = fln
+		srv.Start()
+		defer srv.Close()
+
+		conn, err := pipe.DialContext(t.Context(), "tcp", srv.Addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+
+		start := time.Now()
+		c, err := smtp.NewClient(conn, "localhost")
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		if err := c.Mail("a@example.com"); err != nil {
+			t.Fatalf("MAIL: %v", err)
+		}
+		if err := c.Rcpt("b@example.com"); err != nil {
+			t.Fatalf("RCPT: %v", err)
+		}
+		wc, err := c.Data()
+		if err != nil {
+			t.Fatalf("DATA: %v", err)
+		}
+		if d := time.Since(start); d < 4*20*time.Millisecond {
+			t.Fatalf("SMTP handshake elapsed = %v, want >= 80ms", d)
+		}
+
+		body := strings.Repeat("payload line\r\n", 40)
+		_, writeErr := io.WriteString(wc, body)
+		closeErr := wc.Close()
+		if writeErr == nil && closeErr == nil {
+			t.Fatal("expected mid-DATA disconnect error, got nil")
+		}
+
+		synctest.Wait()
+		if got := srv.Count(); got != 0 {
+			t.Fatalf("Count after mid-DATA disconnect = %d, want 0", got)
 		}
 	})
 }

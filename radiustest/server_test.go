@@ -18,7 +18,7 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/amikai/testkit/internal/memconn"
+	"github.com/amikai/testkit/wiretest"
 )
 
 func exchangeUDP(t testing.TB, addr string, wire []byte) []byte {
@@ -100,9 +100,9 @@ func buildPAPWire(t testing.TB, id uint8, reqAuth [16]byte, secret, user, pass s
 	return wire
 }
 
-func startMemServer(t *testing.T, secret string) (*Server, *memconn.Conn) {
+func startMemServer(t *testing.T, secret string) (*Server, *wiretest.PacketConn) {
 	t.Helper()
-	srvConn, cliConn := memconn.NewPair(18121, 18122)
+	srvConn, cliConn := wiretest.NewPacketPair(18121, 18122)
 	srv := NewUnstartedServer(secret)
 	srv.t = t
 	srv.Conn = srvConn
@@ -443,7 +443,7 @@ func (r *recordingTB) Logf(format string, args ...any) {
 func TestOnPacketPanicAndGoexitRecovery(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		rec := &recordingTB{TB: t}
-		srvConn, cliConn := memconn.NewPair(18121, 18122)
+		srvConn, cliConn := wiretest.NewPacketPair(18121, 18122)
 		srv := NewUnstartedServer("secret")
 		srv.t = rec
 		srv.Conn = srvConn
@@ -520,7 +520,7 @@ func TestMalformedAndUnsupportedPacketsDiscardedAndCounted(t *testing.T) {
 
 	synctest.Test(t, func(t *testing.T) {
 		rec := &recordingTB{TB: t}
-		srvConn, cliConn := memconn.NewPair(18121, 18122)
+		srvConn, cliConn := wiretest.NewPacketPair(18121, 18122)
 		memSrv := NewUnstartedServer("secret")
 		memSrv.t = rec
 		memSrv.Conn = srvConn
@@ -637,6 +637,59 @@ func TestSynctestDelaysAndCloseCancellation(t *testing.T) {
 	})
 }
 
+func TestSynctestWireFaultRetry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const secret = "wire-secret"
+		srvConn, cliConn := wiretest.NewPacketPair(18121, 18122)
+		defer cliConn.Close()
+
+		faulty := wiretest.WrapPacketConn(srvConn, wiretest.PacketFault{
+			DropFirst: 1,
+			Delay:     25 * time.Millisecond,
+			Direction: wiretest.Inbound,
+		})
+		srv := NewUnstartedServer(secret)
+		srv.t = t
+		srv.Conn = faulty
+		srv.SetUser("alice", "pw")
+		srv.Start()
+		defer srv.Close()
+
+		reqAuth := [16]byte{1, 2, 3, 4}
+		wire := buildPAPWire(t, 7, reqAuth, secret, "alice", "pw")
+		buf := make([]byte, MaxPacketLength)
+		const attemptTimeout = 100 * time.Millisecond
+
+		start := time.Now()
+		if _, err := cliConn.Write(wire); err != nil {
+			t.Fatalf("attempt 1 write: %v", err)
+		}
+		_ = cliConn.SetReadDeadline(time.Now().Add(attemptTimeout))
+		if _, err := cliConn.Read(buf); !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("attempt 1 read err = %v, want os.ErrDeadlineExceeded", err)
+		}
+
+		if _, err := cliConn.Write(wire); err != nil {
+			t.Fatalf("attempt 2 write: %v", err)
+		}
+		_ = cliConn.SetReadDeadline(time.Now().Add(attemptTimeout))
+		n, err := cliConn.Read(buf)
+		if err != nil {
+			t.Fatalf("attempt 2 read: %v", err)
+		}
+		if elapsed := time.Since(start); elapsed != attemptTimeout+25*time.Millisecond {
+			t.Fatalf("total elapsed = %v, want %v", elapsed, attemptTimeout+25*time.Millisecond)
+		}
+		resp := verifyResponseWire(t, buf[:n], reqAuth, secret, false)
+		if resp.Code != CodeAccessAccept || resp.Identifier != 7 {
+			t.Fatalf("resp = (%v, id=%d), want (Access-Accept, id=7)", resp.Code, resp.Identifier)
+		}
+		if got := srv.RequestCount(); got != 1 {
+			t.Fatalf("RequestCount = %d, want 1", got)
+		}
+	})
+}
+
 func TestLifecycleAndEdgeCases(t *testing.T) {
 	srv := NewServer("secret")
 	if srv.Addr == "" {
@@ -687,7 +740,7 @@ func TestLifecycleAndEdgeCases(t *testing.T) {
 		{&net.UDPAddr{IP: net.IPv4zero, Port: 18120}, "127.0.0.1:18120"},
 		{&net.UDPAddr{IP: net.IPv6unspecified, Port: 18121}, "[::1]:18121"},
 	} {
-		srvConn, cliConn := memconn.NewPairWithAddrs(tc.local, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1).To4(), Port: 18122})
+		srvConn, cliConn := wiretest.NewPacketPairWithAddrs(tc.local, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1).To4(), Port: 18122})
 		s := NewUnstartedServer("secret")
 		s.Conn = srvConn
 		s.Start()

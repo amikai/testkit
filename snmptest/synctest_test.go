@@ -3,16 +3,17 @@ package snmptest
 import (
 	"context"
 	"errors"
+	"os"
 	"testing"
 	"testing/synctest"
 	"time"
 
-	"github.com/amikai/testkit/internal/memconn"
+	"github.com/amikai/testkit/wiretest"
 )
 
 func TestSynctestAgentDelayAndCloseCancelsDelay(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		srvConn, cliConn := memconn.NewPair(16101, 16102)
+		srvConn, cliConn := wiretest.NewPacketPair(16101, 16102)
 		defer cliConn.Close()
 
 		agent := NewUnstartedAgent()
@@ -81,7 +82,7 @@ func TestSynctestAgentDelayAndCloseCancelsDelay(t *testing.T) {
 
 func TestSynctestAgentWaitForRequestTimeout(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		srvConn, cliConn := memconn.NewPair(16101, 16102)
+		srvConn, cliConn := wiretest.NewPacketPair(16101, 16102)
 		defer cliConn.Close()
 
 		agent := NewUnstartedAgent()
@@ -104,7 +105,7 @@ func TestSynctestAgentWaitForRequestTimeout(t *testing.T) {
 
 func TestSynctestAgentV3EngineTimeWindow(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		srvConn, cliConn := memconn.NewPair(16101, 16102)
+		srvConn, cliConn := wiretest.NewPacketPair(16101, 16102)
 		defer cliConn.Close()
 
 		user := V3User{
@@ -223,7 +224,7 @@ func TestSynctestAgentV3EngineTimeWindow(t *testing.T) {
 
 func TestSynctestTrapReceiverInformDelayAndWaitFor(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		srvConn, cliConn := memconn.NewPair(16101, 16102)
+		srvConn, cliConn := wiretest.NewPacketPair(16101, 16102)
 		defer cliConn.Close()
 
 		recv := NewUnstartedTrapReceiver()
@@ -287,6 +288,101 @@ func TestSynctestTrapReceiverInformDelayAndWaitFor(t *testing.T) {
 		recv.Close()
 		if err := <-errCh; !errors.Is(err, ErrClosed) {
 			t.Fatalf("WaitFor after Close = %v, want ErrClosed", err)
+		}
+	})
+}
+
+func TestSynctestWireFaultRetryAndMTU(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		srvConn, cliConn := wiretest.NewPacketPair(16101, 16102)
+		defer cliConn.Close()
+
+		faulty := wiretest.WrapPacketConn(srvConn, wiretest.PacketFault{
+			DropFirst: 1,
+			Delay:     30 * time.Millisecond,
+			Direction: wiretest.Inbound,
+		})
+		agent := NewUnstartedAgent()
+		agent.Conn = faulty
+		agent.Set("1.3.6.1.2.1.1.5.0", OctetString("before"))
+		agent.Start()
+		defer agent.Close()
+
+		getWire, err := MarshalPacket(Packet{
+			Version:   Version2c,
+			Community: "public",
+			PDUType:   PDUGetRequest,
+			RequestID: 1,
+			VarBinds:  []VarBind{{OID: MustParseOID("1.3.6.1.2.1.1.5.0"), Value: Null()}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		buf := make([]byte, readBufferSize)
+		const attemptTimeout = 100 * time.Millisecond
+		start := time.Now()
+
+		if _, err := cliConn.Write(getWire); err != nil {
+			t.Fatal(err)
+		}
+		_ = cliConn.SetReadDeadline(time.Now().Add(attemptTimeout))
+		if _, err := cliConn.Read(buf); !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("first GET err = %v, want os.ErrDeadlineExceeded", err)
+		}
+
+		if _, err := cliConn.Write(getWire); err != nil {
+			t.Fatal(err)
+		}
+		_ = cliConn.SetReadDeadline(time.Now().Add(attemptTimeout))
+		n, err := cliConn.Read(buf)
+		if err != nil {
+			t.Fatalf("retry GET read: %v", err)
+		}
+		if elapsed := time.Since(start); elapsed != attemptTimeout+30*time.Millisecond {
+			t.Fatalf("retry GET elapsed = %v, want %v", elapsed, attemptTimeout+30*time.Millisecond)
+		}
+		resp, err := UnmarshalPacket(buf[:n])
+		if err != nil || resp.VarBinds[0].Value.String() != "before" {
+			t.Fatalf("retry GET response = (%+v, %v)", resp, err)
+		}
+
+		// Truncate a SET datagram via MTU; agent ignores malformed BER without mutating MIB.
+		faulty.SetFault(wiretest.PacketFault{
+			MTU:       12,
+			Direction: wiretest.Inbound,
+		})
+		setWire, err := MarshalPacket(Packet{
+			Version:   Version2c,
+			Community: "private",
+			PDUType:   PDUSetRequest,
+			RequestID: 2,
+			VarBinds:  []VarBind{{OID: MustParseOID("1.3.6.1.2.1.1.5.0"), Value: OctetString("mutated")}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := cliConn.Write(setWire); err != nil {
+			t.Fatal(err)
+		}
+		_ = cliConn.SetReadDeadline(time.Now().Add(attemptTimeout))
+		if _, err := cliConn.Read(buf); !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("truncated SET err = %v, want os.ErrDeadlineExceeded", err)
+		}
+
+		// Clear fault and confirm agent is healthy and MIB value is unchanged.
+		faulty.SetFault(wiretest.PacketFault{})
+		if _, err := cliConn.Write(getWire); err != nil {
+			t.Fatal(err)
+		}
+		_ = cliConn.SetReadDeadline(time.Now().Add(attemptTimeout))
+		n, err = cliConn.Read(buf)
+		if err != nil {
+			t.Fatalf("post-MTU GET read: %v", err)
+		}
+		resp, err = UnmarshalPacket(buf[:n])
+		if err != nil || resp.VarBinds[0].Value.String() != "before" {
+			t.Fatalf("post-MTU GET response = (%+v, %v), want value %q", resp, err, "before")
 		}
 	})
 }
