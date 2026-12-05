@@ -1,4 +1,9 @@
-package radiustest
+// Package memconn provides an in-memory datagram connection pair for
+// deterministic testing/synctest tests across testkit packages.
+//
+// When used inside a testing/synctest bubble, create the pair inside the bubble
+// so its internal synchronization channels belong to that bubble.
+package memconn
 
 import (
 	"net"
@@ -7,22 +12,22 @@ import (
 	"time"
 )
 
-const memConnCap = 64
+const queueCap = 64
 
-type memDatagram struct {
+type datagram struct {
 	data []byte
 	from *net.UDPAddr
 }
 
-// memConn is an in-memory datagram connection backed by bubble-local channels
-// and timers for deterministic testing/synctest tests in this package.
-type memConn struct {
+// Conn is an in-memory datagram connection implementing net.PacketConn and
+// net.Conn, backed by bubble-local channels and timers for testing/synctest.
+type Conn struct {
 	mu                  *sync.Mutex
 	localAddr           *net.UDPAddr
-	peer                *memConn
+	peer                *Conn
 	closedCh            chan struct{}
 	closed              bool
-	queue               [memConnCap]memDatagram
+	queue               [queueCap]datagram
 	head, count         int
 	readable, writable  chan struct{}
 	readDeadline        time.Time
@@ -30,12 +35,26 @@ type memConn struct {
 	readWake, writeWake chan struct{}
 }
 
-func newMemConnPair() (srv, cli *memConn) {
+// NewPair returns a connected pair of in-memory loopback UDP endpoints bound
+// to srvPort and cliPort.
+func NewPair(srvPort, cliPort int) (srv, cli *Conn) {
+	return NewPairWithAddrs(
+		&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1).To4(), Port: srvPort},
+		&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1).To4(), Port: cliPort},
+	)
+}
+
+// NewPairWithAddrs returns a connected pair of in-memory UDP endpoints with
+// explicit local addresses. Both addresses must be non-nil.
+func NewPairWithAddrs(srvAddr, cliAddr *net.UDPAddr) (srv, cli *Conn) {
+	if srvAddr == nil || cliAddr == nil {
+		panic("memconn: NewPairWithAddrs requires non-nil addresses")
+	}
 	mu := &sync.Mutex{}
-	newEnd := func(port int) *memConn {
-		return &memConn{
+	newEnd := func(addr *net.UDPAddr) *Conn {
+		return &Conn{
 			mu:        mu,
-			localAddr: &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1).To4(), Port: port},
+			localAddr: addr,
 			closedCh:  make(chan struct{}),
 			readable:  make(chan struct{}),
 			writable:  make(chan struct{}),
@@ -43,7 +62,7 @@ func newMemConnPair() (srv, cli *memConn) {
 			writeWake: make(chan struct{}),
 		}
 	}
-	srv, cli = newEnd(18121), newEnd(18122)
+	srv, cli = newEnd(srvAddr), newEnd(cliAddr)
 	srv.peer, cli.peer = cli, srv
 	return srv, cli
 }
@@ -75,12 +94,12 @@ func waitDeadline(dl time.Time, ch1, ch2, ch3, ch4 <-chan struct{}) bool {
 	return false
 }
 
-func (c *memConn) Read(b []byte) (int, error)  { n, _, err := c.ReadFrom(b); return n, err }
-func (c *memConn) Write(b []byte) (int, error) { return c.WriteTo(b, c.peer.localAddr) }
-func (c *memConn) LocalAddr() net.Addr         { return c.localAddr }
-func (c *memConn) RemoteAddr() net.Addr        { return c.peer.localAddr }
+func (c *Conn) Read(b []byte) (int, error)  { n, _, err := c.ReadFrom(b); return n, err }
+func (c *Conn) Write(b []byte) (int, error) { return c.WriteTo(b, c.peer.localAddr) }
+func (c *Conn) LocalAddr() net.Addr         { return c.localAddr }
+func (c *Conn) RemoteAddr() net.Addr        { return c.peer.localAddr }
 
-func (c *memConn) ReadFrom(p []byte) (int, net.Addr, error) {
+func (c *Conn) ReadFrom(p []byte) (int, net.Addr, error) {
 	for {
 		c.mu.Lock()
 		if c.closed {
@@ -93,12 +112,16 @@ func (c *memConn) ReadFrom(p []byte) (int, net.Addr, error) {
 		}
 		if c.count > 0 {
 			msg := c.queue[c.head]
-			c.queue[c.head] = memDatagram{}
-			c.head = (c.head + 1) % memConnCap
+			c.queue[c.head] = datagram{}
+			c.head = (c.head + 1) % queueCap
 			c.count--
 			notifyChan(&c.writable)
 			c.mu.Unlock()
-			return copy(p, msg.data), &net.UDPAddr{IP: append(net.IP(nil), msg.from.IP...), Port: msg.from.Port}, nil
+			return copy(p, msg.data), &net.UDPAddr{
+				IP:   append(net.IP(nil), msg.from.IP...),
+				Port: msg.from.Port,
+				Zone: msg.from.Zone,
+			}, nil
 		}
 		dl, readable, wake := c.readDeadline, c.readable, c.readWake
 		c.mu.Unlock()
@@ -108,8 +131,8 @@ func (c *memConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	}
 }
 
-func (c *memConn) WriteTo(p []byte, _ net.Addr) (int, error) {
-	msg := memDatagram{data: append([]byte(nil), p...), from: c.localAddr}
+func (c *Conn) WriteTo(p []byte, _ net.Addr) (int, error) {
+	msg := datagram{data: append([]byte(nil), p...), from: c.localAddr}
 	for {
 		c.mu.Lock()
 		if c.closed {
@@ -124,8 +147,8 @@ func (c *memConn) WriteTo(p []byte, _ net.Addr) (int, error) {
 			c.mu.Unlock()
 			return len(p), nil
 		}
-		if c.peer.count < memConnCap {
-			c.peer.queue[(c.peer.head+c.peer.count)%memConnCap] = msg
+		if c.peer.count < queueCap {
+			c.peer.queue[(c.peer.head+c.peer.count)%queueCap] = msg
 			c.peer.count++
 			notifyChan(&c.peer.readable)
 			c.mu.Unlock()
@@ -139,11 +162,11 @@ func (c *memConn) WriteTo(p []byte, _ net.Addr) (int, error) {
 	}
 }
 
-func (c *memConn) Close() error {
+func (c *Conn) Close() error {
 	c.mu.Lock()
 	if !c.closed {
 		c.closed = true
-		c.queue = [memConnCap]memDatagram{}
+		c.queue = [queueCap]datagram{}
 		c.head, c.count = 0, 0
 		close(c.closedCh)
 	}
@@ -151,7 +174,7 @@ func (c *memConn) Close() error {
 	return nil
 }
 
-func (c *memConn) SetDeadline(t time.Time) error {
+func (c *Conn) SetDeadline(t time.Time) error {
 	c.mu.Lock()
 	c.readDeadline, c.writeDeadline = t, t
 	notifyChan(&c.readWake)
@@ -160,7 +183,7 @@ func (c *memConn) SetDeadline(t time.Time) error {
 	return nil
 }
 
-func (c *memConn) SetReadDeadline(t time.Time) error {
+func (c *Conn) SetReadDeadline(t time.Time) error {
 	c.mu.Lock()
 	c.readDeadline = t
 	notifyChan(&c.readWake)
@@ -168,7 +191,7 @@ func (c *memConn) SetReadDeadline(t time.Time) error {
 	return nil
 }
 
-func (c *memConn) SetWriteDeadline(t time.Time) error {
+func (c *Conn) SetWriteDeadline(t time.Time) error {
 	c.mu.Lock()
 	c.writeDeadline = t
 	notifyChan(&c.writeWake)

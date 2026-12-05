@@ -14,6 +14,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/amikai/testkit/internal/memconn"
 )
 
 type ntpResult struct {
@@ -129,9 +131,9 @@ func validateNormalReply(t testing.TB, res ntpResult) {
 	}
 }
 
-func startMemServer(t *testing.T) (*Server, *memConn) {
+func startMemServer(t *testing.T) (*Server, *memconn.Conn) {
 	t.Helper()
-	srvConn, cliConn := newMemConnPair()
+	srvConn, cliConn := memconn.NewPair(12301, 12302)
 	srv := NewUnstartedServer()
 	srv.t = t
 	srv.Conn = srvConn
@@ -651,8 +653,7 @@ func TestLifecycleCloseEdgeCasesAndZeroValue(t *testing.T) {
 		{&net.UDPAddr{IP: net.IPv4zero, Port: 12345}, "127.0.0.1:12345"},
 		{&net.UDPAddr{IP: net.IPv6unspecified, Port: 12346}, "[::1]:12346"},
 	} {
-		srvConn, cliConn := newMemConnPair()
-		srvConn.localAddr = tc.local
+		srvConn, cliConn := memconn.NewPairWithAddrs(tc.local, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1).To4(), Port: 12302})
 		s := NewUnstartedServer()
 		s.Conn = srvConn
 		s.Start()

@@ -21,6 +21,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/amikai/testkit/internal/memconn"
 )
 
 func TestServerUDP(t *testing.T) {
@@ -589,7 +591,7 @@ func TestServerMismatchedProtocolLogsWithoutFailing(t *testing.T) {
 func TestServerSynctestDeterministic(t *testing.T) {
 	t.Run("UDP_TimeoutArrivalResetAndPartialClose", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			srvConn, cliConn := newMemPacketConnPair()
+			srvConn, cliConn := memconn.NewPair(51401, 51402)
 			srv := NewUnstartedServer()
 			srv.PacketConn = srvConn
 			srv.Start()

@@ -17,6 +17,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/amikai/testkit/internal/memconn"
 )
 
 func exchangeUDP(t testing.TB, addr string, wire []byte) []byte {
@@ -98,9 +100,9 @@ func buildPAPWire(t testing.TB, id uint8, reqAuth [16]byte, secret, user, pass s
 	return wire
 }
 
-func startMemServer(t *testing.T, secret string) (*Server, *memConn) {
+func startMemServer(t *testing.T, secret string) (*Server, *memconn.Conn) {
 	t.Helper()
-	srvConn, cliConn := newMemConnPair()
+	srvConn, cliConn := memconn.NewPair(18121, 18122)
 	srv := NewUnstartedServer(secret)
 	srv.t = t
 	srv.Conn = srvConn
@@ -441,7 +443,7 @@ func (r *recordingTB) Logf(format string, args ...any) {
 func TestOnPacketPanicAndGoexitRecovery(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		rec := &recordingTB{TB: t}
-		srvConn, cliConn := newMemConnPair()
+		srvConn, cliConn := memconn.NewPair(18121, 18122)
 		srv := NewUnstartedServer("secret")
 		srv.t = rec
 		srv.Conn = srvConn
@@ -518,7 +520,7 @@ func TestMalformedAndUnsupportedPacketsDiscardedAndCounted(t *testing.T) {
 
 	synctest.Test(t, func(t *testing.T) {
 		rec := &recordingTB{TB: t}
-		srvConn, cliConn := newMemConnPair()
+		srvConn, cliConn := memconn.NewPair(18121, 18122)
 		memSrv := NewUnstartedServer("secret")
 		memSrv.t = rec
 		memSrv.Conn = srvConn
@@ -685,8 +687,7 @@ func TestLifecycleAndEdgeCases(t *testing.T) {
 		{&net.UDPAddr{IP: net.IPv4zero, Port: 18120}, "127.0.0.1:18120"},
 		{&net.UDPAddr{IP: net.IPv6unspecified, Port: 18121}, "[::1]:18121"},
 	} {
-		srvConn, cliConn := newMemConnPair()
-		srvConn.localAddr = tc.local
+		srvConn, cliConn := memconn.NewPairWithAddrs(tc.local, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1).To4(), Port: 18122})
 		s := NewUnstartedServer("secret")
 		s.Conn = srvConn
 		s.Start()
