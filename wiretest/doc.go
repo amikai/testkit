@@ -22,15 +22,23 @@
 // # Deterministic fault injection
 //
 // WrapPacketConn, WrapConn, and WrapListener inject delay, jitter, drops,
-// MTU truncation, stream segmentation, and mid-connection disconnects. Delay
-// waits use bubble-local timers that wake immediately on Close or deadline
-// changes, so virtual time advances deterministically without real sleeping.
+// datagram truncation, stream segmentation, and mid-connection disconnects.
+// Delay waits block the caller synchronously using bubble-local timers that
+// wake immediately on Close or deadline changes, do not reorder packets, and
+// apply once per enabled direction (DirBoth applies to both reads and writes).
 //
-// Jitter and DropRate draw from a math/rand/v2 PCG generator seeded with Seed.
-// Repeating a test with the same Seed reproduces the same delays and drop
-// sequence. WrapListener gives each accepted connection an independent byte
-// counter and the derived seed Seed + seq, where seq starts at 0 for the first
-// accepted connection.
+// When a read deadline interrupts an inbound delay, FaultConn and
+// FaultPacketConn retain the already-read data (and any trailing io.EOF on
+// FaultConn) together with its delivery timestamp so a subsequent Read or
+// ReadFrom delivers it after the remaining delay expires. Injected
+// DisconnectAfter and DisconnectAfterBytes thresholds terminate the connection
+// with ErrDisconnected rather than net.ErrClosed.
+//
+// Jitter and DropRate draw from independent inbound and outbound math/rand/v2
+// PCG generators seeded with Seed, so per-direction delay and drop sequences
+// remain deterministic under concurrent full-duplex reads and writes.
+// WrapListener gives each accepted connection an independent byte counter and
+// distinct PCG streams derived from Seed and the connection sequence number.
 //
 // # Datagram example
 //
@@ -43,7 +51,7 @@
 //			Delay:     25 * time.Millisecond,
 //			Jitter:    10 * time.Millisecond,
 //			DropFirst: 1,
-//			Direction: wiretest.Outbound,
+//			Direction: wiretest.DirOutbound,
 //			Seed:      42,
 //		})
 //		_, _ = faulty.WriteTo([]byte("dropped"), srv.LocalAddr())
@@ -53,8 +61,7 @@
 // # Stream listener example
 //
 //	synctest.Test(t, func(t *testing.T) {
-//		pipe := wiretest.NewPipeListener()
-//		ln := wiretest.WrapListener(pipe, wiretest.StreamFault{
+//		ln := wiretest.WrapListener(wiretest.NewPipeListener(), wiretest.StreamFault{
 //			Delay:      15 * time.Millisecond,
 //			MaxSegment: 8,
 //			Seed:       7,
@@ -70,7 +77,7 @@
 //			_, _ = conn.Write([]byte("hello from wiretest"))
 //		}()
 //
-//		cli, err := pipe.DialContext(t.Context(), "tcp", ln.Addr().String())
+//		cli, err := ln.DialContext(t.Context(), "tcp", ln.Addr().String())
 //		if err != nil {
 //			t.Fatal(err)
 //		}

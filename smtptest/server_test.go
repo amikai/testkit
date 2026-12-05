@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/amikai/testkit/smtptest"
+	"github.com/amikai/testkit/wiretest"
 )
 
 func TestNetSMTPSendMail(t *testing.T) {
@@ -655,7 +656,7 @@ type unhashableConn struct {
 	_ []byte
 }
 
-type unhashableListener struct{ *smtptest.PipeListener }
+type unhashableListener struct{ *wiretest.PipeListener }
 
 func (l unhashableListener) Accept() (net.Conn, error) {
 	c, err := l.PipeListener.Accept()
@@ -666,7 +667,7 @@ func (l unhashableListener) Accept() (net.Conn, error) {
 }
 
 func TestListenerWithUnhashableConn(t *testing.T) {
-	ln := smtptest.NewPipeListener()
+	ln := wiretest.NewPipeListener()
 	srv := smtptest.NewUnstartedServer()
 	srv.Listener = unhashableListener{ln}
 	srv.Start()

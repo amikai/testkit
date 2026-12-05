@@ -13,6 +13,7 @@ import (
 	"testing/synctest"
 
 	"github.com/amikai/testkit/smtptest"
+	"github.com/amikai/testkit/wiretest"
 )
 
 func TestCommandSequencing(t *testing.T) {
@@ -431,7 +432,7 @@ func TestMailAuthParameterWhenOffered(t *testing.T) {
 
 func TestSTARTTLSInjectionDefense(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		ln := smtptest.NewPipeListener()
+		ln := wiretest.NewPipeListener()
 		srv := smtptest.NewUnstartedServer()
 		srv.Listener = ln
 		srv.TLS = &tls.Config{}

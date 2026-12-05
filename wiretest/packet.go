@@ -136,6 +136,7 @@ func (c *PacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	}
 }
 
+// WriteTo queues p for delivery to the paired endpoint, ignoring addr.
 func (c *PacketConn) WriteTo(p []byte, _ net.Addr) (int, error) {
 	msg := datagram{data: append([]byte(nil), p...), from: c.localAddr}
 	for {

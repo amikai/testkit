@@ -15,7 +15,7 @@ Zero-dependency Go test doubles for network protocols, in the style of `net/http
 | [`smtptest`](./smtptest) | SMTP / ESMTP | Plaintext, STARTTLS, implicit TLS, PLAIN/LOGIN/CRAM-MD5 AUTH, failure transcripts, `WaitFor` |
 | [`snmptest`](./snmptest) | SNMP v1/v2c/v3 (UDP) | Agent (`Get`/`GetNext`/`GetBulk`/`Set`) & trap/inform receiver, USM auth/priv, fault hooks |
 | [`syslogtest`](./syslogtest) | Syslog (UDP/TCP/TLS) | RFC 5424 & RFC 3164 collector, auto-framing, `WaitFor`, preserves `ParseErr` on malformed frames |
-| [`wiretest`](./wiretest) | Virtual net (UDP/TCP) | In-memory `PacketConn` & `PipeListener`, deterministic delay, jitter, drop, MTU, and disconnect faults for `testing/synctest` |
+| [`wiretest`](./wiretest) | Virtual net (UDP/TCP) | In-memory `PacketConn` & `PipeListener`, deterministic delay, jitter, drop, truncation, and disconnect faults for `testing/synctest` |
 
 ## Quick start
 
@@ -88,14 +88,13 @@ synctest.Test(t, func(t *testing.T) {
 	srv.Conn = wiretest.WrapPacketConn(srvConn, wiretest.PacketFault{
 		DropFirst: 1,
 		Delay:     50 * time.Millisecond,
-		Direction: wiretest.Inbound,
+		Direction: wiretest.DirInbound,
 	})
 	srv.Start()
 	defer srv.Close()
 
 	// Stream protocols use wiretest.NewPipeListener and wiretest.WrapListener.
-	pipe := wiretest.NewPipeListener()
-	ln := wiretest.WrapListener(pipe, wiretest.StreamFault{
+	ln := wiretest.WrapListener(wiretest.NewPipeListener(), wiretest.StreamFault{
 		Delay:      20 * time.Millisecond,
 		MaxSegment: 8,
 	})

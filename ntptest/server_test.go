@@ -352,7 +352,7 @@ func TestSynctestWireFaultRetryAndDelay(t *testing.T) {
 		faulty := wiretest.WrapPacketConn(srvConn, wiretest.PacketFault{
 			DropFirst: 2,
 			Delay:     50 * time.Millisecond,
-			Direction: wiretest.Inbound,
+			Direction: wiretest.DirInbound,
 		})
 		srv := NewUnstartedServer()
 		srv.t = t

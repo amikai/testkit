@@ -300,7 +300,7 @@ func TestSynctestWireFaultRetryAndMTU(t *testing.T) {
 		faulty := wiretest.WrapPacketConn(srvConn, wiretest.PacketFault{
 			DropFirst: 1,
 			Delay:     30 * time.Millisecond,
-			Direction: wiretest.Inbound,
+			Direction: wiretest.DirInbound,
 		})
 		agent := NewUnstartedAgent()
 		agent.Conn = faulty
@@ -348,8 +348,8 @@ func TestSynctestWireFaultRetryAndMTU(t *testing.T) {
 		}
 
 		faulty.SetFault(wiretest.PacketFault{
-			MTU:       12,
-			Direction: wiretest.Inbound,
+			TruncateAt: 12,
+			Direction:  wiretest.DirInbound,
 		})
 		setWire, err := MarshalPacket(Packet{
 			Version:   Version2c,

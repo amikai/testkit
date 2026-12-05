@@ -50,5 +50,5 @@
 // server with NewUnstartedServer and assign an endpoint from
 // wiretest.NewPacketPair to Conn inside the bubble before calling Start. Wrap
 // Conn with wiretest.WrapPacketConn to inject deterministic delay, jitter,
-// drops, or MTU truncation.
+// drops, or datagram truncation.
 package ntptest

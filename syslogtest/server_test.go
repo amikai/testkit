@@ -707,8 +707,7 @@ func TestSynctestWireFaultStream(t *testing.T) {
 		frame2 := fmt.Sprintf("%d %s", len(msg2), msg2)
 		cutLimit := int64(len(frame1) + len(frame2)/2)
 
-		pipe := wiretest.NewPipeListener()
-		fln := wiretest.WrapListener(pipe, wiretest.StreamFault{
+		fln := wiretest.WrapListener(wiretest.NewPipeListener(), wiretest.StreamFault{
 			MaxSegment:           7,
 			DisconnectAfterBytes: cutLimit,
 		})
@@ -717,7 +716,7 @@ func TestSynctestWireFaultStream(t *testing.T) {
 		srv.Start()
 		defer srv.Close()
 
-		c1, err := pipe.DialContext(t.Context(), "tcp", srv.Addr)
+		c1, err := fln.DialContext(t.Context(), "tcp", srv.Addr)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -744,7 +743,7 @@ func TestSynctestWireFaultStream(t *testing.T) {
 		}
 
 		fln.SetFault(wiretest.StreamFault{})
-		c2, err := pipe.DialContext(t.Context(), "tcp", srv.Addr)
+		c2, err := fln.DialContext(t.Context(), "tcp", srv.Addr)
 		if err != nil {
 			t.Fatal(err)
 		}
