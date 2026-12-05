@@ -2322,3 +2322,206 @@ func TestDoubleSetFaultPendingRespectsActiveSegmentAndDisconnect(t *testing.T) {
 		}
 	})
 }
+
+func TestSetFaultMidReadTailAppliesDelay(t *testing.T) {
+	fault := wiretest.StreamFault{
+		Delay:      100 * time.Millisecond,
+		MaxSegment: 2,
+		Direction:  wiretest.DirInbound,
+	}
+
+	synctest.Test(t, func(t *testing.T) {
+		srv, cli := net.Pipe()
+		defer srv.Close()
+		defer cli.Close()
+
+		w := wiretest.WrapConn(cli, wiretest.StreamFault{})
+		first := make(chan string, 1)
+		go func() {
+			buf := make([]byte, 16)
+			n, err := w.Read(buf)
+			if err != nil {
+				t.Error(err)
+			}
+			first <- string(buf[:n])
+		}()
+		synctest.Wait()
+
+		w.SetFault(fault)
+		start := time.Now()
+		go func() { _, _ = srv.Write([]byte("abcdef")) }()
+
+		got := []string{<-first}
+		times := []time.Duration{time.Since(start)}
+		buf := make([]byte, 16)
+		for range 2 {
+			n, err := w.Read(buf)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got = append(got, string(buf[:n]))
+			times = append(times, time.Since(start))
+		}
+
+		wantChunks := []string{"ab", "cd", "ef"}
+		if !slices.Equal(got, wantChunks) {
+			t.Fatalf("chunks = %q, want %q", got, wantChunks)
+		}
+		wantTimes := []time.Duration{100 * time.Millisecond, 200 * time.Millisecond, 300 * time.Millisecond}
+		if !slices.Equal(times, wantTimes) {
+			t.Fatalf("delivery times = %v, want %v", times, wantTimes)
+		}
+	})
+}
+
+func TestSetFaultDuringOutboundDelayEnforcesNewFault(t *testing.T) {
+	t.Run("FaultConn", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			srv, cli := net.Pipe()
+			defer srv.Close()
+			defer cli.Close()
+
+			peerCh := make(chan []byte, 1)
+			go func() {
+				b, _ := io.ReadAll(srv)
+				peerCh <- b
+			}()
+
+			w := wiretest.WrapConn(cli, wiretest.StreamFault{
+				Delay:     100 * time.Millisecond,
+				Direction: wiretest.DirOutbound,
+			})
+			type res struct {
+				n   int
+				err error
+			}
+			done := make(chan res, 1)
+			go func() {
+				n, err := w.Write([]byte("ABCD"))
+				done <- res{n, err}
+			}()
+			synctest.Wait()
+
+			w.SetFault(wiretest.StreamFault{
+				MaxSegment:           1,
+				DisconnectAfterBytes: 1,
+				Direction:            wiretest.DirOutbound,
+			})
+
+			r := <-done
+			if r.n != 1 || !errors.Is(r.err, wiretest.ErrDisconnected) {
+				t.Fatalf("in-flight Write = (%d, %v), want (1, ErrDisconnected)", r.n, r.err)
+			}
+			if _, err := w.Write([]byte("E")); !errors.Is(err, wiretest.ErrDisconnected) {
+				t.Fatalf("next Write = %v, want ErrDisconnected", err)
+			}
+			_ = w.Close()
+			if got := string(<-peerCh); got != "A" {
+				t.Fatalf("peer received %q, want A", got)
+			}
+		})
+	})
+
+	t.Run("FaultPacketConn", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			srv, cli := wiretest.NewPacketPair(30073, 30074)
+			defer srv.Close()
+			defer cli.Close()
+
+			w := wiretest.WrapPacketConn(cli, wiretest.PacketFault{
+				Delay:     100 * time.Millisecond,
+				Direction: wiretest.DirOutbound,
+			})
+			done := make(chan error, 1)
+			go func() {
+				_, err := w.WriteTo([]byte("ABCDEFGH"), srv.LocalAddr())
+				done <- err
+			}()
+			synctest.Wait()
+
+			w.SetFault(wiretest.PacketFault{
+				TruncateAt:      1,
+				DisconnectAfter: 1,
+				Direction:       wiretest.DirOutbound,
+			})
+
+			if err := <-done; err != nil {
+				t.Fatalf("in-flight WriteTo err = %v, want nil", err)
+			}
+			if _, err := w.WriteTo([]byte("Z"), srv.LocalAddr()); !errors.Is(err, wiretest.ErrDisconnected) {
+				t.Fatalf("second WriteTo err = %v, want ErrDisconnected", err)
+			}
+
+			buf := make([]byte, 16)
+			n, _, err := srv.ReadFrom(buf)
+			if err != nil || string(buf[:n]) != "A" {
+				t.Fatalf("srv.ReadFrom = (%q, %v), want (A, nil)", buf[:n], err)
+			}
+			_ = srv.SetReadDeadline(time.Now().Add(time.Millisecond))
+			if _, _, err := srv.ReadFrom(buf); !errors.Is(err, os.ErrDeadlineExceeded) {
+				t.Fatalf("extra ReadFrom err = %v, want os.ErrDeadlineExceeded", err)
+			}
+		})
+	})
+
+	t.Run("FaultPacketConn drop after SetFault during delay", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			srv, cli := wiretest.NewPacketPair(30075, 30076)
+			defer srv.Close()
+			defer cli.Close()
+
+			w := wiretest.WrapPacketConn(cli, wiretest.PacketFault{
+				Delay:     100 * time.Millisecond,
+				Direction: wiretest.DirOutbound,
+			})
+			done := make(chan error, 1)
+			go func() {
+				_, err := w.WriteTo([]byte("dropped"), srv.LocalAddr())
+				done <- err
+			}()
+			synctest.Wait()
+
+			w.SetFault(wiretest.PacketFault{
+				DropFirst: 1,
+				Direction: wiretest.DirOutbound,
+			})
+
+			if err := <-done; err != nil {
+				t.Fatalf("in-flight WriteTo err = %v, want nil", err)
+			}
+			_ = srv.SetReadDeadline(time.Now().Add(time.Millisecond))
+			if _, _, err := srv.ReadFrom(make([]byte, 16)); !errors.Is(err, os.ErrDeadlineExceeded) {
+				t.Fatalf("srv.ReadFrom err = %v, want os.ErrDeadlineExceeded", err)
+			}
+		})
+	})
+}
+
+func TestPacketTruncateAtClearsTailBytes(t *testing.T) {
+	for _, delay := range []time.Duration{0, 10 * time.Millisecond} {
+		t.Run(delay.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				srv, cli := wiretest.NewPacketPair(30077, 30078)
+				defer srv.Close()
+				defer cli.Close()
+
+				w := wiretest.WrapPacketConn(srv, wiretest.PacketFault{
+					TruncateAt: 2,
+					Delay:      delay,
+					Direction:  wiretest.DirInbound,
+				})
+				if _, err := cli.WriteTo([]byte("ABCDEF"), srv.LocalAddr()); err != nil {
+					t.Fatal(err)
+				}
+				p := bytes.Repeat([]byte{'.'}, 8)
+				n, _, err := w.ReadFrom(p)
+				if err != nil || n != 2 || string(p[:n]) != "AB" {
+					t.Fatalf("ReadFrom = (%d, %q, %v), want (2, AB, nil)", n, p[:n], err)
+				}
+				if bytes.Contains(p[n:], []byte("CDEF")) {
+					t.Fatalf("truncated tail leaked into caller buffer: %q", p)
+				}
+			})
+		})
+	}
+}

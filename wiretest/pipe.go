@@ -12,10 +12,15 @@ import (
 
 var _ net.Listener = (*PipeListener)(nil)
 
-// PipeListener is an in-memory net.Listener whose connections are net.Pipe
-// pairs. Accept and DialContext block only on channels, so they are durably
-// blocking inside a testing/synctest bubble and let the bubble's fake clock
-// advance. Create the listener inside the bubble that uses it.
+// PipeListener is an in-memory net.Listener whose connections are unbuffered
+// net.Pipe pairs. Accept and DialContext block only on channels, so they are
+// durably blocking inside a testing/synctest bubble and let the bubble's fake
+// clock advance. Create the listener inside the bubble that uses it.
+//
+// Because net.Pipe is unbuffered, writes synchronize directly with peer reads.
+// When combined with FaultConn or FaultListener using StreamFault.MaxSegment,
+// peers must read and write concurrently; a synchronous echo or write-before-
+// read peer will deadlock.
 type PipeListener struct {
 	accept chan net.Conn
 	closed chan struct{}
@@ -98,14 +103,12 @@ type pipeConn struct {
 	net.Conn
 	gate       faultGate
 	peerClosed <-chan struct{}
-	closer     onceClose
 }
 
 func newPipeConn(c net.Conn) *pipeConn {
 	return &pipeConn{
-		Conn:   c,
-		gate:   newFaultGate(),
-		closer: newOnceClose(),
+		Conn: c,
+		gate: newFaultGate(),
 	}
 }
 
@@ -126,7 +129,7 @@ func (c *pipeConn) Close() error {
 	c.gate.mu.Lock()
 	c.gate.closeLocked()
 	c.gate.mu.Unlock()
-	return c.closer.Do(c.Conn.Close)
+	return c.Conn.Close()
 }
 
 func (c *pipeConn) SetDeadline(t time.Time) error {

@@ -91,7 +91,9 @@ type StreamFault struct {
 	Jitter time.Duration
 
 	// MaxSegment caps each read and write chunk to MaxSegment bytes when
-	// positive.
+	// positive. Over an unbuffered transport such as net.Pipe or PipeListener,
+	// peers must read and write concurrently when MaxSegment is set; a
+	// synchronous echo or write-all-then-read peer will deadlock.
 	MaxSegment int
 
 	// DisconnectAfterBytes closes the connection after transferring this many
@@ -293,13 +295,11 @@ func (g *faultGate) checkLocked(isRead bool) error {
 	return nil
 }
 
-func (g *faultGate) closeLocked() bool {
-	wasOpen := g.state == gateOpen
-	g.state = gateClosed
-	if wasOpen {
+func (g *faultGate) closeLocked() {
+	if g.state == gateOpen {
 		close(g.closedCh)
 	}
-	return wasOpen
+	g.state = gateClosed
 }
 
 func (g *faultGate) disconnectLocked() bool {
@@ -331,25 +331,27 @@ func (g *faultGate) releaseTurn(q *turnQueue) {
 	g.mu.Unlock()
 }
 
-func (g *faultGate) acquireTurn(isRead bool, peerClosed <-chan struct{}, closedErr error) (func(), error) {
-	q := g.turnQueue(isRead)
-	g.mu.Lock()
+func (g *faultGate) admitLocked(isRead bool, peerClosed <-chan struct{}, closedErr error) error {
 	if err := g.stateErrLocked(); err != nil {
-		g.mu.Unlock()
 		if closedErr != nil {
-			return nil, closedErr
+			return closedErr
 		}
-		return nil, err
+		return err
 	}
 	if peerClosed != nil {
 		select {
 		case <-peerClosed:
-			g.mu.Unlock()
-			return nil, closedErr
+			return closedErr
 		default:
 		}
 	}
-	if err := g.checkLocked(isRead); err != nil {
+	return g.checkLocked(isRead)
+}
+
+func (g *faultGate) acquireTurn(isRead bool, peerClosed <-chan struct{}, closedErr error) (func(), error) {
+	q := g.turnQueue(isRead)
+	g.mu.Lock()
+	if err := g.admitLocked(isRead, peerClosed, closedErr); err != nil {
 		g.mu.Unlock()
 		return nil, err
 	}
@@ -364,30 +366,13 @@ func (g *faultGate) acquireTurn(isRead bool, peerClosed <-chan struct{}, closedE
 
 	for {
 		g.mu.Lock()
-		if err := g.stateErrLocked(); err != nil {
+		if err := g.admitLocked(isRead, peerClosed, closedErr); err != nil {
 			q.cancelOrReleaseLocked(w)
 			g.mu.Unlock()
-			if closedErr != nil {
-				return nil, closedErr
-			}
 			return nil, err
-		}
-		if peerClosed != nil {
-			select {
-			case <-peerClosed:
-				q.cancelOrReleaseLocked(w)
-				g.mu.Unlock()
-				return nil, closedErr
-			default:
-			}
 		}
 		dl, wake := g.deadlineLocked(isRead)
 		closedCh := g.closedCh
-		if !dl.IsZero() && !time.Now().Before(dl) {
-			q.cancelOrReleaseLocked(w)
-			g.mu.Unlock()
-			return nil, os.ErrDeadlineExceeded
-		}
 		g.mu.Unlock()
 
 		var timerC <-chan time.Time
@@ -401,62 +386,30 @@ func (g *faultGate) acquireTurn(isRead bool, peerClosed <-chan struct{}, closedE
 			timerC = timer.C
 		}
 
+		granted := false
 		select {
 		case <-w.grant:
-			if timer != nil {
-				timer.Stop()
-			}
-			g.mu.Lock()
-			if err := g.stateErrLocked(); err != nil {
-				q.releaseLocked()
-				g.mu.Unlock()
-				if closedErr != nil {
-					return nil, closedErr
-				}
-				return nil, err
-			}
-			if peerClosed != nil {
-				select {
-				case <-peerClosed:
-					q.releaseLocked()
-					g.mu.Unlock()
-					return nil, closedErr
-				default:
-				}
-			}
-			if err := g.checkLocked(isRead); err != nil {
-				q.releaseLocked()
-				g.mu.Unlock()
-				return nil, err
-			}
-			g.mu.Unlock()
-			return func() { g.releaseTurn(q) }, nil
+			granted = true
 		case <-closedCh:
-			if timer != nil {
-				timer.Stop()
-			}
-			g.mu.Lock()
-			q.cancelOrReleaseLocked(w)
-			err := g.stateErrLocked()
-			g.mu.Unlock()
-			if closedErr != nil {
-				return nil, closedErr
-			}
-			return nil, err
 		case <-peerClosed:
-			if timer != nil {
-				timer.Stop()
-			}
-			g.mu.Lock()
-			q.cancelOrReleaseLocked(w)
-			g.mu.Unlock()
-			return nil, closedErr
 		case <-wake:
-			if timer != nil {
-				timer.Stop()
-			}
 		case <-timerC:
 		}
+		if timer != nil {
+			timer.Stop()
+		}
+		if !granted {
+			continue
+		}
+
+		g.mu.Lock()
+		if err := g.admitLocked(isRead, peerClosed, closedErr); err != nil {
+			q.releaseLocked()
+			g.mu.Unlock()
+			return nil, err
+		}
+		g.mu.Unlock()
+		return func() { g.releaseTurn(q) }, nil
 	}
 }
 
@@ -578,7 +531,9 @@ func WrapPacketConn(pc net.PacketConn, fault PacketFault) *FaultPacketConn {
 }
 
 // SetFault replaces the active fault configuration, re-seeds the PRNGs, and
-// resets DropFirst and DisconnectAfter counters. Any inbound datagram already
+// resets DropFirst and DisconnectAfter counters. SetFault does not wake an
+// active delay wait; an in-flight WriteTo finishes its current delay and then
+// re-evaluates the new fault before sending. Any inbound datagram already
 // buffered from an interrupted delayed read remains intact with its original
 // delivery time and does not count against the new fault's counters.
 func (f *FaultPacketConn) SetFault(fault PacketFault) {
@@ -627,15 +582,11 @@ func (f *FaultPacketConn) recordDelivered(gen uint64) {
 	}
 }
 
-func (f *FaultPacketConn) deliverPending(p []byte) (int, net.Addr, error, bool) {
+func (f *FaultPacketConn) deliverPending(p []byte) (int, net.Addr, error) {
 	f.mu.Lock()
 	if err := f.stateErrLocked(); err != nil {
 		f.mu.Unlock()
-		return 0, nil, err, true
-	}
-	if !f.hasPending {
-		f.mu.Unlock()
-		return 0, nil, nil, false
+		return 0, nil, err
 	}
 	data := f.pendingData
 	addr := f.pendingAddr
@@ -653,13 +604,13 @@ func (f *FaultPacketConn) deliverPending(p []byte) (int, net.Addr, error, bool) 
 	}
 	n := copy(p, data)
 	f.recordDelivered(gen)
-	return n, addr, nil, true
+	return n, addr, nil
 }
 
 // ReadFrom reads a datagram with inbound faults applied. Concurrent ReadFrom
-// calls are serialized with a bubble-safe channel turn lock. If an inbound
-// delay is interrupted by a read deadline, the bytes already read into p are
-// retained for a later ReadFrom; any truncation caused by a caller buffer
+// calls are serialized in FIFO order with a bubble-safe turn queue. If an
+// inbound delay is interrupted by a read deadline, the bytes already read into
+// p are retained for a later ReadFrom; any truncation caused by a caller buffer
 // smaller than the datagram cannot be undone on retry.
 func (f *FaultPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	release, err := f.acquireTurn(true, nil, nil)
@@ -680,11 +631,7 @@ func (f *FaultPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 			if err := f.waitUntil(deliverAt, true); err != nil {
 				return 0, nil, err
 			}
-			n, addr, err, ok := f.deliverPending(p)
-			if !ok {
-				continue
-			}
-			return n, addr, err
+			return f.deliverPending(p)
 		}
 		f.mu.Unlock()
 
@@ -720,11 +667,15 @@ func (f *FaultPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 			f.deliverAt = time.Now().Add(delay)
 			f.pendingGen = gen
 			f.mu.Unlock()
+			if truncateAt > 0 && n > truncateAt {
+				clear(p[truncateAt:n])
+			}
 			continue
 		}
 		f.mu.Unlock()
 
 		if truncateAt > 0 && n > truncateAt {
+			clear(p[truncateAt:n])
 			n = truncateAt
 		}
 		f.recordDelivered(gen)
@@ -732,6 +683,8 @@ func (f *FaultPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	}
 }
 
+// WriteTo writes a datagram with outbound faults applied. Concurrent WriteTo
+// calls are serialized in FIFO order with a bubble-safe turn queue.
 func (f *FaultPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	release, err := f.acquireTurn(false, nil, nil)
 	if err != nil {
@@ -758,8 +711,28 @@ func (f *FaultPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	}
 	f.mu.Unlock()
 
-	if err := f.waitDelay(delay, false); err != nil {
-		return 0, err
+	if delay > 0 {
+		if err := f.waitDelay(delay, false); err != nil {
+			return 0, err
+		}
+		f.mu.Lock()
+		if err := f.checkLocked(false); err != nil {
+			f.mu.Unlock()
+			return 0, err
+		}
+		if f.gen != gen {
+			gen = f.gen
+			enabled = f.fault.Direction.outbound()
+			truncateAt = 0
+			if enabled {
+				if f.shouldDropLocked(false) {
+					f.mu.Unlock()
+					return len(p), nil
+				}
+				truncateAt = f.fault.TruncateAt
+			}
+		}
+		f.mu.Unlock()
 	}
 
 	payload := p
@@ -784,6 +757,10 @@ func (f *FaultPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	return n, nil
 }
 
+// Close closes the underlying PacketConn at most once and unblocks pending
+// operations with net.ErrClosed. Close is safe to call concurrently and returns
+// the cached result of the underlying Close call, including when an injected
+// DisconnectAfter closed it earlier.
 func (f *FaultPacketConn) Close() error {
 	f.mu.Lock()
 	f.closeLocked()
@@ -822,12 +799,13 @@ type FaultConn struct {
 	gen         uint64
 	closer      onceClose
 
-	pending           []byte
-	pendingErr        error
-	deliverAt         time.Time
-	pendingGen        uint64
-	pendingMaxSegment int
-	pendingDelayedLen int
+	seg       []byte
+	segErr    error
+	deliverAt time.Time
+	segGen    uint64
+
+	rawBuf []byte
+	rawErr error
 }
 
 // WrapConn returns a FaultConn that applies fault to c.
@@ -852,9 +830,13 @@ func wrapConn(c net.Conn, fault StreamFault, baseStream uint64) *FaultConn {
 }
 
 // SetFault replaces the active fault configuration, re-seeds the PRNGs, and
-// resets the transferred byte counter. Any inbound bytes already buffered from
-// an interrupted delayed read remain intact with their original delivery time
-// and do not count against the new fault's byte budget.
+// resets the transferred byte counter. SetFault does not wake an active delay
+// wait. An in-flight Write finishes its current delay and re-evaluates the new
+// fault before writing; an in-flight Read buffers bytes read under the prior
+// generation so each delivered segment applies the new fault's MaxSegment,
+// Delay, Jitter, and DisconnectAfterBytes. A delayed segment already scheduled
+// before SetFault keeps its original delivery time and does not count against
+// the new fault's byte budget.
 func (f *FaultConn) SetFault(fault StreamFault) {
 	validateStreamFault(fault)
 	f.mu.Lock()
@@ -866,21 +848,18 @@ func (f *FaultConn) SetFault(fault StreamFault) {
 	f.mu.Unlock()
 }
 
-func (f *FaultConn) clampLenLocked(bufLen int) (int, bool) {
+func (f *FaultConn) clampLenLocked(bufLen int) int {
 	limit := bufLen
 	if f.fault.MaxSegment > 0 && limit > f.fault.MaxSegment {
 		limit = f.fault.MaxSegment
 	}
 	if f.fault.DisconnectAfterBytes > 0 {
 		rem := f.fault.DisconnectAfterBytes - f.transferred
-		if rem <= 0 {
-			return 0, true
-		}
 		if int64(limit) > rem {
 			limit = int(rem)
 		}
 	}
-	return limit, false
+	return limit
 }
 
 func (f *FaultConn) closeUnderlying() error {
@@ -902,80 +881,39 @@ func (f *FaultConn) recordTransferred(gen uint64, n int) {
 	}
 }
 
-func (f *FaultConn) drainPending(b []byte) (int, error, bool) {
+func (f *FaultConn) drainSeg(b []byte) (int, error) {
 	f.mu.Lock()
 	if err := f.stateErrLocked(); err != nil {
 		f.mu.Unlock()
-		return 0, err, true
-	}
-	if len(f.pending) == 0 && f.pendingErr == nil {
-		f.mu.Unlock()
-		return 0, nil, false
+		return 0, err
 	}
 	f.deliverAt = time.Time{}
-	var k int
-	var err error
-	chargeGen := f.pendingGen
-	if len(f.pending) > 0 {
-		maxCopy := len(b)
-		if f.pendingDelayedLen > 0 {
-			if maxCopy > f.pendingDelayedLen {
-				maxCopy = f.pendingDelayedLen
-			}
-			if f.pendingMaxSegment > 0 && maxCopy > f.pendingMaxSegment {
-				maxCopy = f.pendingMaxSegment
-			}
-			if chargeGen == f.gen && f.fault.Direction.inbound() && maxCopy > 0 {
-				clamped, exhausted := f.clampLenLocked(maxCopy)
-				if exhausted {
-					needClose := f.disconnectLocked()
-					f.mu.Unlock()
-					if needClose {
-						_ = f.closeUnderlying()
-					}
-					return 0, ErrDisconnected, true
-				}
-				maxCopy = clamped
-			}
-		} else if f.fault.Direction.inbound() && maxCopy > 0 {
-			chargeGen = f.gen
-			clamped, exhausted := f.clampLenLocked(maxCopy)
-			if exhausted {
-				needClose := f.disconnectLocked()
-				f.mu.Unlock()
-				if needClose {
-					_ = f.closeUnderlying()
-				}
-				return 0, ErrDisconnected, true
-			}
-			maxCopy = clamped
-		}
-		k = copy(b[:maxCopy], f.pending)
-		f.pending = f.pending[k:]
-		if f.pendingDelayedLen > 0 {
-			f.pendingDelayedLen -= k
-			if f.pendingDelayedLen < 0 {
-				f.pendingDelayedLen = 0
-			}
-		}
-		if len(f.pending) == 0 {
-			f.pending = nil
-			f.pendingMaxSegment = 0
-			f.pendingDelayedLen = 0
-		}
+	maxCopy := len(b)
+	chargeGen := f.segGen
+	if chargeGen == f.gen && f.fault.Direction.inbound() && maxCopy > 0 {
+		maxCopy = f.clampLenLocked(maxCopy)
 	}
-	if len(f.pending) == 0 {
-		err = f.pendingErr
-		f.pendingErr = nil
+	k := copy(b[:maxCopy], f.seg)
+	f.seg = f.seg[k:]
+	var err error
+	if len(f.seg) == 0 {
+		f.seg = nil
+		err = f.segErr
+		f.segErr = nil
 	}
 	f.mu.Unlock()
 
 	if k > 0 {
 		f.recordTransferred(chargeGen, k)
 	}
-	return k, err, true
+	return k, err
 }
 
+// Read reads from the connection with inbound faults applied. Concurrent Read
+// calls are serialized in FIFO order with a bubble-safe turn queue. If an
+// inbound delay is interrupted by a read deadline, the buffered segment (and
+// any trailing io.EOF) is retained with its original delivery time for a later
+// Read.
 func (f *FaultConn) Read(b []byte) (int, error) {
 	release, err := f.acquireTurn(true, nil, nil)
 	if err != nil {
@@ -989,31 +927,55 @@ func (f *FaultConn) Read(b []byte) (int, error) {
 			f.mu.Unlock()
 			return 0, err
 		}
-		if len(f.pending) > 0 || f.pendingErr != nil {
+		if len(f.seg) > 0 {
 			deliverAt := f.deliverAt
 			f.mu.Unlock()
 			if err := f.waitUntil(deliverAt, true); err != nil {
 				return 0, err
 			}
-			n, err, ok := f.drainPending(b)
-			if !ok {
+			return f.drainSeg(b)
+		}
+		if len(f.rawBuf) > 0 {
+			if len(b) == 0 {
+				f.mu.Unlock()
+				return 0, nil
+			}
+			chunkLen := min(len(b), len(f.rawBuf))
+			enabled := f.fault.Direction.inbound()
+			gen := f.gen
+			var delay time.Duration
+			if enabled {
+				chunkLen = f.clampLenLocked(chunkLen)
+				delay = nextDelay(f.inRNG, f.fault.Delay, f.fault.Jitter)
+			}
+			chunk := f.rawBuf[:chunkLen]
+			f.rawBuf = f.rawBuf[chunkLen:]
+			var chunkErr error
+			if len(f.rawBuf) == 0 {
+				f.rawBuf = nil
+				chunkErr = f.rawErr
+				f.rawErr = nil
+			}
+			if delay > 0 {
+				f.seg = chunk
+				f.segErr = chunkErr
+				f.deliverAt = time.Now().Add(delay)
+				f.segGen = gen
+				f.mu.Unlock()
 				continue
 			}
-			return n, err
+			f.mu.Unlock()
+
+			k := copy(b, chunk)
+			if enabled && k > 0 {
+				f.recordTransferred(gen, k)
+			}
+			return k, chunkErr
 		}
 		startGen := f.gen
 		readBuf := b
 		if f.fault.Direction.inbound() && len(readBuf) > 0 {
-			clamped, exhausted := f.clampLenLocked(len(readBuf))
-			if exhausted {
-				needClose := f.disconnectLocked()
-				f.mu.Unlock()
-				if needClose {
-					_ = f.closeUnderlying()
-				}
-				return 0, ErrDisconnected
-			}
-			readBuf = readBuf[:clamped]
+			readBuf = readBuf[:f.clampLenLocked(len(readBuf))]
 		}
 		f.mu.Unlock()
 
@@ -1031,27 +993,10 @@ func (f *FaultConn) Read(b []byte) (int, error) {
 			return 0, gateErr
 		}
 		enabled := f.fault.Direction.inbound()
-		var delay time.Duration
 		gen := f.gen
-		if enabled && n > 0 {
-			delay = nextDelay(f.inRNG, f.fault.Delay, f.fault.Jitter)
-		}
-		if enabled && n > 0 && (delay > 0 || gen != startGen) {
-			f.pending = append([]byte(nil), readBuf[:n]...)
-			f.pendingErr = err
-			f.pendingGen = gen
-			f.pendingMaxSegment = f.fault.MaxSegment
-			if delay > 0 {
-				f.deliverAt = time.Now().Add(delay)
-				delayedLen := n
-				if gen != startGen && f.fault.MaxSegment > 0 && delayedLen > f.fault.MaxSegment {
-					delayedLen = f.fault.MaxSegment
-				}
-				f.pendingDelayedLen = delayedLen
-			} else {
-				f.deliverAt = time.Time{}
-				f.pendingDelayedLen = 0
-			}
+		if enabled && n > 0 && (gen != startGen || f.fault.Delay > 0 || f.fault.Jitter > 0) {
+			f.rawBuf = append([]byte(nil), readBuf[:n]...)
+			f.rawErr = err
 			f.mu.Unlock()
 			continue
 		}
@@ -1064,6 +1009,8 @@ func (f *FaultConn) Read(b []byte) (int, error) {
 	}
 }
 
+// Write writes to the connection with outbound faults applied. Concurrent Write
+// calls are serialized in FIFO order with a bubble-safe turn queue.
 func (f *FaultConn) Write(p []byte) (int, error) {
 	release, err := f.acquireTurn(false, nil, nil)
 	if err != nil {
@@ -1083,22 +1030,29 @@ func (f *FaultConn) Write(p []byte) (int, error) {
 		var delay time.Duration
 		gen := f.gen
 		if enabled && chunkLen > 0 {
-			clamped, exhausted := f.clampLenLocked(chunkLen)
-			if exhausted {
-				needClose := f.disconnectLocked()
-				f.mu.Unlock()
-				if needClose {
-					_ = f.closeUnderlying()
-				}
-				return totalWritten, ErrDisconnected
-			}
-			chunkLen = clamped
+			chunkLen = f.clampLenLocked(chunkLen)
 			delay = nextDelay(f.outRNG, f.fault.Delay, f.fault.Jitter)
 		}
 		f.mu.Unlock()
 
-		if err := f.waitDelay(delay, false); err != nil {
-			return totalWritten, err
+		if delay > 0 {
+			if err := f.waitDelay(delay, false); err != nil {
+				return totalWritten, err
+			}
+			f.mu.Lock()
+			if err := f.checkLocked(false); err != nil {
+				f.mu.Unlock()
+				return totalWritten, err
+			}
+			if f.gen != gen {
+				gen = f.gen
+				enabled = f.fault.Direction.outbound()
+				chunkLen = len(p) - totalWritten
+			}
+			if enabled && chunkLen > 0 {
+				chunkLen = f.clampLenLocked(chunkLen)
+			}
+			f.mu.Unlock()
 		}
 
 		n, err := f.c.Write(p[totalWritten : totalWritten+chunkLen])
@@ -1118,14 +1072,18 @@ func (f *FaultConn) Write(p []byte) (int, error) {
 	}
 }
 
+// Close closes the underlying Conn at most once and unblocks pending operations
+// with net.ErrClosed. Close is safe to call concurrently and returns the cached
+// result of the underlying Close call, including when an injected
+// DisconnectAfterBytes closed it earlier.
 func (f *FaultConn) Close() error {
 	f.mu.Lock()
 	f.closeLocked()
-	f.pending = nil
-	f.pendingErr = nil
+	f.seg = nil
+	f.segErr = nil
 	f.deliverAt = time.Time{}
-	f.pendingMaxSegment = 0
-	f.pendingDelayedLen = 0
+	f.rawBuf = nil
+	f.rawErr = nil
 	f.mu.Unlock()
 	return f.closeUnderlying()
 }
@@ -1205,6 +1163,8 @@ func (l *FaultListener) Accept() (net.Conn, error) {
 	return wrapConn(c, fault, baseStream), nil
 }
 
+// Close closes the underlying Listener at most once. Close is safe to call
+// concurrently and returns the cached result of the underlying Close call.
 func (l *FaultListener) Close() error {
 	return l.closer.Do(l.ln.Close)
 }

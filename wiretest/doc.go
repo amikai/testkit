@@ -9,8 +9,12 @@
 // timers rather than OS sockets.
 //
 // NewPipeListener returns a net.Listener whose Accept and DialContext methods
-// pair callers over net.Pipe. Because it never binds a real port, all blocking
-// stays durable inside a testing/synctest bubble.
+// pair callers over unbuffered net.Pipe connections. Because it never binds a
+// real port, all blocking stays durable inside a testing/synctest bubble.
+// Because net.Pipe has no internal buffer, writes rendezvous synchronously
+// with peer reads; when StreamFault.MaxSegment is enabled on either side,
+// peers must read and write concurrently rather than using a synchronous echo
+// or write-all-then-read loop.
 //
 // # Bubble creation rules
 //
@@ -26,6 +30,16 @@
 // Delay waits block the caller synchronously using bubble-local timers that
 // wake immediately on Close or deadline changes, do not reorder packets, and
 // apply once per enabled direction (DirBoth applies to both reads and writes).
+// Concurrent calls in the same direction (Read, Write, ReadFrom, WriteTo) are
+// serialized in FIFO order using a bubble-safe turn queue.
+//
+// SetFault replaces the active fault configuration without waking an active
+// delay wait. An in-flight Write or WriteTo finishes its current delay and
+// re-evaluates the new fault before sending; an in-flight Read buffers bytes
+// read under the prior generation so each delivered segment applies the new
+// fault. Close on FaultConn, FaultPacketConn, and FaultListener closes the
+// underlying resource at most once and returns that cached result on
+// subsequent calls, including after an injected disconnect.
 //
 // When a read deadline interrupts an inbound delay, FaultConn and
 // FaultPacketConn retain the already-read data (and any trailing io.EOF on
