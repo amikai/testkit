@@ -108,6 +108,8 @@ func (c *PacketConn) Write(b []byte) (int, error) { return c.WriteTo(b, c.peer.l
 func (c *PacketConn) LocalAddr() net.Addr         { return cloneUDPAddr(c.localAddr) }
 func (c *PacketConn) RemoteAddr() net.Addr        { return cloneUDPAddr(c.peer.localAddr) }
 
+// ReadFrom receives the next queued datagram into p. A zero-length p still
+// consumes one queued datagram and returns its source address.
 func (c *PacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	for {
 		c.mu.Lock()

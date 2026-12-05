@@ -2,8 +2,12 @@ package wiretest
 
 import (
 	"context"
+	"errors"
+	"io"
 	"net"
+	"os"
 	"sync"
+	"time"
 )
 
 var _ net.Listener = (*PipeListener)(nil)
@@ -57,7 +61,11 @@ func (l *PipeListener) Addr() net.Addr { return pipeAddr{} }
 // ignoring network and address. The connection is always raw, so TLS clients
 // perform their own handshake. It returns net.ErrClosed after Close, or
 // ctx.Err() if ctx ends before Accept takes the connection. Canceling ctx
-// after DialContext returns does not affect the connection.
+// after DialContext returns does not affect the connection. Inside a
+// testing/synctest bubble, if ctx.Done() is non-nil, the cancellation channel
+// must have been created inside the same bubble (deriving via context.WithValue
+// from a parent created outside the bubble still inherits the parent's Done
+// channel); context.Background and context.TODO remain safe.
 func (l *PipeListener) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
 	select {
 	case <-l.closed:
@@ -67,7 +75,11 @@ func (l *PipeListener) DialContext(ctx context.Context, network, address string)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	srvConn, cliConn := net.Pipe()
+	rawSrv, rawCli := net.Pipe()
+	srvConn := newPipeConn(rawSrv)
+	cliConn := newPipeConn(rawCli)
+	srvConn.peerClosed = cliConn.gate.closedCh
+	cliConn.peerClosed = srvConn.gate.closedCh
 	var err error
 	select {
 	case l.accept <- srvConn:
@@ -80,6 +92,53 @@ func (l *PipeListener) DialContext(ctx context.Context, network, address string)
 	_ = srvConn.Close()
 	_ = cliConn.Close()
 	return nil, err
+}
+
+type pipeConn struct {
+	net.Conn
+	gate       faultGate
+	peerClosed <-chan struct{}
+	closer     onceClose
+}
+
+func newPipeConn(c net.Conn) *pipeConn {
+	return &pipeConn{
+		Conn:   c,
+		gate:   newFaultGate(),
+		closer: newOnceClose(),
+	}
+}
+
+func (c *pipeConn) Write(p []byte) (int, error) {
+	release, err := c.gate.acquireTurn(false, c.peerClosed, io.ErrClosedPipe)
+	if err != nil {
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			return 0, &net.OpError{Op: "write", Net: "pipe", Err: err}
+		}
+		return 0, err
+	}
+	defer release()
+
+	return c.Conn.Write(p)
+}
+
+func (c *pipeConn) Close() error {
+	c.gate.mu.Lock()
+	c.gate.closeLocked()
+	c.gate.mu.Unlock()
+	return c.closer.Do(c.Conn.Close)
+}
+
+func (c *pipeConn) SetDeadline(t time.Time) error {
+	return c.gate.setDeadline(t, c.Conn.SetDeadline)
+}
+
+func (c *pipeConn) SetReadDeadline(t time.Time) error {
+	return c.gate.setReadDeadline(t, c.Conn.SetReadDeadline)
+}
+
+func (c *pipeConn) SetWriteDeadline(t time.Time) error {
+	return c.gate.setWriteDeadline(t, c.Conn.SetWriteDeadline)
 }
 
 type pipeAddr struct{}
