@@ -175,9 +175,10 @@
 //
 // Hooks run synchronously on the connection's goroutine and concurrently
 // across connections, outside Server's locks. Hooks must not block, call
-// Server.Close, or call t.Fatal. Under a NewTest* constructor a hook panic is
-// reported via t.Errorf and closes the connection. Reset clears recorded
-// messages while Message.Seq keeps increasing from Start.
+// Server.Close, call t.Fatal, or retain *Exchange after returning. Under a
+// NewTest* constructor a hook panic is reported via t.Errorf and closes the
+// connection. Reset clears recorded messages while Message.Seq keeps increasing
+// from Start.
 //
 // The New* constructors and Start with no Listener bind real OS sockets and
 // must not be used inside a testing/synctest bubble. For deterministic

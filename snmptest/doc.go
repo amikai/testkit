@@ -14,6 +14,9 @@
 //	})
 //	// Query agent.Addr (or agent.Host() and agent.Port()) with community "public".
 //
+// Use SetReadCommunity and SetWriteCommunity to split community access, and
+// Requests or WaitForRequest to inspect received requests.
+//
 // Configure an SNMPv3 USM user:
 //
 //	agent.SetUser(snmptest.V3User{
@@ -51,6 +54,7 @@
 //		}
 //	})
 //
+// A dropped request, raw response, or non-zero error status skips SET mutations.
 // Use TrapReceiver.SetOnTrap to drop, delay, or alter SNMPv2c/v3 Inform ACKs.
 //
 // # Scope
