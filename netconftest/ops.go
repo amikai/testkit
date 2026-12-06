@@ -32,7 +32,14 @@ func (se *session) builtinLocked(p *parsedRPC) (reply, builtinEffect) {
 		return dataReply(s.running + s.state), effectNone
 
 	case "get-config":
-		ds, rerr := s.readableLocked(p.params.Source, "source")
+		srcRef, rerr := singleRef(p.params.Source, "source")
+		if rerr != nil {
+			return errorReply(*rerr), effectNone
+		}
+		if name, _, _ := srcRef.name(); name == "url" {
+			return errorReply(urlNotSupported()), effectNone
+		}
+		ds, rerr := s.readableLocked(srcRef, "source")
 		if rerr != nil {
 			return errorReply(*rerr), effectNone
 		}
@@ -52,14 +59,26 @@ func (se *session) builtinLocked(p *parsedRPC) (reply, builtinEffect) {
 				Info:    "<bad-element>config</bad-element>",
 			}), effectNone
 		}
-		if _, rerr := se.writableLocked(p.params.Target, Running, Candidate); rerr != nil {
+		targetRef, rerr := singleRef(p.params.Target, "target")
+		if rerr != nil {
+			return errorReply(*rerr), effectNone
+		}
+		if _, rerr := se.writableLocked(targetRef, Running, Candidate); rerr != nil {
 			return errorReply(*rerr), effectNone
 		}
 		return okReply(), effectNone
 
 	case "copy-config":
-		src, _, srcOK := p.params.Source.name()
-		dst, _, dstOK := p.params.Target.name()
+		srcRef, rerr := singleRef(p.params.Source, "source")
+		if rerr != nil {
+			return errorReply(*rerr), effectNone
+		}
+		targetRef, rerr := singleRef(p.params.Target, "target")
+		if rerr != nil {
+			return errorReply(*rerr), effectNone
+		}
+		src, _, srcOK := srcRef.name()
+		dst, _, dstOK := targetRef.name()
 		if src == "url" || dst == "url" {
 			return errorReply(urlNotSupported()), effectNone
 		}
@@ -70,11 +89,11 @@ func (se *session) builtinLocked(p *parsedRPC) (reply, builtinEffect) {
 				Message: "copy-config source and target are the same datastore",
 			}), effectNone
 		}
-		target, rerr := se.writableLocked(p.params.Target, Running, Candidate, Startup)
+		target, rerr := se.writableLocked(targetRef, Running, Candidate, Startup)
 		if rerr != nil {
 			return errorReply(*rerr), effectNone
 		}
-		content, rerr := s.copySourceLocked(p)
+		content, rerr := s.copySourceLocked(p, srcRef)
 		if rerr != nil {
 			return errorReply(*rerr), effectNone
 		}
@@ -82,7 +101,11 @@ func (se *session) builtinLocked(p *parsedRPC) (reply, builtinEffect) {
 		return okReply(), effectNone
 
 	case "delete-config":
-		name, _, ok := p.params.Target.name()
+		targetRef, rerr := singleRef(p.params.Target, "target")
+		if rerr != nil {
+			return errorReply(*rerr), effectNone
+		}
+		name, _, ok := targetRef.name()
 		if name == "url" {
 			return errorReply(urlNotSupported()), effectNone
 		}
@@ -94,7 +117,7 @@ func (se *session) builtinLocked(p *parsedRPC) (reply, builtinEffect) {
 		}
 		// RFC 6241 Appendix C: delete-config targets startup (or a :url);
 		// discard-changes is how a client resets the candidate.
-		target, rerr := se.writableLocked(p.params.Target, Startup)
+		target, rerr := se.writableLocked(targetRef, Startup)
 		if rerr != nil {
 			return errorReply(*rerr), effectNone
 		}
@@ -102,7 +125,11 @@ func (se *session) builtinLocked(p *parsedRPC) (reply, builtinEffect) {
 		return okReply(), effectNone
 
 	case "lock":
-		ds, rerr := s.readableLocked(p.params.Target, "target")
+		targetRef, rerr := singleRef(p.params.Target, "target")
+		if rerr != nil {
+			return errorReply(*rerr), effectNone
+		}
+		ds, rerr := s.readableLocked(targetRef, "target")
 		if rerr != nil {
 			return errorReply(*rerr), effectNone
 		}
@@ -118,7 +145,11 @@ func (se *session) builtinLocked(p *parsedRPC) (reply, builtinEffect) {
 		return okReply(), effectNone
 
 	case "unlock":
-		ds, rerr := s.readableLocked(p.params.Target, "target")
+		targetRef, rerr := singleRef(p.params.Target, "target")
+		if rerr != nil {
+			return errorReply(*rerr), effectNone
+		}
+		ds, rerr := s.readableLocked(targetRef, "target")
 		if rerr != nil {
 			return errorReply(*rerr), effectNone
 		}
@@ -154,13 +185,17 @@ func (se *session) builtinLocked(p *parsedRPC) (reply, builtinEffect) {
 		return okReply(), effectNone
 
 	case "validate":
-		switch name, _, _ := p.params.Source.name(); name {
+		srcRef, rerr := singleRef(p.params.Source, "source")
+		if rerr != nil {
+			return errorReply(*rerr), effectNone
+		}
+		switch name, _, _ := srcRef.name(); name {
 		case "config":
 			return okReply(), effectNone
 		case "url":
 			return errorReply(urlNotSupported()), effectNone
 		}
-		if _, rerr := s.readableLocked(p.params.Source, "source"); rerr != nil {
+		if _, rerr := s.readableLocked(srcRef, "source"); rerr != nil {
 			return errorReply(*rerr), effectNone
 		}
 		return okReply(), effectNone
@@ -209,16 +244,23 @@ func (se *session) createSubscriptionLocked(params opParams) (reply, builtinEffe
 	return okReply(), effectSubscribe
 }
 
-func (se *session) killSessionLocked(param *string) reply {
+func (se *session) killSessionLocked(params []string) reply {
 	s := se.srv
-	if param == nil {
+	if len(params) == 0 {
 		return errorReply(RPCError{
 			Type: ErrorTypeProtocol, Tag: ErrorTagMissingElement,
 			Message: "kill-session needs a session-id",
 			Info:    "<bad-element>session-id</bad-element>",
 		})
 	}
-	text := strings.Trim(*param, " \t\r\n")
+	if len(params) > 1 {
+		return errorReply(RPCError{
+			Type: ErrorTypeProtocol, Tag: ErrorTagUnknownElement,
+			Message: "duplicate session-id element",
+			Info:    "<bad-element>session-id</bad-element>",
+		})
+	}
+	text := strings.Trim(params[0], " \t\r\n")
 	// xs:unsignedInt collapses XML white space and allows a leading plus.
 	id, err := strconv.ParseUint(strings.TrimPrefix(text, "+"), 10, 32)
 	if err != nil || id == 0 {
@@ -246,6 +288,20 @@ func (se *session) killSessionLocked(param *string) reply {
 	victim.teardownLocked()
 	s.wg.Go(func() { _ = victim.ch.Close() })
 	return okReply()
+}
+
+func singleRef(refs []datastoreRef, elem string) (*datastoreRef, *RPCError) {
+	if len(refs) > 1 {
+		return nil, &RPCError{
+			Type: ErrorTypeProtocol, Tag: ErrorTagUnknownElement,
+			Message: "duplicate " + elem + " element",
+			Info:    "<bad-element>" + elem + "</bad-element>",
+		}
+	}
+	if len(refs) == 0 {
+		return nil, nil
+	}
+	return &refs[0], nil
 }
 
 // readableLocked resolves a <source> or <target> to a datastore that exists
@@ -306,8 +362,7 @@ func (se *session) notLockedByOtherLocked(ds Datastore) *RPCError {
 	return nil
 }
 
-func (s *Server) copySourceLocked(p *parsedRPC) (string, *RPCError) {
-	ref := p.params.Source
+func (s *Server) copySourceLocked(p *parsedRPC, ref *datastoreRef) (string, *RPCError) {
 	if name, inner, ok := ref.name(); ok {
 		switch name {
 		case "config":

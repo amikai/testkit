@@ -255,23 +255,7 @@ func (se *session) handleMessage(raw []byte) sessionState {
 	s := se.srv
 	p, err := parseRPC(raw)
 	if err != nil {
-		var pe *rpcParseError
-		if !errors.As(err, &pe) {
-			pe = malformed("%v", err)
-		}
-		if se.ctx.Err() != nil {
-			return sessionAborted
-		}
-		s.logf("netconftest: session %d: %v", se.id, pe)
-		if pe.rpcErr.Tag == ErrorTagMalformedMessage && !se.fr.chunked {
-			// RFC 6241 Appendix A: malformed-message is new in base:1.1 and
-			// must not be sent to base:1.0 clients, so end the session.
-			return sessionAborted
-		}
-		if se.write(errorReply(pe.rpcErr).render(pe.env)) != nil {
-			return sessionAborted
-		}
-		return sessionOpen
+		return se.handleParseError(err)
 	}
 
 	s.mu.Lock()
@@ -293,6 +277,32 @@ func (se *session) handleMessage(raw []byte) sessionState {
 	h := s.handler
 	s.mu.Unlock()
 	return se.respond(p, rec, h)
+}
+
+func (se *session) handleParseError(err error) sessionState {
+	s := se.srv
+	var pe *rpcParseError
+	if !errors.As(err, &pe) {
+		pe = malformed("%v", err)
+	}
+	se.wmu.Lock()
+	defer se.wmu.Unlock()
+	s.mu.Lock()
+	if se.ctx.Err() != nil {
+		s.mu.Unlock()
+		return sessionAborted
+	}
+	s.mu.Unlock()
+	s.logf("netconftest: session %d: %v", se.id, pe)
+	if pe.rpcErr.Tag == ErrorTagMalformedMessage && !se.fr.chunked {
+		// RFC 6241 Appendix A: malformed-message is new in base:1.1 and
+		// must not be sent to base:1.0 clients, so end the session.
+		return sessionAborted
+	}
+	if se.writeLocked(errorReply(pe.rpcErr).render(pe.env)) != nil {
+		return sessionAborted
+	}
+	return sessionOpen
 }
 
 // respond runs the handler, the delay, and the reply for one request. The
