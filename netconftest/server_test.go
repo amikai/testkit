@@ -1,0 +1,723 @@
+package netconftest_test
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"golang.org/x/crypto/ssh"
+
+	"github.com/amikai/testkit/netconftest"
+)
+
+const (
+	runningCfg = `<interfaces xmlns="urn:example:if"><interface><name>eth0</name></interface></interfaces>`
+	otherCfg   = `<system xmlns="urn:example:sys"><hostname>r1</hostname></system>`
+)
+
+func TestHelloNegotiatesChunkedFraming(t *testing.T) {
+	srv := netconftest.NewTestServer(t)
+	srv.SetConfig(netconftest.Running, runningCfg)
+	c := dial(t, srv)
+	c.hello(bothBases...)
+
+	if got := c.serverHello.Capabilities; !slices.Equal(got, netconftest.DefaultCapabilities()) {
+		t.Errorf("server capabilities = %q", got)
+	}
+	if c.serverHello.SessionID != "1" {
+		t.Errorf("session-id = %q, want 1", c.serverHello.SessionID)
+	}
+	if !c.chunked {
+		t.Fatal("client did not switch to chunked framing")
+	}
+	got := c.rpc(`<get-config><source><running/></source></get-config>`).data(t)
+	if got != runningCfg {
+		t.Errorf("get-config = %q, want %q", got, runningCfg)
+	}
+
+	sessions := srv.Sessions()
+	if len(sessions) != 1 {
+		t.Fatalf("Sessions() = %+v", sessions)
+	}
+	s := sessions[0]
+	if s.ID != 1 || s.User != "admin" || !s.Chunked || !slices.Equal(s.Capabilities, bothBases) || s.RemoteAddr == "" {
+		t.Errorf("session = %+v", s)
+	}
+}
+
+func TestBase10UsesEndOfMessageFraming(t *testing.T) {
+	srv := netconftest.NewTestServer(t)
+	srv.SetConfig(netconftest.Running, runningCfg)
+	c := dial(t, srv)
+	c.hello(netconftest.CapBase10)
+	if c.chunked {
+		t.Fatal("chunked framing negotiated without client base:1.1")
+	}
+	if got := c.rpc(`<get-config><source><running/></source></get-config>`).data(t); got != runningCfg {
+		t.Errorf("get-config = %q", got)
+	}
+	if srv.Sessions()[0].Chunked {
+		t.Error("Session.Chunked = true")
+	}
+}
+
+func TestBase11OnlyServerRejectsBase10Client(t *testing.T) {
+	srv := netconftest.NewUnstartedServer()
+	srv.Capabilities = []string{netconftest.CapBase11}
+	srv.Start()
+	defer srv.Close()
+
+	c := dial(t, srv)
+	c.hello(netconftest.CapBase10)
+	c.expectClosed()
+	if n := len(srv.Sessions()); n != 0 {
+		t.Errorf("Sessions() has %d entries, want 0", n)
+	}
+}
+
+func TestClientHelloWithSessionIDIsRejected(t *testing.T) {
+	srv := netconftest.NewTestServer(t)
+	c := dial(t, srv)
+	c.recv()
+	c.send(`<hello xmlns="` + baseNS + `"><capabilities><capability>` + netconftest.CapBase10 +
+		`</capability></capabilities><session-id>4</session-id></hello>`)
+	c.expectClosed()
+}
+
+func TestReplyEchoesRPCAttributes(t *testing.T) {
+	srv := netconftest.NewTestServer(t)
+	srv.SetConfig(netconftest.Running, runningCfg)
+	c := open(t, srv)
+
+	c.send(`<nc:rpc xmlns:nc="` + baseNS + `" xmlns:ex="urn:example" message-id="7" ex:user-id="fred">` +
+		`<nc:get-config><nc:source><nc:running/></nc:source></nc:get-config></nc:rpc>`)
+	raw := c.recv()
+	r := parseReply(t, raw)
+	if r.attr("message-id") != "7" || r.attr("user-id") != "fred" {
+		t.Errorf("reply attributes = %+v in %s", r.Attrs, raw)
+	}
+	if !strings.HasPrefix(raw, "<nc:rpc-reply ") || !strings.Contains(raw, `<data xmlns="`+baseNS+`">`) {
+		t.Errorf("prefixed reply = %s", raw)
+	}
+	if got := r.data(t); got != runningCfg {
+		t.Errorf("data = %q", got)
+	}
+}
+
+func TestUnprefixedReplyChildrenInheritBaseNamespace(t *testing.T) {
+	srv := netconftest.NewTestServer(t)
+	c := open(t, srv)
+	c.send(`<rpc xmlns="` + baseNS + `" message-id="3"><lock><target><running/></target></lock></rpc>`)
+	if got, want := c.recv(), `<rpc-reply xmlns="`+baseNS+`" message-id="3"><ok/></rpc-reply>`; got != want {
+		t.Errorf("reply = %s, want %s", got, want)
+	}
+	c.send(`<rpc xmlns="` + baseNS + `" message-id="4"><lock><target><running/></target></lock></rpc>`)
+	if got := c.recv(); !strings.Contains(got, `message-id="4"><rpc-error><error-type>protocol</error-type>`) {
+		t.Errorf("error reply = %s", got)
+	}
+}
+
+func TestMalformedRequests(t *testing.T) {
+	cases := []struct {
+		name, msg, tag string
+	}{
+		{"missing message-id", `<rpc xmlns="` + baseNS + `"><get/></rpc>`, "missing-attribute"},
+		{"bad XML", `<rpc xmlns="` + baseNS + `" message-id="1"><get></rpc>`, "malformed-message"},
+		{"wrong root", `<foo xmlns="` + baseNS + `"/>`, "malformed-message"},
+		{"no operation", `<rpc xmlns="` + baseNS + `" message-id="1"></rpc>`, "missing-element"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := netconftest.NewTestServer(t)
+			c := open(t, srv)
+			c.send(tc.msg)
+			parseReply(t, c.recv()).err(t, tc.tag)
+
+			c.rpc(`<get/>`).data(t)
+			if n := len(srv.RPCs()); n != 1 {
+				t.Errorf("recorded %d RPCs, want only the valid one", n)
+			}
+		})
+	}
+}
+
+func TestUnknownOperation(t *testing.T) {
+	srv := netconftest.NewTestServer(t)
+	c := open(t, srv)
+	c.rpc(`<get-schema xmlns="urn:ietf:params:xml:ns:yang:ietf-netconf-monitoring"><identifier>x</identifier></get-schema>`).
+		err(t, "operation-not-supported")
+	c.rpc(`<reboot/>`).err(t, "operation-not-supported")
+}
+
+func TestRPCMustBeOneCompleteOperation(t *testing.T) {
+	srv := netconftest.NewTestServer(t)
+	srv.SetConfig(netconftest.Candidate, otherCfg)
+	c := open(t, srv)
+	for _, tc := range []struct{ msg, tag string }{
+		{`<rpc xmlns="` + baseNS + `" message-id="1"><commit/><close-session/></rpc>`, "unknown-element"},
+		{`<rpc xmlns="` + baseNS + `" message-id="1"><commit/><extra/></broken>`, "malformed-message"},
+		{`<rpc xmlns="` + baseNS + `" message-id="1"><commit/></rpc><broken>`, "malformed-message"},
+		{`<rpc xmlns="` + baseNS + `" message-id="1"><commit/></rpc><?xml version="1.0"?>`, "malformed-message"},
+		{`<!DOCTYPE rpc><rpc xmlns="` + baseNS + `" message-id="1"><commit/></rpc>`, "malformed-message"},
+		{`<rpc xmlns="` + baseNS + `" message-id="1"><commit/></rpc><![CDATA[ ]]>`, "malformed-message"},
+		{`<rpc xmlns="` + baseNS + `" message-id="1">&#32;<commit/></rpc>`, "malformed-message"},
+		{"<rpc xmlns=\"" + baseNS + "\" message-id=\"1\">\u00a0<commit/></rpc>", "malformed-message"},
+		{`<rpc xmlns="` + baseNS + `" message-id="1" message-id="2"><commit/></rpc>`, "malformed-message"},
+		{`<rpc xmlns="` + baseNS + `" message-id="1"><copy-config><target><candidate/></target><source><config><u:a/></config></source></copy-config></rpc>`, "malformed-message"},
+	} {
+		c.send(tc.msg)
+		parseReply(t, c.recv()).err(t, tc.tag)
+	}
+	if got := srv.Config(netconftest.Running); got != "" {
+		t.Errorf("an invalid request committed: running = %q", got)
+	}
+	if n := len(srv.RPCs()); n != 0 {
+		t.Errorf("recorded %d invalid RPCs", n)
+	}
+}
+
+func TestGetReturnsRunningAndState(t *testing.T) {
+	srv := netconftest.NewTestServer(t)
+	srv.SetConfig(netconftest.Running, runningCfg)
+	srv.SetState(otherCfg)
+	c := open(t, srv)
+	if got := c.rpc(`<get/>`).data(t); got != runningCfg+otherCfg {
+		t.Errorf("get = %q", got)
+	}
+}
+
+func TestCandidateTracksRunningUntilModified(t *testing.T) {
+	srv := netconftest.NewTestServer(t)
+	srv.SetConfig(netconftest.Running, runningCfg)
+	c := open(t, srv)
+
+	getCandidate := `<get-config><source><candidate/></source></get-config>`
+	if got := c.rpc(getCandidate).data(t); got != runningCfg {
+		t.Fatalf("fresh candidate = %q, want running", got)
+	}
+
+	c.rpc(`<copy-config><target><candidate/></target><source><config>` + otherCfg + `</config></source></copy-config>`).ok(t)
+	if got := c.rpc(getCandidate).data(t); got != otherCfg {
+		t.Fatalf("candidate after copy-config = %q", got)
+	}
+	if got := srv.Config(netconftest.Running); got != runningCfg {
+		t.Fatalf("running changed before commit: %q", got)
+	}
+
+	c.rpc(`<discard-changes/>`).ok(t)
+	if got := c.rpc(getCandidate).data(t); got != runningCfg {
+		t.Fatalf("candidate after discard-changes = %q", got)
+	}
+
+	srv.SetConfig(netconftest.Candidate, otherCfg)
+	c.rpc(`<commit/>`).ok(t)
+	if got := srv.Config(netconftest.Running); got != otherCfg {
+		t.Fatalf("running after commit = %q", got)
+	}
+}
+
+func TestCopyConfigBetweenDatastores(t *testing.T) {
+	srv := netconftest.NewTestServer(t)
+	srv.SetConfig(netconftest.Running, runningCfg)
+	c := open(t, srv)
+	c.rpc(`<copy-config><target><startup/></target><source><running/></source></copy-config>`).ok(t)
+	if got := srv.Config(netconftest.Startup); got != runningCfg {
+		t.Errorf("startup = %q", got)
+	}
+	c.rpc(`<copy-config><target><startup/></target><source><url>file:///x.xml</url></source></copy-config>`).
+		err(t, "operation-not-supported")
+	c.rpc(`<copy-config><target><nope/></target><source><running/></source></copy-config>`).
+		err(t, "invalid-value")
+	c.rpc(`<copy-config><source><running/></source></copy-config>`).err(t, "missing-element")
+}
+
+func TestDeleteConfig(t *testing.T) {
+	srv := netconftest.NewTestServer(t)
+	srv.SetConfig(netconftest.Startup, runningCfg)
+	c := open(t, srv)
+	c.rpc(`<delete-config><target><running/></target></delete-config>`).err(t, "operation-not-supported")
+	c.rpc(`<delete-config><target><startup/></target></delete-config>`).ok(t)
+	if got := srv.Config(netconftest.Startup); got != "" {
+		t.Errorf("startup after delete-config = %q", got)
+	}
+}
+
+func TestEditConfigChecksTargetOnly(t *testing.T) {
+	srv := netconftest.NewTestServer(t)
+	srv.SetConfig(netconftest.Running, runningCfg)
+	c := open(t, srv)
+	c.rpc(`<edit-config><target><running/></target><config>` + otherCfg + `</config></edit-config>`).ok(t)
+	if got := srv.Config(netconftest.Running); got != runningCfg {
+		t.Errorf("built-in edit-config changed running to %q", got)
+	}
+	c.rpc(`<edit-config><target><startup/></target><config/></edit-config>`).err(t, "invalid-value")
+
+	rpcs := srv.RPCs()
+	last := rpcs[len(rpcs)-2]
+	if last.Operation != "edit-config" || last.Namespace != baseNS || !strings.Contains(string(last.Body), otherCfg) {
+		t.Errorf("recorded RPC = %+v", last)
+	}
+}
+
+func TestCapabilitiesGateDatastoresAndOperations(t *testing.T) {
+	srv := netconftest.NewUnstartedServer()
+	srv.Capabilities = []string{netconftest.CapBase11}
+	srv.Start()
+	defer srv.Close()
+
+	c := open(t, srv)
+	c.rpc(`<get-config><source><candidate/></source></get-config>`).err(t, "invalid-value")
+	c.rpc(`<get-config><source><startup/></source></get-config>`).err(t, "invalid-value")
+	c.rpc(`<edit-config><target><running/></target><config/></edit-config>`).err(t, "invalid-value")
+	c.rpc(`<commit/>`).err(t, "operation-not-supported")
+	c.rpc(`<validate><source><running/></source></validate>`).err(t, "operation-not-supported")
+	c.rpc(`<create-subscription xmlns="urn:ietf:params:xml:ns:netconf:notification:1.0"/>`).
+		err(t, "operation-not-supported")
+}
+
+func TestStartPanicsWithoutBaseCapability(t *testing.T) {
+	srv := netconftest.NewUnstartedServer()
+	srv.Capabilities = []string{netconftest.CapCandidate}
+	defer func() {
+		if recover() == nil {
+			t.Fatal("Start did not panic")
+		}
+	}()
+	srv.Start()
+}
+
+func TestLocks(t *testing.T) {
+	srv := netconftest.NewTestServer(t)
+	a := open(t, srv)
+	b := open(t, srv)
+	aID := a.serverHello.SessionID
+
+	a.rpc(`<lock><target><running/></target></lock>`).ok(t)
+
+	e := b.rpc(`<lock><target><running/></target></lock>`).err(t, "lock-denied")
+	if !strings.Contains(e.Info.Inner, "<session-id>"+aID+"</session-id>") {
+		t.Errorf("lock-denied error-info = %q, want holder %s", e.Info.Inner, aID)
+	}
+	b.rpc(`<edit-config><target><running/></target><config/></edit-config>`).err(t, "in-use")
+	b.rpc(`<unlock><target><running/></target></unlock>`).err(t, "operation-failed")
+	a.rpc(`<lock><target><running/></target></lock>`).err(t, "lock-denied")
+	a.rpc(`<edit-config><target><running/></target><config/></edit-config>`).ok(t)
+
+	a.rpc(`<close-session/>`).ok(t)
+	a.expectClosed()
+	waitFor(t, func() bool {
+		r := b.rpc(`<lock><target><running/></target></lock>`)
+		return r.OK != nil
+	})
+}
+
+func TestCandidateLockRules(t *testing.T) {
+	srv := netconftest.NewTestServer(t)
+	a := open(t, srv)
+	b := open(t, srv)
+
+	a.rpc(`<lock><target><candidate/></target></lock>`).ok(t)
+	a.rpc(`<copy-config><target><candidate/></target><source><config>` + otherCfg + `</config></source></copy-config>`).ok(t)
+	b.rpc(`<discard-changes/>`).err(t, "in-use")
+	b.rpc(`<commit/>`).err(t, "in-use")
+	if got := srv.Config(netconftest.Running); got != "" {
+		t.Errorf("another session committed the locked candidate: running = %q", got)
+	}
+	a.rpc(`<unlock><target><candidate/></target></unlock>`).ok(t)
+
+	srv.SetConfig(netconftest.Candidate, otherCfg)
+	e := a.rpc(`<lock><target><candidate/></target></lock>`).err(t, "lock-denied")
+	if e.Info.Inner != "<session-id>0</session-id>" {
+		t.Errorf("modified-candidate lock-denied info = %q", e.Info.Inner)
+	}
+	a.rpc(`<discard-changes/>`).ok(t)
+	a.rpc(`<lock><target><candidate/></target></lock>`).ok(t)
+}
+
+func TestReleasingCandidateLockDiscardsChanges(t *testing.T) {
+	for _, release := range []string{"unlock", "close-session", "kill-session"} {
+		t.Run(release, func(t *testing.T) {
+			srv := netconftest.NewTestServer(t)
+			srv.SetConfig(netconftest.Running, runningCfg)
+			a, b := open(t, srv), open(t, srv)
+			a.rpc(`<lock><target><candidate/></target></lock>`).ok(t)
+			a.rpc(`<copy-config><target><candidate/></target><source><config>` + otherCfg + `</config></source></copy-config>`).ok(t)
+			switch release {
+			case "unlock":
+				a.rpc(`<unlock><target><candidate/></target></unlock>`).ok(t)
+			case "close-session":
+				a.rpc(`<close-session/>`).ok(t)
+				a.expectClosed()
+			case "kill-session":
+				b.rpc(`<kill-session><session-id>` + a.serverHello.SessionID + `</session-id></kill-session>`).ok(t)
+				a.expectClosed()
+			}
+			waitFor(t, func() bool { return srv.Config(netconftest.Candidate) == runningCfg })
+			b.rpc(`<lock><target><candidate/></target></lock>`).ok(t)
+		})
+	}
+}
+
+func TestCopyConfigKeepsInScopeNamespaces(t *testing.T) {
+	srv := netconftest.NewTestServer(t)
+	c := open(t, srv)
+	c.rpc(`<copy-config><target><running/></target><source><config xmlns:m="urn:model"><m:system><m:name>r1</m:name></m:system></config></source></copy-config>`).ok(t)
+	got := c.rpc(`<get-config><source><running/></source></get-config>`).data(t)
+	want := `<m:system xmlns="` + baseNS + `" xmlns:m="urn:model"><m:name>r1</m:name></m:system>`
+	if got != want {
+		t.Errorf("get-config = %s, want %s", got, want)
+	}
+
+	c.send(`<nc:rpc xmlns:nc="` + baseNS + `" xmlns:if="urn:if" message-id="2"><nc:copy-config><nc:target><nc:startup/></nc:target>` +
+		`<nc:source><nc:config><if:interfaces/></nc:config></nc:source></nc:copy-config></nc:rpc>`)
+	parseReply(t, c.recv()).ok(t)
+	if got, want := srv.Config(netconftest.Startup), `<if:interfaces xmlns="" xmlns:if="urn:if" xmlns:nc="`+baseNS+`"/>`; got != want {
+		t.Errorf("startup = %s, want %s", got, want)
+	}
+}
+
+func TestKillSessionAbortsPendingWork(t *testing.T) {
+	srv := netconftest.NewTestServer(t)
+	srv.SetConfig(netconftest.Running, runningCfg)
+	srv.SetConfig(netconftest.Candidate, otherCfg)
+	entered := make(chan struct{})
+	srv.SetRPCHandler(func(r *netconftest.Request) {
+		if r.Operation == "commit" {
+			r.Delay = time.Hour
+			close(entered)
+		}
+	})
+	a := open(t, srv)
+	b := open(t, srv)
+
+	a.send(`<rpc xmlns="` + baseNS + `" message-id="1"><commit/></rpc>`)
+	<-entered
+	b.rpc(`<kill-session><session-id>` + a.serverHello.SessionID + `</session-id></kill-session>`).ok(t)
+	a.expectClosed()
+	if got := srv.Config(netconftest.Running); got != runningCfg {
+		t.Errorf("killed session's commit ran: running = %q", got)
+	}
+	if ops := srv.RPCs(); len(ops) != 1 || ops[0].Operation != "kill-session" {
+		t.Errorf("RPCs() = %+v, want only kill-session", ops)
+	}
+}
+
+func TestWaitRPCReturnsAfterStateApplied(t *testing.T) {
+	srv := netconftest.NewTestServer(t)
+	srv.SetRPCHandler(func(r *netconftest.Request) {
+		if r.Operation == "edit-config" {
+			srv.SetConfig(netconftest.Running, otherCfg)
+			r.ReplyOK()
+		}
+	})
+	c := open(t, srv)
+	for i := range 50 {
+		c.send(`<rpc xmlns="` + baseNS + `" message-id="e` + strconv.Itoa(i) + `"><edit-config><target><running/></target><config/></edit-config></rpc>`)
+		if _, err := srv.WaitRPC(t.Context(), func(r netconftest.RPC) bool { return r.MessageID == "e"+strconv.Itoa(i) }); err != nil {
+			t.Fatal(err)
+		}
+		if got := srv.Config(netconftest.Running); got != otherCfg {
+			t.Fatalf("Config after WaitRPC = %q", got)
+		}
+		srv.SetConfig(netconftest.Running, "")
+		c.recv()
+	}
+
+	c.send(`<rpc xmlns="` + baseNS + `" message-id="s"><create-subscription xmlns="urn:ietf:params:xml:ns:netconf:notification:1.0"/></rpc>`)
+	if _, err := srv.WaitRPC(t.Context(), func(r netconftest.RPC) bool { return r.MessageID == "s" }); err != nil {
+		t.Fatal(err)
+	}
+	if n := srv.Notify(`<x xmlns="urn:example"/>`); n != 1 {
+		t.Fatalf("Notify right after WaitRPC(create-subscription) reached %d sessions", n)
+	}
+}
+
+func TestNotificationNeverPrecedesSubscriptionReply(t *testing.T) {
+	for range 20 {
+		srv := netconftest.NewTestServer(t)
+		c := open(t, srv)
+		stop := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					srv.Notify(`<x xmlns="urn:example"/>`)
+				}
+			}
+		})
+		c.send(`<rpc xmlns="` + baseNS + `" message-id="1"><create-subscription xmlns="urn:ietf:params:xml:ns:netconf:notification:1.0"/></rpc>`)
+		first := c.recv()
+		close(stop)
+		wg.Wait()
+		if !strings.HasPrefix(first, "<rpc-reply") {
+			t.Fatalf("first message after create-subscription = %s", first)
+		}
+		srv.Close()
+	}
+}
+
+func TestServerLiteral(t *testing.T) {
+	srv := &netconftest.Server{}
+	srv.Start()
+	defer srv.Close()
+	c := open(t, srv)
+	c.rpc(`<get/>`).data(t)
+	if _, err := srv.WaitRPC(t.Context(), func(r netconftest.RPC) bool { return r.Operation == "get" }); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestKillSessionReleasesLocks(t *testing.T) {
+	srv := netconftest.NewTestServer(t)
+	a := open(t, srv)
+	b := open(t, srv)
+	a.rpc(`<lock><target><candidate/></target></lock>`).ok(t)
+
+	b.rpc(`<kill-session><session-id>`+b.serverHello.SessionID+`</session-id></kill-session>`).err(t, "invalid-value")
+	b.rpc(`<kill-session><session-id>99</session-id></kill-session>`).err(t, "invalid-value")
+	b.rpc(`<kill-session><session-id>` + a.serverHello.SessionID + `</session-id></kill-session>`).ok(t)
+	b.rpc(`<lock><target><candidate/></target></lock>`).ok(t)
+	a.expectClosed()
+}
+
+func TestNotifications(t *testing.T) {
+	srv := netconftest.NewTestServer(t)
+	c := open(t, srv)
+	open(t, srv)
+
+	if n := srv.Notify(`<x/>`); n != 0 {
+		t.Fatalf("Notify before subscription reached %d sessions", n)
+	}
+	sub := `<create-subscription xmlns="urn:ietf:params:xml:ns:netconf:notification:1.0"/>`
+	c.rpc(sub).ok(t)
+	c.rpc(sub).err(t, "operation-failed")
+	c.rpc(`<create-subscription xmlns="urn:ietf:params:xml:ns:netconf:notification:1.0"><stream>other</stream></create-subscription>`).
+		err(t, "invalid-value")
+
+	if n := srv.Notify(`<link-up xmlns="urn:example"><if>eth0</if></link-up>`); n != 1 {
+		t.Fatalf("Notify reached %d sessions, want 1", n)
+	}
+	msg := c.recv()
+	if !strings.HasPrefix(msg, `<notification xmlns="urn:ietf:params:xml:ns:netconf:notification:1.0"><eventTime>`) ||
+		!strings.HasSuffix(msg, `<link-up xmlns="urn:example"><if>eth0</if></link-up></notification>`) {
+		t.Errorf("notification = %s", msg)
+	}
+
+	// Interleave: RPCs still work on a subscribed session.
+	c.rpc(`<get/>`).data(t)
+}
+
+func TestRPCHandler(t *testing.T) {
+	srv := netconftest.NewTestServer(t)
+	srv.SetConfig(netconftest.Running, runningCfg)
+	srv.SetRPCHandler(func(r *netconftest.Request) {
+		switch r.Operation {
+		case "get-config":
+			if strings.Contains(string(r.Body), "<candidate/>") {
+				r.ReplyData(otherCfg)
+			}
+		case "edit-config":
+			srv.SetConfig(netconftest.Running, otherCfg)
+			r.ReplyOK()
+		case "lock":
+			r.ReplyError(netconftest.RPCError{
+				Type:    netconftest.ErrorTypeApplication,
+				Tag:     netconftest.ErrorTagResourceDenied,
+				AppTag:  "busy",
+				Path:    "/a/b",
+				Message: "try <later> & again",
+				Info:    `<retry-after xmlns="urn:example">5</retry-after>`,
+			})
+		case "get-software":
+			r.Reply(`<software xmlns="urn:example">1.2.3</software>`)
+		}
+	})
+	c := open(t, srv)
+
+	if got := c.rpc(`<get-config><source><running/></source></get-config>`).data(t); got != runningCfg {
+		t.Errorf("fallthrough get-config = %q", got)
+	}
+	if got := c.rpc(`<get-config><source><candidate/></source></get-config>`).data(t); got != otherCfg {
+		t.Errorf("handled get-config = %q", got)
+	}
+	c.rpc(`<edit-config><target><running/></target><config/></edit-config>`).ok(t)
+	if got := srv.Config(netconftest.Running); got != otherCfg {
+		t.Errorf("running = %q", got)
+	}
+
+	e := c.rpc(`<lock><target><running/></target></lock>`).err(t, "resource-denied")
+	want := rpcErrorDoc{Type: "application", Tag: "resource-denied", Severity: "error", AppTag: "busy", Path: "/a/b", Message: "try <later> & again"}
+	gotNoInfo := e
+	gotNoInfo.Info.Inner = ""
+	if gotNoInfo != want || e.Info.Inner != `<retry-after xmlns="urn:example">5</retry-after>` {
+		t.Errorf("rpc-error = %+v", e)
+	}
+
+	r := c.rpc(`<get-software xmlns="urn:example"/>`)
+	if !strings.Contains(r.raw, `<software xmlns="urn:example">1.2.3</software>`) {
+		t.Errorf("custom reply = %s", r.raw)
+	}
+}
+
+func TestRPCHandlerFaults(t *testing.T) {
+	t.Run("Disconnect", func(t *testing.T) {
+		srv := netconftest.NewTestServer(t)
+		srv.SetRPCHandler(func(r *netconftest.Request) { r.Disconnect() })
+		c := open(t, srv)
+		c.send(`<rpc xmlns="` + baseNS + `" message-id="1"><get/></rpc>`)
+		c.expectClosed()
+	})
+	t.Run("SendRaw", func(t *testing.T) {
+		srv := netconftest.NewTestServer(t)
+		srv.SetRPCHandler(func(r *netconftest.Request) { r.SendRaw([]byte("\n#999\nshort")) })
+		c := open(t, srv)
+		c.send(`<rpc xmlns="` + baseNS + `" message-id="1"><get/></rpc>`)
+		got, err := io.ReadAll(c.r)
+		if err != nil || string(got) != "\n#999\nshort" {
+			t.Fatalf("raw bytes = %q, %v", got, err)
+		}
+	})
+	t.Run("Delay", func(t *testing.T) {
+		srv := netconftest.NewTestServer(t)
+		srv.SetRPCHandler(func(r *netconftest.Request) { r.Delay = 50 * time.Millisecond })
+		c := open(t, srv)
+		start := time.Now()
+		c.rpc(`<get/>`).data(t)
+		if d := time.Since(start); d < 50*time.Millisecond {
+			t.Errorf("reply after %v, want >= 50ms", d)
+		}
+	})
+	t.Run("CloseInterruptsDelay", func(t *testing.T) {
+		srv := netconftest.NewTestServer(t)
+		entered := make(chan struct{})
+		srv.SetRPCHandler(func(r *netconftest.Request) {
+			r.Delay = time.Hour
+			close(entered)
+		})
+		c := open(t, srv)
+		c.send(`<rpc xmlns="` + baseNS + `" message-id="1"><get/></rpc>`)
+		<-entered
+		done := make(chan struct{})
+		go func() { srv.Close(); close(done) }()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("Close blocked on a delayed reply")
+		}
+	})
+}
+
+// recordingTB captures Errorf so a test can assert that the server reports a
+// handler panic instead of crashing.
+type recordingTB struct {
+	testing.TB
+	mu     sync.Mutex
+	errors []string
+}
+
+func (r *recordingTB) Errorf(format string, args ...any) {
+	r.mu.Lock()
+	r.errors = append(r.errors, fmt.Sprintf(format, args...))
+	r.mu.Unlock()
+}
+
+func TestHandlerPanicIsReported(t *testing.T) {
+	rec := &recordingTB{TB: t}
+	srv := netconftest.NewTestServer(rec)
+	srv.SetRPCHandler(func(*netconftest.Request) { panic("boom") })
+	c := open(t, srv)
+	c.send(`<rpc xmlns="` + baseNS + `" message-id="1"><get/></rpc>`)
+	c.expectClosed()
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	if len(rec.errors) != 1 || !strings.Contains(rec.errors[0], "panic in RPC handler") {
+		t.Errorf("reported errors = %q", rec.errors)
+	}
+}
+
+func TestPasswordAuthentication(t *testing.T) {
+	srv := netconftest.NewTestServer(t)
+	srv.SetUser("alice", "s3cret")
+
+	if _, err := ssh.Dial("tcp", srv.Addr, srv.ClientConfig("alice", "wrong")); err == nil {
+		t.Fatal("wrong password accepted")
+	}
+	c := dialConfig(t, srv, srv.ClientConfig("alice", "s3cret"))
+	c.hello(bothBases...)
+	c.rpc(`<get/>`).data(t)
+	if got := srv.Sessions()[0].User; got != "alice" {
+		t.Errorf("session user = %q", got)
+	}
+
+	other := &ssh.ClientConfig{User: "bob", HostKeyCallback: ssh.InsecureIgnoreHostKey()}
+	if _, err := ssh.Dial("tcp", srv.Addr, other); err == nil {
+		t.Fatal("unauthenticated client accepted while users are registered")
+	}
+}
+
+func TestWaitRPC(t *testing.T) {
+	srv := netconftest.NewTestServer(t)
+	c := open(t, srv)
+	go func() {
+		time.Sleep(10 * time.Millisecond)
+		c.send(`<rpc xmlns="` + baseNS + `" message-id="9"><commit/></rpc>`)
+	}()
+	r, err := srv.WaitRPC(t.Context(), func(r netconftest.RPC) bool { return r.Operation == "commit" })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.MessageID != "9" || r.SessionID != 1 || r.Seq != 1 || !strings.Contains(string(r.Message), `message-id="9"`) {
+		t.Errorf("RPC = %+v", r)
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Millisecond)
+	defer cancel()
+	if _, err := srv.WaitRPC(ctx, func(netconftest.RPC) bool { return false }); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("WaitRPC after deadline = %v", err)
+	}
+	srv.Close()
+	if _, err := srv.WaitRPC(t.Context(), func(netconftest.RPC) bool { return false }); !errors.Is(err, net.ErrClosed) {
+		t.Errorf("WaitRPC after Close = %v", err)
+	}
+}
+
+func TestNonNetconfRequestsRefused(t *testing.T) {
+	srv := netconftest.NewTestServer(t)
+	conn, err := ssh.Dial("tcp", srv.Addr, srv.ClientConfig("admin", "admin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	sess, err := conn.NewSession()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sess.RequestSubsystem("sftp"); err == nil {
+		t.Error("sftp subsystem accepted")
+	}
+	if _, _, err := conn.OpenChannel("direct-tcpip", nil); err == nil {
+		t.Error("direct-tcpip channel accepted")
+	}
+}
+
+func waitFor(t *testing.T, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatal("condition not met within 5s")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}

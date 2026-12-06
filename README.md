@@ -4,12 +4,13 @@
 [![Latest Release](https://img.shields.io/github/v/release/amikai/testkit?style=flat-square)](https://github.com/amikai/testkit/releases/latest)
 [![Build Status](https://github.com/amikai/testkit/actions/workflows/main.yml/badge.svg?branch=main)](https://github.com/amikai/testkit/actions/workflows/main.yml)
 
-Zero-dependency Go test doubles for network protocols, in the style of `net/http/httptest`.
+Go test doubles for network protocols, in the style of `net/http/httptest`, depending only on the standard library and `golang.org/x`.
 
 ## Packages
 
 | Package | Protocol | Highlights |
 | --- | --- | --- |
+| [`netconftest`](./netconftest) | NETCONF over SSH | base:1.0 & 1.1 framing, running/candidate/startup datastores, locks, notifications, RPC handler & fault hooks, `WaitRPC` |
 | [`ntptest`](./ntptest) | NTP v1–v4 (UDP) | Clock offset / time jump, propagation delay, Kiss-o'-Death, packet fault hooks |
 | [`radiustest`](./radiustest) | RADIUS (UDP) | PAP, CHAP, MS-CHAPv2, Accounting, `Message-Authenticator`, challenge & fault hooks |
 | [`smtptest`](./smtptest) | SMTP / ESMTP | Plaintext, STARTTLS, implicit TLS, PLAIN/LOGIN/CRAM-MD5 AUTH, failure transcripts, `WaitFor` |
@@ -18,6 +19,19 @@ Zero-dependency Go test doubles for network protocols, in the style of `net/http
 | [`wiretest`](./wiretest) | Virtual net (UDP/TCP) | In-memory `PacketConn` & `PipeListener`, deterministic delay, jitter, drop, truncation, and disconnect faults for `testing/synctest` |
 
 ## Quick start
+
+### netconftest
+
+```go
+srv := netconftest.NewTestServer(t)
+srv.SetUser("admin", "admin")
+srv.SetConfig(netconftest.Running, `<system xmlns="urn:example:sys"><hostname>r1</hostname></system>`)
+// Dial srv.Addr over SSH with srv.ClientConfig("admin", "admin"), then:
+
+rpc, err := srv.WaitRPC(ctx, func(r netconftest.RPC) bool {
+	return r.Operation == "edit-config"
+})
+```
 
 ### ntptest
 
@@ -104,9 +118,9 @@ synctest.Test(t, func(t *testing.T) {
 
 ## Design notes
 
-- **Zero dependencies**: the root module uses only the Go standard library.
+- **Minimal dependencies**: the root module uses only the Go standard library and `golang.org/x` (`x/crypto/ssh` for `netconftest`).
 - **Automatic cleanup**: `NewTest*` constructors bind loopback ports and register `t.Cleanup`.
-- **Fault injection**: use `SetOnPacket` / `SetOnExchange` to drop packets, add latency, override replies, or send raw bytes.
+- **Fault injection**: use `SetOnPacket` / `SetOnExchange` / `SetRPCHandler` to drop packets, add latency, override replies, or send raw bytes.
 - **`testing/synctest` ready**: use `NewUnstarted*` with `wiretest.NewPacketPair` or `wiretest.NewPipeListener` for virtual-clock tests, and wrap them with `wiretest.WrapPacketConn` or `wiretest.WrapListener` for deterministic network faults.
 
 See each package's GoDoc (`go doc github.com/amikai/testkit/<pkg>`) for full API details, protocol scope, and hook rules.
@@ -114,6 +128,6 @@ See each package's GoDoc (`go doc github.com/amikai/testkit/<pkg>`) for full API
 ## Testing
 
 ```sh
-go test -race ./...              # hermetic suite (Go stdlib only)
+go test -race ./...              # hermetic suite (Go stdlib and golang.org/x only)
 cd test && go test -race ./...   # third-party Go client & CLI interop suite
 ```
