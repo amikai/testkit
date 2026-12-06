@@ -2,11 +2,11 @@ package netconftest_test
 
 import (
 	"bufio"
+	"io"
 	"net"
 	"sync"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"golang.org/x/crypto/ssh"
 
@@ -93,7 +93,6 @@ func TestSessionKilledBeforeHelloIsNeverServed(t *testing.T) {
 	srv, ready := newPauseableServer(t)
 	var handlerRanAfterKill atomic.Bool
 	var killCompleted atomic.Bool
-	handlerDone := make(chan struct{}, 1)
 
 	srv.SetRPCHandler(func(r *netconftest.Request) {
 		if r.Operation == "edit-config" {
@@ -102,10 +101,6 @@ func TestSessionKilledBeforeHelloIsNeverServed(t *testing.T) {
 			}
 			srv.SetConfig(netconftest.Running, otherCfg)
 			r.ReplyOK()
-			select {
-			case handlerDone <- struct{}{}:
-			default:
-			}
 		}
 	})
 
@@ -150,11 +145,7 @@ func TestSessionKilledBeforeHelloIsNeverServed(t *testing.T) {
 	killCompleted.Store(true)
 
 	pc.ResumeReads()
-
-	select {
-	case <-handlerDone:
-	case <-time.After(2 * time.Second):
-	}
+	_, _ = io.ReadAll(rA)
 	srv.Close()
 
 	var foundKilledSession bool
@@ -179,7 +170,6 @@ func TestKilledSessionDoesNotServeBufferedRPC(t *testing.T) {
 	srv, ready := newPauseableServer(t)
 	var handlerRanAfterKill atomic.Bool
 	var killCompleted atomic.Bool
-	handlerDone := make(chan struct{}, 1)
 
 	srv.SetRPCHandler(func(r *netconftest.Request) {
 		if r.Operation == "edit-config" {
@@ -188,10 +178,6 @@ func TestKilledSessionDoesNotServeBufferedRPC(t *testing.T) {
 			}
 			srv.SetConfig(netconftest.Running, otherCfg)
 			r.ReplyOK()
-			select {
-			case handlerDone <- struct{}{}:
-			default:
-			}
 		}
 	})
 
@@ -199,22 +185,6 @@ func TestKilledSessionDoesNotServeBufferedRPC(t *testing.T) {
 	pc := <-ready
 	// Ensure hello is fully processed and conn1's SSH mux is back in Read.
 	a.rpc(`<get/>`).data(t)
-
-	srv.SetRPCHandler(func(r *netconftest.Request) {
-		switch r.Operation {
-		case "get":
-		case "edit-config":
-			if killCompleted.Load() {
-				handlerRanAfterKill.Store(true)
-			}
-			srv.SetConfig(netconftest.Running, otherCfg)
-			r.ReplyOK()
-			select {
-			case handlerDone <- struct{}{}:
-			default:
-			}
-		}
-	})
 
 	// Pause reads, send a harmless <get/> to advance the mux out of its current
 	// Read into the paused Read, wait for that <get/> reply, then send <edit-config/>.
@@ -228,11 +198,7 @@ func TestKilledSessionDoesNotServeBufferedRPC(t *testing.T) {
 	killCompleted.Store(true)
 
 	pc.ResumeReads()
-
-	select {
-	case <-handlerDone:
-	case <-time.After(2 * time.Second):
-	}
+	_, _ = io.ReadAll(a.r)
 	srv.Close()
 
 	t.Logf("handlerRanAfterKill = %v, Running = %q, RPCs = %d", handlerRanAfterKill.Load(), srv.Config(netconftest.Running), len(srv.RPCs()))

@@ -208,6 +208,9 @@ func (s *Server) Close() {
 	s.closed = true
 	s.closeDone = make(chan struct{})
 	defer close(s.closeDone)
+	if s.cancel != nil {
+		s.cancel()
+	}
 	s.broadcastLocked()
 	conns := make([]net.Conn, 0, len(s.conns))
 	for c := range s.conns {
@@ -222,7 +225,6 @@ func (s *Server) Close() {
 		}
 		return
 	}
-	s.cancel()
 	_ = s.Listener.Close()
 	for _, c := range conns {
 		_ = c.Close()
@@ -343,10 +345,7 @@ func (s *Server) SetRPCHandler(h func(*Request)) {
 // after <eventTime>, for every session with an active subscription, and
 // returns how many sessions it was queued for. It does not wait for
 // delivery: each session writes its queue in order on its own goroutine, so
-// a client that stops reading stalls only itself. Notifications already
-// queued when a session starts writing an rpc-reply, including any that the
-// handler for that RPC sent, are delivered before that reply; one queued
-// after that point follows it. Give the event's top-level
+// a client that stops reading stalls only itself. Give the event's top-level
 // elements their own xmlns; otherwise they fall into the notification
 // namespace. Notify panics if event is not well-formed XML content.
 func (s *Server) Notify(event string) int {

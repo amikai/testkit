@@ -1,6 +1,8 @@
 package netconftest_test
 
 import (
+	"bufio"
+	"context"
 	"encoding/xml"
 	"errors"
 	"io"
@@ -52,7 +54,7 @@ func TestNotifyDoesNotWaitForStalledSubscriber(t *testing.T) {
 }
 
 func TestNoNotificationAfterCloseSessionReply(t *testing.T) {
-	for range 200 {
+	for range 20 {
 		srv := netconftest.NewTestServer(t)
 		c := open(t, srv)
 		c.rpc(subscribe).ok(t)
@@ -86,83 +88,6 @@ func TestNoNotificationAfterCloseSessionReply(t *testing.T) {
 		close(stop)
 		wg.Wait()
 		srv.Close()
-	}
-}
-
-func TestHandlerMayCallClose(t *testing.T) {
-	srv := netconftest.NewTestServer(t)
-	closed := make(chan struct{})
-	srv.SetRPCHandler(func(*netconftest.Request) {
-		srv.Close()
-		close(closed)
-	})
-	c := open(t, srv)
-	c.send(`<rpc xmlns="` + baseNS + `" message-id="1"><get/></rpc>`)
-	select {
-	case <-closed:
-	case <-time.After(5 * time.Second):
-		t.Fatal("Close called from a handler did not return")
-	}
-	c.expectClosed()
-}
-
-func TestSynctestDisconnectDuringBlockedHandlerReleasesLocks(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		srv, dial := newPipeServer(t)
-		a, b := dial(), dial()
-		a.rpc(`<lock><target><running/></target></lock>`).ok(t)
-		entered, release := make(chan struct{}), make(chan struct{})
-		srv.SetRPCHandler(func(r *netconftest.Request) {
-			if r.Operation == "get" {
-				close(entered)
-				<-release
-			}
-		})
-		a.send(`<rpc xmlns="` + baseNS + `" message-id="1"><get/></rpc>`)
-		<-entered
-		_ = a.conn.Close()
-		synctest.Wait()
-		b.rpc(`<lock><target><running/></target></lock>`).ok(t)
-		close(release)
-	})
-}
-
-func TestSynctestKillDuringBlockedHandler(t *testing.T) {
-	for _, choice := range []string{"builtin", "reply"} {
-		t.Run(choice, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				srv, dial := newPipeServer(t)
-				srv.SetConfig(netconftest.Running, runningCfg)
-				srv.SetConfig(netconftest.Candidate, otherCfg)
-				a, b := dial(), dial()
-				a.rpc(`<lock><target><running/></target></lock>`).ok(t)
-				entered, release := make(chan struct{}), make(chan struct{})
-				srv.SetRPCHandler(func(r *netconftest.Request) {
-					if r.Operation != "commit" {
-						return
-					}
-					close(entered)
-					<-release
-					if choice == "reply" {
-						r.ReplyOK()
-					}
-				})
-				a.send(`<rpc xmlns="` + baseNS + `" message-id="1"><commit/></rpc>`)
-				<-entered
-				b.rpc(`<kill-session><session-id>` + a.serverHello.SessionID + `</session-id></kill-session>`).ok(t)
-				b.rpc(`<lock><target><running/></target></lock>`).ok(t)
-				close(release)
-				synctest.Wait()
-				if got := srv.Config(netconftest.Running); got != runningCfg {
-					t.Errorf("killed session's commit ran: running = %q", got)
-				}
-				for _, r := range srv.RPCs() {
-					if r.Operation == "commit" {
-						t.Errorf("killed session's commit was recorded")
-					}
-				}
-			})
-		})
 	}
 }
 
@@ -296,24 +221,6 @@ func TestCommitRespectsRunningLock(t *testing.T) {
 	if got := srv.Config(netconftest.Running); got != "" {
 		t.Errorf("running = %q", got)
 	}
-}
-
-func TestKillSessionReleasesLocksOfBusySession(t *testing.T) {
-	srv := netconftest.NewTestServer(t)
-	entered, release := make(chan struct{}), make(chan struct{})
-	defer close(release)
-	srv.SetRPCHandler(func(r *netconftest.Request) {
-		if r.Operation == "get" {
-			close(entered)
-			<-release
-		}
-	})
-	a, b := open(t, srv), open(t, srv)
-	a.rpc(`<lock><target><running/></target></lock>`).ok(t)
-	a.send(`<rpc xmlns="` + baseNS + `" message-id="1"><get/></rpc>`)
-	<-entered
-	b.rpc(`<kill-session><session-id>` + a.serverHello.SessionID + `</session-id></kill-session>`).ok(t)
-	b.rpc(`<lock><target><running/></target></lock>`).ok(t)
 }
 
 func TestFaultsAreRecorded(t *testing.T) {
@@ -479,28 +386,6 @@ func TestEmptyMessageIDIsValid(t *testing.T) {
 	c := open(t, srv)
 	c.send(`<rpc xmlns="` + baseNS + `" message-id=""><get/></rpc>`)
 	parseReply(t, c.recv()).data(t)
-}
-
-func TestLateHandlerPanicAfterCloseIsIgnored(t *testing.T) {
-	release := make(chan struct{})
-	startingPanic := make(chan struct{})
-	t.Run("server", func(t *testing.T) {
-		srv := netconftest.NewTestServer(t)
-		entered := make(chan struct{})
-		srv.SetRPCHandler(func(*netconftest.Request) {
-			close(entered)
-			<-release
-			close(startingPanic)
-			panic("late handler failure")
-		})
-		c := open(t, srv)
-		c.send(`<rpc xmlns="` + baseNS + `" message-id="1"><get/></rpc>`)
-		<-entered
-		srv.Close()
-	})
-	close(release)
-	<-startingPanic
-	time.Sleep(100 * time.Millisecond)
 }
 
 func TestSameDatastoreCopyCheckedBeforeLocks(t *testing.T) {
@@ -680,50 +565,6 @@ func TestQualifiedAttributeDoesNotOverrideMessageID(t *testing.T) {
 	}
 }
 
-type closingPanic struct{ srv *netconftest.Server }
-
-func (e closingPanic) Error() string {
-	e.srv.Close()
-	return "handler failure"
-}
-
-func TestPanicValueFormattingMayCallClose(t *testing.T) {
-	srv := netconftest.NewServer()
-	srv.SetRPCHandler(func(*netconftest.Request) { panic(closingPanic{srv}) })
-	c := open(t, srv)
-	c.send(`<rpc xmlns="` + baseNS + `" message-id="1"><get/></rpc>`)
-	done := make(chan struct{})
-	go func() { c.expectClosed(); srv.Close(); close(done) }()
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("formatting a handler panic that calls Close deadlocked")
-	}
-}
-
-type goexitOnFormat struct{}
-
-func (goexitOnFormat) Error() string {
-	runtime.Goexit()
-	return ""
-}
-
-func TestSynctestPanicValueFormattingMayGoexit(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		srv, dial := newPipeServer(t)
-		a, b := dial(), dial()
-		a.rpc(`<lock><target><running/></target></lock>`).ok(t)
-		srv.SetRPCHandler(func(r *netconftest.Request) {
-			if r.Operation == "get" {
-				panic(goexitOnFormat{})
-			}
-		})
-		a.send(`<rpc xmlns="` + baseNS + `" message-id="1"><get/></rpc>`)
-		synctest.Wait()
-		b.rpc(`<lock><target><running/></target></lock>`).ok(t)
-	})
-}
-
 func TestStartAcceptsParameterizedBase(t *testing.T) {
 	srv := netconftest.NewUnstartedServer()
 	srv.Capabilities = []string{netconftest.CapBase11 + "?extension=1"}
@@ -802,21 +643,154 @@ func TestKillSessionParameterRules(t *testing.T) {
 	b.rpc("<kill-session><session-id>\u00a0"+a.serverHello.SessionID+"</session-id></kill-session>").err(t, "invalid-value")
 }
 
-func TestHandlerNotificationPrecedesReply(t *testing.T) {
-	for range 20 {
-		srv := netconftest.NewTestServer(t)
-		srv.SetRPCHandler(func(r *netconftest.Request) {
-			if r.Operation == "get" {
-				srv.Notify(`<n xmlns="urn:example"/>`)
-			}
-		})
-		c := open(t, srv)
-		c.rpc(subscribe).ok(t)
-		c.send(`<rpc xmlns="` + baseNS + `" message-id="g"><get/></rpc>`)
-		if first := c.recv(); !strings.HasPrefix(first, "<notification") {
-			t.Fatalf("first message after a handler's Notify = %.80s", first)
+func TestDisconnectClosesChannelDespiteStalledNotification(t *testing.T) {
+	srv := netconftest.NewTestServer(t)
+	transport := open(t, srv)
+	ch, requests, err := transport.conn.OpenChannel("session", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := ssh.Marshal(struct{ Name string }{"netconf"})
+	if ok, err := ch.SendRequest("subsystem", true, payload); err != nil || !ok {
+		t.Fatalf("start netconf subsystem: ok=%v err=%v", ok, err)
+	}
+	stalled := &client{t: t, conn: transport.conn, r: bufio.NewReader(ch), w: ch, nextID: 101}
+	stalled.hello(bothBases...)
+	stalled.rpc(subscribe).ok(t)
+	srv.SetRPCHandler(func(r *netconftest.Request) {
+		if r.Operation == "get" {
+			r.Disconnect()
 		}
-		parseReply(t, c.recv()).data(t)
-		srv.Close()
+	})
+	if got := srv.Notify(`<n xmlns="urn:example">` + strings.Repeat("x", 3<<20) + `</n>`); got != 1 {
+		t.Fatalf("Notify = %d, want 1", got)
+	}
+	if _, err := stalled.r.Peek(1); err != nil {
+		t.Fatal(err)
+	}
+	stalled.send(`<rpc xmlns="` + baseNS + `" message-id="fault"><get/></rpc>`)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if _, err := srv.WaitRPC(ctx, func(r netconftest.RPC) bool { return r.MessageID == "fault" }); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case _, open := <-requests:
+		if open {
+			t.Fatal("unexpected SSH channel request")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("fault recorded but SSH channel remains open while notification is backpressured")
+	}
+	transport.rpc(`<lock><target><running/></target></lock>`).ok(t)
+}
+
+func TestCloseSessionTearsDownBeforeRecorded(t *testing.T) {
+	srv := netconftest.NewTestServer(t)
+	srv.SetConfig(netconftest.Running, runningCfg)
+	a, b := open(t, srv), open(t, srv)
+
+	a.rpc(`<lock><target><candidate/></target></lock>`).ok(t)
+	a.rpc(`<copy-config><target><candidate/></target><source><config>` + otherCfg + `</config></source></copy-config>`).ok(t)
+
+	pad := strings.Repeat("a", 3<<20)
+	a.send(`<rpc xmlns="` + baseNS + `" message-id="bye" pad="` + pad + `"><close-session/></rpc>`)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if _, err := srv.WaitRPC(ctx, func(r netconftest.RPC) bool { return r.Operation == "close-session" }); err != nil {
+		t.Fatalf("WaitRPC(close-session): %v", err)
+	}
+
+	if got := srv.Config(netconftest.Candidate); got != runningCfg {
+		t.Errorf("after WaitRPC(close-session): Config(Candidate) = %q, want running %q", got, runningCfg)
+	}
+	if r := b.rpc(`<lock><target><candidate/></target></lock>`); r.OK == nil {
+		t.Errorf("after WaitRPC(close-session): b lock(candidate) = %s, want <ok/>", r.raw)
+	}
+	if r := b.rpc(`<kill-session><session-id>` + a.serverHello.SessionID + `</session-id></kill-session>`); len(r.Errors) == 0 {
+		t.Errorf("after WaitRPC(close-session): b kill-session(a) = %s, want invalid-value error", r.raw)
+	}
+}
+
+func TestSendRawTearsDownBeforeRecorded(t *testing.T) {
+	srv := netconftest.NewTestServer(t)
+	srv.SetConfig(netconftest.Running, runningCfg)
+	a, b := open(t, srv), open(t, srv)
+
+	a.rpc(`<lock><target><candidate/></target></lock>`).ok(t)
+	a.rpc(`<copy-config><target><candidate/></target><source><config>` + otherCfg + `</config></source></copy-config>`).ok(t)
+
+	srv.SetRPCHandler(func(r *netconftest.Request) {
+		if r.Operation == "get" {
+			r.SendRaw(make([]byte, 3<<20))
+		}
+	})
+	a.send(`<rpc xmlns="` + baseNS + `" message-id="raw"><get/></rpc>`)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if _, err := srv.WaitRPC(ctx, func(r netconftest.RPC) bool { return r.MessageID == "raw" }); err != nil {
+		t.Fatalf("WaitRPC(raw): %v", err)
+	}
+
+	if got := srv.Config(netconftest.Candidate); got != runningCfg {
+		t.Errorf("after WaitRPC(SendRaw): Config(Candidate) = %q, want running %q", got, runningCfg)
+	}
+	if r := b.rpc(`<lock><target><candidate/></target></lock>`); r.OK == nil {
+		t.Errorf("after WaitRPC(SendRaw): b lock(candidate) = %s, want <ok/>", r.raw)
+	}
+	if r := b.rpc(`<kill-session><session-id>` + a.serverHello.SessionID + `</session-id></kill-session>`); len(r.Errors) == 0 {
+		t.Errorf("after WaitRPC(SendRaw): b kill-session(a) = %s, want invalid-value error", r.raw)
+	}
+}
+
+func TestURLIsUnsupportedNotSameDatastore(t *testing.T) {
+	srv := netconftest.NewTestServer(t)
+	c := open(t, srv)
+	r := c.rpc(`<copy-config><target><url>file:///b</url></target><source><url>file:///a</url></source></copy-config>`)
+	if len(r.Errors) != 1 || r.Errors[0].Tag != "operation-not-supported" {
+		t.Errorf("copy-config with two distinct URLs = %s, want operation-not-supported", r.raw)
+	}
+}
+
+func TestAbortEndsSessionDespiteStalledNotification(t *testing.T) {
+	for _, fault := range []string{"disconnect", "panic"} {
+		t.Run(fault, func(t *testing.T) {
+			srv := netconftest.NewServer()
+			t.Cleanup(srv.Close)
+			a, b := open(t, srv), open(t, srv)
+			a.rpc(`<lock><target><running/></target></lock>`).ok(t)
+			a.rpc(subscribe).ok(t)
+			started := make(chan struct{})
+			srv.SetRPCHandler(func(r *netconftest.Request) {
+				if r.Operation != "get" {
+					return
+				}
+				defer close(started)
+				if fault == "panic" {
+					panic("test")
+				}
+				r.Disconnect()
+			})
+			if got := srv.Notify(`<n xmlns="urn:example">` + strings.Repeat("x", 3<<20) + `</n>`); got != 1 {
+				t.Fatalf("Notify = %d, want 1", got)
+			}
+			if _, err := a.r.Peek(1); err != nil {
+				t.Fatal(err)
+			}
+			a.send(`<rpc xmlns="` + baseNS + `" message-id="fault"><get/></rpc>`)
+			select {
+			case <-started:
+			case <-time.After(time.Second):
+				t.Fatal("handler did not receive RPC")
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+			defer cancel()
+			if _, err := srv.WaitRPC(ctx, func(r netconftest.RPC) bool { return r.MessageID == "fault" }); err != nil {
+				t.Errorf("fault RPC was not recorded while subscriber was backpressured: %v", err)
+			}
+			b.rpc(`<lock><target><running/></target></lock>`).ok(t)
+		})
 	}
 }

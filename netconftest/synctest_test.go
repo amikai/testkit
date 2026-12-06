@@ -1,9 +1,12 @@
 package netconftest_test
 
 import (
+	"bufio"
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"golang.org/x/crypto/ssh"
 
 	"github.com/amikai/testkit/netconftest"
 	"github.com/amikai/testkit/wiretest"
@@ -98,6 +101,65 @@ func TestSynctestCloseStopsPendingCommit(t *testing.T) {
 		}
 		if got := srv.RPCs(); len(got) != 0 {
 			t.Errorf("RPC recorded after Close: %+v", got)
+		}
+	})
+}
+
+func TestHalfCloseStillReceivesDelayedReply(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ln := wiretest.NewPipeListener()
+		srv := netconftest.NewUnstartedServer()
+		srv.Listener = ln
+		srv.Start()
+		defer srv.Close()
+		srv.SetConfig(netconftest.Running, runningCfg)
+		srv.SetRPCHandler(func(r *netconftest.Request) {
+			if r.Operation == "get" {
+				r.Delay = time.Second
+			}
+		})
+
+		rawConn, err := ln.DialContext(t.Context(), "tcp", srv.Addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sc, chans, reqs, err := ssh.NewClientConn(rawConn, srv.Addr, srv.ClientConfig("admin", "admin"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		clientConn := ssh.NewClient(sc, chans, reqs)
+		defer clientConn.Close()
+
+		ch, chReqs, err := clientConn.OpenChannel("session", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		exitStatus := make(chan uint32, 1)
+		go func() {
+			for r := range chReqs {
+				if r.Type == "exit-status" && len(r.Payload) == 4 {
+					exitStatus <- uint32(r.Payload[0])<<24 | uint32(r.Payload[1])<<16 | uint32(r.Payload[2])<<8 | uint32(r.Payload[3])
+				}
+			}
+		}()
+		if ok, err := ch.SendRequest("subsystem", true, ssh.Marshal(struct{ Name string }{"netconf"})); err != nil || !ok {
+			t.Fatalf("subsystem: ok=%v err=%v", ok, err)
+		}
+		r := bufio.NewReader(ch)
+		c := &client{t: t, conn: clientConn, w: ch, r: r, nextID: 1}
+		c.hello(netconftest.CapBase10)
+		c.send(`<rpc xmlns="` + baseNS + `" message-id="half"><get/></rpc>`)
+		if err := ch.CloseWrite(); err != nil {
+			t.Fatal(err)
+		}
+
+		reply := parseReply(t, c.recv())
+		if got := reply.data(t); got != runningCfg {
+			t.Errorf("data = %q, want %q", got, runningCfg)
+		}
+		c.expectClosed()
+		if st := <-exitStatus; st != 0 {
+			t.Errorf("exit-status = %d, want 0", st)
 		}
 	})
 }

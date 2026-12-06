@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
-	"fmt"
 	"io"
 	"net"
 	"slices"
@@ -98,21 +97,6 @@ type session struct {
 	notifWake  chan struct{}
 }
 
-// aliveLocked reports whether the session may still change server state.
-// kill-session cancels under srv.mu and Close sets closed under it, so the
-// check is exact for both.
-func (se *session) aliveLocked() bool {
-	return !se.srv.closed && se.ctx.Err() == nil
-}
-
-// alive is aliveLocked for callers that do not hold srv.mu. ctx alone lags
-// behind Close, which sets closed before it cancels.
-func (se *session) alive() bool {
-	se.srv.mu.Lock()
-	defer se.srv.mu.Unlock()
-	return se.aliveLocked()
-}
-
 func (se *session) write(msg []byte) error {
 	se.wmu.Lock()
 	defer se.wmu.Unlock()
@@ -151,7 +135,7 @@ func (s *Server) runSession(ctx context.Context, cancel context.CancelFunc, ch s
 		return false
 	}
 	raw, err := se.fr.readMsg()
-	if !se.alive() {
+	if se.ctx.Err() != nil {
 		return false // ended by kill-session or Close, possibly mid-hello
 	}
 	if err != nil {
@@ -174,7 +158,7 @@ func (s *Server) runSession(ctx context.Context, cancel context.CancelFunc, ch s
 
 	s.mu.Lock()
 	// A session killed before its hello finished never becomes visible.
-	if !se.aliveLocked() {
+	if se.ctx.Err() != nil {
 		s.mu.Unlock()
 		return false
 	}
@@ -190,7 +174,7 @@ func (s *Server) runSession(ctx context.Context, cancel context.CancelFunc, ch s
 		// Whatever was read, a session that kill-session or Close ended stops
 		// quietly: buffered messages are not served, and a frame cut short by
 		// the shutdown is not a protocol error.
-		if !se.alive() {
+		if se.ctx.Err() != nil {
 			return false
 		}
 		if err != nil {
@@ -275,7 +259,7 @@ func (se *session) handleMessage(raw []byte) sessionState {
 		if !errors.As(err, &pe) {
 			pe = malformed("%v", err)
 		}
-		if !se.alive() {
+		if se.ctx.Err() != nil {
 			return sessionAborted
 		}
 		s.logf("netconftest: session %d: %v", se.id, pe)
@@ -284,25 +268,14 @@ func (se *session) handleMessage(raw []byte) sessionState {
 			// must not be sent to base:1.0 clients, so end the session.
 			return sessionAborted
 		}
-		// Liveness is checked again once wmu is held, since the session may
-		// end while this reply waits for the write lock.
-		se.wmu.Lock()
-		defer se.wmu.Unlock()
-		s.mu.Lock()
-		if !se.aliveLocked() {
-			s.mu.Unlock()
-			return sessionAborted
-		}
-		pending := se.takeNotificationsLocked()
-		s.mu.Unlock()
-		if se.writeReplyLocked(pending, errorReply(pe.rpcErr).render(pe.env)) != nil {
+		if se.write(errorReply(pe.rpcErr).render(pe.env)) != nil {
 			return sessionAborted
 		}
 		return sessionOpen
 	}
 
 	s.mu.Lock()
-	if !se.aliveLocked() {
+	if se.ctx.Err() != nil {
 		s.mu.Unlock()
 		return sessionAborted
 	}
@@ -333,15 +306,9 @@ func (se *session) respond(p *parsedRPC, rec RPC, h func(*Request)) sessionState
 	refused := se.interleaveCheck(p)
 	req := &Request{RPC: cloneRPC(rec)}
 	if refused == nil {
-		if h != nil {
-			returned, interrupted := se.runHandler(h, req)
-			if interrupted {
-				return sessionAborted
-			}
-			if !returned {
-				se.abortWith(rec, nil)
-				return sessionAborted
-			}
+		if h != nil && !se.runHandler(h, req) {
+			se.abortWith(rec, nil)
+			return sessionAborted
 		}
 		if !se.sleep(req.Delay) {
 			return sessionAborted
@@ -358,16 +325,14 @@ func (se *session) respond(p *parsedRPC, rec RPC, h func(*Request)) sessionState
 
 	// wmu is held from the state change to the end of the reply, so a
 	// notification can neither precede the <ok/> of create-subscription nor
-	// follow the <ok/> of close-session. Notifications already queued, such
-	// as one a handler sent, are written first, so they precede the reply.
+	// follow the <ok/> of close-session.
 	se.wmu.Lock()
 	defer se.wmu.Unlock()
 	s.mu.Lock()
-	if !se.aliveLocked() {
+	if se.ctx.Err() != nil {
 		s.mu.Unlock()
 		return sessionAborted
 	}
-	pending := se.takeNotificationsLocked()
 	rep, effect := req.reply, effectNone
 	switch {
 	case refused != nil:
@@ -385,7 +350,7 @@ func (se *session) respond(p *parsedRPC, rec RPC, h func(*Request)) sessionState
 	}
 	s.recordLocked(rec)
 	s.mu.Unlock()
-	if err := se.writeReplyLocked(pending, rep.render(p.env)); err != nil {
+	if err := se.writeLocked(rep.render(p.env)); err != nil {
 		return sessionAborted
 	}
 	if effect == effectClose {
@@ -410,74 +375,22 @@ func (se *session) interleaveCheck(p *parsedRPC) *RPCError {
 	}
 }
 
-func formatPanic(v any) (s string) {
+// runHandler invokes h on the session goroutine, reporting panics and
+// runtime.Goexit and ending the session on failure.
+func (se *session) runHandler(h func(*Request), req *Request) (ok bool) {
+	normalReturn := false
 	defer func() {
-		if recover() != nil {
-			s = fmt.Sprintf("%T (formatting the value panicked)", v)
+		if v := recover(); v != nil {
+			se.srv.reportError("netconftest: panic in RPC handler: %v", v)
+			ok = false
+		} else if !normalReturn {
+			se.srv.reportError("netconftest: RPC handler exited via runtime.Goexit")
+			ok = false
 		}
 	}()
-	return fmt.Sprint(v)
-}
-
-// runHandler runs h on its own goroutine. If the session ends first, the
-// server stops waiting and discards the handler's choice and any later
-// panic, so a blocked handler cannot pin locks, and a handler may call
-// Server.Close. A panic or runtime.Goexit in h ends the session.
-func (se *session) runHandler(h func(*Request), req *Request) (returned, interrupted bool) {
-	type outcome struct {
-		failure string // empty when the handler returned
-		dead    bool   // the session ended before the handler was admitted
-	}
-	if se.ctx.Err() != nil {
-		return false, true
-	}
-	done := make(chan outcome, 1)
-	go func() {
-		// Admission is decided under srv.mu, the lock teardown takes, so a
-		// handler never starts for a session that has already ended.
-		s := se.srv
-		s.mu.Lock()
-		alive := se.aliveLocked()
-		s.mu.Unlock()
-		if !alive {
-			done <- outcome{dead: true}
-			return
-		}
-		out := outcome{failure: "RPC handler exited via runtime.Goexit"}
-		// The outer defer always delivers the outcome, even if formatting a
-		// panic value calls runtime.Goexit.
-		defer func() { done <- out }()
-		func() {
-			defer func() {
-				if v := recover(); v != nil {
-					out.failure = "panic in RPC handler"
-					// Format here, off the tracked session goroutine, since
-					// the value's String or Error method is user code that
-					// may block or call Close.
-					out.failure += ": " + formatPanic(v)
-				}
-			}()
-			h(req)
-			out.failure = ""
-		}()
-	}()
-	select {
-	case out := <-done:
-		// A session that ended meanwhile discards the outcome, even a panic.
-		if out.dead || !se.alive() {
-			return false, true
-		}
-		// Failures are reported from the session goroutine, which Close
-		// waits for, so a handler that finishes late never touches a
-		// testing.TB that has already completed.
-		if out.failure != "" {
-			se.srv.reportError("netconftest: %s", out.failure)
-			return false, false
-		}
-		return true, false
-	case <-se.ctx.Done():
-		return false, true
-	}
+	h(req)
+	normalReturn = true
+	return true
 }
 
 // abortWith ends the session after a handler failure, Disconnect, or
@@ -486,7 +399,7 @@ func (se *session) runHandler(h func(*Request), req *Request) (returned, interru
 func (se *session) abortWith(rec RPC, raw []byte) {
 	s := se.srv
 	s.mu.Lock()
-	alive := se.aliveLocked()
+	alive := se.ctx.Err() == nil
 	if alive {
 		s.recordLocked(rec)
 	}
@@ -512,28 +425,9 @@ func (s *Server) recordLocked(rec RPC) {
 	s.broadcastLocked()
 }
 
-// takeNotificationsLocked removes and returns the queued notifications. A
-// reply path that holds wmu takes them so they precede its rpc-reply.
-func (se *session) takeNotificationsLocked() [][]byte {
-	pending := se.notifQ
-	se.notifQ = nil
-	return pending
-}
-
-// writeReplyLocked writes the pending notifications, then reply; wmu must be
-// held. An unframable notification is reported and skipped.
-func (se *session) writeReplyLocked(pending [][]byte, reply []byte) error {
-	for _, msg := range pending {
-		if err := se.writeLocked(msg); err != nil && !errors.Is(err, errUnframable) {
-			return err
-		}
-	}
-	return se.writeLocked(reply)
-}
-
 // queueNotificationLocked queues msg if the session is subscribed and alive.
 func (se *session) queueNotificationLocked(msg []byte) bool {
-	if !se.subscribed || !se.aliveLocked() {
+	if !se.subscribed || se.ctx.Err() != nil {
 		return false
 	}
 	se.notifQ = append(se.notifQ, msg)
@@ -557,7 +451,7 @@ func (se *session) deliverNotifications() {
 		for {
 			se.wmu.Lock()
 			s.mu.Lock()
-			if len(se.notifQ) == 0 || !se.subscribed || !se.aliveLocked() {
+			if len(se.notifQ) == 0 || !se.subscribed || se.ctx.Err() != nil {
 				s.mu.Unlock()
 				se.wmu.Unlock()
 				break
@@ -613,15 +507,11 @@ const (
 // with Disconnect, write malformed bytes with SendRaw, or return without
 // choosing to let the built-in operation answer. The last choice wins.
 //
-// Handlers run one request at a time per session and concurrently across
-// sessions, each on its own goroutine. They may call any Server method,
-// including Close. If the session ends while a handler runs (kill-session,
-// disconnect, or Close), the server stops waiting for it, releases the
-// session's locks, and ignores the handler's choice. Close does not wait
-// for such a handler; it must still return on its own, and inside a
-// testing/synctest bubble one that never returns keeps the bubble alive. A
-// panic in a handler is reported (through t.Errorf under NewTestServer) and
-// ends its session. Do not retain *Request after the handler returns.
+// Handlers run synchronously on the session's goroutine and concurrently
+// across sessions. Do not block, do not call Server.Close or t.Fatal, and do
+// not retain *Request after the handler returns. Use Delay to postpone
+// replies. A panic in a handler is reported (through t.Errorf under
+// NewTestServer) and ends its session.
 type Request struct {
 	RPC
 
