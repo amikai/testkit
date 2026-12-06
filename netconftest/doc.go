@@ -33,10 +33,9 @@
 // <nc:rpc-reply>. A missing message-id, a missing operation element, or a
 // second operation gets an rpc-error and the session continues. XML that is
 // not well-formed gets malformed-message on base:1.1; base:1.0 has no such
-// error, so the session ends. Broken framing ends the session. Well-formedness
-// is checked strictly enough that stored and echoed XML parses with libxml2,
-// except that names are limited to the XML 1.0 Fourth Edition characters
-// that encoding/xml accepts.
+// error, so the session ends. Broken framing ends the session. XML parsing
+// uses encoding/xml, plus checks for a single root element, no DTDs or other
+// directives (RFC 6241 §3.2), declared prefixes, and no duplicate attributes.
 //
 // # Datastores and built-in operations
 //

@@ -2,8 +2,6 @@ package netconftest_test
 
 import (
 	"context"
-	"errors"
-	"io"
 	"strings"
 	"testing"
 	"time"
@@ -73,37 +71,6 @@ func TestSendRawTearsDownBeforeRecorded(t *testing.T) {
 	}
 }
 
-func TestSimpleParametersRejectChildElements(t *testing.T) {
-	t.Run("kill-session session-id", func(t *testing.T) {
-		srv := netconftest.NewTestServer(t)
-		a, b := open(t, srv), open(t, srv)
-		r := b.rpc(`<kill-session><session-id><bogus/>` + a.serverHello.SessionID + `</session-id></kill-session>`)
-		if len(r.Errors) == 0 {
-			t.Errorf("kill-session accepted nested element in <session-id>: %s", r.raw)
-		}
-	})
-
-	t.Run("create-subscription stream", func(t *testing.T) {
-		srv := netconftest.NewTestServer(t)
-		c := open(t, srv)
-		r := c.rpc(`<create-subscription xmlns="urn:ietf:params:xml:ns:netconf:notification:1.0"><stream><bogus/>NETCONF</stream></create-subscription>`)
-		if len(r.Errors) == 0 {
-			t.Errorf("create-subscription accepted nested element in <stream>: %s", r.raw)
-		}
-	})
-
-	t.Run("client hello capability", func(t *testing.T) {
-		srv := netconftest.NewTestServer(t)
-		c := dial(t, srv)
-		c.recv()
-		c.send(`<hello xmlns="` + baseNS + `"><capabilities><capability><bogus/>` + netconftest.CapBase10 + `</capability></capabilities></hello>`)
-		c.send(`<rpc xmlns="` + baseNS + `" message-id="1"><get/></rpc>`)
-		if msg, err := c.recvErr(); err == nil {
-			t.Errorf("hello accepted nested element in <capability> and answered: %s", msg)
-		}
-	})
-}
-
 func TestURLIsUnsupportedNotSameDatastore(t *testing.T) {
 	srv := netconftest.NewTestServer(t)
 	c := open(t, srv)
@@ -152,22 +119,4 @@ func TestAbortEndsSessionDespiteStalledNotification(t *testing.T) {
 			b.rpc(`<lock><target><running/></target></lock>`).ok(t)
 		})
 	}
-}
-
-func TestKillSessionIDWithChildIsRejected(t *testing.T) {
-	srv := netconftest.NewTestServer(t)
-	a, b := open(t, srv), open(t, srv)
-	id := a.serverHello.SessionID
-	r := b.rpc(`<kill-session><session-id>` + id + `<unexpected/></session-id></kill-session>`)
-	if r.OK != nil {
-		_, err := a.recvErr()
-		if errors.Is(err, io.EOF) {
-			t.Fatalf("nested element inside session-id killed session %s, want rpc-error and session left open", id)
-		}
-		t.Fatalf("nested element inside session-id got <ok/>, client read err = %v", err)
-	}
-	if len(r.Errors) != 1 || (r.Errors[0].Tag != "bad-element" && r.Errors[0].Tag != "invalid-value") {
-		t.Fatalf("want bad-element or invalid-value, got %s", r.raw)
-	}
-	a.rpc(`<get/>`).data(t)
 }

@@ -252,17 +252,6 @@ func TestKillSessionAcceptsUnsignedIntLexicalForms(t *testing.T) {
 	}
 }
 
-func TestBase10EscapesDelimiterInAttributes(t *testing.T) {
-	srv := netconftest.NewTestServer(t)
-	srv.SetConfig(netconftest.Running, `<a xmlns="urn:x" b="]]>]]>"/>`)
-	c := dial(t, srv)
-	c.hello(netconftest.CapBase10)
-	got := c.rpc(`<get-config><source><running/></source></get-config>`).data(t)
-	if got != `<a xmlns="urn:x" b="]]&gt;]]&gt;"/>` {
-		t.Errorf("get-config = %q", got)
-	}
-}
-
 func TestBase10ReportsUnframableComment(t *testing.T) {
 	rec := &recordingTB{TB: t}
 	srv := netconftest.NewTestServer(rec)
@@ -354,19 +343,6 @@ func TestDeleteConfigRejectsCandidate(t *testing.T) {
 	c.rpc(`<delete-config><target><candidate/></target></delete-config>`).err(t, "invalid-value")
 	if got := srv.Config(netconftest.Candidate); got != otherCfg {
 		t.Errorf("candidate = %q, want it unchanged", got)
-	}
-}
-
-func TestCommitRejectsConfirmedCommitParameters(t *testing.T) {
-	srv := netconftest.NewTestServer(t)
-	srv.SetConfig(netconftest.Running, runningCfg)
-	srv.SetConfig(netconftest.Candidate, otherCfg)
-	c := open(t, srv)
-	for _, param := range []string{"<confirmed/>", "<confirm-timeout>60</confirm-timeout>", "<persist>x</persist>", "<persist-id>x</persist-id>"} {
-		c.rpc(`<commit>`+param+`</commit>`).err(t, "unknown-element")
-	}
-	if got := srv.Config(netconftest.Running); got != runningCfg {
-		t.Errorf("running = %q, want it unchanged", got)
 	}
 }
 
@@ -687,25 +663,6 @@ func TestNoInterleaveRefusesRPCsWhileSubscribed(t *testing.T) {
 	c.rpc(`<close-session/>`).ok(t)
 }
 
-func TestRPCRejectsSubtleMalformedXML(t *testing.T) {
-	for _, x := range []struct{ name, decl, body string }{
-		{"prefixed local name starts with digit", "", `<copy-config><target><running/></target><source><config xmlns:p="urn:sample"><p:1bad/></config></source></copy-config>`},
-		{"no space between attributes", "", `<copy-config><target><running/></target><source><config><ok a="a"b="b"/></config></source></copy-config>`},
-		{"form feed in XML declaration", "<?xml version=\"1.0\"\fstandalone=\"yes\"?>", `<get/>`},
-		{"non UTF-8 byte in comment", "", "<get><!--\xff--></get>"},
-	} {
-		t.Run(x.name, func(t *testing.T) {
-			srv, dial := newPipeServer(t)
-			c := dial()
-			c.send(x.decl + `<rpc xmlns="` + baseNS + `" message-id="bad">` + x.body + `</rpc>`)
-			r := parseReply(t, c.recv())
-			if len(r.Errors) != 1 || r.Errors[0].Tag != "malformed-message" {
-				t.Errorf("accepted malformed XML with reply %s; running = %q", r.raw, srv.Config(netconftest.Running))
-			}
-		})
-	}
-}
-
 func TestQualifiedMessageIDIsNotMessageID(t *testing.T) {
 	_, dial := newPipeServer(t)
 	c := dial()
@@ -767,35 +724,6 @@ func TestSynctestPanicValueFormattingMayGoexit(t *testing.T) {
 	})
 }
 
-func TestRPCRejectsInvalidNamesAndReferences(t *testing.T) {
-	srv := netconftest.NewTestServer(t)
-	c := open(t, srv)
-	for _, cfg := range []string{
-		"<p:\u00b7value xmlns:p=\"urn:sample\"/>",
-		`<a xmlns="urn:x">&#xD800;</a>`,
-		`<a xmlns="urn:x"><?p!?></a>`,
-		`<a xmlns="urn:x"><?p:target x?></a>`,
-		`<a xmlns="urn:x"><?foo=bar?></a>`,
-	} {
-		c.send(`<rpc xmlns="` + baseNS + `" message-id="1"><copy-config><target><running/></target><source><config>` + cfg + `</config></source></copy-config></rpc>`)
-		parseReply(t, c.recv()).err(t, "malformed-message")
-	}
-	if got := srv.Config(netconftest.Running); got != "" {
-		t.Errorf("running = %q", got)
-	}
-}
-
-func TestDuplicateParameterIsRejected(t *testing.T) {
-	srv := netconftest.NewTestServer(t)
-	srv.SetConfig(netconftest.Running, runningCfg)
-	c := open(t, srv)
-	c.rpc(`<copy-config><target><running/></target><target/><source><config>`+otherCfg+`</config></source></copy-config>`).
-		err(t, "bad-element")
-	if got := srv.Config(netconftest.Running); got != runningCfg {
-		t.Errorf("running = %q", got)
-	}
-}
-
 func TestStartAcceptsParameterizedBase(t *testing.T) {
 	srv := netconftest.NewUnstartedServer()
 	srv.Capabilities = []string{netconftest.CapBase11 + "?extension=1"}
@@ -821,17 +749,6 @@ func TestInterleaveRefusalIsRecorded(t *testing.T) {
 	}
 	if strings.Join(ops, ",") != "create-subscription,get" {
 		t.Errorf("recorded operations = %q", ops)
-	}
-}
-
-func TestGetJoinsContentWithoutCDATAEnd(t *testing.T) {
-	srv := netconftest.NewTestServer(t)
-	srv.SetConfig(netconftest.Running, "]]")
-	srv.SetState(">")
-	c := open(t, srv)
-	got := c.rpc(`<get/>`).data(t)
-	if got != "]]&gt;" {
-		t.Errorf("get data = %q", got)
 	}
 }
 

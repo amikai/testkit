@@ -121,38 +121,3 @@ func TestHalfCloseStillReceivesDelayedReply(t *testing.T) {
 		}
 	})
 }
-
-// TestReplayRangeEdges verifies create-subscription replay parameter checks.
-func TestReplayRangeEdges(t *testing.T) {
-	const ns = "urn:ietf:params:xml:ns:netconf:notification:1.0"
-	cases := []struct {
-		name      string
-		params    string
-		wantTag   string
-		wantLocal string // non-empty if bad-element QName checked
-	}{
-		{"invalid_startTime_syntax", `<startTime>not-a-date</startTime>`, "invalid-value", "startTime"},
-		{"invalid_stopTime_syntax", `<startTime>2020-01-01T00:00:00Z</startTime><stopTime>not-a-date</stopTime>`, "invalid-value", "stopTime"},
-		{"startTime_missing_tz", `<startTime>2020-01-01T00:00:00</startTime>`, "invalid-value", "startTime"},
-		{"startTime_future", `<startTime>9999-01-01T00:00:00Z</startTime>`, "bad-element", "startTime"},
-		{"stopTime_before_startTime_tz", `<startTime>2020-01-01T00:00:00Z</startTime><stopTime>2020-01-01T00:00:00+02:00</stopTime>`, "bad-element", "stopTime"},
-		{"valid_replay_past_to_future", `<startTime>2020-01-01T00:00:00Z</startTime><stopTime>9999-01-01T00:00:00Z</stopTime>`, "operation-failed", ""},
-		{"stopTime_equal_to_startTime", `<startTime>2020-01-01T00:00:00Z</startTime><stopTime>2020-01-01T00:00:00Z</stopTime>`, "bad-element", "stopTime"},
-		{"valid_replay_with_xml_whitespace", `<startTime>  2020-01-01T00:00:00.123456Z  </startTime>`, "operation-failed", ""},
-		{"startTime_non_xml_whitespace", "<startTime>\u00a02020-01-01T00:00:00Z</startTime>", "invalid-value", "startTime"},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			srv := netconftest.NewTestServer(t)
-			c := open(t, srv)
-			r := c.rpc(`<create-subscription xmlns="` + ns + `">` + tc.params + `</create-subscription>`)
-			r.err(t, tc.wantTag)
-			if tc.wantLocal != "" {
-				q := badElementQName(t, r.raw)
-				if q.Space != ns || q.Local != tc.wantLocal {
-					t.Errorf("bad-element QName = %+v, want {%s}%s", q, ns, tc.wantLocal)
-				}
-			}
-		})
-	}
-}

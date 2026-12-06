@@ -21,7 +21,7 @@ const (
 var (
 	errMessageTooLarge = errors.New("netconftest: message exceeds size limit")
 	errBadChunk        = errors.New("netconftest: malformed chunked framing")
-	errUnframable      = errors.New("netconftest: message contains ]]>]]> in a comment or processing instruction and cannot be sent with base:1.0 framing")
+	errUnframable      = errors.New("netconftest: message contains ]]>]]> and cannot be sent with base:1.0 framing")
 )
 
 // framer reads and writes NETCONF messages over SSH channel data using the
@@ -49,11 +49,10 @@ func (f *framer) writeMsg(msg []byte) error {
 	if f.chunked {
 		buf = appendChunked(nil, msg)
 	} else {
-		safe, ok := escapeEOM(msg)
-		if !ok {
+		if bytes.Contains(msg, []byte(eom)) {
 			return errUnframable
 		}
-		buf = append(append(buf, safe...), eom...)
+		buf = append(append(buf, msg...), eom...)
 	}
 	_, err := f.w.Write(buf)
 	return err
@@ -183,57 +182,4 @@ func appendChunked(dst, msg []byte) []byte {
 		msg = msg[n:]
 	}
 	return append(dst, "\n##\n"...)
-}
-
-// escapeEOM makes msg safe for end-of-message framing. In well-formed XML
-// the delimiter can only occur in attribute values, comments, and processing
-// instructions. A '>' in an attribute value is rewritten as "&gt;", which
-// keeps its meaning; the other two cannot be escaped, so ok is false.
-func escapeEOM(msg []byte) (out []byte, ok bool) {
-	if !bytes.Contains(msg, []byte(eom)) {
-		return msg, true
-	}
-	copyThrough := func(i int, end string) int {
-		j := bytes.Index(msg[i:], []byte(end))
-		if j < 0 {
-			j = len(msg) - i
-		} else {
-			j += len(end)
-		}
-		out = append(out, msg[i:i+j]...)
-		return i + j
-	}
-	for i := 0; i < len(msg); {
-		switch rest := msg[i:]; {
-		case bytes.HasPrefix(rest, []byte("<!--")):
-			i = copyThrough(i, "-->")
-		case bytes.HasPrefix(rest, []byte("<![CDATA[")):
-			i = copyThrough(i, "]]>")
-		case bytes.HasPrefix(rest, []byte("<?")):
-			i = copyThrough(i, "?>")
-		case rest[0] == '<':
-			var quote byte
-			for ; i < len(msg); i++ {
-				c := msg[i]
-				switch {
-				case quote != 0 && c == quote:
-					quote = 0
-				case quote == 0 && (c == '"' || c == '\''):
-					quote = c
-				case quote != 0 && c == '>':
-					out = append(out, "&gt;"...)
-					continue
-				}
-				out = append(out, c)
-				if quote == 0 && c == '>' {
-					i++
-					break
-				}
-			}
-		default:
-			out = append(out, msg[i])
-			i++
-		}
-	}
-	return out, !bytes.Contains(out, []byte(eom))
 }

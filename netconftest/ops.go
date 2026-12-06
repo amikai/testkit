@@ -2,12 +2,9 @@ package netconftest
 
 import (
 	"encoding/xml"
-	"fmt"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
-	"time"
 )
 
 // builtinEffect is what happens to the session after a built-in reply.
@@ -26,35 +23,13 @@ func (se *session) builtinLocked(p *parsedRPC) (reply, builtinEffect) {
 	if rerr := s.supportedLocked(p.op); rerr != nil {
 		return errorReply(*rerr), effectNone
 	}
-	if p.text {
-		return errorReply(RPCError{
-			Type: ErrorTypeProtocol, Tag: ErrorTagBadElement,
-			Message: "<" + p.op.Local + "> must not contain text",
-			Info:    badElementInfo(p.op),
-		}), effectNone
-	}
-	unknown, duplicate := checkParameters(p.op, p.children, s.parametersLocked(p.op))
-	if unknown.Local != "" {
-		return errorReply(RPCError{
-			Type: ErrorTypeProtocol, Tag: ErrorTagUnknownElement,
-			Message: "<" + p.op.Local + "> has no parameter <" + unknown.Local + ">",
-			Info:    badElementInfo(unknown),
-		}), effectNone
-	}
-	if duplicate.Local != "" {
-		return errorReply(RPCError{
-			Type: ErrorTypeProtocol, Tag: ErrorTagBadElement,
-			Message: "parameter <" + duplicate.Local + "> appears more than once",
-			Info:    badElementInfo(duplicate),
-		}), effectNone
-	}
 	if p.op.Space == notifNS {
 		return se.createSubscriptionLocked(p.params)
 	}
 
 	switch p.op.Local {
 	case "get":
-		return dataReply(joinContent(s.running, s.state)), effectNone
+		return dataReply(s.running + s.state), effectNone
 
 	case "get-config":
 		ds, rerr := s.readableLocked(p.params.Source, "source")
@@ -67,12 +42,6 @@ func (se *session) builtinLocked(p *parsedRPC) (reply, builtinEffect) {
 		// Applying an edit needs the YANG schema (list keys, operations), so
 		// the built-in only checks the target. Use SetRPCHandler and
 		// SetConfig to model the resulting datastore.
-		if rerr := p.params.Target.check("target"); rerr != nil {
-			return errorReply(*rerr), effectNone
-		}
-		if rerr := s.checkEditOptionsLocked(p.params); rerr != nil {
-			return errorReply(*rerr), effectNone
-		}
 		if p.params.URL != nil {
 			return errorReply(urlNotSupported()), effectNone
 		}
@@ -89,14 +58,6 @@ func (se *session) builtinLocked(p *parsedRPC) (reply, builtinEffect) {
 		return okReply(), effectNone
 
 	case "copy-config":
-		// Shape errors come first, then unsupported :url, then the
-		// same-datastore rule, and only then access and locks.
-		if rerr := p.params.Target.check("target"); rerr != nil {
-			return errorReply(*rerr), effectNone
-		}
-		if rerr := p.params.Source.check("source"); rerr != nil {
-			return errorReply(*rerr), effectNone
-		}
 		src, _, srcOK := p.params.Source.name()
 		dst, _, dstOK := p.params.Target.name()
 		if src == "url" || dst == "url" {
@@ -121,9 +82,6 @@ func (se *session) builtinLocked(p *parsedRPC) (reply, builtinEffect) {
 		return okReply(), effectNone
 
 	case "delete-config":
-		if rerr := p.params.Target.check("target"); rerr != nil {
-			return errorReply(*rerr), effectNone
-		}
 		name, _, ok := p.params.Target.name()
 		if name == "url" {
 			return errorReply(urlNotSupported()), effectNone
@@ -196,9 +154,6 @@ func (se *session) builtinLocked(p *parsedRPC) (reply, builtinEffect) {
 		return okReply(), effectNone
 
 	case "validate":
-		if rerr := p.params.Source.check("source"); rerr != nil {
-			return errorReply(*rerr), effectNone
-		}
 		switch name, _, _ := p.params.Source.name(); name {
 		case "config":
 			return okReply(), effectNone
@@ -219,52 +174,19 @@ func (se *session) builtinLocked(p *parsedRPC) (reply, builtinEffect) {
 	return notSupported(p.op.Local), effectNone // unreachable: supportedLocked
 }
 
-// joinContent concatenates two well-formed fragments. Character data at the
-// seam could spell "]]>", which XML forbids in text, so that '>' is escaped.
-func joinContent(a, b string) string {
-	joined := a + b
-	for i := max(len(a)-2, 0); i < len(a) && i+3 <= len(joined); i++ {
-		if joined[i:i+3] == "]]>" {
-			return joined[:i+2] + "&gt;" + joined[i+3:]
-		}
-	}
-	return joined
-}
-
 func (se *session) createSubscriptionLocked(params opParams) (reply, builtinEffect) {
 	stream := "NETCONF"
 	if params.Stream != nil {
-		// streamNameType is xs:string, so white space is significant.
-		v, rerr := params.Stream.raw(notifName("stream"))
-		if rerr != nil {
-			return errorReply(*rerr), effectNone
-		}
-		stream = v
-	}
-	for _, l := range []struct {
-		leaf *leaf
-		name string
-	}{{params.StartTime, "startTime"}, {params.StopTime, "stopTime"}} {
-		if l.leaf == nil {
-			continue
-		}
-		if _, rerr := l.leaf.value(notifName(l.name)); rerr != nil {
-			return errorReply(*rerr), effectNone
-		}
+		stream = *params.Stream
 	}
 	if params.StopTime != nil && params.StartTime == nil {
 		return errorReply(RPCError{
 			Type: ErrorTypeProtocol, Tag: ErrorTagMissingElement,
 			Message: "stopTime requires startTime (RFC 5277 §2.1.1)",
-			Info:    badElementInfo(notifName("startTime")),
+			Info:    badElementInfo(xml.Name{Space: notifNS, Local: "startTime"}),
 		}), effectNone
 	}
-	if rerr := checkReplayRange(params); rerr != nil {
-		return errorReply(*rerr), effectNone
-	}
 	if params.StartTime != nil {
-		// RFC 5277 §2.1.1: a valid startTime without replay support is an
-		// operation-failed error.
 		return errorReply(RPCError{
 			Type: ErrorTypeProtocol, Tag: ErrorTagOperationFailed,
 			Message: "notification replay is not supported",
@@ -287,7 +209,7 @@ func (se *session) createSubscriptionLocked(params opParams) (reply, builtinEffe
 	return okReply(), effectSubscribe
 }
 
-func (se *session) killSessionLocked(param *leaf) reply {
+func (se *session) killSessionLocked(param *string) reply {
 	s := se.srv
 	if param == nil {
 		return errorReply(RPCError{
@@ -296,10 +218,7 @@ func (se *session) killSessionLocked(param *leaf) reply {
 			Info:    "<bad-element>session-id</bad-element>",
 		})
 	}
-	text, rerr := param.value(baseName("session-id"))
-	if rerr != nil {
-		return errorReply(*rerr)
-	}
+	text := strings.Trim(*param, " \t\r\n")
 	// xs:unsignedInt collapses XML white space and allows a leading plus.
 	id, err := strconv.ParseUint(strings.TrimPrefix(text, "+"), 10, 32)
 	if err != nil || id == 0 {
@@ -332,9 +251,6 @@ func (se *session) killSessionLocked(param *leaf) reply {
 // readableLocked resolves a <source> or <target> to a datastore that exists
 // under the advertised capabilities.
 func (s *Server) readableLocked(ref *datastoreRef, elem string) (Datastore, *RPCError) {
-	if rerr := ref.check(elem); rerr != nil {
-		return "", rerr
-	}
 	name, _, ok := ref.name()
 	if !ok {
 		return "", &RPCError{
@@ -392,9 +308,6 @@ func (se *session) notLockedByOtherLocked(ds Datastore) *RPCError {
 
 func (s *Server) copySourceLocked(p *parsedRPC) (string, *RPCError) {
 	ref := p.params.Source
-	if rerr := ref.check("source"); rerr != nil {
-		return "", rerr
-	}
 	if name, inner, ok := ref.name(); ok {
 		switch name {
 		case "config":
@@ -472,161 +385,4 @@ func (s *Server) supportedLocked(op xml.Name) *RPCError {
 	}
 	rerr := notSupported(op.Local).errors[0]
 	return &rerr
-}
-
-// parametersLocked returns the parameters op accepts under the advertised
-// capabilities: test-option exists only with :validate (RFC 6241
-// Appendix C).
-func (s *Server) parametersLocked(op xml.Name) []string {
-	params := opParameters[op]
-	if op == baseName("edit-config") && !slices.Contains(s.caps, CapValidate) {
-		return slices.DeleteFunc(slices.Clone(params), func(p string) bool { return p == "test-option" })
-	}
-	return params
-}
-
-// checkEditOptionsLocked validates the edit-config option leaves against
-// their RFC 6241 §7.2 enumerations. rollback-on-error needs its capability.
-func (s *Server) checkEditOptionsLocked(params opParams) *RPCError {
-	for _, o := range []struct {
-		leaf    *leaf
-		name    string
-		allowed []string
-	}{
-		{params.DefaultOp, "default-operation", []string{"merge", "replace", "none"}},
-		{params.TestOption, "test-option", []string{"test-then-set", "set", "test-only"}},
-		{params.ErrorOpt, "error-option", []string{"stop-on-error", "continue-on-error", "rollback-on-error"}},
-	} {
-		if o.leaf == nil {
-			continue
-		}
-		v, rerr := o.leaf.enumValue(baseName(o.name), o.allowed...)
-		if rerr != nil {
-			return rerr
-		}
-		if v == "rollback-on-error" && !slices.Contains(s.caps, CapRollbackOnError) {
-			return &RPCError{
-				Type: ErrorTypeProtocol, Tag: ErrorTagInvalidValue,
-				Message: "rollback-on-error needs " + CapRollbackOnError,
-				Info:    badElementInfo(baseName("error-option")),
-			}
-		}
-	}
-	return nil
-}
-
-// checkReplayRange applies the RFC 5277 §2.1.1 rules for replay times: each
-// must be an RFC 3339 date-time, startTime may not be in the future, and
-// stopTime must be later than startTime. Time errors get bad-element naming
-// the parameter; values that are not date-times get invalid-value.
-func checkReplayRange(params opParams) *RPCError {
-	var start instant
-	for _, l := range []struct {
-		leaf *leaf
-		name string
-	}{{params.StartTime, "startTime"}, {params.StopTime, "stopTime"}} {
-		if l.leaf == nil {
-			continue
-		}
-		name := notifName(l.name)
-		v, _ := l.leaf.value(name)
-		t, ok := parseDateTime(v)
-		bad := func(tag ErrorTag, msg string) *RPCError {
-			return &RPCError{Type: ErrorTypeProtocol, Tag: tag, Message: msg, Info: badElementInfo(name)}
-		}
-		switch {
-		case !ok:
-			return bad(ErrorTagInvalidValue, l.name+" is not an RFC 3339 date-time: "+strconv.Quote(v))
-		case l.name == "startTime" && t.after(instantOf(time.Now())):
-			return bad(ErrorTagBadElement, "startTime is in the future")
-		case l.name == "stopTime" && params.StartTime != nil && !t.after(start):
-			return bad(ErrorTagBadElement, "stopTime is not later than startTime")
-		}
-		if l.name == "startTime" {
-			start = t
-		}
-	}
-	return nil
-}
-
-// instant is a point in time with arbitrary fractional precision. A leap
-// second shares sec with the :59 second before it and sorts after it, so
-// 23:59:59.9 < 23:59:60 < 23:59:60.5 < 00:00:00.
-type instant struct {
-	sec  int64 // seconds since the epoch in UTC
-	leap bool  // the second is the leap second :60
-	frac string
-}
-
-func instantOf(t time.Time) instant {
-	return instant{sec: t.Unix(), frac: strings.TrimRight(fmt.Sprintf("%09d", t.Nanosecond()), "0")}
-}
-
-func (a instant) after(b instant) bool {
-	if a.sec != b.sec {
-		return a.sec > b.sec
-	}
-	if a.leap != b.leap {
-		return a.leap
-	}
-	// Digit strings without trailing zeros compare correctly as text.
-	return a.frac > b.frac
-}
-
-// leapSeconds lists the UTC dates whose last minute had a positive leap
-// second (IERS Bulletin C). None was added after 2016, and leap seconds are
-// to be discontinued by 2035.
-var leapSeconds = map[string]bool{
-	"1972-06-30": true, "1972-12-31": true, "1973-12-31": true, "1974-12-31": true,
-	"1975-12-31": true, "1976-12-31": true, "1977-12-31": true, "1978-12-31": true,
-	"1979-12-31": true, "1981-06-30": true, "1982-06-30": true, "1983-06-30": true,
-	"1985-06-30": true, "1987-12-31": true, "1989-12-31": true, "1990-12-31": true,
-	"1992-06-30": true, "1993-06-30": true, "1994-06-30": true, "1995-12-31": true,
-	"1997-06-30": true, "1998-12-31": true, "2005-12-31": true, "2008-12-31": true,
-	"2012-06-30": true, "2015-06-30": true, "2016-12-31": true,
-}
-
-var dateTimeRE = regexp.MustCompile(`^(\d{4})-(\d{2})-(\d{2})[Tt](\d{2}):(\d{2}):(\d{2})(\.\d+)?([Zz]|[+-]\d{2}:\d{2})$`)
-
-// parseDateTime parses an RFC 3339 §5.6 date-time strictly: fixed field
-// widths, a period before fractions, offsets up to 23:59, and :60 only at a
-// published leap second.
-func parseDateTime(v string) (instant, bool) {
-	m := dateTimeRE.FindStringSubmatch(v)
-	if m == nil {
-		return instant{}, false
-	}
-	n := func(s string) int { i, _ := strconv.Atoi(s); return i }
-	year, month, day := n(m[1]), n(m[2]), n(m[3])
-	hour, minute, second := n(m[4]), n(m[5]), n(m[6])
-	if month < 1 || month > 12 || day < 1 || day > daysIn(year, month) ||
-		hour > 23 || minute > 59 || second > 60 {
-		return instant{}, false
-	}
-	offset := 0
-	if z := m[8]; z != "Z" && z != "z" {
-		oh, om := n(z[1:3]), n(z[4:6])
-		if oh > 23 || om > 59 {
-			return instant{}, false
-		}
-		offset = oh*3600 + om*60
-		if z[0] == '-' {
-			offset = -offset
-		}
-	}
-	leap := second == 60
-	if leap {
-		second = 59
-	}
-	t := time.Date(year, time.Month(month), day, hour, minute, second, 0, time.FixedZone("", offset))
-	if u := t.UTC(); leap && (u.Hour() != 23 || u.Minute() != 59 || !leapSeconds[u.Format(time.DateOnly)]) {
-		// RFC 3339 §5.7: :60 is valid only at an actual leap second.
-		return instant{}, false
-	}
-	frac := strings.TrimRight(strings.TrimPrefix(m[7], "."), "0")
-	return instant{sec: t.Unix(), leap: leap, frac: frac}, true
-}
-
-func daysIn(year, month int) int {
-	return time.Date(year, time.Month(month)+1, 0, 0, 0, 0, 0, time.UTC).Day()
 }

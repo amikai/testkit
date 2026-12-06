@@ -7,12 +7,10 @@ import (
 	"fmt"
 	"io"
 	"maps"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
 )
 
 const (
@@ -147,178 +145,11 @@ const (
 	xmlnsNS = "http://www.w3.org/2000/xmlns/"
 )
 
-// xmlDeclRE matches the XML declaration body; S is only space, tab, CR, LF.
-var xmlDeclRE = regexp.MustCompile(`^[ \t\r\n]*version[ \t\r\n]*=[ \t\r\n]*("1\.[0-9]+"|'1\.[0-9]+')` +
-	`([ \t\r\n]+encoding[ \t\r\n]*=[ \t\r\n]*("[A-Za-z][A-Za-z0-9._-]*"|'[A-Za-z][A-Za-z0-9._-]*'))?` +
-	`([ \t\r\n]+standalone[ \t\r\n]*=[ \t\r\n]*("(yes|no)"|'(yes|no)'))?[ \t\r\n]*$`)
-
-// checkQName rejects names that encoding/xml tokenizes but Namespaces in
-// XML forbids, such as ":a" or "p:", which it reports as a local name
-// containing a colon.
-func checkQName(n xml.Name) error {
-	if !isNCName(n.Local) || (n.Space != "" && !isNCName(n.Space)) {
-		return fmt.Errorf("invalid qualified name %q", qualified(n))
-	}
-	return nil
-}
-
-// isNCName reports whether s matches the NCName production of Namespaces
-// in XML: a Name (XML 1.0 §2.3) without colons.
-func isNCName(s string) bool {
-	for i, r := range s {
-		if !isNameStartChar(r) && (i == 0 || !isNameChar(r)) {
-			return false
-		}
-	}
-	return s != ""
-}
-
-func isNameStartChar(r rune) bool {
-	switch {
-	case r == '_', r >= 'A' && r <= 'Z', r >= 'a' && r <= 'z',
-		r >= 0xC0 && r <= 0xD6, r >= 0xD8 && r <= 0xF6, r >= 0xF8 && r <= 0x2FF,
-		r >= 0x370 && r <= 0x37D, r >= 0x37F && r <= 0x1FFF, r >= 0x200C && r <= 0x200D,
-		r >= 0x2070 && r <= 0x218F, r >= 0x2C00 && r <= 0x2FEF, r >= 0x3001 && r <= 0xD7FF,
-		r >= 0xF900 && r <= 0xFDCF, r >= 0xFDF0 && r <= 0xFFFD, r >= 0x10000 && r <= 0xEFFFF:
-		return true
-	}
-	return false
-}
-
-func isNameChar(r rune) bool {
-	switch {
-	case isNameStartChar(r), r == '-', r == '.', r >= '0' && r <= '9', r == 0xB7,
-		r >= 0x300 && r <= 0x36F, r >= 0x203F && r <= 0x2040:
-		return true
-	}
-	return false
-}
-
-func isXMLChar(r rune) bool {
-	return r == 0x9 || r == 0xA || r == 0xD || (r >= 0x20 && r <= 0xD7FF) ||
-		(r >= 0xE000 && r <= 0xFFFD) || (r >= 0x10000 && r <= 0x10FFFF)
-}
-
-// checkCharRefs rejects numeric character references to code points that are
-// not XML Chars, such as &#xD800;, which encoding/xml silently replaces. It
-// skips comments, CDATA sections, and processing instructions, where "&#"
-// is literal text.
-func checkCharRefs(doc []byte) error {
-	for i := 0; i < len(doc); {
-		next := bytes.IndexAny(doc[i:], "<&")
-		if next < 0 {
-			return nil
-		}
-		i += next
-		rest := doc[i:]
-		var end string
-		switch {
-		case bytes.HasPrefix(rest, []byte("<!--")):
-			end = "-->"
-		case bytes.HasPrefix(rest, []byte("<![CDATA[")):
-			end = "]]>"
-		case bytes.HasPrefix(rest, []byte("<?")):
-			end = "?>"
-		case bytes.HasPrefix(rest, []byte("&#")):
-			semi := bytes.IndexByte(rest, ';')
-			if semi < 0 {
-				return errors.New("unterminated character reference")
-			}
-			digits, base := string(rest[2:semi]), 10
-			if strings.HasPrefix(digits, "x") {
-				digits, base = digits[1:], 16
-			}
-			n, err := strconv.ParseUint(digits, base, 32)
-			if err != nil || !isXMLChar(rune(n)) {
-				return fmt.Errorf("character reference %s is not an XML Char", rest[:semi+1])
-			}
-			i += semi + 1
-			continue
-		default:
-			i++
-			continue
-		}
-		j := bytes.Index(rest, []byte(end))
-		if j < 0 {
-			return nil // the tokenizer reports the unterminated construct
-		}
-		i += j + len(end)
-	}
-	return nil
-}
-
-// checkChars rejects bytes that are not UTF-8 or not XML Chars anywhere in
-// the document, including comments, which encoding/xml does not check.
-func checkChars(doc []byte) error {
-	for i := 0; i < len(doc); {
-		if c := doc[i]; c < utf8.RuneSelf {
-			if c < 0x20 && c != '\t' && c != '\n' && c != '\r' {
-				return fmt.Errorf("character %U is not allowed in XML", rune(c))
-			}
-			i++
-			continue
-		}
-		r, n := utf8.DecodeRune(doc[i:])
-		switch {
-		case r == utf8.RuneError && n <= 1:
-			return fmt.Errorf("invalid UTF-8 at byte %d", i)
-		case !isXMLChar(r):
-			return fmt.Errorf("character %U is not allowed in XML", r)
-		}
-		i += n
-	}
-	return checkCharRefs(doc)
-}
-
-// checkAttrSeparation rejects a start tag where an attribute value is
-// followed directly by another name, as in a="1"b="2", which encoding/xml
-// accepts.
-func checkAttrSeparation(tag []byte) error {
-	var quote byte
-	for i, c := range tag {
-		switch {
-		case quote != 0:
-			if c == quote {
-				quote = 0
-				if i+1 < len(tag) && !isXMLSpace(tag[i+1:i+2]) && tag[i+1] != '/' && tag[i+1] != '>' {
-					return errors.New("attributes must be separated by white space")
-				}
-			}
-		case c == '"' || c == '\'':
-			quote = c
-		}
-	}
-	return nil
-}
-
-// checkBinding enforces the reserved prefixes and namespaces of Namespaces
-// in XML §3.
-func checkBinding(prefix, uri string) error {
-	switch {
-	case prefix == "xmlns":
-		return errors.New("the xmlns prefix cannot be declared")
-	case uri == xmlnsNS:
-		return errors.New("the xmlns namespace cannot be bound")
-	case prefix == "xml" && uri != xmlNS, prefix != "xml" && uri == xmlNS:
-		return errors.New("the xml prefix and namespace must be bound to each other")
-	case prefix != "" && uri == "":
-		return fmt.Errorf("prefix %q bound to an empty namespace", prefix)
-	}
-	return nil
-}
-
-// validateDocument checks the well-formedness rules that encoding/xml leaves
-// out, so the server never stores or echoes XML that stricter parsers such
-// as libxml2 reject: exactly one root element with matching tags, no DTD or
-// other directive (RFC 6241 §3.2), an XML declaration only at the start, no
-// duplicate attributes, every prefix declared, and only XML white space
-// outside the root. Element and attribute names are first tokenized by
-// encoding/xml, which uses the XML 1.0 Fourth Edition name characters, so
-// names using characters added in the Fifth Edition are rejected.
+// validateDocument checks the structural rules encoding/xml skips: exactly
+// one root element with matching tags, no DTD or other directive (RFC 6241
+// §3.2), no XML declaration after the start, declared prefixes, no duplicate
+// attributes, and only XML white space outside the root.
 func validateDocument(doc []byte) error {
-	if err := checkChars(doc); err != nil {
-		return err
-	}
 	d := xml.NewDecoder(bytes.NewReader(doc))
 	type frame struct {
 		qname string
@@ -346,48 +177,16 @@ func validateDocument(doc []byte) error {
 		depth := len(stack) - 1
 		switch t := tok.(type) {
 		case xml.StartElement:
-			if err := checkAttrSeparation(doc[off:d.InputOffset()]); err != nil {
-				return err
-			}
 			if depth == 0 {
 				if roots++; roots > 1 {
 					return errors.New("more than one root element")
 				}
 			}
-			if err := checkQName(t.Name); err != nil {
-				return err
-			}
-			if t.Name.Space == "xmlns" {
-				return fmt.Errorf("element <%s> uses the reserved xmlns prefix", qualified(t.Name))
-			}
-			f := frame{qname: qualified(t.Name), decls: make(map[string]string)}
-			for _, a := range t.Attr {
-				if err := checkQName(a.Name); err != nil {
-					return err
-				}
-				prefix := ""
-				switch {
-				case a.Name.Space == "" && a.Name.Local == "xmlns":
-				case a.Name.Space == "xmlns":
-					prefix = a.Name.Local
-				default:
-					continue
-				}
-				// Declarations are compared after attribute-value
-				// normalization (XML 1.0 §3.3.3), as strict parsers do.
-				uri := normalizedAttr(doc[off:d.InputOffset()], qualified(a.Name), a.Value)
-				if err := checkBinding(prefix, uri); err != nil {
-					return err
-				}
-				f.decls[prefix] = uri
-			}
+			f := frame{qname: qualified(t.Name), decls: nsDecls(t)}
 			stack = append(stack, f)
 			if _, ok := resolve(t.Name.Space); !ok {
 				return fmt.Errorf("undeclared prefix %q on <%s>", t.Name.Space, f.qname)
 			}
-			// Declarations are keyed under the xmlns namespace, which no
-			// ordinary prefix may bind, so they cannot collide with
-			// attributes.
 			seen := make(map[xml.Name]bool)
 			for _, a := range t.Attr {
 				key := xml.Name{Local: a.Name.Local}
@@ -418,20 +217,8 @@ func validateDocument(doc []byte) error {
 		case xml.Directive:
 			return errors.New("DTDs and other directives are not allowed")
 		case xml.ProcInst:
-			raw := doc[off:d.InputOffset()]
-			if after := raw[2+len(t.Target):]; !bytes.HasPrefix(after, []byte("?>")) && !isXMLSpace(after[:1]) {
-				return fmt.Errorf("processing instruction <?%s needs white space after its target", t.Target)
-			}
-			if !strings.EqualFold(t.Target, "xml") && !isNCName(t.Target) {
-				return fmt.Errorf("invalid processing instruction target %q", t.Target)
-			}
-			if strings.EqualFold(t.Target, "xml") {
-				switch {
-				case off != 0:
-					return errors.New("XML declaration not at the start")
-				case t.Target != "xml" || !xmlDeclRE.Match(t.Inst):
-					return fmt.Errorf("malformed XML declaration <?%s %s?>", t.Target, t.Inst)
-				}
+			if off != 0 && strings.EqualFold(t.Target, "xml") {
+				return errors.New("XML declaration not at the start")
 			}
 		}
 	}
@@ -468,9 +255,7 @@ type parsedRPC struct {
 	env       envelope
 	messageID string
 	op        xml.Name
-	children  []xml.Name // the operation element's child elements, in order
-	text      bool       // the operation element holds character data
-	body      []byte     // the raw operation element
+	body      []byte // the raw operation element
 	params    opParams
 }
 
@@ -478,143 +263,23 @@ type parsedRPC struct {
 // by namespace URI, so prefixed and default-namespace clients both work and
 // look-alike elements from other namespaces are ignored.
 type opParams struct {
-	Source     *datastoreRef `xml:"urn:ietf:params:xml:ns:netconf:base:1.0 source"`
-	Target     *datastoreRef `xml:"urn:ietf:params:xml:ns:netconf:base:1.0 target"`
-	SessionID  *leaf         `xml:"urn:ietf:params:xml:ns:netconf:base:1.0 session-id"`
-	Stream     *leaf         `xml:"urn:ietf:params:xml:ns:netconf:notification:1.0 stream"`
-	StartTime  *leaf         `xml:"urn:ietf:params:xml:ns:netconf:notification:1.0 startTime"`
-	StopTime   *leaf         `xml:"urn:ietf:params:xml:ns:netconf:notification:1.0 stopTime"`
-	URL        *leaf         `xml:"urn:ietf:params:xml:ns:netconf:base:1.0 url"`
-	Config     *struct{}     `xml:"urn:ietf:params:xml:ns:netconf:base:1.0 config"`
-	TestOption *leaf         `xml:"urn:ietf:params:xml:ns:netconf:base:1.0 test-option"`
-	DefaultOp  *leaf         `xml:"urn:ietf:params:xml:ns:netconf:base:1.0 default-operation"`
-	ErrorOpt   *leaf         `xml:"urn:ietf:params:xml:ns:netconf:base:1.0 error-option"`
+	Source    *datastoreRef `xml:"urn:ietf:params:xml:ns:netconf:base:1.0 source"`
+	Target    *datastoreRef `xml:"urn:ietf:params:xml:ns:netconf:base:1.0 target"`
+	SessionID *string       `xml:"urn:ietf:params:xml:ns:netconf:base:1.0 session-id"`
+	Stream    *string       `xml:"urn:ietf:params:xml:ns:netconf:notification:1.0 stream"`
+	StartTime *string       `xml:"urn:ietf:params:xml:ns:netconf:notification:1.0 startTime"`
+	StopTime  *string       `xml:"urn:ietf:params:xml:ns:netconf:notification:1.0 stopTime"`
+	URL       *string       `xml:"urn:ietf:params:xml:ns:netconf:base:1.0 url"`
+	Config    *struct{}     `xml:"urn:ietf:params:xml:ns:netconf:base:1.0 config"`
 }
-
-// leaf is a parameter of simple type. encoding/xml would decode a string
-// field by concatenating the text of any child elements, so leaf records
-// whether the element had children, which a simple type may not.
-type leaf struct {
-	text   string
-	nested bool
-}
-
-func (l *leaf) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
-	for {
-		tok, err := d.Token()
-		if err != nil {
-			return err
-		}
-		switch t := tok.(type) {
-		case xml.CharData:
-			l.text += string(t)
-		case xml.StartElement:
-			l.nested = true
-			if err := d.Skip(); err != nil {
-				return err
-			}
-		case xml.EndElement:
-			return nil
-		}
-	}
-}
-
-// value returns the leaf's text with XML white space trimmed, or a
-// bad-element error naming elem if it had child elements.
-func (l *leaf) value(elem xml.Name) (string, *RPCError) {
-	if l.nested {
-		return "", &RPCError{
-			Type: ErrorTypeProtocol, Tag: ErrorTagBadElement,
-			Message: elem.Local + " must contain only text",
-			Info:    badElementInfo(elem),
-		}
-	}
-	return strings.Trim(l.text, " \t\r\n"), nil
-}
-
-// raw returns the leaf's text unchanged, for xs:string values whose white
-// space is significant, or a bad-element error if it had child elements.
-func (l *leaf) raw(elem xml.Name) (string, *RPCError) {
-	if _, rerr := l.value(elem); rerr != nil {
-		return "", rerr
-	}
-	return l.text, nil
-}
-
-// enumValue returns the leaf's text if it is exactly one of allowed, or
-// an rpc-error: bad-element for child elements, invalid-value otherwise.
-func (l *leaf) enumValue(elem xml.Name, allowed ...string) (string, *RPCError) {
-	// An enumeration's lexical form is exactly its name (RFC 6020 §9.6.1).
-	v, rerr := l.raw(elem)
-	if rerr != nil {
-		return "", rerr
-	}
-	if !slices.Contains(allowed, v) {
-		return "", &RPCError{
-			Type: ErrorTypeProtocol, Tag: ErrorTagInvalidValue,
-			Message: strconv.Quote(v) + " is not a valid " + elem.Local,
-			Info:    badElementInfo(elem),
-		}
-	}
-	return v, nil
-}
-
-func baseName(local string) xml.Name  { return xml.Name{Space: baseNS, Local: local} }
-func notifName(local string) xml.Name { return xml.Name{Space: notifNS, Local: local} }
 
 // datastoreRef is a <source> or <target> holding one datastore name element,
 // an inline <config>, or a <url>.
 type datastoreRef struct {
-	Text     string `xml:",chardata"`
 	Children []struct {
 		XMLName xml.Name
 		Inner   []byte `xml:",innerxml"`
 	} `xml:",any"`
-}
-
-// check rejects text inside <source> or <target> itself, and content inside
-// a datastore selector, which RFC 6241 defines as an empty element.
-func (r *datastoreRef) check(elem string) *RPCError {
-	bad := func(what string) *RPCError {
-		return &RPCError{
-			Type: ErrorTypeProtocol, Tag: ErrorTagBadElement,
-			Message: what + " must be empty",
-			Info:    "<bad-element>" + escapeString(what) + "</bad-element>",
-		}
-	}
-	if r == nil {
-		return nil
-	}
-	if strings.Trim(r.Text, " \t\r\n") != "" || len(r.Children) > 1 {
-		return bad(elem)
-	}
-	if name, inner, ok := r.name(); ok && isDatastoreName(name) && !isEmptyContent(inner) {
-		return bad(name)
-	}
-	return nil
-}
-
-// isEmptyContent reports whether raw element content holds nothing but XML
-// white space, comments, and processing instructions, which an empty element
-// may contain.
-func isEmptyContent(inner []byte) bool {
-	d := xml.NewDecoder(bytes.NewReader(inner))
-	for {
-		off := d.InputOffset()
-		tok, err := d.RawToken()
-		if err != nil {
-			return errors.Is(err, io.EOF)
-		}
-		switch tok.(type) {
-		case xml.Comment, xml.ProcInst:
-		case xml.CharData:
-			if !isXMLSpace(inner[off:d.InputOffset()]) {
-				return false
-			}
-		default:
-			return false
-		}
-	}
 }
 
 // name returns the single child's local name, or "{ns}local" for a child
@@ -646,14 +311,13 @@ func namespaceScope(doc []byte, path ...xml.Name) map[string]string {
 	}
 	matched := 0
 	for {
-		off := d.InputOffset()
 		tok, err := d.RawToken()
 		if err != nil {
 			return nil
 		}
 		switch t := tok.(type) {
 		case xml.StartElement:
-			stack = append(stack, declarations(doc[off:d.InputOffset()], t))
+			stack = append(stack, nsDecls(t))
 			name := xml.Name{Space: resolve(t.Name.Space), Local: t.Name.Local}
 			if matched == len(stack)-1 && matched < len(path) && name == path[matched] {
 				matched++
@@ -676,57 +340,19 @@ func namespaceScope(doc []byte, path ...xml.Name) map[string]string {
 	}
 }
 
-// declarations returns the namespace declarations of the start element t,
-// whose raw bytes are tag, keyed by prefix with "" for the default. Values
-// are normalized as XML 1.0 §3.3.3 requires, which encoding/xml does not do,
-// so every consumer resolves the same URIs that validateDocument checked.
-func declarations(tag []byte, t xml.StartElement) map[string]string {
+// nsDecls returns the namespace declarations on start element t, keyed by
+// prefix with "" for the default namespace.
+func nsDecls(t xml.StartElement) map[string]string {
 	decls := make(map[string]string)
 	for _, a := range t.Attr {
 		switch {
 		case a.Name.Space == "" && a.Name.Local == "xmlns":
-			decls[""] = normalizedAttr(tag, "xmlns", a.Value)
+			decls[""] = a.Value
 		case a.Name.Space == "xmlns":
-			decls[a.Name.Local] = normalizedAttr(tag, "xmlns:"+a.Name.Local, a.Value)
+			decls[a.Name.Local] = a.Value
 		}
 	}
 	return decls
-}
-
-// childNames returns the expanded names of the root element's children, in
-// order, resolved against normalized declarations.
-func childNames(doc []byte) []xml.Name {
-	d := xml.NewDecoder(bytes.NewReader(doc))
-	var stack []map[string]string
-	var names []xml.Name
-	for {
-		off := d.InputOffset()
-		tok, err := d.RawToken()
-		if err != nil {
-			return names
-		}
-		switch t := tok.(type) {
-		case xml.StartElement:
-			stack = append(stack, declarations(doc[off:d.InputOffset()], t))
-			if len(stack) == 2 {
-				uri := ""
-				if t.Name.Space == "xml" {
-					uri = xmlNS // predeclared, never declared in the document
-				}
-				for i := len(stack) - 1; i >= 0 && uri == ""; i-- {
-					if v, ok := stack[i][t.Name.Space]; ok {
-						uri = v
-						break
-					}
-				}
-				names = append(names, xml.Name{Space: uri, Local: t.Name.Local})
-			}
-		case xml.EndElement:
-			if len(stack) > 0 {
-				stack = stack[:len(stack)-1]
-			}
-		}
-	}
 }
 
 // withNamespaces adds every declaration in scope to each top-level element
@@ -834,23 +460,11 @@ func parseRPC(raw []byte) (*parsedRPC, error) {
 			p.messageID, hasID = a.Value, true
 		}
 	}
-	if hasID {
-		p.messageID = normalizedAttr(raw[startOff:endOff], "message-id", p.messageID)
-	}
 	if !hasID {
 		return nil, fail(RPCError{
 			Type:    ErrorTypeRPC,
 			Tag:     ErrorTagMissingAttribute,
 			Message: "rpc has no message-id attribute",
-			Info:    "<bad-attribute>message-id</bad-attribute><bad-element>rpc</bad-element>",
-		})
-	}
-	// RFC 6241 Appendix B: messageIdType has maxLength 4095.
-	if utf8.RuneCountInString(p.messageID) > 4095 {
-		return nil, fail(RPCError{
-			Type:    ErrorTypeRPC,
-			Tag:     ErrorTagBadAttribute,
-			Message: "message-id exceeds 4095 characters",
 			Info:    "<bad-attribute>message-id</bad-attribute><bad-element>rpc</bad-element>",
 		})
 	}
@@ -866,27 +480,17 @@ func parseRPC(raw []byte) (*parsedRPC, error) {
 		}
 		return nil, fail(malformed("%v", err).rpcErr)
 	}
-	// Operation names come from normalized declarations; encoding/xml's own
-	// resolution keeps literal white space in namespace URIs.
-	ops := childNames(raw)
 	p.op = opStart.Name
-	if len(ops) > 0 {
-		p.op = ops[0]
-	}
 	if err := d.DecodeElement(&p.params, &opStart); err != nil {
 		return nil, fail(malformed("%v", err).rpcErr)
 	}
 	p.body = raw[opOff:d.InputOffset()]
-	p.children, p.text = inspectParameters(raw, opStart)
 
 	// The rest must be </rpc> and then nothing but whitespace, so a request
 	// with a second operation or broken trailing XML changes no state.
 	extra, _, _, err := nextStart(d, raw)
 	switch {
 	case err == nil:
-		if len(ops) > 1 {
-			extra.Name = ops[1]
-		}
 		return nil, fail(RPCError{
 			Type: ErrorTypeProtocol, Tag: ErrorTagUnknownElement,
 			Message: "rpc must contain exactly one operation",
@@ -904,76 +508,6 @@ func parseRPC(raw []byte) (*parsedRPC, error) {
 	return p, nil
 }
 
-// opParameters lists, for each built-in operation, the parameters it accepts
-// from its own namespace (RFC 6241 Appendix C, RFC 5277 §2.1.1). Elements
-// from other namespaces are extensions and pass through.
-var opParameters = map[xml.Name][]string{
-	{Space: baseNS, Local: "get"}:                  {"filter"},
-	{Space: baseNS, Local: "get-config"}:           {"source", "filter"},
-	{Space: baseNS, Local: "edit-config"}:          {"target", "default-operation", "test-option", "error-option", "config", "url"},
-	{Space: baseNS, Local: "copy-config"}:          {"target", "source"},
-	{Space: baseNS, Local: "delete-config"}:        {"target"},
-	{Space: baseNS, Local: "lock"}:                 {"target"},
-	{Space: baseNS, Local: "unlock"}:               {"target"},
-	{Space: baseNS, Local: "commit"}:               nil, // :confirmed-commit is not implemented
-	{Space: baseNS, Local: "discard-changes"}:      nil,
-	{Space: baseNS, Local: "validate"}:             {"source"},
-	{Space: baseNS, Local: "close-session"}:        nil,
-	{Space: baseNS, Local: "kill-session"}:         {"session-id"},
-	{Space: notifNS, Local: "create-subscription"}: {"stream", "filter", "startTime", "stopTime"},
-}
-
-// inspectParameters returns the names of the operation element's child
-// elements in document order, and whether it holds non-white-space text.
-// encoding/xml ignores unknown children and merges repeated ones, so the
-// built-ins check these against the operation's parameters themselves.
-func inspectParameters(raw []byte, op xml.StartElement) (children []xml.Name, text bool) {
-	if _, builtin := opParameters[op.Name]; !builtin {
-		return nil, false
-	}
-	d := xml.NewDecoder(bytes.NewReader(raw))
-	if _, _, _, err := nextStart(d, raw); err != nil {
-		return nil, false
-	}
-	start, _, _, err := nextStart(d, raw)
-	if err != nil {
-		return nil, false
-	}
-	var kids struct {
-		Text string                       `xml:",chardata"`
-		Any  []struct{ XMLName xml.Name } `xml:",any"`
-	}
-	if d.DecodeElement(&kids, &start) != nil {
-		return nil, false
-	}
-	for _, k := range kids.Any {
-		children = append(children, k.XMLName)
-	}
-	// Operations are element-only content (RFC 6241 Appendix B).
-	return children, strings.Trim(kids.Text, " \t\r\n") != ""
-}
-
-// checkParameters returns the first child in the operation's namespace that
-// is not in allowed, then the first allowed child that repeats.
-func checkParameters(op xml.Name, children []xml.Name, allowed []string) (unknown, duplicate xml.Name) {
-	seen := make(map[string]bool)
-	for _, c := range children {
-		if c.Space != op.Space {
-			continue // extensions from other namespaces pass through
-		}
-		switch {
-		case !slices.Contains(allowed, c.Local):
-			if unknown.Local == "" {
-				unknown = c
-			}
-		case seen[c.Local] && duplicate.Local == "":
-			duplicate = c
-		}
-		seen[c.Local] = true
-	}
-	return unknown, duplicate
-}
-
 // badElementInfo renders error-info naming element n. bad-element is an
 // xs:QName, so a name outside the base namespace gets a declared prefix.
 // The base namespace is the default inside error-info, the xml prefix is
@@ -984,60 +518,12 @@ func badElementInfo(n xml.Name) string {
 	switch n.Space {
 	case baseNS:
 		return "<bad-element>" + local + "</bad-element>"
-	case xmlNS:
+	case xmlNS, "xml":
 		return "<bad-element>xml:" + local + "</bad-element>"
 	case "":
 		return `<nc:bad-element xmlns:nc="` + baseNS + `" xmlns="">` + local + "</nc:bad-element>"
 	}
 	return `<bad-element xmlns:x="` + escapeString(n.Space) + `">x:` + local + "</bad-element>"
-}
-
-// normalizedAttr returns the value of the unprefixed attribute name in the
-// raw start tag after XML 1.0 §3.3.3 normalization: literal white space
-// becomes a space (CRLF counts once), while characters from references
-// stay. encoding/xml keeps literal tabs and newlines, so the raw text is
-// re-read. decoded is returned if the attribute cannot be found.
-func normalizedAttr(tag []byte, name, decoded string) string {
-	i := 0
-	for i < len(tag) && !isTagNameEnd(tag[i]) {
-		i++
-	}
-	for i < len(tag) {
-		for i < len(tag) && isXMLSpace(tag[i:i+1]) {
-			i++
-		}
-		start := i
-		for i < len(tag) && tag[i] != '=' && !isXMLSpace(tag[i:i+1]) && tag[i] != '>' && tag[i] != '/' {
-			i++
-		}
-		attr := string(tag[start:i])
-		for i < len(tag) && (isXMLSpace(tag[i:i+1]) || tag[i] == '=') {
-			i++
-		}
-		if i >= len(tag) || (tag[i] != '"' && tag[i] != '\'') {
-			return decoded
-		}
-		quote := tag[i]
-		end := bytes.IndexByte(tag[i+1:], quote)
-		if end < 0 {
-			return decoded
-		}
-		value := tag[i+1 : i+1+end]
-		i += end + 2
-		if attr != name {
-			continue
-		}
-		v := strings.ReplaceAll(string(value), "\r\n", " ")
-		v = strings.NewReplacer("\r", " ", "\n", " ", "\t", " ").Replace(v)
-		var holder struct {
-			V string `xml:"v,attr"`
-		}
-		if xml.Unmarshal([]byte("<a v=\""+strings.ReplaceAll(v, "\"", "&quot;")+"\"/>"), &holder) != nil {
-			return decoded
-		}
-		return holder.V
-	}
-	return decoded
 }
 
 var errEndElement = errors.New("end element before start element")
@@ -1159,29 +645,10 @@ func serverHello(caps []string, sessionID uint32) []byte {
 
 type clientHello struct {
 	XMLName      xml.Name
-	Text         string `xml:",chardata"`
 	Capabilities []struct {
-		Text string                       `xml:",chardata"`
-		List []leaf                       `xml:"urn:ietf:params:xml:ns:netconf:base:1.0 capability"`
-		Any  []struct{ XMLName xml.Name } `xml:",any"`
+		List []string `xml:"urn:ietf:params:xml:ns:netconf:base:1.0 capability"`
 	} `xml:"urn:ietf:params:xml:ns:netconf:base:1.0 capabilities"`
-	SessionID *string                      `xml:"urn:ietf:params:xml:ns:netconf:base:1.0 session-id"`
-	Any       []struct{ XMLName xml.Name } `xml:",any"`
-}
-
-// elementOnly reports whether text is XML white space and no child in the
-// base namespace is undefined. Children from other namespaces are
-// extensions.
-func elementOnly(text string, others []struct{ XMLName xml.Name }) bool {
-	if strings.Trim(text, " \t\r\n") != "" {
-		return false
-	}
-	for _, o := range others {
-		if o.XMLName.Space == baseNS {
-			return false
-		}
-	}
-	return true
+	SessionID *string `xml:"urn:ietf:params:xml:ns:netconf:base:1.0 session-id"`
 }
 
 func parseClientHello(raw []byte) ([]string, error) {
@@ -1202,17 +669,9 @@ func parseClientHello(raw []byte) ([]string, error) {
 	if len(h.Capabilities) != 1 {
 		return nil, fmt.Errorf("netconftest: client hello has %d capabilities elements, want 1", len(h.Capabilities))
 	}
-	// RFC 6241 Appendix B: hello and capabilities have element-only content.
-	if !elementOnly(h.Text, h.Any) || !elementOnly(h.Capabilities[0].Text, h.Capabilities[0].Any) {
-		return nil, errors.New("netconftest: client hello has unexpected content")
-	}
 	caps := make([]string, 0, len(h.Capabilities[0].List))
-	for _, l := range h.Capabilities[0].List {
-		c, rerr := l.value(baseName("capability"))
-		if rerr != nil {
-			return nil, errors.New("netconftest: client hello capability contains elements")
-		}
-		if c != "" {
+	for _, rawCap := range h.Capabilities[0].List {
+		if c := strings.Trim(rawCap, " \t\r\n"); c != "" {
 			caps = append(caps, c)
 		}
 	}

@@ -259,9 +259,10 @@ func TestEditConfigChecksTargetOnly(t *testing.T) {
 		t.Errorf("built-in edit-config changed running to %q", got)
 	}
 	c.rpc(`<edit-config><target><startup/></target><config/></edit-config>`).err(t, "invalid-value")
+	c.rpc(`<edit-config><target><running/></target></edit-config>`).err(t, "missing-element")
 
 	rpcs := srv.RPCs()
-	last := rpcs[len(rpcs)-2]
+	last := rpcs[len(rpcs)-3]
 	if last.Operation != "edit-config" || last.Namespace != baseNS || !strings.Contains(string(last.Body), otherCfg) {
 		t.Errorf("recorded RPC = %+v", last)
 	}
@@ -500,6 +501,10 @@ func TestNotifications(t *testing.T) {
 		t.Fatalf("Notify before subscription reached %d sessions", n)
 	}
 	sub := `<create-subscription xmlns="urn:ietf:params:xml:ns:netconf:notification:1.0"/>`
+	c.rpc(`<create-subscription xmlns="urn:ietf:params:xml:ns:netconf:notification:1.0"><startTime>2020-01-01T00:00:00Z</startTime></create-subscription>`).
+		err(t, "operation-failed")
+	c.rpc(`<create-subscription xmlns="urn:ietf:params:xml:ns:netconf:notification:1.0"><stopTime>2020-01-01T00:00:00Z</stopTime></create-subscription>`).
+		err(t, "missing-element")
 	c.rpc(sub).ok(t)
 	c.rpc(sub).err(t, "operation-failed")
 	c.rpc(`<create-subscription xmlns="urn:ietf:params:xml:ns:netconf:notification:1.0"><stream>other</stream></create-subscription>`).
