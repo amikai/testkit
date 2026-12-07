@@ -283,8 +283,8 @@ func TestSynctestTLSQuitWithoutDeadlineSupport(t *testing.T) {
 			t.Fatalf("read after 221 = %v, want io.EOF from close_notify", err)
 		}
 
-		// The client never sends close_notify, so only the server's timer
-		// can end the connection.
+		// Without read-deadline support the server closes right after sending
+		// close_notify instead of waiting on a client that never closes.
 		start := time.Now()
 		if _, err := conn.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
 			t.Fatalf("raw read = %v, want io.EOF after the server closes", err)

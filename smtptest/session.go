@@ -687,38 +687,18 @@ func (c *session) cmdQUIT(string) step {
 	}
 }
 
-// closeTLS sends close_notify while reading until the client's, because a
-// client that closes first (net/smtp does) fails its own tls.Conn.Close
-// when nothing reads on an unbuffered transport such as net.Pipe. A watchdog
-// closes the raw conn after tlsQuitLinger rather than relying on deadlines,
-// which injected transports may not support. closeTLS joins the watchdog, so
-// nothing touches the conn after the session returns. Close interrupts by
-// closing the raw conn.
+// closeTLS sends close_notify and, when the transport supports read deadlines,
+// drains until the client's close_notify (up to tlsQuitLinger) so clients such
+// as net/smtp.Client.Quit can write their own close_notify before the server
+// closes the underlying connection.
 func (c *session) closeTLS() (open bool) {
 	if c.tls == nil {
 		return false
 	}
-	finished := make(chan struct{})
-	watchdogExited := make(chan struct{})
-	go func() {
-		defer close(watchdogExited)
-		timer := time.NewTimer(tlsQuitLinger)
-		defer timer.Stop()
-		select {
-		case <-timer.C:
-			_ = c.raw.Close()
-		case <-finished:
-		}
-	}()
-	sent := make(chan struct{})
-	go func() {
-		_ = c.tls.CloseWrite()
-		close(sent)
-	}()
-	_, _ = io.Copy(io.Discard, c.br)
-	<-sent
-	close(finished)
-	<-watchdogExited
+	_ = c.tls.CloseWrite()
+	if err := c.raw.SetReadDeadline(time.Now().Add(tlsQuitLinger)); err == nil {
+		_, _ = io.Copy(io.Discard, c.br)
+	}
 	return false
 }
 
