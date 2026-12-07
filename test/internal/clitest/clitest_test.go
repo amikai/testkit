@@ -41,7 +41,7 @@ func TestEnv(t *testing.T) {
 }
 
 func TestLookPathSbinFallback(t *testing.T) {
-	if runtime.GOOS == "windows" || runtime.GOOS == "plan9" {
+	if runtime.GOOS == "windows" {
 		t.Skip("POSIX sbin fallback does not apply on " + runtime.GOOS)
 	}
 
@@ -81,7 +81,7 @@ func TestLookPathSbinFallback(t *testing.T) {
 }
 
 func TestCmdExec(t *testing.T) {
-	if runtime.GOOS == "windows" || runtime.GOOS == "plan9" {
+	if runtime.GOOS == "windows" {
 		t.Skip("sh -c test requires a POSIX shell")
 	}
 

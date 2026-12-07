@@ -197,7 +197,7 @@ func shortTempDir(t *testing.T) string {
 }
 
 func TestServerUnixSockets(t *testing.T) {
-	if runtime.GOOS == "windows" || runtime.GOOS == "plan9" {
+	if runtime.GOOS == "windows" {
 		t.Skip("unix sockets not supported on " + runtime.GOOS)
 	}
 

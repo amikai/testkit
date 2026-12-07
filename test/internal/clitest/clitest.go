@@ -36,7 +36,7 @@ func lookPath(name string, sbinDirs []string) (string, error) {
 	if err == nil {
 		return p, nil
 	}
-	if runtime.GOOS == "windows" || runtime.GOOS == "plan9" || name == "" || strings.ContainsRune(name, '/') {
+	if runtime.GOOS == "windows" || name == "" || strings.ContainsRune(name, '/') {
 		return "", err
 	}
 	for _, dir := range sbinDirs {
