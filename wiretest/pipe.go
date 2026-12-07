@@ -137,20 +137,20 @@ func newPipePair(bufSize int) (srv, cli *PipeConn) {
 	size := normalizeBufferSize(bufSize)
 	hSrvToCli := newPipeHalf(size)
 	hCliToSrv := newPipeHalf(size)
-	srv = &PipeConn{r: hCliToSrv, w: hSrvToCli, dlTurn: make(chan struct{}, 1)}
-	cli = &PipeConn{r: hSrvToCli, w: hCliToSrv, dlTurn: make(chan struct{}, 1)}
+	srv = &PipeConn{r: hCliToSrv, w: hSrvToCli}
+	cli = &PipeConn{r: hSrvToCli, w: hCliToSrv}
 	return srv, cli
 }
 
 // PipeConn is a buffered, full-duplex in-memory net.Conn supporting TCP
 // half-close semantics (CloseRead and CloseWrite) and dynamic read-buffer
 // backpressure. Concurrent Read and Write calls execute independently on
-// opposite halves; concurrent calls in the same direction serialize in FIFO
-// order via bubble-safe turn queues, and blocking waits use bubble-local
-// channels and timers so they remain durably blocking under testing/synctest.
+// opposite halves; concurrent Write calls serialize without interleaving
+// partial chunks, and blocking waits use bubble-local channels and timers so
+// they remain durably blocking under testing/synctest.
 type PipeConn struct {
-	r, w   *pipeHalf
-	dlTurn chan struct{}
+	r, w *pipeHalf
+	dlMu sync.Mutex
 }
 
 // Read reads from the connection's inbound half, draining any buffered bytes
@@ -170,8 +170,9 @@ func (c *PipeConn) Read(b []byte) (int, error) {
 // buffer is full until space is drained, buffer size grows, a deadline expires,
 // or either side closes. Error checks prioritize local write close
 // (net.ErrClosed), then peer read close (io.ErrClosedPipe), then an expired
-// write deadline (os.ErrDeadlineExceeded); zero-length writes still pass
-// through the write turn queue and observe closed and deadline errors.
+// write deadline (os.ErrDeadlineExceeded); concurrent Write calls serialize so
+// multi-chunk writes do not interleave, and zero-length writes observe closed
+// and deadline errors.
 func (c *PipeConn) Write(p []byte) (int, error) {
 	n, err := c.w.write(p)
 	if err != nil {
@@ -213,8 +214,8 @@ func (c *PipeConn) RemoteAddr() net.Addr { return pipeAddr{} }
 // to concurrent deadline setters on this connection. It returns nil even after
 // Close.
 func (c *PipeConn) SetDeadline(t time.Time) error {
-	c.dlTurn <- struct{}{}
-	defer func() { <-c.dlTurn }()
+	c.dlMu.Lock()
+	defer c.dlMu.Unlock()
 	c.r.setReadDeadline(t)
 	c.w.setWriteDeadline(t)
 	return nil
@@ -223,8 +224,8 @@ func (c *PipeConn) SetDeadline(t time.Time) error {
 // SetReadDeadline sets the deadline for future and pending Read calls. It
 // returns nil even after Close.
 func (c *PipeConn) SetReadDeadline(t time.Time) error {
-	c.dlTurn <- struct{}{}
-	defer func() { <-c.dlTurn }()
+	c.dlMu.Lock()
+	defer c.dlMu.Unlock()
 	c.r.setReadDeadline(t)
 	return nil
 }
@@ -232,8 +233,8 @@ func (c *PipeConn) SetReadDeadline(t time.Time) error {
 // SetWriteDeadline sets the deadline for future and pending Write calls. It
 // returns nil even after Close.
 func (c *PipeConn) SetWriteDeadline(t time.Time) error {
-	c.dlTurn <- struct{}{}
-	defer func() { <-c.dlTurn }()
+	c.dlMu.Lock()
+	defer c.dlMu.Unlock()
 	c.w.setWriteDeadline(t)
 	return nil
 }
@@ -262,8 +263,8 @@ type pipeHalf struct {
 	writeDeadline time.Time
 	readWake      chan struct{}
 	writeWake     chan struct{}
-	readQueue     turnQueue
-	writeQueue    turnQueue
+	writeBusy     bool
+	writeFree     chan struct{}
 }
 
 func newPipeHalf(bufMax int) *pipeHalf {
@@ -275,6 +276,7 @@ func newPipeHalf(bufMax int) *pipeHalf {
 		writable:      make(chan struct{}),
 		readWake:      make(chan struct{}),
 		writeWake:     make(chan struct{}),
+		writeFree:     make(chan struct{}),
 	}
 }
 
@@ -301,102 +303,32 @@ func (h *pipeHalf) writeErrLocked() error {
 	return nil
 }
 
-func (h *pipeHalf) releaseTurn(q *turnQueue) {
-	h.mu.Lock()
-	q.releaseLocked()
-	h.mu.Unlock()
-}
-
-func (h *pipeHalf) acquireTurn(isRead bool) (func(), error) {
-	var (
-		q      *turnQueue
-		check  func() error
-		abort1 <-chan struct{}
-		abort2 <-chan struct{}
-	)
-	if isRead {
-		q = &h.readQueue
-		check = h.localReadErrLocked
-		abort1 = h.readClosedCh
-	} else {
-		q = &h.writeQueue
-		check = h.writeErrLocked
-		abort1 = h.writeClosedCh
-		abort2 = h.readClosedCh
-	}
-
-	h.mu.Lock()
-	if err := check(); err != nil {
-		h.mu.Unlock()
-		return nil, err
-	}
-	if !q.held {
-		q.held = true
-		h.mu.Unlock()
-		return func() { h.releaseTurn(q) }, nil
-	}
-	w := &turnWaiter{grant: make(chan struct{})}
-	q.waiters = append(q.waiters, w)
-	h.mu.Unlock()
-
+func (h *pipeHalf) acquireWrite() error {
 	for {
 		h.mu.Lock()
-		if err := check(); err != nil {
-			q.cancelOrReleaseLocked(w)
+		if err := h.writeErrLocked(); err != nil {
 			h.mu.Unlock()
-			return nil, err
+			return err
 		}
-		dl, wake := h.writeDeadline, h.writeWake
-		if isRead {
-			dl, wake = h.readDeadline, h.readWake
-		}
-		h.mu.Unlock()
-
-		var timerC <-chan time.Time
-		var timer *time.Timer
-		if !dl.IsZero() {
-			wait := time.Until(dl)
-			if wait <= 0 {
-				continue
-			}
-			timer = time.NewTimer(wait)
-			timerC = timer.C
-		}
-
-		granted := false
-		select {
-		case <-w.grant:
-			granted = true
-		case <-abort1:
-		case <-abort2:
-		case <-wake:
-		case <-timerC:
-		}
-		if timer != nil {
-			timer.Stop()
-		}
-		if !granted {
-			continue
-		}
-
-		h.mu.Lock()
-		if err := check(); err != nil {
-			q.releaseLocked()
+		if !h.writeBusy {
+			h.writeBusy = true
 			h.mu.Unlock()
-			return nil, err
+			return nil
 		}
+		dl, free, wake := h.writeDeadline, h.writeFree, h.writeWake
 		h.mu.Unlock()
-		return func() { h.releaseTurn(q) }, nil
+		waitDeadline(dl, h.writeClosedCh, h.readClosedCh, free, wake)
 	}
+}
+
+func (h *pipeHalf) releaseWrite() {
+	h.mu.Lock()
+	h.writeBusy = false
+	notifyChan(&h.writeFree)
+	h.mu.Unlock()
 }
 
 func (h *pipeHalf) read(b []byte) (int, error) {
-	release, err := h.acquireTurn(true)
-	if err != nil {
-		return 0, err
-	}
-	defer release()
-
 	for {
 		h.mu.Lock()
 		if err := h.localReadErrLocked(); err != nil {
@@ -423,11 +355,10 @@ func (h *pipeHalf) read(b []byte) (int, error) {
 }
 
 func (h *pipeHalf) write(p []byte) (int, error) {
-	release, err := h.acquireTurn(false)
-	if err != nil {
+	if err := h.acquireWrite(); err != nil {
 		return 0, err
 	}
-	defer release()
+	defer h.releaseWrite()
 
 	total := 0
 	for {

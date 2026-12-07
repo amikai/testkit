@@ -488,7 +488,6 @@ type faultPacketConnMachine struct {
 	closeErr      error
 	state         connState
 	fault         wiretest.PacketFault
-	gen           uint64
 	inDropped     int
 	outDropped    int
 	delivered     int
@@ -497,9 +496,7 @@ type faultPacketConnMachine struct {
 	inQueue       [][]byte
 	hasPending    bool
 	pendingData   []byte
-	pendingTrunc  int
 	deliverAt     time.Time
-	pendingGen    uint64
 	nextSeq       uint32
 	useSkip       bool
 }
@@ -576,8 +573,12 @@ func (m *faultPacketConnMachine) readWouldBlockForever(now time.Time) bool {
 	return len(m.inQueue) <= remDrops
 }
 
-func (m *faultPacketConnMachine) modelRecordDelivered(gen uint64) {
-	if m.gen == gen && m.fault.DisconnectAfter > 0 {
+func (m *faultPacketConnMachine) modelRecordDelivered(inbound bool) {
+	dirMatch := m.outboundEnabled()
+	if inbound {
+		dirMatch = m.inboundEnabled()
+	}
+	if dirMatch && m.fault.DisconnectAfter > 0 {
 		m.delivered++
 		if m.delivered >= m.fault.DisconnectAfter && m.state == stateOpen {
 			m.state = stateDisconnected
@@ -661,17 +662,15 @@ func (m *faultPacketConnMachine) ReadFrom(rt *rapid.T) {
 				continue
 			}
 			rawReadLen = rawN
-			if m.fault.Delay > 0 {
-				m.hasPending = true
-				m.pendingData = append([]byte(nil), rawMsg[:rawN]...)
-				m.pendingTrunc = m.fault.TruncateAt
-				m.deliverAt = now.Add(m.fault.Delay)
-				m.pendingGen = m.gen
-				break
-			}
 			wantN := rawN
 			if m.fault.TruncateAt > 0 && wantN > m.fault.TruncateAt {
 				wantN = m.fault.TruncateAt
+			}
+			if m.fault.Delay > 0 {
+				m.hasPending = true
+				m.pendingData = append([]byte(nil), rawMsg[:wantN]...)
+				m.deliverAt = now.Add(m.fault.Delay)
+				break
 			}
 			if err != nil || n != wantN || addr == nil || addr.String() != m.peer.LocalAddr().String() {
 				rt.Fatalf("ReadFrom immediate: got (%d, %v, %v), want (%d, %s, nil)", n, addr, err, wantN, m.peer.LocalAddr())
@@ -691,7 +690,7 @@ func (m *faultPacketConnMachine) ReadFrom(rt *rapid.T) {
 					}
 				}
 			}
-			m.modelRecordDelivered(m.gen)
+			m.modelRecordDelivered(true)
 			return
 		}
 		if !m.hasPending {
@@ -723,13 +722,8 @@ func (m *faultPacketConnMachine) ReadFrom(rt *rapid.T) {
 		rt.Fatalf("ReadFrom pending delivery time: got %v, want %v", time.Now(), wantTime)
 	}
 	data := m.pendingData
-	if m.pendingTrunc > 0 && len(data) > m.pendingTrunc {
-		data = data[:m.pendingTrunc]
-	}
-	gen := m.pendingGen
 	m.hasPending = false
 	m.pendingData = nil
-	m.pendingTrunc = 0
 	m.deliverAt = time.Time{}
 
 	wantN := min(bufLen, len(data))
@@ -759,7 +753,7 @@ func (m *faultPacketConnMachine) ReadFrom(rt *rapid.T) {
 			}
 		}
 	}
-	m.modelRecordDelivered(gen)
+	m.modelRecordDelivered(true)
 }
 
 func (m *faultPacketConnMachine) WriteTo(rt *rapid.T) {
@@ -837,7 +831,7 @@ func (m *faultPacketConnMachine) WriteTo(rt *rapid.T) {
 		wantPayload = wantPayload[:m.fault.TruncateAt]
 	}
 	m.assertPeerReceives(rt, wantPayload)
-	m.modelRecordDelivered(m.gen)
+	m.modelRecordDelivered(false)
 }
 
 func (m *faultPacketConnMachine) assertPeerReceives(rt *rapid.T, want []byte) {
@@ -877,7 +871,6 @@ func (m *faultPacketConnMachine) SetFault(rt *rapid.T) {
 	m.inDropped = 0
 	m.outDropped = 0
 	m.delivered = 0
-	m.gen++
 }
 
 func (m *faultPacketConnMachine) SetReadDeadline(rt *rapid.T) {
@@ -909,7 +902,6 @@ func (m *faultPacketConnMachine) Close(rt *rapid.T) {
 	m.state = stateClosed
 	m.hasPending = false
 	m.pendingData = nil
-	m.pendingTrunc = 0
 	m.deliverAt = time.Time{}
 	m.inQueue = nil
 }
@@ -1178,7 +1170,6 @@ type faultConnMachine struct {
 	peerClosed      bool
 	peerDelivered   int
 	fault           wiretest.StreamFault
-	gen             uint64
 	transferred     int64
 	readDeadline    time.Time
 	writeDeadline   time.Time
@@ -1188,7 +1179,6 @@ type faultConnMachine struct {
 	hasPendingSeg   bool
 	pendingSegBytes int
 	pendingDeliver  time.Time
-	pendingSegGen   uint64
 	nextSeq         uint32
 	useSkip         bool
 }
@@ -1313,7 +1303,6 @@ func (m *faultConnMachine) Read(rt *rapid.T) {
 			m.hasPendingSeg = true
 			m.pendingSegBytes = deltaWire
 			m.pendingDeliver = now.Add(m.fault.Delay)
-			m.pendingSegGen = m.gen
 		}
 		return
 	}
@@ -1354,10 +1343,9 @@ func (m *faultConnMachine) Read(rt *rapid.T) {
 		if !m.pendingDeliver.IsZero() && time.Now().Before(m.pendingDeliver) {
 			rt.Fatalf("pending seg delivered early: now=%v < deliverAt=%v", time.Now(), m.pendingDeliver)
 		}
-		if m.pendingSegGen == m.gen && m.inboundEnabled() && m.fault.MaxSegment > 0 && n > m.fault.MaxSegment {
+		if m.inboundEnabled() && m.fault.MaxSegment > 0 && n > m.fault.MaxSegment {
 			rt.Fatalf("pending seg read %d > MaxSegment %d", n, m.fault.MaxSegment)
 		}
-		chargeGen := m.pendingSegGen
 		m.pendingSegBytes -= n
 		if m.pendingSegBytes == 0 {
 			m.hasPendingSeg = false
@@ -1365,7 +1353,7 @@ func (m *faultConnMachine) Read(rt *rapid.T) {
 		} else {
 			m.pendingDeliver = time.Time{}
 		}
-		if chargeGen == m.gen && m.inboundEnabled() && m.fault.DisconnectAfterBytes > 0 {
+		if m.inboundEnabled() && m.fault.DisconnectAfterBytes > 0 {
 			m.transferred += int64(n)
 			if m.transferred > m.fault.DisconnectAfterBytes {
 				rt.Fatalf("transferred %d exceeded DisconnectAfterBytes %d", m.transferred, m.fault.DisconnectAfterBytes)
@@ -1481,7 +1469,6 @@ func (m *faultConnMachine) SetFault(rt *rapid.T) {
 	m.fc.SetFault(f)
 	m.fault = f
 	m.transferred = 0
-	m.gen++
 }
 
 func (m *faultConnMachine) SetReadDeadline(rt *rapid.T) {
@@ -1643,7 +1630,6 @@ func TestRapidFaultConn(t *testing.T) {
 		payloadLen := rapid.IntRange(1, 20).Draw(rt, "payloadLen")
 		delayMs := rapid.IntRange(10, 50).Draw(rt, "delayMs")
 		cutMs := rapid.IntRange(1, delayMs-1).Draw(rt, "cutMs")
-		newBudget := rapid.Int64Range(1, int64(payloadLen)).Draw(rt, "newBudget")
 		payload := makePayload(7, payloadLen)
 
 		rapid.SyncTest(rt, func(rt *rapid.T) {
@@ -1669,10 +1655,6 @@ func TestRapidFaultConn(t *testing.T) {
 				rt.Fatalf("interrupted Read: got (%d, %v), want (0, os.ErrDeadlineExceeded)", n, err)
 			}
 
-			fc.SetFault(wiretest.StreamFault{
-				DisconnectAfterBytes: newBudget,
-				Direction:            wiretest.DirInbound,
-			})
 			if err := fc.SetReadDeadline(time.Time{}); err != nil {
 				rt.Fatalf("clear ReadDeadline: %v", err)
 			}
@@ -1691,7 +1673,7 @@ func TestRapidFaultConn(t *testing.T) {
 
 			n, err = fc.Read(got)
 			if n != 0 || !errors.Is(err, io.EOF) {
-				rt.Fatalf("post-retained Read should not charge new gen DisconnectAfterBytes: got (%d, %v), want (0, io.EOF)", n, err)
+				rt.Fatalf("post-retained Read: got (%d, %v), want (0, io.EOF)", n, err)
 			}
 		})
 	}))

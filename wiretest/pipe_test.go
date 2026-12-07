@@ -1165,8 +1165,8 @@ func TestPipeConnConcurrentSetDeadlineConsistent(t *testing.T) {
 	}
 }
 
-func TestPipeConnConcurrentReadAndLargeWriteFIFO(t *testing.T) {
-	t.Run("ConcurrentReadersFIFO", func(t *testing.T) {
+func TestPipeConnConcurrentReadAndLargeWrite(t *testing.T) {
+	t.Run("ConcurrentReadersLossless", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			rconn, wconn := wiretest.NewPipePair()
 			defer rconn.Close()
@@ -1192,9 +1192,13 @@ func TestPipeConnConcurrentReadAndLargeWriteFIFO(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			for i, want := range []string{"aaa", "bbb", "ccc"} {
-				if got := <-results[i]; got != want {
-					t.Fatalf("reader %d got %q, want %q", i, got, want)
+			seen := make(map[string]int, readers)
+			for i := range readers {
+				seen[<-results[i]]++
+			}
+			for _, want := range []string{"aaa", "bbb", "ccc"} {
+				if seen[want] != 1 {
+					t.Fatalf("readers got %v, want one each of aaa/bbb/ccc", seen)
 				}
 			}
 		})
@@ -1228,14 +1232,21 @@ func TestPipeConnConcurrentReadAndLargeWriteFIFO(t *testing.T) {
 			if _, err := io.ReadFull(rconn, got); err != nil {
 				t.Fatal(err)
 			}
+			seen := make(map[byte]int, writers)
 			for i := range writers {
 				if err := <-errs[i]; err != nil {
 					t.Fatalf("writer %d: %v", i, err)
 				}
-				want := bytes.Repeat([]byte{byte('A' + i)}, chunkSize)
 				part := got[i*chunkSize : (i+1)*chunkSize]
-				if !bytes.Equal(part, want) {
+				b := part[0]
+				if !bytes.Equal(part, bytes.Repeat([]byte{b}, chunkSize)) {
 					t.Fatalf("segment %d interleaved or corrupted", i)
+				}
+				seen[b]++
+			}
+			for i := range writers {
+				if seen[byte('A'+i)] != 1 {
+					t.Fatalf("segments seen = %v, want one each of A/B/C", seen)
 				}
 			}
 		})

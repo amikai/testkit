@@ -35,13 +35,15 @@
 // wake immediately on Close or deadline changes, do not reorder packets, and
 // apply once per enabled direction (DirBoth applies to both reads and writes).
 // Concurrent calls in the same direction (Read, Write, ReadFrom, WriteTo) are
-// serialized in FIFO order using a bubble-safe turn queue.
+// serialized without guaranteeing strict FIFO order.
 //
-// SetFault replaces the active fault configuration without waking an active
-// delay wait. An in-flight Write or WriteTo finishes its current delay and
-// re-evaluates the new fault before sending; an in-flight Read buffers bytes
-// read under the prior generation so each delivered segment applies the new
-// fault. Close on FaultConn, FaultPacketConn, and FaultListener closes the
+// SetFault replaces the active fault configuration and resets fault counters
+// without waking an active delay wait. Call SetFault between operations; if
+// called concurrently with an in-flight operation, active writes do not
+// re-evaluate their captured delay, drop, truncation, or chunk size, active or
+// buffered reads do not retroactively re-segment or re-delay already-read
+// bytes, and completed transfers count toward the active fault's disconnect
+// threshold. Close on FaultConn, FaultPacketConn, and FaultListener closes the
 // underlying resource at most once and returns that cached result on
 // subsequent calls, including after an injected disconnect.
 //

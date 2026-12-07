@@ -742,20 +742,21 @@ type fpktModel struct {
 	gate                  modelGate
 	underlyingClosed      bool
 	fault                 wiretest.PacketFault
-	gen                   uint64
 	inDropped, outDropped int
 	delivered             int
 	readDL, writeDL       time.Time
 	inQueue, outDelivered [][]byte
 	hasPending            bool
 	pendingData           []byte
-	pendingTrunc          int
 	deliverAt             time.Time
-	pendingGen            uint64
 }
 
-func (m *fpktModel) recordDelivered(gen uint64) {
-	if m.gen == gen && m.fault.DisconnectAfter > 0 {
+func (m *fpktModel) recordDelivered(inbound bool) {
+	dirMatch := dirOutbound(m.fault.Direction)
+	if inbound {
+		dirMatch = dirInbound(m.fault.Direction)
+	}
+	if dirMatch && m.fault.DisconnectAfter > 0 {
 		m.delivered++
 		if m.delivered >= m.fault.DisconnectAfter && m.gate == mGateOpen {
 			m.gate, m.inQueue, m.underlyingClosed = mGateDisconnected, nil, true
@@ -782,13 +783,10 @@ func (m *fpktModel) predictRead(now time.Time, bufLen int, effDL time.Time) ([]b
 			if m.deliverAt.After(cur) {
 				cur = m.deliverAt
 			}
-			data, trunc, pGen := m.pendingData, m.pendingTrunc, m.pendingGen
-			m.hasPending, m.pendingData, m.pendingTrunc, m.deliverAt, m.pendingGen = false, nil, 0, time.Time{}, 0
-			if trunc > 0 && len(data) > trunc {
-				data = data[:trunc]
-			}
+			data := m.pendingData
+			m.hasPending, m.pendingData, m.deliverAt = false, nil, time.Time{}
 			outN := min(bufLen, len(data))
-			m.recordDelivered(pGen)
+			m.recordDelivered(true)
 			return slices.Clone(data[:outN]), nil, cur, truncFrom, truncTo
 		}
 		if len(m.inQueue) == 0 {
@@ -814,16 +812,16 @@ func (m *fpktModel) predictRead(now time.Time, bufLen int, effDL time.Time) ([]b
 		if trunc > 0 && n > trunc {
 			truncFrom, truncTo = trunc, n
 		}
-		if m.fault.Delay > 0 {
-			m.hasPending, m.pendingData, m.pendingTrunc = true, slices.Clone(pkt[:n]), trunc
-			m.deliverAt, m.pendingGen = cur.Add(m.fault.Delay), m.gen
-			continue
-		}
 		outN := n
 		if trunc > 0 && outN > trunc {
 			outN = trunc
 		}
-		m.recordDelivered(m.gen)
+		if m.fault.Delay > 0 {
+			m.hasPending, m.pendingData = true, slices.Clone(pkt[:outN])
+			m.deliverAt = cur.Add(m.fault.Delay)
+			continue
+		}
+		m.recordDelivered(true)
 		return slices.Clone(pkt[:outN]), nil, cur, truncFrom, truncTo
 	}
 }
@@ -865,7 +863,7 @@ func (m *fpktModel) predictWrite(now time.Time, pkt []byte) (int, error, time.Ti
 	}
 	m.outDelivered = append(m.outDelivered, slices.Clone(sent))
 	if enabled {
-		m.recordDelivered(m.gen)
+		m.recordDelivered(false)
 	}
 	return len(pkt), nil, cur
 }
@@ -986,7 +984,6 @@ func runFaultPacketConnOracle(actions []fpktAction, exact bool) (fpktTrace, erro
 			case fpktOpSetFault:
 				faulty.SetFault(act.fault)
 				m.fault, m.inDropped, m.outDropped, m.delivered = act.fault, 0, 0, 0
-				m.gen++
 
 			case fpktOpSetReadDL:
 				m.readDL = resolveDeadline(act.dlMode, act.dur)
@@ -1001,8 +998,8 @@ func runFaultPacketConnOracle(actions []fpktAction, exact bool) (fpktTrace, erro
 
 			case fpktOpClose:
 				req(errors.Is(faulty.Close(), closeSentinel), "step %d: Close err mismatch", step)
-				m.gate, m.hasPending, m.pendingData, m.pendingTrunc = mGateClosed, false, nil, 0
-				m.deliverAt, m.pendingGen, m.inQueue, m.underlyingClosed = time.Time{}, 0, nil, true
+				m.gate, m.hasPending, m.pendingData = mGateClosed, false, nil
+				m.deliverAt, m.inQueue, m.underlyingClosed = time.Time{}, nil, true
 				req(!exact || spy.closeCalls.Load() == 1, "step %d: closeCalls=%d, want 1", step, spy.closeCalls.Load())
 			}
 		}
@@ -1186,11 +1183,9 @@ type fconnModel struct {
 	underlyingClosed bool
 	fault            wiretest.StreamFault
 	transferred      int64
-	gen              uint64
 	readDL, writeDL  time.Time
-	seg, rawBuf      []byte
+	pending          []byte
 	deliverAt        time.Time
-	segGen           uint64
 	inPipe           [][]byte
 	peerCloseQueued  bool
 	peerReallyClosed bool
@@ -1213,8 +1208,12 @@ func (m *fconnModel) clampLen(bufLen int) int {
 	return limit
 }
 
-func (m *fconnModel) recordTransferred(gen uint64, n int) {
-	if m.gen == gen && m.fault.DisconnectAfterBytes > 0 {
+func (m *fconnModel) recordTransferred(inbound bool, n int) {
+	dirMatch := dirOutbound(m.fault.Direction)
+	if inbound {
+		dirMatch = dirInbound(m.fault.Direction)
+	}
+	if dirMatch && m.fault.DisconnectAfterBytes > 0 {
 		m.transferred += int64(n)
 		if m.transferred >= m.fault.DisconnectAfterBytes && m.gate == mGateOpen {
 			m.gate, m.underlyingClosed = mGateDisconnected, true
@@ -1222,20 +1221,20 @@ func (m *fconnModel) recordTransferred(gen uint64, n int) {
 	}
 }
 
-func (m *fconnModel) drainSeg(bufLen int) []byte {
+func (m *fconnModel) drainPending(bufLen int) []byte {
 	m.deliverAt = time.Time{}
-	maxCopy, chargeGen := bufLen, m.segGen
-	if chargeGen == m.gen && dirInbound(m.fault.Direction) && maxCopy > 0 {
+	maxCopy := bufLen
+	if dirInbound(m.fault.Direction) && maxCopy > 0 {
 		maxCopy = m.clampLen(maxCopy)
 	}
-	k := min(maxCopy, len(m.seg))
-	out := slices.Clone(m.seg[:k])
-	m.seg = m.seg[k:]
-	if len(m.seg) == 0 {
-		m.seg = nil
+	k := min(maxCopy, len(m.pending))
+	out := slices.Clone(m.pending[:k])
+	m.pending = m.pending[k:]
+	if len(m.pending) == 0 {
+		m.pending = nil
 	}
 	if k > 0 {
-		m.recordTransferred(chargeGen, k)
+		m.recordTransferred(true, k)
 	}
 	return out
 }
@@ -1255,7 +1254,7 @@ func (m *fconnModel) predictRead(now time.Time, bufLen int) ([]byte, error, time
 		if dlExpiredAt(cur, m.readDL) {
 			return nil, os.ErrDeadlineExceeded, cur
 		}
-		if len(m.seg) > 0 {
+		if len(m.pending) > 0 {
 			if !m.deliverAt.IsZero() {
 				if !m.readDL.IsZero() && !m.readDL.After(m.deliverAt) {
 					if m.readDL.After(cur) {
@@ -1267,30 +1266,7 @@ func (m *fconnModel) predictRead(now time.Time, bufLen int) ([]byte, error, time
 					cur = m.deliverAt
 				}
 			}
-			return m.drainSeg(bufLen), nil, cur
-		}
-		if len(m.rawBuf) > 0 {
-			if bufLen == 0 {
-				return nil, nil, cur
-			}
-			chunkLen, enabled := min(bufLen, len(m.rawBuf)), dirInbound(m.fault.Direction)
-			var delay time.Duration
-			if enabled {
-				chunkLen, delay = m.clampLen(chunkLen), m.fault.Delay
-			}
-			chunk := slices.Clone(m.rawBuf[:chunkLen])
-			m.rawBuf = m.rawBuf[chunkLen:]
-			if len(m.rawBuf) == 0 {
-				m.rawBuf = nil
-			}
-			if delay > 0 {
-				m.seg, m.deliverAt, m.segGen = chunk, cur.Add(delay), m.gen
-				continue
-			}
-			if enabled && len(chunk) > 0 {
-				m.recordTransferred(m.gen, len(chunk))
-			}
-			return chunk, nil, cur
+			return m.drainPending(bufLen), nil, cur
 		}
 		readCap := bufLen
 		if dirInbound(m.fault.Direction) && readCap > 0 {
@@ -1317,11 +1293,12 @@ func (m *fconnModel) predictRead(now time.Time, bufLen int) ([]byte, error, time
 		}
 		enabled := dirInbound(m.fault.Direction)
 		if enabled && len(chunk) > 0 && m.fault.Delay > 0 {
-			m.rawBuf = chunk
+			m.pending = chunk
+			m.deliverAt = cur.Add(m.fault.Delay)
 			continue
 		}
 		if enabled && len(chunk) > 0 {
-			m.recordTransferred(m.gen, len(chunk))
+			m.recordTransferred(true, len(chunk))
 		}
 		return chunk, nil, cur
 	}
@@ -1359,7 +1336,7 @@ func (m *fconnModel) predictWrite(now time.Time, payload []byte) (int, error, ti
 			m.outChunks = append(m.outChunks, chunkLen)
 			total += chunkLen
 			if enabled {
-				m.recordTransferred(m.gen, chunkLen)
+				m.recordTransferred(false, chunkLen)
 			}
 		}
 		if total >= len(payload) {
@@ -1482,7 +1459,6 @@ func runFaultConnOracle(actions []fconnAction, exact bool) (fconnTrace, error) {
 			case fconnOpSetFault:
 				faulty.SetFault(act.fault)
 				m.fault, m.transferred = act.fault, 0
-				m.gen++
 
 			case fconnOpSetReadDL:
 				applyDL(step, true, resolveDeadline(act.dlMode, act.dur))
@@ -1503,7 +1479,7 @@ func runFaultConnOracle(actions []fconnAction, exact bool) (fconnTrace, error) {
 
 			case fconnOpClose:
 				req(errors.Is(faulty.Close(), closeSentinel), "step %d: Close err mismatch", step)
-				m.gate, m.seg, m.deliverAt, m.rawBuf, m.underlyingClosed = mGateClosed, nil, time.Time{}, nil, true
+				m.gate, m.pending, m.deliverAt, m.underlyingClosed = mGateClosed, nil, time.Time{}, true
 				synctest.Wait()
 				req(!exact || spy.closeCalls.Load() == 1, "step %d: closeCalls=%d, want 1", step, spy.closeCalls.Load())
 			}
