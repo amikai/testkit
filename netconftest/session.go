@@ -33,14 +33,14 @@ func (s *Server) serveConn(c net.Conn) {
 		}
 		s.wg.Go(func() {
 			defer ch.Close()
-			s.serveChannel(ch, chReqs, sconn.User(), c.RemoteAddr().String())
+			s.serveChannel(sconn, ch, chReqs, sconn.User(), c.RemoteAddr().String())
 		})
 	}
 }
 
 // serveChannel waits for the "netconf" subsystem request (RFC 6242 §3) and
 // runs one NETCONF session on the channel. Every other request is refused.
-func (s *Server) serveChannel(ch ssh.Channel, reqs <-chan *ssh.Request, user, remote string) {
+func (s *Server) serveChannel(conn io.Closer, ch ssh.Channel, reqs <-chan *ssh.Request, user, remote string) {
 	for req := range reqs {
 		if req.Type == "subsystem" && subsystemName(req.Payload) == "netconf" {
 			_ = req.Reply(true, nil)
@@ -54,7 +54,7 @@ func (s *Server) serveChannel(ch ssh.Channel, reqs <-chan *ssh.Request, user, re
 				}
 				cancel()
 			})
-			if s.runSession(ctx, cancel, ch, user, remote) {
+			if s.runSession(ctx, cancel, conn, ch, user, remote) {
 				// RFC 4254 §6.10: report a clean exit, which clients such as
 				// OpenSSH turn into their own exit status.
 				_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{0}))
@@ -81,6 +81,7 @@ type session struct {
 	id     uint32
 	user   string
 	remote string
+	conn   io.Closer
 	ch     ssh.Channel
 	fr     *framer
 
@@ -108,13 +109,15 @@ func (se *session) writeLocked(msg []byte) error {
 	err := se.fr.writeMsg(msg)
 	if errors.Is(err, errUnframable) {
 		se.srv.reportError("netconftest: session %d: %v", se.id, err)
+	} else if err != nil && se.conn != nil && !errors.Is(err, io.EOF) {
+		_ = se.conn.Close()
 	}
 	return err
 }
 
 // runSession serves one NETCONF session and reports whether it ended cleanly,
 // through close-session or the client closing its side.
-func (s *Server) runSession(ctx context.Context, cancel context.CancelFunc, ch ssh.Channel, user, remote string) (clean bool) {
+func (s *Server) runSession(ctx context.Context, cancel context.CancelFunc, conn io.Closer, ch ssh.Channel, user, remote string) (clean bool) {
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
@@ -123,7 +126,7 @@ func (s *Server) runSession(ctx context.Context, cancel context.CancelFunc, ch s
 	s.sessionSeq++
 	se := &session{
 		srv: s, id: s.sessionSeq, user: user, remote: remote,
-		ch: ch, fr: newFramer(ch, ch), ctx: ctx, cancel: cancel,
+		conn: conn, ch: ch, fr: newFramer(ch, ch), ctx: ctx, cancel: cancel,
 		notifWake: make(chan struct{}, 1),
 	}
 	s.live[se.id] = se
@@ -476,11 +479,8 @@ func (se *session) deliverNotifications() {
 			}
 			if err != nil {
 				s.mu.Lock()
-				se.cancel()
-				se.notifQ = nil
+				se.teardownLocked()
 				s.mu.Unlock()
-				// Wake the session's blocked read so it ends and releases its
-				// locks.
 				_ = se.ch.Close()
 				return
 			}

@@ -469,18 +469,16 @@ func (s *Server) serve(ln net.Listener) {
 			_ = raw.Close()
 			return
 		}
-		c := newQueuedConn(raw)
-		s.conns[c] = struct{}{}
+		s.conns[raw] = struct{}{}
 		s.mu.Unlock()
-		s.wg.Go(c.flush)
 		s.wg.Go(func() {
 			defer func() {
-				_ = c.Close()
+				_ = raw.Close()
 				s.mu.Lock()
-				delete(s.conns, c)
+				delete(s.conns, raw)
 				s.mu.Unlock()
 			}()
-			s.serveConn(c)
+			s.serveConn(raw)
 		})
 	}
 }
