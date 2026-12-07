@@ -733,8 +733,12 @@ func TestSynctestWireFaultStream(t *testing.T) {
 			t.Fatalf("unexpected FRAG1 msg: %+v", got1)
 		}
 
-		if _, err := c1.Write([]byte(frame2)); err == nil {
-			t.Fatal("expected write error on mid-frame disconnect, got nil")
+		if _, err := c1.Write([]byte(frame2)); err != nil {
+			t.Fatalf("write frame2: %v", err)
+		}
+		synctest.Wait()
+		if _, err := c1.Write([]byte("tail")); err == nil {
+			t.Fatal("expected write error after mid-frame disconnect, got nil")
 		}
 		_ = c1.Close()
 		synctest.Wait()

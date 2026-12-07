@@ -91,9 +91,9 @@ type StreamFault struct {
 	Jitter time.Duration
 
 	// MaxSegment caps each read and write chunk to MaxSegment bytes when
-	// positive. Over an unbuffered transport such as net.Pipe or PipeListener,
-	// peers must read and write concurrently when MaxSegment is set; a
-	// synchronous echo or write-all-then-read peer will deadlock.
+	// positive. Over an unbuffered transport such as net.Pipe, peers must read
+	// and write concurrently when MaxSegment is set; buffered transports such
+	// as PipeListener accept up to their read buffer size before blocking.
 	MaxSegment int
 
 	// DisconnectAfterBytes closes the connection after transferring this many
@@ -246,6 +246,10 @@ type faultGate struct {
 	mu            sync.Mutex
 	state         gateState
 	closedCh      chan struct{}
+	readClosed    bool
+	writeClosed   bool
+	readClosedCh  chan struct{}
+	writeClosedCh chan struct{}
 	readDeadline  time.Time
 	writeDeadline time.Time
 	readWake      chan struct{}
@@ -256,10 +260,12 @@ type faultGate struct {
 
 func newFaultGate() faultGate {
 	return faultGate{
-		dlTurn:    make(chan struct{}, 1),
-		closedCh:  make(chan struct{}),
-		readWake:  make(chan struct{}),
-		writeWake: make(chan struct{}),
+		dlTurn:        make(chan struct{}, 1),
+		closedCh:      make(chan struct{}),
+		readClosedCh:  make(chan struct{}),
+		writeClosedCh: make(chan struct{}),
+		readWake:      make(chan struct{}),
+		writeWake:     make(chan struct{}),
 	}
 }
 
@@ -274,6 +280,16 @@ func (g *faultGate) stateErrLocked() error {
 	}
 }
 
+func (g *faultGate) dirStateErrLocked(isRead bool) error {
+	if err := g.stateErrLocked(); err != nil {
+		return err
+	}
+	if isRead && g.readClosed || !isRead && g.writeClosed {
+		return net.ErrClosed
+	}
+	return nil
+}
+
 func (g *faultGate) gateErr() error {
 	g.mu.Lock()
 	err := g.stateErrLocked()
@@ -281,8 +297,22 @@ func (g *faultGate) gateErr() error {
 	return err
 }
 
+func (g *faultGate) dirErr(isRead bool) error {
+	g.mu.Lock()
+	err := g.dirStateErrLocked(isRead)
+	g.mu.Unlock()
+	return err
+}
+
+func (g *faultGate) dirClosedChLocked(isRead bool) <-chan struct{} {
+	if isRead {
+		return g.readClosedCh
+	}
+	return g.writeClosedCh
+}
+
 func (g *faultGate) checkLocked(isRead bool) error {
-	if err := g.stateErrLocked(); err != nil {
+	if err := g.dirStateErrLocked(isRead); err != nil {
 		return err
 	}
 	dl := g.writeDeadline
@@ -295,11 +325,27 @@ func (g *faultGate) checkLocked(isRead bool) error {
 	return nil
 }
 
+func (g *faultGate) closeReadLocked() {
+	if !g.readClosed {
+		g.readClosed = true
+		close(g.readClosedCh)
+	}
+}
+
+func (g *faultGate) closeWriteLocked() {
+	if !g.writeClosed {
+		g.writeClosed = true
+		close(g.writeClosedCh)
+	}
+}
+
 func (g *faultGate) closeLocked() {
 	if g.state == gateOpen {
 		close(g.closedCh)
 	}
 	g.state = gateClosed
+	g.closeReadLocked()
+	g.closeWriteLocked()
 }
 
 func (g *faultGate) disconnectLocked() bool {
@@ -331,27 +377,10 @@ func (g *faultGate) releaseTurn(q *turnQueue) {
 	g.mu.Unlock()
 }
 
-func (g *faultGate) admitLocked(isRead bool, peerClosed <-chan struct{}, closedErr error) error {
-	if err := g.stateErrLocked(); err != nil {
-		if closedErr != nil {
-			return closedErr
-		}
-		return err
-	}
-	if peerClosed != nil {
-		select {
-		case <-peerClosed:
-			return closedErr
-		default:
-		}
-	}
-	return g.checkLocked(isRead)
-}
-
-func (g *faultGate) acquireTurn(isRead bool, peerClosed <-chan struct{}, closedErr error) (func(), error) {
+func (g *faultGate) acquireTurn(isRead bool) (func(), error) {
 	q := g.turnQueue(isRead)
 	g.mu.Lock()
-	if err := g.admitLocked(isRead, peerClosed, closedErr); err != nil {
+	if err := g.checkLocked(isRead); err != nil {
 		g.mu.Unlock()
 		return nil, err
 	}
@@ -366,13 +395,14 @@ func (g *faultGate) acquireTurn(isRead bool, peerClosed <-chan struct{}, closedE
 
 	for {
 		g.mu.Lock()
-		if err := g.admitLocked(isRead, peerClosed, closedErr); err != nil {
+		if err := g.checkLocked(isRead); err != nil {
 			q.cancelOrReleaseLocked(w)
 			g.mu.Unlock()
 			return nil, err
 		}
 		dl, wake := g.deadlineLocked(isRead)
 		closedCh := g.closedCh
+		dirClosedCh := g.dirClosedChLocked(isRead)
 		g.mu.Unlock()
 
 		var timerC <-chan time.Time
@@ -391,7 +421,7 @@ func (g *faultGate) acquireTurn(isRead bool, peerClosed <-chan struct{}, closedE
 		case <-w.grant:
 			granted = true
 		case <-closedCh:
-		case <-peerClosed:
+		case <-dirClosedCh:
 		case <-wake:
 		case <-timerC:
 		}
@@ -403,7 +433,7 @@ func (g *faultGate) acquireTurn(isRead bool, peerClosed <-chan struct{}, closedE
 		}
 
 		g.mu.Lock()
-		if err := g.admitLocked(isRead, peerClosed, closedErr); err != nil {
+		if err := g.checkLocked(isRead); err != nil {
 			q.releaseLocked()
 			g.mu.Unlock()
 			return nil, err
@@ -466,12 +496,13 @@ func (g *faultGate) waitUntil(target time.Time, isRead bool) error {
 	}
 	for {
 		g.mu.Lock()
-		if err := g.stateErrLocked(); err != nil {
+		if err := g.dirStateErrLocked(isRead); err != nil {
 			g.mu.Unlock()
 			return err
 		}
 		dl, wake := g.deadlineLocked(isRead)
 		closedCh := g.closedCh
+		dirClosedCh := g.dirClosedChLocked(isRead)
 		now := time.Now()
 		if !dl.IsZero() && !now.Before(dl) {
 			g.mu.Unlock()
@@ -487,8 +518,8 @@ func (g *faultGate) waitUntil(target time.Time, isRead bool) error {
 		if !dl.IsZero() && dl.Before(until) {
 			until = dl
 		}
-		if waitDeadline(until, closedCh, wake, nil, nil) {
-			return g.gateErr()
+		if waitDeadline(until, closedCh, dirClosedCh, wake, nil) {
+			return g.dirErr(isRead)
 		}
 	}
 }
@@ -613,7 +644,7 @@ func (f *FaultPacketConn) deliverPending(p []byte) (int, net.Addr, error) {
 // p are retained for a later ReadFrom; any truncation caused by a caller buffer
 // smaller than the datagram cannot be undone on retry.
 func (f *FaultPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
-	release, err := f.acquireTurn(true, nil, nil)
+	release, err := f.acquireTurn(true)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -686,7 +717,7 @@ func (f *FaultPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 // WriteTo writes a datagram with outbound faults applied. Concurrent WriteTo
 // calls are serialized in FIFO order with a bubble-safe turn queue.
 func (f *FaultPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
-	release, err := f.acquireTurn(false, nil, nil)
+	release, err := f.acquireTurn(false)
 	if err != nil {
 		return 0, err
 	}
@@ -883,7 +914,7 @@ func (f *FaultConn) recordTransferred(gen uint64, n int) {
 
 func (f *FaultConn) drainSeg(b []byte) (int, error) {
 	f.mu.Lock()
-	if err := f.stateErrLocked(); err != nil {
+	if err := f.dirStateErrLocked(true); err != nil {
 		f.mu.Unlock()
 		return 0, err
 	}
@@ -915,7 +946,7 @@ func (f *FaultConn) drainSeg(b []byte) (int, error) {
 // any trailing io.EOF) is retained with its original delivery time for a later
 // Read.
 func (f *FaultConn) Read(b []byte) (int, error) {
-	release, err := f.acquireTurn(true, nil, nil)
+	release, err := f.acquireTurn(true)
 	if err != nil {
 		return 0, err
 	}
@@ -981,14 +1012,14 @@ func (f *FaultConn) Read(b []byte) (int, error) {
 
 		n, err := f.c.Read(readBuf)
 		if n == 0 && err != nil {
-			if gateErr := f.gateErr(); gateErr != nil {
+			if gateErr := f.dirErr(true); gateErr != nil {
 				return 0, gateErr
 			}
 			return 0, err
 		}
 
 		f.mu.Lock()
-		if gateErr := f.stateErrLocked(); gateErr != nil {
+		if gateErr := f.dirStateErrLocked(true); gateErr != nil {
 			f.mu.Unlock()
 			return 0, gateErr
 		}
@@ -1012,7 +1043,7 @@ func (f *FaultConn) Read(b []byte) (int, error) {
 // Write writes to the connection with outbound faults applied. Concurrent Write
 // calls are serialized in FIFO order with a bubble-safe turn queue.
 func (f *FaultConn) Write(p []byte) (int, error) {
-	release, err := f.acquireTurn(false, nil, nil)
+	release, err := f.acquireTurn(false)
 	if err != nil {
 		return 0, err
 	}
@@ -1061,7 +1092,7 @@ func (f *FaultConn) Write(p []byte) (int, error) {
 			f.recordTransferred(gen, n)
 		}
 		if err != nil {
-			if gateErr := f.gateErr(); gateErr != nil {
+			if gateErr := f.dirErr(false); gateErr != nil {
 				return totalWritten, gateErr
 			}
 			return totalWritten, err
@@ -1086,6 +1117,70 @@ func (f *FaultConn) Close() error {
 	f.rawErr = nil
 	f.mu.Unlock()
 	return f.closeUnderlying()
+}
+
+type (
+	readCloserConn  interface{ CloseRead() error }
+	writeCloserConn interface{ CloseWrite() error }
+	readBufferSizer interface{ SetReadBufferSize(int) error }
+)
+
+// CloseRead forwards CloseRead to the underlying net.Conn and, on success,
+// marks the inbound half of FaultConn closed, discards any staged FaultConn
+// read buffers, and wakes pending inbound fault waits with net.ErrClosed. If
+// an in-flight underlying Read is woken by the underlying CloseRead before
+// FaultConn updates its gate state, it may return the underlying error;
+// subsequent Read calls return net.ErrClosed (or ErrDisconnected after an
+// injected disconnect). If the underlying Conn lacks CloseRead or returns an
+// error, FaultConn state is left unchanged.
+func (f *FaultConn) CloseRead() error {
+	cr, ok := f.c.(readCloserConn)
+	if !ok {
+		return fmt.Errorf("wiretest: underlying conn does not support CloseRead: %w", errors.ErrUnsupported)
+	}
+	if err := cr.CloseRead(); err != nil {
+		return err
+	}
+	f.mu.Lock()
+	f.closeReadLocked()
+	f.seg = nil
+	f.segErr = nil
+	f.deliverAt = time.Time{}
+	f.rawBuf = nil
+	f.rawErr = nil
+	f.mu.Unlock()
+	return nil
+}
+
+// CloseWrite forwards CloseWrite to the underlying net.Conn and, on success,
+// marks the outbound half of FaultConn closed and wakes pending outbound fault
+// waits with net.ErrClosed. If an in-flight underlying Write is woken by the
+// underlying CloseWrite before FaultConn updates its gate state, it may return
+// the underlying error; subsequent Write calls return net.ErrClosed (or
+// ErrDisconnected after an injected disconnect). If the underlying Conn lacks
+// CloseWrite or returns an error, FaultConn state is left unchanged.
+func (f *FaultConn) CloseWrite() error {
+	cw, ok := f.c.(writeCloserConn)
+	if !ok {
+		return fmt.Errorf("wiretest: underlying conn does not support CloseWrite: %w", errors.ErrUnsupported)
+	}
+	if err := cw.CloseWrite(); err != nil {
+		return err
+	}
+	f.mu.Lock()
+	f.closeWriteLocked()
+	f.mu.Unlock()
+	return nil
+}
+
+// SetReadBufferSize forwards dynamic read-buffer sizing to the underlying
+// net.Conn when supported, or returns errors.ErrUnsupported.
+func (f *FaultConn) SetReadBufferSize(size int) error {
+	rs, ok := f.c.(readBufferSizer)
+	if !ok {
+		return fmt.Errorf("wiretest: underlying conn does not support SetReadBufferSize: %w", errors.ErrUnsupported)
+	}
+	return rs.SetReadBufferSize(size)
 }
 
 func (f *FaultConn) LocalAddr() net.Addr  { return f.c.LocalAddr() }

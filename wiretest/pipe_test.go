@@ -128,6 +128,7 @@ func TestPipeListenerConcurrentWritesAdvanceSynctestClock(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ln := wiretest.NewPipeListener()
 		defer ln.Close()
+		ln.SetReadBufferSize(0)
 
 		accepted := make(chan net.Conn, 1)
 		go func() {
@@ -176,7 +177,7 @@ func TestPipeListenerConcurrentWritesAdvanceSynctestClock(t *testing.T) {
 	})
 }
 
-func TestPipeListenerCloseErrorPriorityMatchesNetPipe(t *testing.T) {
+func TestPipeListenerCloseErrorPriority(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ln := wiretest.NewPipeListener()
 		defer ln.Close()
@@ -201,11 +202,11 @@ func TestPipeListenerCloseErrorPriorityMatchesNetPipe(t *testing.T) {
 		srv1, cli1 := dialPair()
 		defer srv1.Close()
 		_ = cli1.Close()
-		if _, err := cli1.Read(make([]byte, 4)); !errors.Is(err, io.ErrClosedPipe) {
-			t.Fatalf("Read after local Close = %v, want io.ErrClosedPipe", err)
+		if _, err := cli1.Read(make([]byte, 4)); !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("Read after local Close = %v, want net.ErrClosed", err)
 		}
-		if _, err := cli1.Write([]byte("x")); !errors.Is(err, io.ErrClosedPipe) {
-			t.Fatalf("Write after local Close = %v, want io.ErrClosedPipe", err)
+		if _, err := cli1.Write([]byte("x")); !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("Write after local Close = %v, want net.ErrClosed", err)
 		}
 
 		srv2, cli2 := dialPair()
@@ -219,6 +220,9 @@ func TestPipeListenerCloseErrorPriorityMatchesNetPipe(t *testing.T) {
 		srv3, cli3 := dialPair()
 		defer srv3.Close()
 		defer cli3.Close()
+		if err := srv3.(*wiretest.PipeConn).SetReadBufferSize(0); err != nil {
+			t.Fatal(err)
+		}
 
 		assertPipeWriteTimeout := func(label string, err error) {
 			t.Helper()

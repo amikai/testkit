@@ -9,17 +9,21 @@
 // timers rather than OS sockets.
 //
 // NewPipeListener returns a net.Listener whose Accept and DialContext methods
-// pair callers over unbuffered net.Pipe connections. Because it never binds a
-// real port, all blocking stays durable inside a testing/synctest bubble.
-// Because net.Pipe has no internal buffer, writes rendezvous synchronously
-// with peer reads; when StreamFault.MaxSegment is enabled on either side,
-// peers must read and write concurrently rather than using a synchronous echo
-// or write-all-then-read loop.
+// pair callers over buffered, full-duplex PipeConn streams, and NewPipePair
+// creates a connected pair directly. Each direction starts with a
+// DefaultPipeBufferSize (64 KiB) read buffer, supports TCP-style CloseRead and
+// CloseWrite half-close, and exposes SetReadBufferSize to tune backpressure
+// dynamically. Writes buffer up to the peer's read buffer limit before blocking
+// durably inside a testing/synctest bubble, so synchronous echo peers and
+// write-before-read loops work without deadlocking even with
+// StreamFault.MaxSegment enabled, provided unread bytes in flight fit within
+// the peer's read buffer (DefaultPipeBufferSize by default, or unlimited via
+// SetReadBufferSize(-1)).
 //
 // # Bubble creation rules
 //
-// Create every PacketConn, PipeListener, FaultPacketConn, FaultConn, and
-// FaultListener inside the synctest.Test callback that uses it. Internal
+// Create every PacketConn, PipeConn, PipeListener, FaultPacketConn, FaultConn,
+// and FaultListener inside the synctest.Test callback that uses it. Internal
 // channels and timers bind to the bubble that creates them, and crossing a
 // bubble boundary panics under testing/synctest.
 //
