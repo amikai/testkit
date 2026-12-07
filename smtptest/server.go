@@ -62,7 +62,6 @@ type Server struct {
 	serveErr  error
 	ctx       context.Context
 	cancel    context.CancelFunc
-	done      chan struct{}
 	closeDone chan struct{}
 	wg        sync.WaitGroup
 
@@ -181,7 +180,6 @@ func (s *Server) closeTest() {
 func NewUnstartedServer() *Server {
 	return &Server{
 		notify: make(chan struct{}),
-		done:   make(chan struct{}),
 	}
 }
 
@@ -240,9 +238,6 @@ func (s *Server) start(implicit bool) {
 
 	if s.notify == nil {
 		s.notify = make(chan struct{})
-	}
-	if s.done == nil {
-		s.done = make(chan struct{})
 	}
 	if s.Listener == nil {
 		s.Listener = listenLoopbackTCP()
@@ -332,9 +327,6 @@ func (s *Server) Close() {
 		activeConns = append(activeConns, c)
 	}
 	s.broadcastLocked()
-	if s.done != nil {
-		close(s.done)
-	}
 	s.mu.Unlock()
 
 	defer close(closeDone)
@@ -453,12 +445,11 @@ func (s *Server) Wait(ctx context.Context, n int) ([]Message, error) {
 			s.mu.Unlock()
 			return snap, fmt.Errorf("smtptest: wait for %d messages (got %d): %w", n, len(snap), err)
 		}
-		ch, done := s.waitChansLocked()
+		ch := s.waitChanLocked()
 		s.mu.Unlock()
 
 		select {
 		case <-ch:
-		case <-done:
 		case <-ctx.Done():
 			s.mu.Lock()
 			snap := s.snapshotLocked()
@@ -475,7 +466,9 @@ func (s *Server) Wait(ctx context.Context, n int) ([]Message, error) {
 // WaitFor blocks until an accepted message satisfies match, or until ctx is
 // canceled, the Server is closed, or the accept loop terminates unexpectedly.
 // Already-captured messages are checked first in arrival order. match is
-// evaluated outside Server's lock on detached Message copies.
+// evaluated outside Server's lock on detached Message copies. Calling Reset
+// concurrently with WaitFor may still return a message snapshotted before the
+// reset; call Reset before starting the next WaitFor to separate test phases.
 func (s *Server) WaitFor(ctx context.Context, match func(Message) bool) (Message, error) {
 	if match == nil {
 		panic("smtptest: WaitFor match function is nil")
@@ -505,18 +498,12 @@ func (s *Server) WaitFor(ctx context.Context, match func(Message) bool) (Message
 		}
 		closed := s.closed
 		serveErr := s.serveErr
-		ch, done := s.waitChansLocked()
+		ch := s.waitChanLocked()
 		s.mu.Unlock()
 
 		for _, m := range batch {
 			if match(m) {
-				s.mu.Lock()
-				sameGen := s.gen == gen
-				s.mu.Unlock()
-				if sameGen {
-					return m, nil
-				}
-				break
+				return m, nil
 			}
 		}
 
@@ -529,21 +516,17 @@ func (s *Server) WaitFor(ctx context.Context, match func(Message) bool) (Message
 
 		select {
 		case <-ch:
-		case <-done:
 		case <-ctx.Done():
 			return Message{}, fmt.Errorf("smtptest: WaitFor failed: %w", ctx.Err())
 		}
 	}
 }
 
-func (s *Server) waitChansLocked() (notify, done <-chan struct{}) {
+func (s *Server) waitChanLocked() <-chan struct{} {
 	if s.notify == nil {
 		s.notify = make(chan struct{})
 	}
-	if s.done == nil {
-		s.done = make(chan struct{})
-	}
-	return s.notify, s.done
+	return s.notify
 }
 
 func (s *Server) broadcastLocked() {

@@ -122,7 +122,6 @@ type TrapReceiver struct {
 	startTime time.Time
 	ctx       context.Context
 	cancel    context.CancelFunc
-	done      chan struct{}
 	closeDone chan struct{}
 	notify    chan struct{}
 	wg        sync.WaitGroup
@@ -169,7 +168,6 @@ func NewUnstartedTrapReceiver() *TrapReceiver {
 		engineBoots: 1,
 		usm:         newUSMProcessor(),
 		notify:      make(chan struct{}),
-		done:        make(chan struct{}),
 	}
 }
 
@@ -188,9 +186,6 @@ func (r *TrapReceiver) Start() {
 	}
 	if r.notify == nil {
 		r.notify = make(chan struct{})
-	}
-	if r.done == nil {
-		r.done = make(chan struct{})
 	}
 	if r.usm == nil {
 		r.usm = newUSMProcessor()
@@ -233,9 +228,6 @@ func (r *TrapReceiver) Close() {
 	r.closeDone = closeDone
 	cancel, conn := r.cancel, r.Conn
 	r.broadcastLocked()
-	if r.done != nil {
-		close(r.done)
-	}
 	r.mu.Unlock()
 
 	defer close(closeDone)
@@ -365,7 +357,10 @@ func (r *TrapReceiver) SetOnTrap(fn func(*TrapExchange)) {
 // WaitFor blocks until a recorded trap satisfies pred, or until ctx is
 // canceled, the TrapReceiver is closed, or the receive loop fails.
 // Already-recorded traps are checked first in arrival order. pred is evaluated
-// outside the receiver mutex on detached copies. Panics if pred is nil.
+// outside the receiver mutex on detached copies. Calling Reset concurrently
+// with WaitFor may still return a trap snapshotted before the reset; call Reset
+// before starting the next WaitFor to separate test phases. Panics if pred is
+// nil.
 func (r *TrapReceiver) WaitFor(ctx context.Context, pred func(Trap) bool) (Trap, error) {
 	if pred == nil {
 		panic("snmptest: WaitFor predicate is nil")
@@ -395,18 +390,12 @@ func (r *TrapReceiver) WaitFor(ctx context.Context, pred func(Trap) bool) (Trap,
 		}
 		closed := r.closed
 		serveErr := r.serveErr
-		ch, done := r.waitChansLocked()
+		ch := r.waitChanLocked()
 		r.mu.Unlock()
 
 		for _, t := range batch {
 			if pred(t) {
-				r.mu.Lock()
-				sameGen := r.gen == gen
-				r.mu.Unlock()
-				if sameGen {
-					return t, nil
-				}
-				break
+				return t, nil
 			}
 		}
 
@@ -419,7 +408,6 @@ func (r *TrapReceiver) WaitFor(ctx context.Context, pred func(Trap) bool) (Trap,
 
 		select {
 		case <-ch:
-		case <-done:
 		case <-ctx.Done():
 			return Trap{}, fmt.Errorf("snmptest: WaitFor failed: %w", ctx.Err())
 		}
@@ -455,14 +443,11 @@ func (r *TrapReceiver) lookupUserLocked(name string, engineID []byte) (V3User, b
 	return V3User{}, false
 }
 
-func (r *TrapReceiver) waitChansLocked() (notify, done <-chan struct{}) {
+func (r *TrapReceiver) waitChanLocked() <-chan struct{} {
 	if r.notify == nil {
 		r.notify = make(chan struct{})
 	}
-	if r.done == nil {
-		r.done = make(chan struct{})
-	}
-	return r.notify, r.done
+	return r.notify
 }
 
 func (r *TrapReceiver) broadcastLocked() {

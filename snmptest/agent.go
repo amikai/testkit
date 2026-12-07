@@ -103,7 +103,6 @@ type Agent struct {
 	startTime time.Time
 	ctx       context.Context
 	cancel    context.CancelFunc
-	done      chan struct{}
 	closeDone chan struct{}
 	notify    chan struct{}
 	wg        sync.WaitGroup
@@ -157,7 +156,6 @@ func NewUnstartedAgent() *Agent {
 		engineBoots:    1,
 		usm:            newUSMProcessor(),
 		notify:         make(chan struct{}),
-		done:           make(chan struct{}),
 	}
 }
 
@@ -175,9 +173,6 @@ func (a *Agent) Start() {
 	}
 	if a.notify == nil {
 		a.notify = make(chan struct{})
-	}
-	if a.done == nil {
-		a.done = make(chan struct{})
 	}
 	if a.usm == nil {
 		a.usm = newUSMProcessor()
@@ -220,9 +215,6 @@ func (a *Agent) Close() {
 	a.closeDone = closeDone
 	cancel, conn := a.cancel, a.Conn
 	a.broadcastLocked()
-	if a.done != nil {
-		close(a.done)
-	}
 	a.mu.Unlock()
 
 	defer close(closeDone)
@@ -423,7 +415,10 @@ func (a *Agent) ResetRequests() {
 // WaitForRequest blocks until a recorded request satisfies pred, or until ctx
 // is canceled, the Agent is closed, or the receive loop fails. Already-recorded
 // requests are checked first in arrival order. pred is evaluated outside the
-// agent mutex on detached copies. Panics if pred is nil.
+// agent mutex on detached copies. Calling ResetRequests concurrently with
+// WaitForRequest may still return a request snapshotted before the reset; call
+// ResetRequests before starting the next WaitForRequest to separate test
+// phases. Panics if pred is nil.
 func (a *Agent) WaitForRequest(ctx context.Context, pred func(RecordedRequest) bool) (RecordedRequest, error) {
 	if pred == nil {
 		panic("snmptest: WaitForRequest predicate is nil")
@@ -453,18 +448,12 @@ func (a *Agent) WaitForRequest(ctx context.Context, pred func(RecordedRequest) b
 		}
 		closed := a.closed
 		serveErr := a.serveErr
-		ch, done := a.waitChansLocked()
+		ch := a.waitChanLocked()
 		a.mu.Unlock()
 
 		for _, r := range batch {
 			if pred(r) {
-				a.mu.Lock()
-				sameGen := a.reqGen == gen
-				a.mu.Unlock()
-				if sameGen {
-					return r, nil
-				}
-				break
+				return r, nil
 			}
 		}
 
@@ -477,21 +466,17 @@ func (a *Agent) WaitForRequest(ctx context.Context, pred func(RecordedRequest) b
 
 		select {
 		case <-ch:
-		case <-done:
 		case <-ctx.Done():
 			return RecordedRequest{}, fmt.Errorf("snmptest: WaitForRequest failed: %w", ctx.Err())
 		}
 	}
 }
 
-func (a *Agent) waitChansLocked() (notify, done <-chan struct{}) {
+func (a *Agent) waitChanLocked() <-chan struct{} {
 	if a.notify == nil {
 		a.notify = make(chan struct{})
 	}
-	if a.done == nil {
-		a.done = make(chan struct{})
-	}
-	return a.notify, a.done
+	return a.notify
 }
 
 func (a *Agent) broadcastLocked() {
