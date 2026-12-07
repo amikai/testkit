@@ -1,8 +1,11 @@
 package smtp_test
 
 import (
+	"context"
 	"strings"
+	"syscall"
 	"testing"
+	"testing/synctest"
 
 	"github.com/emersion/go-sasl"
 	"github.com/emersion/go-smtp"
@@ -10,6 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/amikai/testkit/smtptest"
+	"github.com/amikai/testkit/wiretest"
 )
 
 const emersionData = "Subject: from go-smtp\r\n\r\n" + body
@@ -70,4 +74,34 @@ func TestEmersionGoSMTPRejected(t *testing.T) {
 			assert.Equal(t, v.code, se.Code)
 		})
 	}
+}
+
+func TestEmersionGoSMTPResetOnDisconnect(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ln := wiretest.WrapListener(wiretest.NewPipeListener(), wiretest.StreamFault{
+			DisconnectAfterBytes: 64,
+			ResetOnDisconnect:    true,
+			Direction:            wiretest.DirInbound,
+		})
+		srv := smtptest.NewUnstartedServer()
+		srv.Listener = ln
+		srv.SetUser(user, pass)
+		srv.Start()
+		defer srv.Close()
+
+		conn, err := ln.DialContext(context.Background(), "pipe", srv.Addr)
+		require.NoError(t, err)
+		c := smtp.NewClient(conn)
+		defer c.Close()
+
+		require.NoError(t, c.Hello("localhost"))
+		require.NoError(t, c.Auth(sasl.NewPlainClient("", user, pass)))
+
+		// Sending a message body past the inbound DisconnectAfterBytes cutoff
+		// triggers a TCP RST on the server PipeConn, which go-smtp surfaces as
+		// syscall.ECONNRESET rather than a clean io.EOF or SMTP error.
+		bigBody := strings.Repeat("A", 512) + "\r\n"
+		err = c.SendMail(sender, []string{rcpt}, strings.NewReader(bigBody))
+		require.ErrorIs(t, err, syscall.ECONNRESET)
+	})
 }

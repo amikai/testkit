@@ -11,6 +11,7 @@ import (
 	"os"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -2289,6 +2290,113 @@ func TestRapidPipeAndFaultListener(t *testing.T) {
 		if same {
 			rt.Fatalf("conn 0 and conn 1 produced identical 6-chunk jitter streams: %v", d1[0])
 		}
+	}))
+}
+
+func TestRapidPipeConnReset(t *testing.T) {
+	t.Run("DirectResetDiscardsUnreadAndReturnsECONNRESET", rapid.MakeCheck(func(rt *rapid.T) {
+		bufSize := rapid.IntRange(16, 128).Draw(rt, "bufSize")
+		srvPayloadLen := rapid.IntRange(0, bufSize).Draw(rt, "srvPayloadLen")
+		cliPayloadLen := rapid.IntRange(0, bufSize).Draw(rt, "cliPayloadLen")
+		closeWriteFirst := rapid.Bool().Draw(rt, "closeWriteFirst")
+		srvPayload := makePayload(1, srvPayloadLen)
+		cliPayload := makePayload(2, cliPayloadLen)
+
+		rapid.SyncTest(rt, func(rt *rapid.T) {
+			srv, cli := wiretest.NewPipePair()
+			defer srv.Close()
+			defer cli.Close()
+			if err := srv.SetReadBufferSize(bufSize); err != nil {
+				rt.Fatalf("srv.SetReadBufferSize: %v", err)
+			}
+			if err := cli.SetReadBufferSize(bufSize); err != nil {
+				rt.Fatalf("cli.SetReadBufferSize: %v", err)
+			}
+
+			if len(srvPayload) > 0 {
+				if _, err := srv.Write(srvPayload); err != nil {
+					rt.Fatalf("srv.Write: %v", err)
+				}
+			}
+			if len(cliPayload) > 0 {
+				if _, err := cli.Write(cliPayload); err != nil {
+					rt.Fatalf("cli.Write: %v", err)
+				}
+			}
+			if closeWriteFirst {
+				if err := srv.CloseWrite(); err != nil {
+					rt.Fatalf("srv.CloseWrite: %v", err)
+				}
+			}
+
+			if err := srv.Reset(); err != nil {
+				rt.Fatalf("srv.Reset: %v", err)
+			}
+			if err := srv.Close(); err != nil {
+				rt.Fatalf("srv.Close after Reset: %v", err)
+			}
+
+			if _, err := srv.Read(make([]byte, 8)); !errors.Is(err, net.ErrClosed) {
+				rt.Fatalf("local Read after Reset = %v, want net.ErrClosed", err)
+			}
+			if _, err := srv.Write([]byte("x")); !errors.Is(err, net.ErrClosed) {
+				rt.Fatalf("local Write after Reset = %v, want net.ErrClosed", err)
+			}
+
+			n, err := cli.Read(make([]byte, bufSize+1))
+			if n != 0 || !errors.Is(err, syscall.ECONNRESET) {
+				rt.Fatalf("peer Read after Reset = (%d, %v), want (0, ECONNRESET)", n, err)
+			}
+			n, err = cli.Write([]byte("after"))
+			if n != 0 || !errors.Is(err, syscall.ECONNRESET) {
+				rt.Fatalf("peer Write after Reset = (%d, %v), want (0, ECONNRESET)", n, err)
+			}
+		})
+	}))
+
+	t.Run("ResetOnDisconnectTriggersPeerECONNRESET", rapid.MakeCheck(func(rt *rapid.T) {
+		budget := rapid.Int64Range(1, 32).Draw(rt, "budget")
+		extra := rapid.IntRange(0, 16).Draw(rt, "extra")
+		maxSeg := rapid.SampledFrom([]int{0, 1, 4, 8}).Draw(rt, "maxSeg")
+		delayMs := rapid.SampledFrom([]int{0, 5, 15}).Draw(rt, "delayMs")
+		payload := makePayload(9, int(budget)+extra)
+
+		rapid.SyncTest(rt, func(rt *rapid.T) {
+			peer, local := wiretest.NewPipePair()
+			defer peer.Close()
+
+			fc := wiretest.WrapConn(local, wiretest.StreamFault{
+				Delay:                time.Duration(delayMs) * time.Millisecond,
+				MaxSegment:           maxSeg,
+				DisconnectAfterBytes: budget,
+				ResetOnDisconnect:    true,
+				Direction:            wiretest.DirOutbound,
+			})
+			defer fc.Close()
+
+			n, err := fc.Write(payload)
+			if extra > 0 {
+				if int64(n) != budget || !errors.Is(err, wiretest.ErrDisconnected) {
+					rt.Fatalf("Write(>budget) = (%d, %v), want (%d, ErrDisconnected)", n, err, budget)
+				}
+			} else {
+				if int64(n) != budget || err != nil {
+					rt.Fatalf("Write(==budget) = (%d, %v), want (%d, nil)", n, err, budget)
+				}
+				if _, err := fc.Write([]byte("!")); !errors.Is(err, wiretest.ErrDisconnected) {
+					rt.Fatalf("post-budget Write = %v, want ErrDisconnected", err)
+				}
+			}
+
+			rn, rerr := peer.Read(make([]byte, len(payload)+8))
+			if rn != 0 || !errors.Is(rerr, syscall.ECONNRESET) {
+				rt.Fatalf("peer Read after ResetOnDisconnect = (%d, %v), want (0, ECONNRESET)", rn, rerr)
+			}
+			wn, werr := peer.Write([]byte("x"))
+			if wn != 0 || !errors.Is(werr, syscall.ECONNRESET) {
+				rt.Fatalf("peer Write after ResetOnDisconnect = (%d, %v), want (0, ECONNRESET)", wn, werr)
+			}
+		})
 	}))
 }
 

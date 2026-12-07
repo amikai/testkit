@@ -7,7 +7,9 @@ import (
 	"io"
 	"net"
 	"os"
+	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -1558,6 +1560,9 @@ func TestFaultConnHalfCloseAndBufferSize(t *testing.T) {
 			if err := outer.SetReadBufferSize(16); !errors.Is(err, errors.ErrUnsupported) {
 				t.Fatalf("nested SetReadBufferSize = %v, want ErrUnsupported", err)
 			}
+			if err := outer.Reset(); !errors.Is(err, errors.ErrUnsupported) {
+				t.Fatalf("nested Reset = %v, want ErrUnsupported", err)
+			}
 
 			got := make([]byte, 4)
 			if _, err := io.ReadFull(outer, got); err != nil || string(got) != "nest" {
@@ -1606,6 +1611,425 @@ func TestFaultConnHalfCloseAndBufferSize(t *testing.T) {
 			}
 			if _, err := fc.Write([]byte("x")); !errors.Is(err, wiretest.ErrDisconnected) {
 				t.Fatalf("Write after disconnect = %v, want ErrDisconnected", err)
+			}
+		})
+	})
+}
+
+func TestPipeConnReset(t *testing.T) {
+	t.Run("DiscardsUnreadBufferAndReturnsECONNRESET", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			srv, cli := wiretest.NewPipePair()
+			defer srv.Close()
+			defer cli.Close()
+
+			if _, err := srv.Write([]byte("buffered-data")); err != nil {
+				t.Fatal(err)
+			}
+			if err := srv.Reset(); err != nil {
+				t.Fatalf("Reset: %v", err)
+			}
+			// Idempotent Reset and Close after Reset preserve peer RST.
+			if err := srv.Reset(); err != nil {
+				t.Fatalf("second Reset: %v", err)
+			}
+			if err := srv.Close(); err != nil {
+				t.Fatalf("Close after Reset: %v", err)
+			}
+
+			// Local side sees net.ErrClosed.
+			_, err := srv.Read(make([]byte, 8))
+			assertOpError(t, err, "read", net.ErrClosed)
+			_, err = srv.Write([]byte("x"))
+			assertOpError(t, err, "write", net.ErrClosed)
+
+			// Peer loses unread buffered bytes and sees syscall.ECONNRESET.
+			n, err := cli.Read(make([]byte, 32))
+			if n != 0 {
+				t.Fatalf("peer Read n = %d, want 0", n)
+			}
+			assertOpError(t, err, "read", syscall.ECONNRESET)
+
+			// Zero-length Read and Write on peer also observe syscall.ECONNRESET.
+			_, err = cli.Read(nil)
+			assertOpError(t, err, "read", syscall.ECONNRESET)
+			_, err = cli.Write(nil)
+			assertOpError(t, err, "write", syscall.ECONNRESET)
+			_, err = cli.Write([]byte("hello"))
+			assertOpError(t, err, "write", syscall.ECONNRESET)
+
+			// Local Close on peer takes precedence over peer RST.
+			_ = cli.Close()
+			_, err = cli.Read(make([]byte, 8))
+			assertOpError(t, err, "read", net.ErrClosed)
+			_, err = cli.Write([]byte("x"))
+			assertOpError(t, err, "write", net.ErrClosed)
+		})
+	})
+
+	t.Run("WakesBlockedPeerReadAndWrite", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			srv, cli := wiretest.NewPipePair()
+			defer srv.Close()
+			defer cli.Close()
+
+			if err := srv.SetReadBufferSize(4); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := cli.Write([]byte("1234")); err != nil {
+				t.Fatal(err)
+			}
+
+			start := time.Now()
+			readErrCh := make(chan error, 1)
+			writeErrCh := make(chan error, 1)
+			go func() {
+				_, err := cli.Read(make([]byte, 8))
+				readErrCh <- err
+			}()
+			go func() {
+				_, err := cli.Write([]byte("blocked"))
+				writeErrCh <- err
+			}()
+			synctest.Wait()
+
+			if err := srv.Reset(); err != nil {
+				t.Fatalf("Reset: %v", err)
+			}
+			assertOpError(t, <-readErrCh, "read", syscall.ECONNRESET)
+			assertOpError(t, <-writeErrCh, "write", syscall.ECONNRESET)
+			if got := time.Since(start); got != 0 {
+				t.Fatalf("Reset woke peer after %v, want 0", got)
+			}
+		})
+	})
+
+	t.Run("ResetAfterCloseWriteAbortsBufferedData", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			srv, cli := wiretest.NewPipePair()
+			defer srv.Close()
+			defer cli.Close()
+
+			if _, err := srv.Write([]byte("tail")); err != nil {
+				t.Fatal(err)
+			}
+			if err := srv.CloseWrite(); err != nil {
+				t.Fatal(err)
+			}
+			if err := srv.Reset(); err != nil {
+				t.Fatal(err)
+			}
+			n, err := cli.Read(make([]byte, 8))
+			if n != 0 {
+				t.Fatalf("Read after CloseWrite+Reset n = %d, want 0", n)
+			}
+			assertOpError(t, err, "read", syscall.ECONNRESET)
+		})
+	})
+
+	t.Run("AtomicBothDirectionsOnPeerWake", func(t *testing.T) {
+		for range 32 {
+			synctest.Test(t, func(t *testing.T) {
+				srv, cli := wiretest.NewPipePair()
+				defer srv.Close()
+				defer cli.Close()
+
+				if err := srv.SetReadBufferSize(4); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := srv.Write([]byte("stale-data")); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := cli.Write([]byte("1234")); err != nil {
+					t.Fatal(err)
+				}
+
+				readAfterWriteCh := make(chan struct {
+					n   int
+					err error
+				}, 1)
+				go func() {
+					_, werr := cli.Write([]byte("blocked"))
+					if !errors.Is(werr, syscall.ECONNRESET) {
+						t.Errorf("blocked peer Write err = %v, want %v", werr, syscall.ECONNRESET)
+					}
+					n, rerr := cli.Read(make([]byte, 16))
+					readAfterWriteCh <- struct {
+						n   int
+						err error
+					}{n, rerr}
+				}()
+				synctest.Wait()
+
+				if err := srv.Reset(); err != nil {
+					t.Fatalf("Reset: %v", err)
+				}
+				res := <-readAfterWriteCh
+				if res.n != 0 {
+					t.Fatalf("peer Read immediately after RST write wake got %d stale bytes", res.n)
+				}
+				assertOpError(t, res.err, "read", syscall.ECONNRESET)
+			})
+		}
+	})
+
+	t.Run("DeadlinePriority", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			srv, cli := wiretest.NewPipePair()
+			defer srv.Close()
+			defer cli.Close()
+
+			past := time.Now().Add(-time.Second)
+			_ = cli.SetDeadline(past)
+			_ = srv.Reset()
+
+			// Read prioritizes expired local deadline over peer reset.
+			_, err := cli.Read(make([]byte, 4))
+			assertOpError(t, err, "read", os.ErrDeadlineExceeded)
+			// Write prioritizes peer reset over expired local deadline.
+			_, err = cli.Write([]byte("x"))
+			assertOpError(t, err, "write", syscall.ECONNRESET)
+		})
+	})
+
+	t.Run("ConcurrentResetRace", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			srv, cli := wiretest.NewPipePair()
+			if err := srv.SetReadBufferSize(16); err != nil {
+				t.Fatal(err)
+			}
+			var wg sync.WaitGroup
+			wg.Add(4)
+			go func() {
+				defer wg.Done()
+				for range 10 {
+					if _, err := srv.Write([]byte("abcdef")); err != nil {
+						return
+					}
+				}
+			}()
+			go func() {
+				defer wg.Done()
+				buf := make([]byte, 8)
+				for {
+					if _, err := cli.Read(buf); err != nil {
+						return
+					}
+				}
+			}()
+			go func() {
+				defer wg.Done()
+				for range 10 {
+					if _, err := cli.Write([]byte("0123456789")); err != nil {
+						return
+					}
+				}
+			}()
+			go func() {
+				defer wg.Done()
+				_ = srv.Reset()
+				_ = srv.Close()
+			}()
+			wg.Wait()
+			_ = cli.Close()
+		})
+	})
+}
+
+func TestFaultConnReset(t *testing.T) {
+	t.Run("ForwardResetAndWakeLocalDelay", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			peer, local := wiretest.NewPipePair()
+			defer peer.Close()
+
+			fc := wiretest.WrapConn(local, wiretest.StreamFault{
+				Delay:     5 * time.Second,
+				Direction: wiretest.DirOutbound,
+			})
+
+			if _, err := local.Write([]byte("unread")); err != nil {
+				t.Fatal(err)
+			}
+			start := time.Now()
+			writeErrCh := make(chan error, 1)
+			go func() {
+				_, err := fc.Write([]byte("delayed"))
+				writeErrCh <- err
+			}()
+			synctest.Wait()
+
+			if err := fc.Reset(); err != nil {
+				t.Fatalf("fc.Reset: %v", err)
+			}
+			if err := <-writeErrCh; !errors.Is(err, net.ErrClosed) {
+				t.Fatalf("local delayed Write err = %v, want net.ErrClosed", err)
+			}
+			if got := time.Since(start); got != 0 {
+				t.Fatalf("Reset woke local Write after %v, want 0", got)
+			}
+			// Idempotent Close after Reset does not undo peer RST.
+			if err := fc.Close(); err != nil {
+				t.Fatalf("fc.Close after Reset: %v", err)
+			}
+
+			n, err := peer.Read(make([]byte, 16))
+			if n != 0 {
+				t.Fatalf("peer Read n = %d, want 0", n)
+			}
+			assertOpError(t, err, "read", syscall.ECONNRESET)
+			_, err = peer.Write([]byte("x"))
+			assertOpError(t, err, "write", syscall.ECONNRESET)
+		})
+	})
+
+	t.Run("ResetOnDisconnectTriggersECONNRESET", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			peer, local := wiretest.NewPipePair()
+			defer peer.Close()
+
+			fc := wiretest.WrapConn(local, wiretest.StreamFault{
+				DisconnectAfterBytes: 5,
+				ResetOnDisconnect:    true,
+				Direction:            wiretest.DirOutbound,
+			})
+			defer fc.Close()
+
+			if _, err := fc.Write([]byte("abc")); err != nil {
+				t.Fatalf("first Write: %v", err)
+			}
+			got := make([]byte, 3)
+			if _, err := io.ReadFull(peer, got); err != nil || string(got) != "abc" {
+				t.Fatalf("peer first read = (%q, %v), want abc", got, err)
+			}
+
+			// Remaining 2 bytes hit DisconnectAfterBytes=5 and trigger Reset.
+			n, err := fc.Write([]byte("defg"))
+			if n != 2 || !errors.Is(err, wiretest.ErrDisconnected) {
+				t.Fatalf("second Write = (%d, %v), want (2, ErrDisconnected)", n, err)
+			}
+			// Peer sees syscall.ECONNRESET instead of draining "de"+io.EOF.
+			rn, rerr := peer.Read(make([]byte, 8))
+			if rn != 0 {
+				t.Fatalf("peer Read after ResetOnDisconnect n = %d, want 0", rn)
+			}
+			assertOpError(t, rerr, "read", syscall.ECONNRESET)
+		})
+	})
+
+	t.Run("ResetOnDisconnectWinsOverConcurrentClose", func(t *testing.T) {
+		for range 32 {
+			synctest.Test(t, func(t *testing.T) {
+				peer, local := wiretest.NewPipePair()
+				defer peer.Close()
+
+				fc := wiretest.WrapConn(local, wiretest.StreamFault{
+					DisconnectAfterBytes: 4,
+					ResetOnDisconnect:    true,
+					Direction:            wiretest.DirOutbound,
+				})
+
+				readDone := make(chan struct{})
+				go func() {
+					defer close(readDone)
+					if _, err := fc.Read(make([]byte, 4)); errors.Is(err, wiretest.ErrDisconnected) {
+						_ = fc.Close()
+					}
+				}()
+				synctest.Wait()
+
+				if _, err := fc.Write([]byte("abcd")); err != nil {
+					t.Fatalf("Write: %v", err)
+				}
+				<-readDone
+				_ = fc.Close()
+
+				rn, rerr := peer.Read(make([]byte, 8))
+				if rn != 0 {
+					t.Fatalf("peer Read got %d bytes after ResetOnDisconnect, want 0", rn)
+				}
+				assertOpError(t, rerr, "read", syscall.ECONNRESET)
+			})
+		}
+	})
+
+	t.Run("DecoratorOverUnsupportedResetFallsBackToClose", func(t *testing.T) {
+		type decoratedFaultConn struct{ *wiretest.FaultConn }
+
+		synctest.Test(t, func(t *testing.T) {
+			peer, local := net.Pipe()
+			defer peer.Close()
+
+			inner := wiretest.WrapConn(local, wiretest.StreamFault{})
+			outer := wiretest.WrapConn(decoratedFaultConn{inner}, wiretest.StreamFault{
+				DisconnectAfterBytes: 3,
+				ResetOnDisconnect:    true,
+				Direction:            wiretest.DirOutbound,
+			})
+			defer outer.Close()
+
+			if err := outer.Reset(); !errors.Is(err, errors.ErrUnsupported) {
+				t.Fatalf("decorated outer.Reset = %v, want ErrUnsupported", err)
+			}
+
+			readAllCh := make(chan []byte, 1)
+			go func() {
+				b, _ := io.ReadAll(peer)
+				readAllCh <- b
+			}()
+
+			n, err := outer.Write([]byte("abcdef"))
+			if n != 3 || !errors.Is(err, wiretest.ErrDisconnected) {
+				t.Fatalf("Write = (%d, %v), want (3, ErrDisconnected)", n, err)
+			}
+			if got := string(<-readAllCh); got != "abc" {
+				t.Fatalf("peer saw %q, want abc", got)
+			}
+		})
+	})
+
+	t.Run("ResetOnDisconnectFallsBackToCloseOnNetPipe", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			peer, local := net.Pipe()
+			defer peer.Close()
+
+			fc := wiretest.WrapConn(local, wiretest.StreamFault{
+				DisconnectAfterBytes: 3,
+				ResetOnDisconnect:    true,
+				Direction:            wiretest.DirOutbound,
+			})
+			defer fc.Close()
+
+			readAllCh := make(chan []byte, 1)
+			go func() {
+				b, _ := io.ReadAll(peer)
+				readAllCh <- b
+			}()
+
+			n, err := fc.Write([]byte("abcdef"))
+			if n != 3 || !errors.Is(err, wiretest.ErrDisconnected) {
+				t.Fatalf("Write = (%d, %v), want (3, ErrDisconnected)", n, err)
+			}
+			if got := string(<-readAllCh); got != "abc" {
+				t.Fatalf("peer saw %q, want abc", got)
+			}
+		})
+	})
+
+	t.Run("UnsupportedUnderlyingConnLeavesStateUnchanged", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			peer, local := net.Pipe()
+			defer peer.Close()
+			defer local.Close()
+
+			fc := wiretest.WrapConn(local, wiretest.StreamFault{})
+			if err := fc.Reset(); !errors.Is(err, errors.ErrUnsupported) {
+				t.Fatalf("Reset on net.Pipe = %v, want ErrUnsupported", err)
+			}
+
+			go func() { _, _ = peer.Write([]byte("ok")) }()
+			buf := make([]byte, 2)
+			if _, err := io.ReadFull(fc, buf); err != nil || string(buf) != "ok" {
+				t.Fatalf("Read after ErrUnsupported = (%q, %v), want ok", buf, err)
 			}
 		})
 	})

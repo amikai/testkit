@@ -9,6 +9,7 @@ import (
 	"os"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -20,6 +21,7 @@ type pipeStreamConn interface {
 	net.Conn
 	CloseRead() error
 	CloseWrite() error
+	Reset() error
 	SetReadBufferSize(int) error
 }
 
@@ -135,8 +137,8 @@ func NewPipePair() (srv, cli *PipeConn) {
 
 func newPipePair(bufSize int) (srv, cli *PipeConn) {
 	size := normalizeBufferSize(bufSize)
-	hSrvToCli := newPipeHalf(size)
-	hCliToSrv := newPipeHalf(size)
+	hSrvToCli := newPipeHalf(size, 0)
+	hCliToSrv := newPipeHalf(size, 1)
 	srv = &PipeConn{r: hCliToSrv, w: hSrvToCli}
 	cli = &PipeConn{r: hSrvToCli, w: hCliToSrv}
 	return srv, cli
@@ -154,10 +156,12 @@ type PipeConn struct {
 }
 
 // Read reads from the connection's inbound half, draining any buffered bytes
-// written before peer CloseWrite or Close before returning io.EOF. Error
-// checks prioritize local read close (net.ErrClosed), then an expired read
-// deadline (os.ErrDeadlineExceeded, even if unread data or peer close is
-// present), before reading buffered data or returning io.EOF.
+// written before peer CloseWrite or Close before returning io.EOF. If the peer
+// aborted the connection with Reset, unread buffered bytes are discarded and
+// Read returns syscall.ECONNRESET. Error checks prioritize local read close
+// (net.ErrClosed), then an expired read deadline (os.ErrDeadlineExceeded, even
+// if unread data or peer close/reset is present), then peer Reset
+// (syscall.ECONNRESET), before reading buffered data or returning io.EOF.
 func (c *PipeConn) Read(b []byte) (int, error) {
 	n, err := c.r.read(b)
 	if err != nil && err != io.EOF {
@@ -169,10 +173,10 @@ func (c *PipeConn) Read(b []byte) (int, error) {
 // Write writes p to the peer's inbound half, blocking when the peer's read
 // buffer is full until space is drained, buffer size grows, a deadline expires,
 // or either side closes. Error checks prioritize local write close
-// (net.ErrClosed), then peer read close (io.ErrClosedPipe), then an expired
-// write deadline (os.ErrDeadlineExceeded); concurrent Write calls serialize so
-// multi-chunk writes do not interleave, and zero-length writes observe closed
-// and deadline errors.
+// (net.ErrClosed), then peer Reset (syscall.ECONNRESET) or peer read close
+// (io.ErrClosedPipe), then an expired write deadline (os.ErrDeadlineExceeded);
+// concurrent Write calls serialize so multi-chunk writes do not interleave,
+// and zero-length writes observe closed, reset, and deadline errors.
 func (c *PipeConn) Write(p []byte) (int, error) {
 	n, err := c.w.write(p)
 	if err != nil {
@@ -204,6 +208,25 @@ func (c *PipeConn) CloseWrite() error {
 func (c *PipeConn) Close() error {
 	c.r.closeRead()
 	c.w.closeWrite()
+	return nil
+}
+
+// Reset aborts the connection like a TCP RST: it atomically closes both halves
+// locally (waking local callers with net.ErrClosed), discards buffered unread
+// bytes in both directions, and wakes peer Read and Write calls with
+// syscall.ECONNRESET instead of io.EOF or io.ErrClosedPipe. Reset is
+// idempotent and always returns nil.
+func (c *PipeConn) Reset() error {
+	first, second := c.r, c.w
+	if first.order > second.order {
+		first, second = second, first
+	}
+	first.mu.Lock()
+	second.mu.Lock()
+	c.r.resetReadLocked()
+	c.w.resetWriteLocked()
+	second.mu.Unlock()
+	first.mu.Unlock()
 	return nil
 }
 
@@ -250,11 +273,14 @@ func (c *PipeConn) SetReadBufferSize(size int) error {
 }
 
 type pipeHalf struct {
+	order         uint8
 	mu            sync.Mutex
 	buf           bytes.Buffer
 	bufMax        int
 	readClosed    bool
 	writeClosed   bool
+	readReset     bool
+	writeReset    bool
 	readClosedCh  chan struct{}
 	writeClosedCh chan struct{}
 	readable      chan struct{}
@@ -267,8 +293,9 @@ type pipeHalf struct {
 	writeFree     chan struct{}
 }
 
-func newPipeHalf(bufMax int) *pipeHalf {
+func newPipeHalf(bufMax int, order uint8) *pipeHalf {
 	return &pipeHalf{
+		order:         order,
 		bufMax:        bufMax,
 		readClosedCh:  make(chan struct{}),
 		writeClosedCh: make(chan struct{}),
@@ -295,6 +322,9 @@ func (h *pipeHalf) writeErrLocked() error {
 		return net.ErrClosed
 	}
 	if h.readClosed {
+		if h.readReset {
+			return syscall.ECONNRESET
+		}
 		return io.ErrClosedPipe
 	}
 	if !h.writeDeadline.IsZero() && !time.Now().Before(h.writeDeadline) {
@@ -334,6 +364,10 @@ func (h *pipeHalf) read(b []byte) (int, error) {
 		if err := h.localReadErrLocked(); err != nil {
 			h.mu.Unlock()
 			return 0, err
+		}
+		if h.writeReset {
+			h.mu.Unlock()
+			return 0, syscall.ECONNRESET
 		}
 		if h.buf.Len() > 0 {
 			n, _ := h.buf.Read(b)
@@ -405,6 +439,24 @@ func (h *pipeHalf) closeWrite() {
 		close(h.writeClosedCh)
 	}
 	h.mu.Unlock()
+}
+
+func (h *pipeHalf) resetReadLocked() {
+	h.readReset = true
+	h.buf = bytes.Buffer{}
+	if !h.readClosed {
+		h.readClosed = true
+		close(h.readClosedCh)
+	}
+}
+
+func (h *pipeHalf) resetWriteLocked() {
+	h.writeReset = true
+	h.buf = bytes.Buffer{}
+	if !h.writeClosed {
+		h.writeClosed = true
+		close(h.writeClosedCh)
+	}
 }
 
 func (h *pipeHalf) setBufferSize(size int) {

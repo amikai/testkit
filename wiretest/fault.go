@@ -103,6 +103,12 @@ type StreamFault struct {
 	// DirOutbound for an exact single-direction byte cutoff.
 	DisconnectAfterBytes int64
 
+	// ResetOnDisconnect aborts the underlying connection with Reset (sending
+	// syscall.ECONNRESET and discarding unread peer bytes) instead of Close
+	// when DisconnectAfterBytes triggers, if the underlying Conn implements
+	// Reset() error (such as PipeConn). Otherwise it falls back to Close.
+	ResetOnDisconnect bool
+
 	// Direction selects which traffic direction this fault affects.
 	Direction Direction
 
@@ -716,14 +722,16 @@ func (f *FaultPacketConn) SetWriteDeadline(t time.Time) error {
 // FaultConn wraps a net.Conn with deterministic stream faults.
 type FaultConn struct {
 	faultGate
-	c           net.Conn
-	fault       StreamFault
-	inRNG       *rand.Rand
-	outRNG      *rand.Rand
-	baseStream  uint64
-	transferred int64
-	closeOnce   sync.Once
-	closeErr    error
+	c                net.Conn
+	fault            StreamFault
+	inRNG            *rand.Rand
+	outRNG           *rand.Rand
+	baseStream       uint64
+	transferred      int64
+	disconnectReset  bool
+	closeMu          sync.Mutex
+	closedUnderlying bool
+	closeErr         error
 
 	pending    []byte
 	pendingErr error
@@ -781,14 +789,36 @@ func (f *FaultConn) clampLenLocked(bufLen int) int {
 	return limit
 }
 
-func (f *FaultConn) closeUnderlying() error {
-	f.closeOnce.Do(func() { f.closeErr = f.c.Close() })
-	return f.closeErr
+func (f *FaultConn) teardownUnderlying(useReset, allowFallback bool) (bool, error) {
+	f.closeMu.Lock()
+	defer f.closeMu.Unlock()
+	if f.closedUnderlying {
+		return true, f.closeErr
+	}
+	if useReset {
+		if rc, ok := f.c.(resetterConn); ok {
+			err := rc.Reset()
+			if !errors.Is(err, errors.ErrUnsupported) {
+				f.closedUnderlying = true
+				f.closeErr = err
+				return true, err
+			}
+			if !allowFallback {
+				return false, err
+			}
+		} else if !allowFallback {
+			return false, fmt.Errorf("wiretest: underlying conn does not support Reset: %w", errors.ErrUnsupported)
+		}
+	}
+	f.closedUnderlying = true
+	f.closeErr = f.c.Close()
+	return true, f.closeErr
 }
 
 func (f *FaultConn) recordTransferred(inbound bool, n int) {
 	f.mu.Lock()
 	needClose := false
+	useReset := false
 	dirMatch := f.fault.Direction.outbound()
 	if inbound {
 		dirMatch = f.fault.Direction.inbound()
@@ -797,11 +827,15 @@ func (f *FaultConn) recordTransferred(inbound bool, n int) {
 		f.transferred += int64(n)
 		if f.transferred >= f.fault.DisconnectAfterBytes {
 			needClose = f.disconnectLocked()
+			if needClose {
+				f.disconnectReset = f.fault.ResetOnDisconnect
+				useReset = f.disconnectReset
+			}
 		}
 	}
 	f.mu.Unlock()
 	if needClose {
-		_ = f.closeUnderlying()
+		_, _ = f.teardownUnderlying(useReset, true)
 	}
 }
 
@@ -953,19 +987,44 @@ func (f *FaultConn) Write(p []byte) (int, error) {
 // DisconnectAfterBytes closed it earlier.
 func (f *FaultConn) Close() error {
 	f.mu.Lock()
+	useReset := f.disconnectReset
 	f.closeLocked()
 	f.pending = nil
 	f.pendingErr = nil
 	f.deliverAt = time.Time{}
 	f.mu.Unlock()
-	return f.closeUnderlying()
+	_, err := f.teardownUnderlying(useReset, true)
+	return err
 }
 
 type (
 	readCloserConn  interface{ CloseRead() error }
 	writeCloserConn interface{ CloseWrite() error }
+	resetterConn    interface{ Reset() error }
 	readBufferSizer interface{ SetReadBufferSize(int) error }
 )
+
+// Reset aborts the connection by forwarding Reset to the underlying net.Conn
+// when supported, marking FaultConn closed, discarding any staged FaultConn
+// read buffers, and waking pending operations with net.ErrClosed. The peer
+// observes syscall.ECONNRESET and loses unread buffered data. Like Close, the
+// underlying Close or Reset runs at most once and its result is cached. If the
+// underlying Conn does not implement Reset() error or returns
+// errors.ErrUnsupported, Reset returns that error and leaves FaultConn state
+// unchanged.
+func (f *FaultConn) Reset() error {
+	closed, err := f.teardownUnderlying(true, false)
+	if !closed {
+		return err
+	}
+	f.mu.Lock()
+	f.closeLocked()
+	f.pending = nil
+	f.pendingErr = nil
+	f.deliverAt = time.Time{}
+	f.mu.Unlock()
+	return err
+}
 
 // CloseRead forwards CloseRead to the underlying net.Conn and, on success,
 // marks the inbound half of FaultConn closed, discards any staged FaultConn

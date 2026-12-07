@@ -11,8 +11,9 @@
 // NewPipeListener returns a net.Listener whose Accept and DialContext methods
 // pair callers over buffered, full-duplex PipeConn streams, and NewPipePair
 // creates a connected pair directly. Each direction starts with a
-// DefaultPipeBufferSize (64 KiB) read buffer, supports TCP-style CloseRead and
-// CloseWrite half-close, and exposes SetReadBufferSize to tune backpressure
+// DefaultPipeBufferSize (64 KiB) read buffer, supports TCP-style CloseRead,
+// CloseWrite, and abrupt Reset (delivering syscall.ECONNRESET and discarding
+// unread peer bytes), and exposes SetReadBufferSize to tune backpressure
 // dynamically. Writes buffer up to the peer's read buffer limit before blocking
 // durably inside a testing/synctest bubble, so synchronous echo peers and
 // write-before-read loops work without deadlocking even with
