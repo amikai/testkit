@@ -16,6 +16,36 @@ import (
 	"github.com/amikai/testkit/wiretest"
 )
 
+func Example() {
+	ln := wiretest.WrapListener(wiretest.NewPipeListener(), wiretest.StreamFault{
+		MaxSegment: 8,
+	})
+	defer ln.Close()
+
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = io.WriteString(conn, "hello from wiretest")
+	}()
+
+	cli, err := ln.DialContext(context.Background(), "tcp", ln.Addr().String())
+	if err != nil {
+		panic(err)
+	}
+	defer cli.Close()
+
+	body, err := io.ReadAll(cli)
+	if err != nil {
+		panic(err)
+	}
+	fmt.Println(string(body))
+	// Output:
+	// hello from wiretest
+}
+
 func ExampleWrapPacketConn_syslogClient() {
 	srvConn, cliConn := wiretest.NewPacketPair(5140, 5141)
 	defer cliConn.Close()

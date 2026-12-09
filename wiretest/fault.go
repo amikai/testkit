@@ -1015,8 +1015,9 @@ type (
 // observes [syscall.ECONNRESET] and loses unread buffered data. Like
 // [FaultConn.Close], the underlying Close or Reset runs at most once and its
 // result is cached. If the underlying Conn does not implement Reset() error or
-// returns [errors.ErrUnsupported], Reset returns that error and leaves
-// [FaultConn] state unchanged.
+// its Reset returns an error matching [errors.ErrUnsupported], Reset returns an
+// error wrapping [errors.ErrUnsupported] and leaves [FaultConn] state
+// unchanged.
 func (f *FaultConn) Reset() error {
 	closed, err := f.teardownUnderlying(true, false)
 	if !closed {

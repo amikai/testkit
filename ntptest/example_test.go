@@ -10,7 +10,7 @@ import (
 	"github.com/amikai/testkit/ntptest"
 )
 
-func ExampleServer_SetOffset() {
+func Example() {
 	srv := ntptest.NewServer()
 	defer srv.Close()
 

@@ -10,7 +10,7 @@ import (
 	"github.com/amikai/testkit/syslogtest"
 )
 
-func ExampleNewUDPServer() {
+func Example() {
 	srv := syslogtest.NewUDPServer()
 	defer srv.Close()
 
@@ -63,4 +63,21 @@ func ExampleNewTLSServer() {
 	fmt.Println(msgs[0].Framing, msgs[0].Msg)
 	// Output:
 	// octet-counting hello
+}
+
+func ExampleParseMessage() {
+	m5424, err := syslogtest.ParseMessage([]byte(`<165>1 2026-12-02T19:40:00Z host app 123 ID47 - started`))
+	if err != nil {
+		panic(err)
+	}
+	m3164, err := syslogtest.ParseMessage([]byte(`<34>Oct 11 22:14:15 mymachine su[42]: failed login`))
+	if err != nil {
+		panic(err)
+	}
+
+	fmt.Println(m5424.Format, m5424.AppName, m5424.MsgID, m5424.Msg)
+	fmt.Println(m3164.Format, m3164.Timestamp.Year(), m3164.AppName, m3164.ProcID, m3164.Msg)
+	// Output:
+	// rfc5424 app ID47 started
+	// rfc3164 0 su 42 failed login
 }

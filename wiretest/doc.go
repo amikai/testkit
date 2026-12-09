@@ -1,5 +1,6 @@
 // Package wiretest provides in-memory network transports and deterministic
-// fault wrappers for [testing/synctest] network tests.
+// fault wrappers for network tests, including [testing/synctest] virtual-clock
+// tests.
 //
 // # Architecture
 //
@@ -18,7 +19,9 @@
 //
 // # Bubble creation rules
 //
-// Create every transport and fault wrapper inside the [testing/synctest.Test]
-// callback that uses it. Internal channels and timers bind to the bubble that
-// creates them, and crossing a bubble boundary panics under [testing/synctest].
+// Transports and fault wrappers also work outside a bubble with real timers.
+// When used inside a [testing/synctest] bubble, create every transport and
+// fault wrapper inside the [testing/synctest.Test] callback that uses it.
+// Internal channels and timers bind to the bubble that creates them, and
+// crossing a bubble boundary panics under [testing/synctest].
 package wiretest

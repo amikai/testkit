@@ -36,7 +36,7 @@ type serverConfig struct {
 }
 
 // Exchange describes a received NTP client request and its mutable reply plan
-// passed to a [Server] OnPacket hook set via [Server.SetOnPacket].
+// passed to the hook set by [Server.SetOnPacket].
 //
 // Hooks run concurrently across per-packet goroutines. Do not block, do not
 // call [Server.Close], and do not retain [*Exchange] after the hook returns.
@@ -60,8 +60,9 @@ type Exchange struct {
 	rawResp []byte
 }
 
-// Drop discards the request and skips ProcessingDelay and toClient delay.
-// The last call among Drop, [Exchange.Kiss], and [Exchange.SendRaw] wins.
+// Drop discards the request and skips ProcessingDelay and the toClient delay
+// set by [Server.SetNetworkDelay]. The last call among Drop, [Exchange.Kiss],
+// and [Exchange.SendRaw] wins.
 func (e *Exchange) Drop() {
 	e.action = actionDrop
 	e.rawResp = nil
@@ -108,8 +109,7 @@ func (e *Exchange) SendRaw(b []byte) {
 //
 // [NewServer], [NewTestServer], and [Server.Start] with a nil [Server.Conn]
 // bind real UDP sockets and must not be used inside a [testing/synctest]
-// bubble. Inject a custom [net.PacketConn] via [NewUnstartedServer] and
-// [Server.Conn] before calling [Server.Start].
+// bubble. See the package documentation for use inside a bubble.
 type Server struct {
 	// Addr is the dialable UDP address populated by [Server.Start] (read-only
 	// afterward). Unspecified addresses rewrite to 127.0.0.1:<port> or
@@ -144,8 +144,9 @@ func NewServer() *Server {
 }
 
 // NewTestServer starts a [Server] bound to t, registers [Server.Close] with
-// t.Cleanup, and reports OnPacket panics and unexpected socket errors via
-// t.Errorf. Do not call inside a [testing/synctest] bubble.
+// t.Cleanup, reports panics in the hook set by [Server.SetOnPacket] and
+// unexpected socket errors via t.Errorf, and logs discarded datagrams via
+// t.Logf. Do not call inside a [testing/synctest] bubble.
 func NewTestServer(t testing.TB) *Server {
 	t.Helper()
 	s := NewUnstartedServer()

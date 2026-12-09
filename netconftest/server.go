@@ -55,10 +55,7 @@ const (
 //
 // [NewServer], [NewTestServer], and [Server.Start] with a nil [Server.Listener]
 // bind real OS sockets and must not be used inside a [testing/synctest] bubble.
-// Inside a bubble, construct a server with [NewUnstartedServer], assign a
-// [github.com/amikai/testkit/wiretest.PipeListener] to [Server.Listener] before
-// calling [Server.Start], and dial with
-// [github.com/amikai/testkit/wiretest.PipeListener.DialContext].
+// See the package documentation for use inside a bubble.
 type Server struct {
 	// Addr is the dialable address populated by [Server.Start].
 	Addr string

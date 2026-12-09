@@ -42,8 +42,8 @@ func normalizeBufferSize(size int) int {
 // [PipeListener.DialContext] methods pair callers over buffered, full-duplex
 // [PipeConn] streams. [PipeListener.Accept] and [PipeListener.DialContext]
 // block only on channels, so they are durably blocking inside a
-// [testing/synctest] bubble and let the bubble's fake clock advance. Create the
-// listener inside the bubble that uses it.
+// [testing/synctest] bubble and let the bubble's fake clock advance. When used
+// inside a [testing/synctest] bubble, create the listener inside that bubble.
 type PipeListener struct {
 	accept  chan net.Conn
 	closed  chan struct{}

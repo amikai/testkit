@@ -10,7 +10,7 @@ import (
 	"github.com/amikai/testkit/radiustest"
 )
 
-func ExampleServer_SetUser() {
+func Example() {
 	const secret = "testing123"
 	srv := radiustest.NewServer(secret)
 	defer srv.Close()

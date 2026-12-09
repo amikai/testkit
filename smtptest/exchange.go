@@ -7,8 +7,8 @@ import (
 	"time"
 )
 
-// Stage identifies the protocol point at which an Exchange is offered to the
-// OnExchange hook.
+// Stage identifies the protocol point at which an [Exchange] is offered to the
+// hook set by [Server.SetOnExchange].
 type Stage uint8
 
 const (
@@ -96,9 +96,9 @@ const (
 	actRaw
 )
 
-// Exchange describes one pending server reply passed to the OnExchange hook
-// set via [Server.SetOnExchange]. Reply holds the reply the server would send;
-// the hook may replace it or choose a wire fault.
+// Exchange describes one pending server reply passed to the hook set by
+// [Server.SetOnExchange]. Reply holds the reply the server would send; the
+// hook may replace it or choose a wire fault.
 //
 // Session fields (Helo, AuthUser, TLS, From, To) describe the state before
 // the command takes effect. AUTH payloads are redacted from Line and Arg.

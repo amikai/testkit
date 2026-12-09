@@ -1,6 +1,9 @@
 // Package netconftest provides an in-process NETCONF server (RFC 6241) over the
 // SSH "netconf" subsystem (RFC 6242) for testing NETCONF clients.
 //
+// Use [NewTestServer] in tests, [NewServer] without a [testing.TB], and
+// [NewUnstartedServer] to configure fields before [Server.Start].
+//
 // # Sessions and framing
 //
 // Each SSH channel that requests the "netconf" subsystem starts one NETCONF
@@ -35,9 +38,8 @@
 //
 // # testing/synctest
 //
-// Inside a [testing/synctest] bubble, construct a [Server] with
-// [NewUnstartedServer], assign a
-// [github.com/amikai/testkit/wiretest.PipeListener] to [Server.Listener] before
-// calling [Server.Start], and dial through
-// [github.com/amikai/testkit/wiretest.PipeListener.DialContext].
+// Inside a [testing/synctest] bubble, use the in-memory transports from
+// [github.com/amikai/testkit/wiretest]. Construct a [Server] with
+// [NewUnstartedServer], assign a wiretest.PipeListener to [Server.Listener]
+// before calling [Server.Start], and dial through its DialContext method.
 package netconftest

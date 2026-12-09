@@ -18,19 +18,16 @@ import (
 // Server is an in-process SMTP server test double for testing SMTP clients.
 // It accepts mail over plaintext TCP, STARTTLS (RFC 3207), implicit TLS
 // (RFC 8314), or an injected [net.Listener], records every accepted message,
-// and offers protocol replies to an OnExchange hook for fault injection.
-// Replies to framing errors and over-long command and AUTH continuation lines
-// bypass the hook; an over-long message line is reported at [StageDataEnd]. See
-// [Server.SetOnExchange].
+// and offers protocol replies to the hook set by [Server.SetOnExchange] for
+// fault injection. Replies to framing errors and over-long command and AUTH
+// continuation lines bypass the hook; an over-long message line is reported at
+// [StageDataEnd].
 //
 // [NewServer], [NewTestServer], [NewSTARTTLSServer], [NewTestSTARTTLSServer],
 // [NewTLSServer], [NewTestTLSServer], and [Server.Start] or [Server.StartTLS]
 // with a nil [Server.Listener], bind real OS sockets and must not be used
-// inside a [testing/synctest] bubble. Inside a bubble, construct a server with
-// [NewUnstartedServer], assign a
-// [github.com/amikai/testkit/wiretest.PipeListener] to [Server.Listener] before
-// calling [Server.Start] or [Server.StartTLS], and dial with
-// [github.com/amikai/testkit/wiretest.PipeListener.DialContext].
+// inside a [testing/synctest] bubble. See the package documentation for use
+// inside a bubble.
 type Server struct {
 	// Addr is the dialable address populated by [Server.Start] or
 	// [Server.StartTLS] (read-only afterward). Unspecified IP addresses rewrite
@@ -117,9 +114,10 @@ func NewServer() *Server {
 }
 
 // NewTestServer starts a plaintext loopback [Server] bound to t, registers
-// [Server.Close] with t.Cleanup, reports OnExchange panics and unexpected
-// errors via t.Errorf, and logs per-connection failure transcripts via t.Logf
-// if the test fails. Do not call inside a [testing/synctest] bubble.
+// [Server.Close] with t.Cleanup, reports panics in the hook set by
+// [Server.SetOnExchange] and unexpected errors via t.Errorf, and logs
+// per-connection failure transcripts via t.Logf if the test fails. Do not call
+// inside a [testing/synctest] bubble.
 func NewTestServer(t testing.TB) *Server {
 	t.Helper()
 	s := newTestServer(t)

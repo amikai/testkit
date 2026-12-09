@@ -24,6 +24,7 @@ var defaultRefID = ReferenceID{'L', 'O', 'C', 'L'}
 // LeapIndicator is the 2-bit leap-second warning indicator in an NTP header.
 type LeapIndicator uint8
 
+// The leap indicator values defined by RFC 5905 §7.3.
 const (
 	LeapNoWarning LeapIndicator = 0
 	LeapAddSecond LeapIndicator = 1
@@ -34,6 +35,7 @@ const (
 // Mode is the 3-bit association mode in an NTP header.
 type Mode uint8
 
+// The association mode values defined by RFC 5905 §7.3.
 const (
 	ModeReserved         Mode = 0
 	ModeSymmetricActive  Mode = 1

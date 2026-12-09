@@ -1,7 +1,12 @@
 // Package smtptest provides an in-process SMTP server test double for testing
 // SMTP clients.
 //
-// # Protocol scope
+// Use [NewTestServer], [NewTestSTARTTLSServer], or [NewTestTLSServer] in tests,
+// [NewServer], [NewSTARTTLSServer], or [NewTLSServer] without a [testing.TB],
+// and [NewUnstartedServer] to configure fields before [Server.Start] or
+// [Server.StartTLS].
+//
+// # Scope
 //
 // [Server] implements RFC 5321 commands (greeting, EHLO, HELO, MAIL including
 // the null reverse-path, RCPT, DATA, RSET, NOOP, QUIT, VRFY returning 252, and
@@ -61,13 +66,12 @@
 //
 // # testing/synctest
 //
-// Inside a [testing/synctest] bubble, construct a [Server] with
-// [NewUnstartedServer], assign a
-// [github.com/amikai/testkit/wiretest.PipeListener] (optionally wrapped with
-// [github.com/amikai/testkit/wiretest.WrapListener]) to [Server.Listener]
-// before calling [Server.Start] or [Server.StartTLS], and dial through
-// [github.com/amikai/testkit/wiretest.PipeListener.DialContext]. For implicit
-// TLS, wrap the dialed connection with [crypto/tls.Client] and
+// Inside a [testing/synctest] bubble, use the in-memory transports from
+// [github.com/amikai/testkit/wiretest]. Construct a [Server] with
+// [NewUnstartedServer], assign a wiretest.PipeListener (optionally wrapped with
+// wiretest.WrapListener) to [Server.Listener] before calling [Server.Start] or
+// [Server.StartTLS], and dial through its DialContext method. For implicit TLS,
+// wrap the dialed connection with [crypto/tls.Client] and
 // [Server.ClientTLSConfig]. A server from [NewUnstartedServer] has no test
 // bound to it and records no transcripts.
 package smtptest

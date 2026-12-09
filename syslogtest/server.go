@@ -26,9 +26,8 @@ const readBufferSize = 65536
 // [NewUDPServer], [NewTCPServer], [NewTLSServer], [NewTestUDPServer],
 // [NewTestTCPServer], [NewTestTLSServer], and [Server.Start] with no injected
 // endpoint bind real OS sockets and must not be used inside a
-// [testing/synctest] bubble. Construct a server with [NewUnstartedServer] and
-// assign an in-memory [Server.PacketConn] or [Server.Listener] inside the
-// bubble before calling [Server.Start].
+// [testing/synctest] bubble. See the package documentation for use inside a
+// bubble.
 type Server struct {
 	// Addr is the dialable address populated by [Server.Start] (read-only
 	// afterward). Unspecified IP addresses rewrite to 127.0.0.1:<port> or
@@ -84,8 +83,10 @@ func NewUDPServer() *Server {
 }
 
 // NewTestUDPServer starts a loopback UDP [Server] bound to t, registers
-// [Server.Close] with t.Cleanup, and reports unexpected errors and OnMessage
-// panics via t.Errorf. Do not call inside a [testing/synctest] bubble.
+// [Server.Close] with t.Cleanup, reports unexpected errors and panics in the
+// hook set by [Server.SetOnMessage] via t.Errorf, and logs connection and
+// framing diagnostics via t.Logf. Do not call inside a [testing/synctest]
+// bubble.
 func NewTestUDPServer(t testing.TB) *Server {
 	t.Helper()
 	s := NewUnstartedServer()
@@ -105,8 +106,10 @@ func NewTCPServer() *Server {
 }
 
 // NewTestTCPServer starts a loopback TCP [Server] bound to t, registers
-// [Server.Close] with t.Cleanup, and reports unexpected errors and OnMessage
-// panics via t.Errorf. Do not call inside a [testing/synctest] bubble.
+// [Server.Close] with t.Cleanup, reports unexpected errors and panics in the
+// hook set by [Server.SetOnMessage] via t.Errorf, and logs connection and
+// framing diagnostics via t.Logf. Do not call inside a [testing/synctest]
+// bubble.
 func NewTestTCPServer(t testing.TB) *Server {
 	t.Helper()
 	s := NewUnstartedServer()
@@ -129,8 +132,10 @@ func NewTLSServer() *Server {
 }
 
 // NewTestTLSServer starts a loopback TLS [Server] bound to t, registers
-// [Server.Close] with t.Cleanup, and reports unexpected errors and OnMessage
-// panics via t.Errorf. Do not call inside a [testing/synctest] bubble.
+// [Server.Close] with t.Cleanup, reports unexpected errors and panics in the
+// hook set by [Server.SetOnMessage] via t.Errorf, and logs connection and
+// framing diagnostics via t.Logf. Do not call inside a [testing/synctest]
+// bubble.
 func NewTestTLSServer(t testing.TB) *Server {
 	t.Helper()
 	s := NewUnstartedServer()

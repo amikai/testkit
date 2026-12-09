@@ -2,6 +2,11 @@
 // ([Agent] and [TrapReceiver]) and an ASN.1 BER wire codec using only the Go
 // standard library.
 //
+// Use [NewTestAgent] and [NewTestTrapReceiver] in tests, [NewAgent] and
+// [NewTrapReceiver] without a [testing.TB], and [NewUnstartedAgent] or
+// [NewUnstartedTrapReceiver] to configure fields before [Agent.Start] or
+// [TrapReceiver.Start].
+//
 // # Scope
 //
 // [Agent] serves Get, GetNext, GetBulk, and atomic two-phase Set over UDP for
@@ -20,10 +25,11 @@
 //
 // # testing/synctest
 //
-// Inside a [testing/synctest] bubble, construct an [Agent] or [TrapReceiver]
+// Inside a [testing/synctest] bubble, use the in-memory transports from
+// [github.com/amikai/testkit/wiretest]. Construct an [Agent] or [TrapReceiver]
 // with [NewUnstartedAgent] or [NewUnstartedTrapReceiver] and assign an endpoint
-// from [github.com/amikai/testkit/wiretest.NewPacketPair] to [Agent.Conn] or
-// [TrapReceiver.Conn] before calling [Agent.Start] or [TrapReceiver.Start].
-// Wrap the endpoint with [github.com/amikai/testkit/wiretest.WrapPacketConn] to
-// inject deterministic delay, jitter, drops, or truncation.
+// from wiretest.NewPacketPair to [Agent.Conn] or [TrapReceiver.Conn] before
+// calling [Agent.Start] or [TrapReceiver.Start]. Wrap the endpoint with
+// wiretest.WrapPacketConn to inject deterministic delay, jitter, drops, or
+// truncation.
 package snmptest
