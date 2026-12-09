@@ -239,17 +239,17 @@ func (h *V3Header) Clone() *V3Header {
 
 // Packet represents a decoded SNMPv1, SNMPv2c, or SNMPv3 message.
 type Packet struct {
-	Version        Version
-	Community      string
-	PDUType        PDUType
-	RequestID      int32
-	ErrorStatus    ErrorStatus
-	ErrorIndex     int32
-	NonRepeaters   int32
-	MaxRepetitions int32
-	VarBinds       []VarBind
-	TrapV1         *V1TrapPDU
-	V3             *V3Header
+	Version        Version     // SNMP protocol version on the wire
+	Community      string      // SNMPv1 and SNMPv2c only
+	PDUType        PDUType     // ASN.1 PDU tag
+	RequestID      int32       // request identifier (unused for [PDUTrapV1])
+	ErrorStatus    ErrorStatus // error-status (unused for [PDUGetBulkRequest] and [PDUTrapV1])
+	ErrorIndex     int32       // 1-based error-index (unused for [PDUGetBulkRequest] and [PDUTrapV1])
+	NonRepeaters   int32       // [PDUGetBulkRequest] only
+	MaxRepetitions int32       // [PDUGetBulkRequest] only
+	VarBinds       []VarBind   // variable bindings
+	TrapV1         *V1TrapPDU  // non-nil for [PDUTrapV1] only
+	V3             *V3Header   // non-nil for [Version3] only
 }
 
 // Clone returns an independent deep copy of p.

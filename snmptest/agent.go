@@ -14,7 +14,7 @@ import (
 )
 
 // Exchange describes a received SNMP request and its mutable reply plan passed
-// to an [Agent] OnPacket hook set via [Agent.SetOnPacket].
+// to the hook set by [Agent.SetOnPacket].
 //
 // Hooks run concurrently across per-packet goroutines. Do not block, do not
 // call [Agent.Close], and do not retain [*Exchange] after the hook returns.
@@ -63,15 +63,15 @@ func (e *Exchange) SetError(status ErrorStatus, index int32) {
 	e.rawResp = nil
 }
 
-// RecordedRequest captures a request received by an Agent.
+// RecordedRequest captures a request received by an [Agent].
 type RecordedRequest struct {
-	Seq           int
-	ReceivedAt    time.Time
-	RemoteAddr    netip.AddrPort
-	Packet        Packet
-	Raw           []byte
-	Authenticated bool
-	IsDiscovery   bool
+	Seq           int            // 1-based monotonic sequence since [Agent.Start]
+	ReceivedAt    time.Time      // UTC arrival time recorded by the agent
+	RemoteAddr    netip.AddrPort // unmapped sender address and port
+	Packet        Packet         // decoded SNMP request (header-only when SNMPv3 decryption failed)
+	Raw           []byte         // full received datagram bytes
+	Authenticated bool           // true if community or SNMPv3 USM credentials matched
+	IsDiscovery   bool           // true for SNMPv3 empty-engineID discovery probes
 }
 
 func cloneRecordedRequest(r RecordedRequest) RecordedRequest {
@@ -86,8 +86,7 @@ func cloneRecordedRequest(r RecordedRequest) RecordedRequest {
 //
 // [NewAgent], [NewTestAgent], and [Agent.Start] with a nil [Agent.Conn] bind
 // real UDP sockets and must not be used inside a [testing/synctest] bubble.
-// Inject an in-memory [net.PacketConn] via [NewUnstartedAgent] and [Agent.Conn]
-// before calling [Agent.Start].
+// See the package documentation for use inside a bubble.
 type Agent struct {
 	// Addr is the dialable UDP address populated by [Agent.Start] (read-only
 	// afterward). Unspecified addresses rewrite to 127.0.0.1:<port> or
@@ -137,8 +136,9 @@ func NewAgent() *Agent {
 }
 
 // NewTestAgent starts an [Agent] bound to t, registers [Agent.Close] with
-// t.Cleanup, and reports OnPacket panics and unexpected socket errors via
-// t.Errorf. Do not call inside a [testing/synctest] bubble.
+// t.Cleanup, reports panics in the hook set by [Agent.SetOnPacket] and
+// unexpected socket errors via t.Errorf, and logs discarded datagrams via
+// t.Logf. Do not call inside a [testing/synctest] bubble.
 func NewTestAgent(t testing.TB) *Agent {
 	t.Helper()
 	a := NewUnstartedAgent()
@@ -259,8 +259,8 @@ func (a *Agent) SetOID(oid OID, v Value) {
 }
 
 // SetReadOnly stores a read-only static value at oid. SNMP SetRequests targeting
-// oid fail with [ErrNotWritable] (v2c/v3) or [ErrReadOnly] (v1). It panics if
-// oid is invalid.
+// oid fail with error-status [ErrNotWritable] (v2c/v3) or [ErrReadOnly] (v1).
+// It panics if oid is invalid.
 func (a *Agent) SetReadOnly(oid string, v Value) {
 	parsed := MustParseOID(oid)
 	a.mu.Lock()
@@ -464,7 +464,7 @@ func (a *Agent) WaitForRequest(ctx context.Context, pred func(RecordedRequest) b
 		}
 
 		if closed {
-			return RecordedRequest{}, fmt.Errorf("snmptest: WaitForRequest aborted: %w", ErrClosed)
+			return RecordedRequest{}, fmt.Errorf("snmptest: WaitForRequest aborted: %w: %w", ErrClosed, net.ErrClosed)
 		}
 		if serveErr != nil {
 			return RecordedRequest{}, fmt.Errorf("snmptest: WaitForRequest aborted: %w", serveErr)

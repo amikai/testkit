@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"net"
 	"net/netip"
 	"testing"
 	"time"
@@ -431,8 +432,8 @@ func TestTrapReceiverMalformedResetWaitForAndPanic(t *testing.T) {
 	}()
 	time.Sleep(10 * time.Millisecond)
 	recv.Close()
-	if err := <-closeErrCh; !errors.Is(err, ErrClosed) {
-		t.Fatalf("WaitFor on Close = %v, want ErrClosed", err)
+	if err := <-closeErrCh; !errors.Is(err, ErrClosed) || !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("WaitFor on Close = %v, want ErrClosed and net.ErrClosed", err)
 	}
 
 	spy.mu.Lock()

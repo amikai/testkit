@@ -20,27 +20,27 @@ var (
 )
 
 // Trap represents an SNMPv1 Trap, SNMPv2c/v3 Trap, or SNMPv2c/v3 Inform
-// captured by a TrapReceiver.
+// captured by a [TrapReceiver].
 type Trap struct {
-	Seq           int
-	ReceivedAt    time.Time
-	RemoteAddr    netip.AddrPort
-	Version       Version
-	PDUType       PDUType
-	Community     string
-	UserName      string
-	SecurityLevel SecurityLevel
-	EngineID      []byte
-	RequestID     int32
-	SysUpTime     uint32
-	TrapOID       OID
-	Enterprise    OID
-	AgentAddr     netip.Addr
-	GenericTrap   int32
-	SpecificTrap  int32
-	VarBinds      []VarBind
-	Raw           []byte
-	ParseErr      error
+	Seq           int            // 1-based monotonic sequence since [TrapReceiver.Start]
+	ReceivedAt    time.Time      // UTC arrival time recorded by the receiver
+	RemoteAddr    netip.AddrPort // unmapped sender address and port
+	Version       Version        // SNMP protocol version on the wire
+	PDUType       PDUType        // PDU tag ([PDUTrapV1], [PDUTrapV2], or [PDUInformRequest])
+	Community     string         // SNMPv1 and SNMPv2c only
+	UserName      string         // SNMPv3 only
+	SecurityLevel SecurityLevel  // SNMPv3 only
+	EngineID      []byte         // SNMPv3 only
+	RequestID     int32          // SNMPv2c and SNMPv3 only
+	SysUpTime     uint32         // sysUpTime.0 varbind, or [V1TrapPDU.Timestamp] for SNMPv1
+	TrapOID       OID            // snmpTrapOID.0 varbind, or RFC 3584 mapping for SNMPv1 (nil if GenericTrap is 6 and Enterprise is empty)
+	Enterprise    OID            // SNMPv1 only
+	AgentAddr     netip.Addr     // SNMPv1 only
+	GenericTrap   int32          // SNMPv1 only
+	SpecificTrap  int32          // SNMPv1 only
+	VarBinds      []VarBind      // all varbinds as received, including sysUpTime.0 and snmpTrapOID.0 on SNMPv2c and SNMPv3
+	Raw           []byte         // full received datagram bytes
+	ParseErr      error          // non-nil for malformed datagrams or failed SNMPv3 USM verification
 }
 
 func cloneTrap(t Trap) Trap {
@@ -54,7 +54,7 @@ func cloneTrap(t Trap) Trap {
 }
 
 // TrapExchange describes a received Trap or Inform and its mutable ACK reply
-// plan passed to a [TrapReceiver] OnTrap hook set via [TrapReceiver.SetOnTrap].
+// plan passed to the hook set by [TrapReceiver.SetOnTrap].
 //
 // Hooks run concurrently across per-packet goroutines. Do not block, do not
 // call [TrapReceiver.Close], and do not retain [*TrapExchange] after returning.
@@ -106,9 +106,8 @@ func (e *TrapExchange) SetError(status ErrorStatus, index int32) {
 //
 // [NewTrapReceiver], [NewTestTrapReceiver], and [TrapReceiver.Start] with a nil
 // [TrapReceiver.Conn] bind real UDP sockets and must not be used inside a
-// [testing/synctest] bubble. Inject an in-memory [net.PacketConn] via
-// [NewUnstartedTrapReceiver] and [TrapReceiver.Conn] before calling
-// [TrapReceiver.Start].
+// [testing/synctest] bubble. See the package documentation for use inside a
+// bubble.
 type TrapReceiver struct {
 	// Addr is the dialable UDP address populated by [TrapReceiver.Start]
 	// (read-only afterward). Unspecified addresses rewrite to 127.0.0.1:<port>
@@ -155,8 +154,9 @@ func NewTrapReceiver() *TrapReceiver {
 }
 
 // NewTestTrapReceiver starts a [TrapReceiver] bound to t, registers
-// [TrapReceiver.Close] with t.Cleanup, and reports OnTrap panics and unexpected
-// socket errors via t.Errorf. Do not call inside a [testing/synctest] bubble.
+// [TrapReceiver.Close] with t.Cleanup, and reports panics in the hook set by
+// [TrapReceiver.SetOnTrap] and unexpected socket errors via t.Errorf. Do not
+// call inside a [testing/synctest] bubble.
 func NewTestTrapReceiver(t testing.TB) *TrapReceiver {
 	t.Helper()
 	r := NewUnstartedTrapReceiver()
@@ -408,7 +408,7 @@ func (r *TrapReceiver) WaitFor(ctx context.Context, pred func(Trap) bool) (Trap,
 		}
 
 		if closed {
-			return Trap{}, fmt.Errorf("snmptest: WaitFor aborted: %w", ErrClosed)
+			return Trap{}, fmt.Errorf("snmptest: WaitFor aborted: %w: %w", ErrClosed, net.ErrClosed)
 		}
 		if serveErr != nil {
 			return Trap{}, fmt.Errorf("snmptest: WaitFor aborted: %w", serveErr)
