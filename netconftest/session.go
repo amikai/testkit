@@ -512,16 +512,18 @@ const (
 	actRaw
 )
 
-// Request is one received RPC offered to the handler set by SetRPCHandler.
-// The handler may answer it with one of the Reply methods, drop the session
-// with Disconnect, write malformed bytes with SendRaw, or return without
-// choosing to let the built-in operation answer. The last choice wins.
+// Request is one received RPC offered to the handler set by
+// [Server.SetRPCHandler]. The handler may answer it with [Request.ReplyOK],
+// [Request.ReplyData], [Request.ReplyError], or [Request.Reply], drop the
+// session with [Request.Disconnect], write malformed bytes with
+// [Request.SendRaw], or return without choosing to let the built-in operation
+// answer. The last choice wins.
 //
 // Handlers run synchronously on the session's goroutine and concurrently
-// across sessions. Do not block, do not call Server.Close or t.Fatal, and do
-// not retain *Request after the handler returns. Use Delay to postpone
+// across sessions. Do not block, do not call [Server.Close] or t.Fatal, and do
+// not retain [*Request] after the handler returns. Use Delay to postpone
 // replies. A panic in a handler is reported (through t.Errorf under
-// NewTestServer) and ends its session.
+// [NewTestServer]) and ends its session.
 type Request struct {
 	RPC
 

@@ -17,7 +17,7 @@ import (
 )
 
 // Capability URIs the server understands. Advertise a subset through
-// Server.Capabilities to change which datastores and operations exist.
+// [Server.Capabilities] to change which datastores and operations exist.
 const (
 	CapBase10          = "urn:ietf:params:netconf:base:1.0"
 	CapBase11          = "urn:ietf:params:netconf:base:1.1"
@@ -31,7 +31,7 @@ const (
 )
 
 // DefaultCapabilities returns the capabilities advertised when
-// Server.Capabilities is nil: both base versions, writable-running,
+// [Server.Capabilities] is nil: both base versions, writable-running,
 // candidate, startup, validate, notification, and interleave.
 func DefaultCapabilities() []string {
 	return []string{
@@ -53,25 +53,30 @@ const (
 // Server is an in-process NETCONF server (RFC 6241) reached over the SSH
 // "netconf" subsystem (RFC 6242), for testing NETCONF clients.
 //
-// The New* constructors, and Start with a nil Listener, bind real OS sockets
-// and must not be used inside a testing/synctest bubble. Inside a bubble,
-// construct a server with NewUnstartedServer, assign a wiretest.PipeListener
-// to Listener before calling Start, and dial with the listener's DialContext.
+// [NewServer], [NewTestServer], and [Server.Start] with a nil [Server.Listener]
+// bind real OS sockets and must not be used inside a [testing/synctest] bubble.
+// Inside a bubble, construct a server with [NewUnstartedServer], assign a
+// [github.com/amikai/testkit/wiretest.PipeListener] to [Server.Listener] before
+// calling [Server.Start], and dial with
+// [github.com/amikai/testkit/wiretest.PipeListener.DialContext].
 type Server struct {
-	// Addr is the dialable address populated by Start.
+	// Addr is the dialable address populated by [Server.Start].
 	Addr string
 
-	// Listener is an optional stream endpoint configured before Start. If nil,
-	// Start binds tcp4 127.0.0.1:0, falling back to tcp6 [::1]:0.
+	// Listener is an optional stream endpoint configured before [Server.Start].
+	// If nil, [Server.Start] binds tcp4 127.0.0.1:0, falling back to tcp6
+	// [::1]:0.
 	Listener net.Listener
 
 	// Capabilities lists the capability URIs sent in the server hello. Nil
-	// means DefaultCapabilities. It must contain CapBase10 or CapBase11,
-	// optionally with parameters after '?', or Start panics. Candidate exists only with CapCandidate, startup only
-	// with CapStartup, edit-config and copy-config may target running only
-	// with CapWritableRunning, commit and discard-changes need CapCandidate,
-	// validate needs CapValidate, and create-subscription needs
-	// CapNotification.
+	// means [DefaultCapabilities]. It must contain [CapBase10] or [CapBase11],
+	// optionally with parameters after '?', or [Server.Start] panics. Candidate
+	// exists only with [CapCandidate], startup only with [CapStartup],
+	// edit-config and copy-config may target running only with
+	// [CapWritableRunning], commit and discard-changes need [CapCandidate],
+	// validate needs [CapValidate], create-subscription needs [CapNotification],
+	// and subscribed sessions accept RPCs other than close-session only with
+	// [CapInterleave].
 	Capabilities []string
 
 	t testing.TB
@@ -125,17 +130,17 @@ type RPC struct {
 	ReceivedAt time.Time
 }
 
-// NewServer starts and returns a Server bound to a loopback TCP port. Do not
-// call inside a testing/synctest bubble.
+// NewServer starts and returns a [Server] bound to a loopback TCP port. Do not
+// call inside a [testing/synctest] bubble.
 func NewServer() *Server {
 	s := NewUnstartedServer()
 	s.Start()
 	return s
 }
 
-// NewTestServer starts a loopback Server bound to t, registers Close with
-// t.Cleanup, reports handler panics via t.Errorf, and logs protocol
-// violations via t.Logf. Do not call inside a testing/synctest bubble.
+// NewTestServer starts a loopback [Server] bound to t, registers [Server.Close]
+// with t.Cleanup, reports handler panics via t.Errorf, and logs protocol
+// violations via t.Logf. Do not call inside a [testing/synctest] bubble.
 func NewTestServer(t testing.TB) *Server {
 	t.Helper()
 	s := NewUnstartedServer()
@@ -145,8 +150,8 @@ func NewTestServer(t testing.TB) *Server {
 	return s
 }
 
-// NewUnstartedServer returns a Server that is not yet listening. Configure
-// Listener and Capabilities, then call Start.
+// NewUnstartedServer returns a [Server] that is not yet listening. Configure
+// [Server.Listener] and [Server.Capabilities], then call [Server.Start].
 func NewUnstartedServer() *Server {
 	return &Server{}
 }
@@ -195,8 +200,8 @@ func (s *Server) Start() {
 }
 
 // Close stops accepting connections, closes every connection, interrupts
-// handler delays, wakes WaitRPC callers, and waits for all server goroutines
-// to exit. Close is idempotent.
+// handler delays, wakes [Server.WaitRPC] callers, and waits for all server
+// goroutines to exit. Close is idempotent.
 func (s *Server) Close() {
 	s.mu.Lock()
 	if s.closed {
@@ -232,7 +237,8 @@ func (s *Server) Close() {
 	s.wg.Wait()
 }
 
-// HostKey returns the server's SSH host public key. It panics before Start.
+// HostKey returns the server's SSH host public key. It panics before
+// [Server.Start].
 func (s *Server) HostKey() ssh.PublicKey {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -242,8 +248,9 @@ func (s *Server) HostKey() ssh.PublicKey {
 	return s.hostKey.PublicKey()
 }
 
-// ClientConfig returns an ssh.ClientConfig that authenticates with user and
-// password and accepts only this server's host key. It panics before Start.
+// ClientConfig returns an [ssh.ClientConfig] that authenticates with user and
+// password and accepts only this server's host key. It panics before
+// [Server.Start].
 func (s *Server) ClientConfig(user, password string) *ssh.ClientConfig {
 	return &ssh.ClientConfig{
 		User:            user,
@@ -328,13 +335,14 @@ func (s *Server) configLocked(ds Datastore) string {
 }
 
 // SetRPCHandler installs h, which sees every parsed <rpc> before the built-in
-// operations. If h calls a Reply method, Disconnect, or SendRaw, the built-in
-// operation does not run, so locks and datastores are untouched unless h
-// changes them. If h returns without choosing, the built-in operation
-// answers. Requests refused at the protocol level before any operation runs
-// (RPCs other than close-session on a subscribed session without
-// :interleave) skip the handler but are recorded. Pass nil to remove the
-// handler. See Request for the contract.
+// operations. If h calls [Request.ReplyOK], [Request.ReplyData],
+// [Request.ReplyError], [Request.Reply], [Request.Disconnect], or
+// [Request.SendRaw], the built-in operation does not run, so locks and
+// datastores are untouched unless h changes them. If h returns without
+// choosing, the built-in operation answers. Requests refused at the protocol
+// level before any operation runs (RPCs other than close-session on a
+// subscribed session without :interleave) skip the handler but are recorded.
+// Pass nil to remove the handler. See [Request] for the contract.
 func (s *Server) SetRPCHandler(h func(*Request)) {
 	s.mu.Lock()
 	s.handler = h
@@ -365,7 +373,7 @@ func (s *Server) Notify(event string) int {
 }
 
 // Sessions returns every session that completed the hello exchange since
-// Start, in order.
+// [Server.Start], in order.
 func (s *Server) Sessions() []Session {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -376,15 +384,15 @@ func (s *Server) Sessions() []Session {
 	return out
 }
 
-// RPCs returns every parsed <rpc> the server has acted on since Start. An
-// RPC is recorded in the same step that applies its effect, after its
+// RPCs returns every parsed <rpc> the server has acted on since [Server.Start].
+// An RPC is recorded in the same step that applies its effect, after its
 // handler ran and before its reply is written (or when the handler drops
 // the session), so the server state already reflects it and a client that
 // has the reply also finds it here. RPCs interrupted by kill-session,
-// disconnect, or Close change nothing and are not recorded, nor are
+// disconnect, or [Server.Close] change nothing and are not recorded, nor are
 // messages rejected before parsing finished (malformed-message,
 // missing-attribute, missing-element, unknown-element). The guarantee covers
-// the built-in operations; changes a handler makes by calling Server
+// the built-in operations; changes a handler makes by calling [Server]
 // methods directly take effect when made and are not undone if its
 // session is interrupted.
 func (s *Server) RPCs() []RPC {
@@ -398,10 +406,10 @@ func (s *Server) RPCs() []RPC {
 }
 
 // WaitRPC blocks until a recorded RPC satisfies match and returns it, or
-// returns an error wrapping ctx.Err() or net.ErrClosed. RPCs already
+// returns an error wrapping ctx.Err() or [net.ErrClosed]. RPCs already
 // recorded are checked first. Because an RPC is recorded together with its
-// effect (see RPCs), state such as Config and Notify subscriptions is up to
-// date when WaitRPC returns.
+// effect (see [Server.RPCs]), state such as [Server.Config] and [Server.Notify]
+// subscriptions is up to date when WaitRPC returns.
 func (s *Server) WaitRPC(ctx context.Context, match func(RPC) bool) (RPC, error) {
 	if match == nil {
 		panic("netconftest: WaitRPC match is nil")

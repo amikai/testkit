@@ -21,31 +21,34 @@ const readBufferSize = 65536
 
 // Server is an in-process syslog collector test double supporting UDP
 // (RFC 5426), TCP (RFC 6587), TLS over TCP (RFC 5425), and injected
-// net.PacketConn or net.Listener endpoints.
+// [net.PacketConn] or [net.Listener] endpoints.
 //
-// NewUDPServer, NewTCPServer, NewTLSServer, their NewTest*Server variants, and
-// Start with no injected endpoint bind real OS sockets and must not be used
-// inside a testing/synctest bubble. Construct a server with NewUnstartedServer
-// and assign an in-memory PacketConn or Listener inside the bubble before
-// calling Start.
+// [NewUDPServer], [NewTCPServer], [NewTLSServer], [NewTestUDPServer],
+// [NewTestTCPServer], [NewTestTLSServer], and [Server.Start] with no injected
+// endpoint bind real OS sockets and must not be used inside a
+// [testing/synctest] bubble. Construct a server with [NewUnstartedServer] and
+// assign an in-memory [Server.PacketConn] or [Server.Listener] inside the
+// bubble before calling [Server.Start].
 type Server struct {
-	// Addr is the dialable address populated by Start (read-only afterward).
-	// Unspecified IP addresses rewrite to 127.0.0.1:<port> or [::1]:<port>.
+	// Addr is the dialable address populated by [Server.Start] (read-only
+	// afterward). Unspecified IP addresses rewrite to 127.0.0.1:<port> or
+	// [::1]:<port>.
 	Addr string
 
-	// PacketConn is an optional datagram endpoint configured before Start
-	// (e.g. UDP, unixgram, or an in-memory PacketConn). Mutually exclusive with
-	// Listener and TLS.
+	// PacketConn is an optional datagram endpoint configured before
+	// [Server.Start] (e.g. UDP, unixgram, or an in-memory [net.PacketConn]).
+	// Mutually exclusive with Listener and TLS.
 	PacketConn net.PacketConn
 
-	// Listener is an optional stream endpoint configured before Start (e.g. TCP,
-	// unix, or an in-memory Listener). Mutually exclusive with PacketConn.
+	// Listener is an optional stream endpoint configured before [Server.Start]
+	// (e.g. TCP, unix, or an in-memory [net.Listener]). Mutually exclusive with
+	// PacketConn.
 	Listener net.Listener
 
 	// TLS enables RFC 5425 TLS over Listener when non-nil. If Certificates,
-	// GetCertificate, and GetConfigForClient are all empty, Start generates an
-	// ephemeral self-signed loopback certificate and disables TLS session
-	// tickets on a cloned config without mutating TLS.
+	// GetCertificate, and GetConfigForClient are all empty, [Server.Start]
+	// generates an ephemeral self-signed loopback certificate and disables TLS
+	// session tickets on a cloned config without mutating TLS.
 	TLS *tls.Config
 
 	t testing.TB
@@ -72,17 +75,17 @@ type Server struct {
 	hookMu sync.Mutex
 }
 
-// NewUDPServer starts and returns a Server bound to a loopback UDP port.
-// Do not call inside a testing/synctest bubble.
+// NewUDPServer starts and returns a [Server] bound to a loopback UDP port.
+// Do not call inside a [testing/synctest] bubble.
 func NewUDPServer() *Server {
 	s := NewUnstartedServer()
 	s.Start()
 	return s
 }
 
-// NewTestUDPServer starts a loopback UDP Server bound to t, registers s.Close
-// with t.Cleanup, and reports unexpected errors and OnMessage panics via
-// t.Errorf. Do not call inside a testing/synctest bubble.
+// NewTestUDPServer starts a loopback UDP [Server] bound to t, registers
+// [Server.Close] with t.Cleanup, and reports unexpected errors and OnMessage
+// panics via t.Errorf. Do not call inside a [testing/synctest] bubble.
 func NewTestUDPServer(t testing.TB) *Server {
 	t.Helper()
 	s := NewUnstartedServer()
@@ -92,8 +95,8 @@ func NewTestUDPServer(t testing.TB) *Server {
 	return s
 }
 
-// NewTCPServer starts and returns a Server bound to a loopback TCP port.
-// Do not call inside a testing/synctest bubble.
+// NewTCPServer starts and returns a [Server] bound to a loopback TCP port.
+// Do not call inside a [testing/synctest] bubble.
 func NewTCPServer() *Server {
 	s := NewUnstartedServer()
 	s.Listener = listenLoopbackTCP()
@@ -101,9 +104,9 @@ func NewTCPServer() *Server {
 	return s
 }
 
-// NewTestTCPServer starts a loopback TCP Server bound to t, registers s.Close
-// with t.Cleanup, and reports unexpected errors and OnMessage panics via
-// t.Errorf. Do not call inside a testing/synctest bubble.
+// NewTestTCPServer starts a loopback TCP [Server] bound to t, registers
+// [Server.Close] with t.Cleanup, and reports unexpected errors and OnMessage
+// panics via t.Errorf. Do not call inside a [testing/synctest] bubble.
 func NewTestTCPServer(t testing.TB) *Server {
 	t.Helper()
 	s := NewUnstartedServer()
@@ -114,9 +117,9 @@ func NewTestTCPServer(t testing.TB) *Server {
 	return s
 }
 
-// NewTLSServer starts and returns a TLS Server bound to a loopback TCP port
+// NewTLSServer starts and returns a TLS [Server] bound to a loopback TCP port
 // with a generated self-signed loopback certificate. Do not call inside a
-// testing/synctest bubble.
+// [testing/synctest] bubble.
 func NewTLSServer() *Server {
 	s := NewUnstartedServer()
 	s.Listener = listenLoopbackTCP()
@@ -125,9 +128,9 @@ func NewTLSServer() *Server {
 	return s
 }
 
-// NewTestTLSServer starts a loopback TLS Server bound to t, registers s.Close
-// with t.Cleanup, and reports unexpected errors and OnMessage panics via
-// t.Errorf. Do not call inside a testing/synctest bubble.
+// NewTestTLSServer starts a loopback TLS [Server] bound to t, registers
+// [Server.Close] with t.Cleanup, and reports unexpected errors and OnMessage
+// panics via t.Errorf. Do not call inside a [testing/synctest] bubble.
 func NewTestTLSServer(t testing.TB) *Server {
 	t.Helper()
 	s := NewUnstartedServer()
@@ -139,8 +142,9 @@ func NewTestTLSServer(t testing.TB) *Server {
 	return s
 }
 
-// NewUnstartedServer returns an unstarted Server. Configure PacketConn,
-// Listener, TLS, or SetOnMessage before calling Start.
+// NewUnstartedServer returns an unstarted [Server]. Configure
+// [Server.PacketConn], [Server.Listener], [Server.TLS], or
+// [Server.SetOnMessage] before calling [Server.Start].
 func NewUnstartedServer() *Server {
 	return &Server{
 		notify: make(chan struct{}),
@@ -240,9 +244,9 @@ func (s *Server) Certificate() *x509.Certificate {
 	return cert
 }
 
-// ClientTLSConfig returns a fresh tls.Config that trusts the generated loopback
-// certificate (valid for 127.0.0.1, ::1, and localhost), or nil if
-// Certificate() is nil.
+// ClientTLSConfig returns a fresh [tls.Config] that trusts the generated
+// loopback certificate (valid for 127.0.0.1, ::1, and localhost), or nil if
+// [Server.Certificate] returns nil.
 func (s *Server) ClientTLSConfig() *tls.Config {
 	cert := s.Certificate()
 	if cert == nil {
@@ -268,9 +272,9 @@ func (s *Server) ClientTLSConfig() *tls.Config {
 }
 
 // Close stops accepting new messages, closes the underlying endpoint and any
-// active client connections, wakes blocked Wait/WaitFor callers, and waits for
-// all server goroutines to exit. Close is idempotent and safe to call on
-// unstarted servers or concurrently from multiple goroutines.
+// active client connections, wakes blocked [Server.Wait] and [Server.WaitFor]
+// callers, and waits for all server goroutines to exit. Close is idempotent and
+// safe to call on unstarted servers or concurrently from multiple goroutines.
 func (s *Server) Close() {
 	s.mu.Lock()
 	if s.closed {
@@ -314,23 +318,26 @@ func (s *Server) Close() {
 	}
 }
 
-// Messages returns a snapshot copy of all messages received since Start or the
-// last Reset.
+// Messages returns a snapshot copy of all messages received since
+// [Server.Start] or the last [Server.Reset].
 func (s *Server) Messages() []Message {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.snapshotLocked()
 }
 
-// Count returns the number of messages received since Start or the last Reset.
+// Count returns the number of messages received since [Server.Start] or the
+// last [Server.Reset].
 func (s *Server) Count() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return len(s.msgs)
 }
 
-// Reset clears recorded messages and resets Count to 0. Message.Seq continues
-// increasing monotonically from Start. Reset wakes active Wait/WaitFor callers.
+// Reset clears recorded messages and resets [Server.Count] to 0. [Message.Seq]
+// continues increasing monotonically from [Server.Start]. Reset wakes active
+// [Server.Wait] and [Server.WaitFor] callers. Packets already in flight may
+// arrive after Reset.
 func (s *Server) Reset() {
 	s.mu.Lock()
 	s.msgs = nil
@@ -342,7 +349,7 @@ func (s *Server) Reset() {
 // SetOnMessage configures a callback invoked for future captures after each
 // message is recorded. Pass nil to clear the callback. Callbacks run
 // serialized one at a time (not strictly ordered by Seq across concurrent
-// TCP/TLS connections) and must return promptly without calling Server.Close
+// TCP/TLS connections) and must return promptly without calling [Server.Close]
 // or t.Fatal.
 func (s *Server) SetOnMessage(fn func(Message)) {
 	s.mu.Lock()
@@ -350,12 +357,12 @@ func (s *Server) SetOnMessage(fn func(Message)) {
 	s.mu.Unlock()
 }
 
-// Wait blocks until at least n messages have been captured since Start or the
-// last Reset, or until ctx is canceled, the Server is closed, or the receive
-// loop terminates unexpectedly. When satisfied, Wait returns a snapshot of all
-// currently captured messages (len >= n). When unmet on cancellation or close,
-// Wait returns the partial snapshot and an error wrapping ctx.Err(),
-// net.ErrClosed, or the terminal receive error.
+// Wait blocks until at least n messages have been captured since [Server.Start]
+// or the last [Server.Reset], or until ctx is canceled, the [Server] is closed,
+// or the receive loop terminates unexpectedly. When satisfied, Wait returns a
+// snapshot of all currently captured messages (len >= n). When unmet on
+// cancellation or close, Wait returns the partial snapshot and an error
+// wrapping ctx.Err(), [net.ErrClosed], or the terminal receive error.
 func (s *Server) Wait(ctx context.Context, n int) ([]Message, error) {
 	if n <= 0 {
 		return s.Messages(), nil
@@ -397,11 +404,12 @@ func (s *Server) Wait(ctx context.Context, n int) ([]Message, error) {
 }
 
 // WaitFor blocks until a captured message satisfies match, or until ctx is
-// canceled, the Server is closed, or the receive loop terminates unexpectedly.
+// canceled, the [Server] is closed, or the receive loop terminates unexpectedly.
 // Already-captured messages are checked first in arrival order. match is
-// evaluated outside Server's lock on detached Message copies. Calling Reset
-// concurrently with WaitFor may still return a message snapshotted before the
-// reset; call Reset before starting the next WaitFor to separate test phases.
+// evaluated outside Server's lock on detached [Message] copies. Calling
+// [Server.Reset] concurrently with WaitFor may still return a message
+// snapshotted before the reset; call [Server.Reset] before starting the next
+// WaitFor to separate test phases.
 func (s *Server) WaitFor(ctx context.Context, match func(Message) bool) (Message, error) {
 	if match == nil {
 		panic("syslogtest: WaitFor match function is nil")

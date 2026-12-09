@@ -14,7 +14,7 @@ import (
 )
 
 // DefaultPipeBufferSize is the default per-direction read buffer capacity in
-// bytes for connections created by NewPipePair and NewPipeListener.
+// bytes for connections created by [NewPipePair] and [NewPipeListener].
 const DefaultPipeBufferSize = 64 << 10
 
 type pipeStreamConn interface {
@@ -38,10 +38,11 @@ func normalizeBufferSize(size int) int {
 	return size
 }
 
-// PipeListener is an in-memory net.Listener whose Accept and DialContext
-// methods pair callers over buffered, full-duplex PipeConn streams. Accept and
-// DialContext block only on channels, so they are durably blocking inside a
-// testing/synctest bubble and let the bubble's fake clock advance. Create the
+// PipeListener is an in-memory [net.Listener] whose [PipeListener.Accept] and
+// [PipeListener.DialContext] methods pair callers over buffered, full-duplex
+// [PipeConn] streams. [PipeListener.Accept] and [PipeListener.DialContext]
+// block only on channels, so they are durably blocking inside a
+// [testing/synctest] bubble and let the bubble's fake clock advance. Create the
 // listener inside the bubble that uses it.
 type PipeListener struct {
 	accept  chan net.Conn
@@ -50,8 +51,8 @@ type PipeListener struct {
 	bufSize atomic.Int64
 }
 
-// NewPipeListener returns an open PipeListener whose connections start with
-// DefaultPipeBufferSize read buffers.
+// NewPipeListener returns an open [PipeListener] whose connections start with
+// [DefaultPipeBufferSize] read buffers.
 func NewPipeListener() *PipeListener {
 	l := &PipeListener{
 		accept: make(chan net.Conn),
@@ -62,15 +63,16 @@ func NewPipeListener() *PipeListener {
 }
 
 // SetReadBufferSize sets the initial read buffer size applied to connections
-// created by subsequent DialContext calls. A negative size removes the buffer
-// limit; zero blocks non-empty peer writes until PipeConn.SetReadBufferSize
-// increases the limit.
+// created by subsequent [PipeListener.DialContext] calls. A negative size
+// removes the buffer limit; zero blocks non-empty peer writes until
+// [PipeConn.SetReadBufferSize] increases the limit.
 func (l *PipeListener) SetReadBufferSize(size int) {
 	l.bufSize.Store(int64(normalizeBufferSize(size)))
 }
 
-// Accept waits for a DialContext call and returns the server end (*PipeConn)
-// of the paired stream. After Close it returns net.ErrClosed.
+// Accept waits for a [PipeListener.DialContext] call and returns the server end
+// ([*PipeConn]) of the paired stream. After [PipeListener.Close] it returns
+// [net.ErrClosed].
 func (l *PipeListener) Accept() (net.Conn, error) {
 	select {
 	case <-l.closed:
@@ -85,9 +87,9 @@ func (l *PipeListener) Accept() (net.Conn, error) {
 	}
 }
 
-// Close stops the listener and unblocks pending Accept and DialContext calls
-// with net.ErrClosed. Connections already accepted stay open. Close is
-// idempotent.
+// Close stops the listener and unblocks pending [PipeListener.Accept] and
+// [PipeListener.DialContext] calls with [net.ErrClosed]. Connections already
+// accepted stay open. Close is idempotent.
 func (l *PipeListener) Close() error {
 	l.once.Do(func() { close(l.closed) })
 	return nil
@@ -96,15 +98,17 @@ func (l *PipeListener) Close() error {
 // Addr returns a fixed address with network "pipe" and string "localhost:0".
 func (l *PipeListener) Addr() net.Addr { return pipeAddr{} }
 
-// DialContext waits for Accept and returns the client end (*PipeConn) of a new
-// buffered stream, ignoring network and address. The connection is always raw,
-// so TLS clients perform their own handshake. It returns net.ErrClosed after
-// Close, or ctx.Err() if ctx ends before Accept takes the connection.
-// Canceling ctx after DialContext returns does not affect the connection.
-// Inside a testing/synctest bubble, if ctx.Done() is non-nil, the cancellation
-// channel must have been created inside the same bubble (deriving via
-// context.WithValue from a parent created outside the bubble still inherits
-// the parent's Done channel); context.Background and context.TODO remain safe.
+// DialContext waits for [PipeListener.Accept] and returns the client end
+// ([*PipeConn]) of a new buffered stream, ignoring network and address. The
+// connection is always raw, so TLS clients perform their own handshake. It
+// returns [net.ErrClosed] after [PipeListener.Close], or ctx.Err() if ctx ends
+// before [PipeListener.Accept] takes the connection. Canceling ctx after
+// DialContext returns does not affect the connection. Inside a
+// [testing/synctest] bubble, if ctx.Done() is non-nil, the cancellation channel
+// must have been created inside the same bubble (deriving via
+// [context.WithValue] from a parent created outside the bubble still inherits
+// the parent's Done channel); [context.Background] and [context.TODO] remain
+// safe.
 func (l *PipeListener) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
 	select {
 	case <-l.closed:
@@ -130,7 +134,7 @@ func (l *PipeListener) DialContext(ctx context.Context, network, address string)
 }
 
 // NewPipePair returns a connected pair of buffered in-memory stream
-// connections initialized with DefaultPipeBufferSize read buffers.
+// connections initialized with [DefaultPipeBufferSize] read buffers.
 func NewPipePair() (srv, cli *PipeConn) {
 	return newPipePair(DefaultPipeBufferSize)
 }
@@ -144,24 +148,26 @@ func newPipePair(bufSize int) (srv, cli *PipeConn) {
 	return srv, cli
 }
 
-// PipeConn is a buffered, full-duplex in-memory net.Conn supporting TCP
-// half-close semantics (CloseRead and CloseWrite) and dynamic read-buffer
-// backpressure. Concurrent Read and Write calls execute independently on
-// opposite halves; concurrent Write calls serialize without interleaving
-// partial chunks, and blocking waits use bubble-local channels and timers so
-// they remain durably blocking under testing/synctest.
+// PipeConn is a buffered, full-duplex in-memory [net.Conn] supporting TCP
+// half-close semantics ([PipeConn.CloseRead] and [PipeConn.CloseWrite]) and
+// dynamic read-buffer backpressure. Concurrent [PipeConn.Read] and
+// [PipeConn.Write] calls execute independently on opposite halves; concurrent
+// [PipeConn.Write] calls serialize without interleaving partial chunks, and
+// blocking waits use bubble-local channels and timers so they remain durably
+// blocking under [testing/synctest].
 type PipeConn struct {
 	r, w *pipeHalf
 	dlMu sync.Mutex
 }
 
 // Read reads from the connection's inbound half, draining any buffered bytes
-// written before peer CloseWrite or Close before returning io.EOF. If the peer
-// aborted the connection with Reset, unread buffered bytes are discarded and
-// Read returns syscall.ECONNRESET. Error checks prioritize local read close
-// (net.ErrClosed), then an expired read deadline (os.ErrDeadlineExceeded, even
-// if unread data or peer close/reset is present), then peer Reset
-// (syscall.ECONNRESET), before reading buffered data or returning io.EOF.
+// written before peer [PipeConn.CloseWrite] or [PipeConn.Close] before
+// returning [io.EOF]. If the peer aborted the connection with [PipeConn.Reset],
+// unread buffered bytes are discarded and Read returns [syscall.ECONNRESET].
+// Error checks prioritize local read close ([net.ErrClosed]), then an expired
+// read deadline ([os.ErrDeadlineExceeded], even if unread data or peer
+// close/reset is present), then peer [PipeConn.Reset] ([syscall.ECONNRESET]),
+// before reading buffered data or returning [io.EOF].
 func (c *PipeConn) Read(b []byte) (int, error) {
 	n, err := c.r.read(b)
 	if err != nil && err != io.EOF {
@@ -173,10 +179,11 @@ func (c *PipeConn) Read(b []byte) (int, error) {
 // Write writes p to the peer's inbound half, blocking when the peer's read
 // buffer is full until space is drained, buffer size grows, a deadline expires,
 // or either side closes. Error checks prioritize local write close
-// (net.ErrClosed), then peer Reset (syscall.ECONNRESET) or peer read close
-// (io.ErrClosedPipe), then an expired write deadline (os.ErrDeadlineExceeded);
-// concurrent Write calls serialize so multi-chunk writes do not interleave,
-// and zero-length writes observe closed, reset, and deadline errors.
+// ([net.ErrClosed]), then peer [PipeConn.Reset] ([syscall.ECONNRESET]) or peer
+// read close ([io.ErrClosedPipe]), then an expired write deadline
+// ([os.ErrDeadlineExceeded]); concurrent Write calls serialize so multi-chunk
+// writes do not interleave, and zero-length writes observe closed, reset, and
+// deadline errors.
 func (c *PipeConn) Write(p []byte) (int, error) {
 	n, err := c.w.write(p)
 	if err != nil {
@@ -186,17 +193,17 @@ func (c *PipeConn) Write(p []byte) (int, error) {
 }
 
 // CloseRead shuts down the reading side of the connection, discards unread
-// buffered bytes, wakes blocked local readers with net.ErrClosed, and wakes
-// blocked peer writers with io.ErrClosedPipe. CloseRead is idempotent.
+// buffered bytes, wakes blocked local readers with [net.ErrClosed], and wakes
+// blocked peer writers with [io.ErrClosedPipe]. CloseRead is idempotent.
 func (c *PipeConn) CloseRead() error {
 	c.r.closeRead()
 	return nil
 }
 
 // CloseWrite shuts down the writing side of the connection without discarding
-// already-buffered peer reads, waking local writers with net.ErrClosed and
-// allowing the peer to drain buffered data before observing io.EOF. CloseWrite
-// is idempotent.
+// already-buffered peer reads, waking local writers with [net.ErrClosed] and
+// allowing the peer to drain buffered data before observing [io.EOF].
+// CloseWrite is idempotent.
 func (c *PipeConn) CloseWrite() error {
 	c.w.closeWrite()
 	return nil
@@ -204,7 +211,7 @@ func (c *PipeConn) CloseWrite() error {
 
 // Close shuts down both halves of the connection, discarding unread local
 // inbound bytes while preserving already-delivered outbound bytes for the peer
-// to drain before io.EOF. Close is idempotent and always returns nil.
+// to drain before [io.EOF]. Close is idempotent and always returns nil.
 func (c *PipeConn) Close() error {
 	c.r.closeRead()
 	c.w.closeWrite()
@@ -212,10 +219,10 @@ func (c *PipeConn) Close() error {
 }
 
 // Reset aborts the connection like a TCP RST: it atomically closes both halves
-// locally (waking local callers with net.ErrClosed), discards buffered unread
-// bytes in both directions, and wakes peer Read and Write calls with
-// syscall.ECONNRESET instead of io.EOF or io.ErrClosedPipe. Reset is
-// idempotent and always returns nil.
+// locally (waking local callers with [net.ErrClosed]), discards buffered unread
+// bytes in both directions, and wakes peer [PipeConn.Read] and [PipeConn.Write]
+// calls with [syscall.ECONNRESET] instead of [io.EOF] or [io.ErrClosedPipe].
+// Reset is idempotent and always returns nil.
 func (c *PipeConn) Reset() error {
 	first, second := c.r, c.w
 	if first.order > second.order {
@@ -235,7 +242,7 @@ func (c *PipeConn) RemoteAddr() net.Addr { return pipeAddr{} }
 
 // SetDeadline sets both the read and write deadlines atomically with respect
 // to concurrent deadline setters on this connection. It returns nil even after
-// Close.
+// [PipeConn.Close].
 func (c *PipeConn) SetDeadline(t time.Time) error {
 	c.dlMu.Lock()
 	defer c.dlMu.Unlock()
@@ -244,8 +251,8 @@ func (c *PipeConn) SetDeadline(t time.Time) error {
 	return nil
 }
 
-// SetReadDeadline sets the deadline for future and pending Read calls. It
-// returns nil even after Close.
+// SetReadDeadline sets the deadline for future and pending [PipeConn.Read]
+// calls. It returns nil even after [PipeConn.Close].
 func (c *PipeConn) SetReadDeadline(t time.Time) error {
 	c.dlMu.Lock()
 	defer c.dlMu.Unlock()
@@ -253,8 +260,8 @@ func (c *PipeConn) SetReadDeadline(t time.Time) error {
 	return nil
 }
 
-// SetWriteDeadline sets the deadline for future and pending Write calls. It
-// returns nil even after Close.
+// SetWriteDeadline sets the deadline for future and pending [PipeConn.Write]
+// calls. It returns nil even after [PipeConn.Close].
 func (c *PipeConn) SetWriteDeadline(t time.Time) error {
 	c.dlMu.Lock()
 	defer c.dlMu.Unlock()

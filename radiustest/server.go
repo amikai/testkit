@@ -37,10 +37,10 @@ type serverConfig struct {
 }
 
 // Exchange describes a received RADIUS request and its mutable reply plan
-// passed to a Server's OnPacket hook.
+// passed to a [Server] OnPacket hook set via [Server.SetOnPacket].
 //
 // Hooks run concurrently across per-packet goroutines. Do not block, do not
-// call Server.Close, and do not retain *Exchange after the hook returns.
+// call [Server.Close], and do not retain [*Exchange] after the hook returns.
 type Exchange struct {
 	Seq           int            // 1-based datagram sequence (counts discarded datagrams)
 	RemoteAddr    netip.AddrPort // unmapped client address and port
@@ -74,7 +74,8 @@ type Exchange struct {
 }
 
 // Drop discards the request and skips ProcessingDelay and server delay.
-// The last call among Accept, Reject, Challenge, Drop, and SendRaw wins.
+// The last call among [Exchange.Accept], [Exchange.Reject],
+// [Exchange.Challenge], Drop, and [Exchange.SendRaw] wins.
 func (e *Exchange) Drop() {
 	e.action = actionDrop
 	e.rawResp = nil
@@ -82,16 +83,18 @@ func (e *Exchange) Drop() {
 
 // Accept replaces Response with an Access-Accept carrying attrs plus echoed
 // Proxy-State attributes from the request. It clears any default attributes,
-// including generated MS-CHAP2-Success; use ex.Response.Add to extend an
-// already-accepted reply instead.
-// The last call among Accept, Reject, Challenge, Drop, and SendRaw wins.
+// including generated MS-CHAP2-Success; use [Packet.Add] on Response to extend
+// an already-accepted reply instead.
+// The last call among Accept, [Exchange.Reject], [Exchange.Challenge],
+// [Exchange.Drop], and [Exchange.SendRaw] wins.
 func (e *Exchange) Accept(attrs ...Attribute) {
 	e.setResponse(CodeAccessAccept, attrs)
 }
 
 // Reject replaces Response with an Access-Reject carrying attrs plus echoed
 // Proxy-State attributes from the request.
-// The last call among Accept, Reject, Challenge, Drop, and SendRaw wins.
+// The last call among [Exchange.Accept], Reject, [Exchange.Challenge],
+// [Exchange.Drop], and [Exchange.SendRaw] wins.
 func (e *Exchange) Reject(attrs ...Attribute) {
 	e.setResponse(CodeAccessReject, attrs)
 }
@@ -99,7 +102,8 @@ func (e *Exchange) Reject(attrs ...Attribute) {
 // Challenge replaces Response with an Access-Challenge carrying a State
 // attribute (when state is non-empty), attrs, and echoed Proxy-State
 // attributes from the request.
-// The last call among Accept, Reject, Challenge, Drop, and SendRaw wins.
+// The last call among [Exchange.Accept], [Exchange.Reject], Challenge,
+// [Exchange.Drop], and [Exchange.SendRaw] wins.
 func (e *Exchange) Challenge(state []byte, attrs ...Attribute) {
 	combined := make([]Attribute, 0, len(attrs)+1)
 	if len(state) > 0 {
@@ -110,7 +114,8 @@ func (e *Exchange) Challenge(state []byte, attrs ...Attribute) {
 }
 
 // SendRaw transmits a copy of b verbatim instead of signing Response.
-// The last call among Accept, Reject, Challenge, Drop, and SendRaw wins.
+// The last call among [Exchange.Accept], [Exchange.Reject],
+// [Exchange.Challenge], [Exchange.Drop], and SendRaw wins.
 func (e *Exchange) SendRaw(b []byte) {
 	e.action = actionRaw
 	e.rawResp = append([]byte(nil), b...)
@@ -132,20 +137,23 @@ func (e *Exchange) setResponse(code Code, attrs []Attribute) {
 
 // Server is an in-process RADIUS UDP server test double.
 //
-// NewServer, NewTestServer, and Start with a nil Conn bind real UDP sockets and
-// must not be used inside a testing/synctest bubble. Inject a custom
-// net.PacketConn via NewUnstartedServer and Conn before calling Start.
+// [NewServer], [NewTestServer], and [Server.Start] with a nil [Server.Conn]
+// bind real UDP sockets and must not be used inside a [testing/synctest]
+// bubble. Inject a custom [net.PacketConn] via [NewUnstartedServer] and
+// [Server.Conn] before calling [Server.Start].
 type Server struct {
-	// Addr is the dialable UDP address populated by Start (read-only afterward).
-	// Unspecified addresses rewrite to 127.0.0.1:<port> or [::1]:<port>.
+	// Addr is the dialable UDP address populated by [Server.Start] (read-only
+	// afterward). Unspecified addresses rewrite to 127.0.0.1:<port> or
+	// [::1]:<port>.
 	Addr string
 
-	// Conn is an optional net.PacketConn configured before Start. If nil, Start
-	// binds udp4 127.0.0.1:0 (falling back to udp6 [::1]:0).
+	// Conn is an optional [net.PacketConn] configured before [Server.Start].
+	// If nil, [Server.Start] binds udp4 127.0.0.1:0 (falling back to udp6
+	// [::1]:0).
 	Conn net.PacketConn
 
-	// Secret is the RADIUS shared secret. Must be non-empty before Start and
-	// treated as read-only afterward.
+	// Secret is the RADIUS shared secret. Must be non-empty before
+	// [Server.Start] and treated as read-only afterward.
 	Secret string
 
 	t testing.TB
@@ -162,17 +170,17 @@ type Server struct {
 	reqCount atomic.Int64
 }
 
-// NewServer starts and returns a Server bound to a loopback UDP port.
-// Do not call inside a testing/synctest bubble.
+// NewServer starts and returns a [Server] bound to a loopback UDP port.
+// Do not call inside a [testing/synctest] bubble.
 func NewServer(secret string) *Server {
 	s := NewUnstartedServer(secret)
 	s.Start()
 	return s
 }
 
-// NewTestServer starts a Server bound to t, registers s.Close with t.Cleanup,
-// and reports OnPacket panics and unexpected socket errors via t.Errorf.
-// Do not call inside a testing/synctest bubble.
+// NewTestServer starts a [Server] bound to t, registers [Server.Close] with
+// t.Cleanup, and reports OnPacket panics and unexpected socket errors via
+// t.Errorf. Do not call inside a [testing/synctest] bubble.
 func NewTestServer(t testing.TB, secret string) *Server {
 	t.Helper()
 	s := NewUnstartedServer(secret)
@@ -182,8 +190,9 @@ func NewTestServer(t testing.TB, secret string) *Server {
 	return s
 }
 
-// NewUnstartedServer returns an unstarted Server with the given shared secret.
-// Configure Conn, users, or runtime controls before calling Start.
+// NewUnstartedServer returns an unstarted [Server] with the given shared
+// secret. Configure [Server.Conn], users, or runtime controls before calling
+// [Server.Start].
 func NewUnstartedServer(secret string) *Server {
 	return &Server{Secret: secret}
 }
@@ -273,7 +282,9 @@ func (s *Server) Close() {
 }
 
 // SetUser registers or replaces a user with password and optional Access-Accept
-// reply attributes. Attribute slices are copied defensively.
+// reply attributes. Lookup matches the full User-Name attribute. MS-CHAPv2
+// strips any leading DOMAIN\ prefix when hashing per RFC 2759 §8.2. Attribute
+// slices are copied defensively.
 func (s *Server) SetUser(username, password string, reply ...Attribute) {
 	u := user{
 		Password: password,
@@ -319,7 +330,7 @@ func (s *Server) SetRequireMessageAuthenticator(require bool) {
 
 // SetOnPacket sets a per-packet hook called concurrently across goroutines for
 // each verified request. Pass nil to restore default replies. Hooks must not
-// block or call Server.Close.
+// block or call [Server.Close].
 func (s *Server) SetOnPacket(fn func(*Exchange)) {
 	s.mu.Lock()
 	s.cfg.onPacket = fn

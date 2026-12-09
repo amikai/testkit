@@ -184,8 +184,8 @@ type SDElement struct {
 // unixgram, and octet-counted streams, all payload bytes including any trailing
 // newline are preserved verbatim).
 type Message struct {
-	// Capture metadata populated by Server (zero when produced by ParseMessage).
-	Seq        int                  // 1-based monotonic sequence since Server.Start
+	// Capture metadata populated by [Server] (zero when produced by [ParseMessage]).
+	Seq        int                  // 1-based monotonic sequence since [Server.Start]
 	ReceivedAt time.Time            // UTC arrival time recorded by Server
 	RemoteAddr string               // unmapped sender ip:port or unix socket address
 	Framing    Framing              // transport framing detected for this message

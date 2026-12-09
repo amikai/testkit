@@ -90,7 +90,7 @@ func Null() Value {
 	return Value{typ: TypeNull}
 }
 
-// ObjectID parses oid with MustParseOID and returns an ObjectIdentifier value.
+// ObjectID parses oid with [MustParseOID] and returns an ObjectIdentifier value.
 func ObjectID(oid string) Value {
 	return OIDValue(MustParseOID(oid))
 }

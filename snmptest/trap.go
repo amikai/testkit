@@ -54,10 +54,10 @@ func cloneTrap(t Trap) Trap {
 }
 
 // TrapExchange describes a received Trap or Inform and its mutable ACK reply
-// plan passed to a TrapReceiver's OnTrap hook.
+// plan passed to a [TrapReceiver] OnTrap hook set via [TrapReceiver.SetOnTrap].
 //
 // Hooks run concurrently across per-packet goroutines. Do not block, do not
-// call TrapReceiver.Close, and do not retain *TrapExchange after returning.
+// call [TrapReceiver.Close], and do not retain [*TrapExchange] after returning.
 type TrapExchange struct {
 	Trap Trap
 
@@ -66,7 +66,8 @@ type TrapExchange struct {
 	Response Packet
 
 	// Delay adds a close-aware wait before transmitting an Inform ACK.
-	// Ignored when Drop is called or when no response is scheduled.
+	// Ignored when [TrapExchange.Drop] is called or when no response is
+	// scheduled.
 	Delay time.Duration
 
 	action  exchangeAction
@@ -74,21 +75,24 @@ type TrapExchange struct {
 }
 
 // Drop suppresses the Inform ACK (or any scheduled response) and skips Delay.
-// The last call among Drop, SendRaw, and SetError wins.
+// The last call among Drop, [TrapExchange.SendRaw], and [TrapExchange.SetError]
+// wins.
 func (e *TrapExchange) Drop() {
 	e.action = actionDrop
 	e.rawResp = nil
 }
 
 // SendRaw transmits a copy of b verbatim instead of encoding Response.
-// The last call among Drop, SendRaw, and SetError wins.
+// The last call among [TrapExchange.Drop], SendRaw, and [TrapExchange.SetError]
+// wins.
 func (e *TrapExchange) SendRaw(b []byte) {
 	e.action = actionRaw
 	e.rawResp = bytes.Clone(b)
 }
 
 // SetError sets Response.ErrorStatus and Response.ErrorIndex and schedules
-// Response to be transmitted. The last call among Drop, SendRaw, and SetError wins.
+// Response to be transmitted. The last call among [TrapExchange.Drop],
+// [TrapExchange.SendRaw], and SetError wins.
 func (e *TrapExchange) SetError(status ErrorStatus, index int32) {
 	e.Response.ErrorStatus = status
 	e.Response.ErrorIndex = index
@@ -100,17 +104,20 @@ func (e *TrapExchange) SetError(status ErrorStatus, index int32) {
 // double. It automatically acknowledges v2c and v3 InformRequests (including
 // SNMPv3 engine discovery and USM authentication/encryption).
 //
-// NewTrapReceiver, NewTestTrapReceiver, and Start with a nil Conn bind real UDP
-// sockets and must not be used inside a testing/synctest bubble. Inject an
-// in-memory net.PacketConn via NewUnstartedTrapReceiver and Conn before calling
-// Start.
+// [NewTrapReceiver], [NewTestTrapReceiver], and [TrapReceiver.Start] with a nil
+// [TrapReceiver.Conn] bind real UDP sockets and must not be used inside a
+// [testing/synctest] bubble. Inject an in-memory [net.PacketConn] via
+// [NewUnstartedTrapReceiver] and [TrapReceiver.Conn] before calling
+// [TrapReceiver.Start].
 type TrapReceiver struct {
-	// Addr is the dialable UDP address populated by Start (read-only afterward).
-	// Unspecified addresses rewrite to 127.0.0.1:<port> or [::1]:<port>.
+	// Addr is the dialable UDP address populated by [TrapReceiver.Start]
+	// (read-only afterward). Unspecified addresses rewrite to 127.0.0.1:<port>
+	// or [::1]:<port>.
 	Addr string
 
-	// Conn is an optional net.PacketConn configured before Start. If nil, Start
-	// binds udp4 127.0.0.1:0 (falling back to udp6 [::1]:0).
+	// Conn is an optional [net.PacketConn] configured before
+	// [TrapReceiver.Start]. If nil, [TrapReceiver.Start] binds udp4 127.0.0.1:0
+	// (falling back to udp6 [::1]:0).
 	Conn net.PacketConn
 
 	t testing.TB
@@ -139,17 +146,17 @@ type TrapReceiver struct {
 	traps []Trap
 }
 
-// NewTrapReceiver starts and returns a TrapReceiver bound to a loopback UDP port.
-// Do not call inside a testing/synctest bubble.
+// NewTrapReceiver starts and returns a [TrapReceiver] bound to a loopback UDP
+// port. Do not call inside a [testing/synctest] bubble.
 func NewTrapReceiver() *TrapReceiver {
 	r := NewUnstartedTrapReceiver()
 	r.Start()
 	return r
 }
 
-// NewTestTrapReceiver starts a TrapReceiver bound to t, registers r.Close with
-// t.Cleanup, and reports OnTrap panics and unexpected socket errors via
-// t.Errorf. Do not call inside a testing/synctest bubble.
+// NewTestTrapReceiver starts a [TrapReceiver] bound to t, registers
+// [TrapReceiver.Close] with t.Cleanup, and reports OnTrap panics and unexpected
+// socket errors via t.Errorf. Do not call inside a [testing/synctest] bubble.
 func NewTestTrapReceiver(t testing.TB) *TrapReceiver {
 	t.Helper()
 	r := NewUnstartedTrapReceiver()
@@ -159,9 +166,9 @@ func NewTestTrapReceiver(t testing.TB) *TrapReceiver {
 	return r
 }
 
-// NewUnstartedTrapReceiver returns an unstarted TrapReceiver with a default
-// RFC 3411 EngineID and EngineBoots set to 1. Configure Conn, users, or hooks
-// before calling Start.
+// NewUnstartedTrapReceiver returns an unstarted [TrapReceiver] with a default
+// RFC 3411 EngineID and EngineBoots set to 1. Configure [TrapReceiver.Conn],
+// users, or hooks before calling [TrapReceiver.Start].
 func NewUnstartedTrapReceiver() *TrapReceiver {
 	return &TrapReceiver{
 		engineID:    bytes.Clone(defaultTrapEngineID),
@@ -209,9 +216,9 @@ func (r *TrapReceiver) Start() {
 	go r.serve(r.ctx, r.Conn)
 }
 
-// Close cancels active delays, closes Conn, wakes blocked WaitFor callers, and
-// waits for all goroutines. Close is idempotent and safe on unstarted receivers
-// and across goroutines.
+// Close cancels active delays, closes Conn, wakes blocked
+// [TrapReceiver.WaitFor] callers, and waits for all goroutines. Close is
+// idempotent and safe on unstarted receivers and across goroutines.
 func (r *TrapReceiver) Close() {
 	r.mu.Lock()
 	if r.closed {
@@ -254,7 +261,7 @@ func (r *TrapReceiver) Port() uint16 {
 
 // SetUser registers or replaces an SNMPv3 USM user. For SNMPv3 Traps, users
 // with a non-empty EngineID match that sender EngineID first, falling back to a
-// user with an empty EngineID. Panics if u.Validate() returns an error.
+// user with an empty EngineID. Panics if [V3User.Validate] returns an error.
 func (r *TrapReceiver) SetUser(u V3User) {
 	if err := u.Validate(); err != nil {
 		panic(err)
@@ -313,7 +320,7 @@ func (r *TrapReceiver) SetEngineBoots(boots int32) {
 }
 
 // Traps returns a deep-copied snapshot of all traps and informs recorded since
-// Start or the last Reset.
+// [TrapReceiver.Start] or the last [TrapReceiver.Reset].
 func (r *TrapReceiver) Traps() []Trap {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -327,16 +334,17 @@ func (r *TrapReceiver) Traps() []Trap {
 	return out
 }
 
-// Count returns the number of traps and informs recorded since Start or the
-// last Reset.
+// Count returns the number of traps and informs recorded since
+// [TrapReceiver.Start] or the last [TrapReceiver.Reset].
 func (r *TrapReceiver) Count() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return len(r.traps)
 }
 
-// Reset clears recorded traps and resets Count to 0. Trap.Seq continues
-// increasing monotonically from Start. Active WaitFor callers are woken.
+// Reset clears recorded traps and resets [TrapReceiver.Count] to 0. [Trap.Seq]
+// continues increasing monotonically from [TrapReceiver.Start]. Active
+// [TrapReceiver.WaitFor] callers are woken.
 func (r *TrapReceiver) Reset() {
 	r.mu.Lock()
 	r.traps = nil
@@ -347,7 +355,7 @@ func (r *TrapReceiver) Reset() {
 
 // SetOnTrap sets a per-packet hook invoked concurrently across per-packet
 // goroutines after each trap or inform is recorded. Pass nil to clear the hook.
-// Hooks must not block or call TrapReceiver.Close.
+// Hooks must not block or call [TrapReceiver.Close].
 func (r *TrapReceiver) SetOnTrap(fn func(*TrapExchange)) {
 	r.mu.Lock()
 	r.onTrap = fn
@@ -355,12 +363,12 @@ func (r *TrapReceiver) SetOnTrap(fn func(*TrapExchange)) {
 }
 
 // WaitFor blocks until a recorded trap satisfies pred, or until ctx is
-// canceled, the TrapReceiver is closed, or the receive loop fails.
+// canceled, the [TrapReceiver] is closed, or the receive loop fails.
 // Already-recorded traps are checked first in arrival order. pred is evaluated
-// outside the receiver mutex on detached copies. Calling Reset concurrently
-// with WaitFor may still return a trap snapshotted before the reset; call Reset
-// before starting the next WaitFor to separate test phases. Panics if pred is
-// nil.
+// outside the receiver mutex on detached copies. Calling [TrapReceiver.Reset]
+// concurrently with WaitFor may still return a trap snapshotted before the
+// reset; call [TrapReceiver.Reset] before starting the next WaitFor to separate
+// test phases. Panics if pred is nil.
 func (r *TrapReceiver) WaitFor(ctx context.Context, pred func(Trap) bool) (Trap, error) {
 	if pred == nil {
 		panic("snmptest: WaitFor predicate is nil")

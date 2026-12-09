@@ -14,10 +14,10 @@ import (
 )
 
 // Exchange describes a received SNMP request and its mutable reply plan passed
-// to an Agent's OnPacket hook.
+// to an [Agent] OnPacket hook set via [Agent.SetOnPacket].
 //
 // Hooks run concurrently across per-packet goroutines. Do not block, do not
-// call Agent.Close, and do not retain *Exchange after the hook returns.
+// call [Agent.Close], and do not retain [*Exchange] after the hook returns.
 type Exchange struct {
 	Seq           int            // 1-based request sequence
 	RemoteAddr    netip.AddrPort // unmapped client address and port
@@ -30,7 +30,7 @@ type Exchange struct {
 	Response Packet
 
 	// Delay adds a close-aware wait on top of Agent's configured delay before
-	// transmitting Response. Ignored if Drop is called.
+	// transmitting Response. Ignored if [Exchange.Drop] is called.
 	Delay time.Duration
 
 	action  exchangeAction
@@ -38,14 +38,16 @@ type Exchange struct {
 }
 
 // Drop discards the request without sending a reply and skips any SET mutation
-// and response delay. The last call among Drop, SendRaw, and SetError wins.
+// and response delay. The last call among Drop, [Exchange.SendRaw], and
+// [Exchange.SetError] wins.
 func (e *Exchange) Drop() {
 	e.action = actionDrop
 	e.rawResp = nil
 }
 
 // SendRaw transmits a copy of b verbatim instead of encoding Response, and
-// skips any SET mutation. The last call among Drop, SendRaw, and SetError wins.
+// skips any SET mutation. The last call among [Exchange.Drop], SendRaw, and
+// [Exchange.SetError] wins.
 func (e *Exchange) SendRaw(b []byte) {
 	e.action = actionRaw
 	e.rawResp = bytes.Clone(b)
@@ -53,7 +55,7 @@ func (e *Exchange) SendRaw(b []byte) {
 
 // SetError sets Response.ErrorStatus and Response.ErrorIndex and schedules
 // Response to be transmitted. A non-zero status prevents SET mutations.
-// The last call among Drop, SendRaw, and SetError wins.
+// The last call among [Exchange.Drop], [Exchange.SendRaw], and SetError wins.
 func (e *Exchange) SetError(status ErrorStatus, index int32) {
 	e.Response.ErrorStatus = status
 	e.Response.ErrorIndex = index
@@ -82,16 +84,18 @@ func cloneRecordedRequest(r RecordedRequest) RecordedRequest {
 // Agent is an in-process SNMPv1/v2c/v3 Command Responder test double backed by
 // an ordered in-memory MIB store.
 //
-// NewAgent, NewTestAgent, and Start with a nil Conn bind real UDP sockets and
-// must not be used inside a testing/synctest bubble. Inject an in-memory
-// net.PacketConn via NewUnstartedAgent and Conn before calling Start.
+// [NewAgent], [NewTestAgent], and [Agent.Start] with a nil [Agent.Conn] bind
+// real UDP sockets and must not be used inside a [testing/synctest] bubble.
+// Inject an in-memory [net.PacketConn] via [NewUnstartedAgent] and [Agent.Conn]
+// before calling [Agent.Start].
 type Agent struct {
-	// Addr is the dialable UDP address populated by Start (read-only afterward).
-	// Unspecified addresses rewrite to 127.0.0.1:<port> or [::1]:<port>.
+	// Addr is the dialable UDP address populated by [Agent.Start] (read-only
+	// afterward). Unspecified addresses rewrite to 127.0.0.1:<port> or
+	// [::1]:<port>.
 	Addr string
 
-	// Conn is an optional net.PacketConn configured before Start. If nil, Start
-	// binds udp4 127.0.0.1:0 (falling back to udp6 [::1]:0).
+	// Conn is an optional [net.PacketConn] configured before [Agent.Start]. If
+	// nil, [Agent.Start] binds udp4 127.0.0.1:0 (falling back to udp6 [::1]:0).
 	Conn net.PacketConn
 
 	t testing.TB
@@ -124,17 +128,17 @@ type Agent struct {
 	requests []RecordedRequest
 }
 
-// NewAgent starts and returns an Agent bound to a loopback UDP port.
-// Do not call inside a testing/synctest bubble.
+// NewAgent starts and returns an [Agent] bound to a loopback UDP port.
+// Do not call inside a [testing/synctest] bubble.
 func NewAgent() *Agent {
 	a := NewUnstartedAgent()
 	a.Start()
 	return a
 }
 
-// NewTestAgent starts an Agent bound to t, registers a.Close with t.Cleanup,
-// and reports OnPacket panics and unexpected socket errors via t.Errorf.
-// Do not call inside a testing/synctest bubble.
+// NewTestAgent starts an [Agent] bound to t, registers [Agent.Close] with
+// t.Cleanup, and reports OnPacket panics and unexpected socket errors via
+// t.Errorf. Do not call inside a [testing/synctest] bubble.
 func NewTestAgent(t testing.TB) *Agent {
 	t.Helper()
 	a := NewUnstartedAgent()
@@ -144,10 +148,10 @@ func NewTestAgent(t testing.TB) *Agent {
 	return a
 }
 
-// NewUnstartedAgent returns an unstarted Agent with default communities
+// NewUnstartedAgent returns an unstarted [Agent] with default communities
 // ("public" for reads, "private" for writes), a deterministic RFC 3411
-// EngineID, and EngineBoots set to 1. Configure Conn, MIB entries, users, or
-// hooks before calling Start.
+// EngineID, and EngineBoots set to 1. Configure [Agent.Conn], MIB entries,
+// users, or hooks before calling [Agent.Start].
 func NewUnstartedAgent() *Agent {
 	return &Agent{
 		readCommunity:  "public",
@@ -196,9 +200,9 @@ func (a *Agent) Start() {
 	go a.serve(a.ctx, a.Conn)
 }
 
-// Close cancels active delays, closes Conn, wakes blocked WaitForRequest
-// callers, and waits for all goroutines. Close is idempotent and safe on
-// unstarted agents and across goroutines.
+// Close cancels active delays, closes Conn, wakes blocked
+// [Agent.WaitForRequest] callers, and waits for all goroutines. Close is
+// idempotent and safe on unstarted agents and across goroutines.
 func (a *Agent) Close() {
 	a.mu.Lock()
 	if a.closed {
@@ -255,8 +259,8 @@ func (a *Agent) SetOID(oid OID, v Value) {
 }
 
 // SetReadOnly stores a read-only static value at oid. SNMP SetRequests targeting
-// oid fail with ErrNotWritable (v2c/v3) or ErrReadOnly (v1). It panics if oid
-// is invalid.
+// oid fail with [ErrNotWritable] (v2c/v3) or [ErrReadOnly] (v1). It panics if
+// oid is invalid.
 func (a *Agent) SetReadOnly(oid string, v Value) {
 	parsed := MustParseOID(oid)
 	a.mu.Lock()
@@ -266,8 +270,8 @@ func (a *Agent) SetReadOnly(oid string, v Value) {
 
 // SetFunc stores a dynamic value callback at oid. The callback runs outside the
 // agent mutex on each read. Entries registered with SetFunc are read-only for
-// SNMP SetRequests until overwritten with Set or SetOID. It panics if oid is
-// invalid or fn is nil.
+// SNMP SetRequests until overwritten with [Agent.Set] or [Agent.SetOID]. It
+// panics if oid is invalid or fn is nil.
 func (a *Agent) SetFunc(oid string, fn func() Value) {
 	parsed := MustParseOID(oid)
 	if fn == nil {
@@ -286,8 +290,9 @@ func (a *Agent) Delete(oid string) {
 	a.mu.Unlock()
 }
 
-// Get returns the current value stored at oid, invoking any dynamic SetFunc
-// callback outside the agent mutex. It panics if oid is invalid.
+// Get returns the current value stored at oid, invoking any dynamic
+// [Agent.SetFunc] callback outside the agent mutex. It panics if oid is
+// invalid.
 func (a *Agent) Get(oid string) (Value, bool) {
 	parsed := MustParseOID(oid)
 	a.mu.Lock()
@@ -323,8 +328,8 @@ func (a *Agent) SetWriteCommunity(community string) {
 	a.mu.Unlock()
 }
 
-// SetUser registers or replaces an SNMPv3 USM user. It panics if u.Validate()
-// returns an error.
+// SetUser registers or replaces an SNMPv3 USM user. It panics if
+// [V3User.Validate] returns an error.
 func (a *Agent) SetUser(u V3User) {
 	if err := u.Validate(); err != nil {
 		panic(err)
@@ -380,15 +385,15 @@ func (a *Agent) SetDelay(d time.Duration) {
 
 // SetOnPacket sets a per-packet hook invoked concurrently across per-packet
 // goroutines for each decoded request. Pass nil to restore default behavior.
-// Hooks must not block or call Agent.Close.
+// Hooks must not block or call [Agent.Close].
 func (a *Agent) SetOnPacket(fn func(*Exchange)) {
 	a.mu.Lock()
 	a.onPacket = fn
 	a.mu.Unlock()
 }
 
-// Requests returns a deep-copied snapshot of all requests received since Start
-// or the last ResetRequests.
+// Requests returns a deep-copied snapshot of all requests received since
+// [Agent.Start] or the last [Agent.ResetRequests].
 func (a *Agent) Requests() []RecordedRequest {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -402,8 +407,8 @@ func (a *Agent) Requests() []RecordedRequest {
 	return out
 }
 
-// ResetRequests clears recorded requests while keeping RecordedRequest.Seq
-// monotonically increasing. Active WaitForRequest callers are woken.
+// ResetRequests clears recorded requests while keeping [RecordedRequest.Seq]
+// monotonically increasing. Active [Agent.WaitForRequest] callers are woken.
 func (a *Agent) ResetRequests() {
 	a.mu.Lock()
 	a.requests = nil
@@ -413,12 +418,13 @@ func (a *Agent) ResetRequests() {
 }
 
 // WaitForRequest blocks until a recorded request satisfies pred, or until ctx
-// is canceled, the Agent is closed, or the receive loop fails. Already-recorded
-// requests are checked first in arrival order. pred is evaluated outside the
-// agent mutex on detached copies. Calling ResetRequests concurrently with
-// WaitForRequest may still return a request snapshotted before the reset; call
-// ResetRequests before starting the next WaitForRequest to separate test
-// phases. Panics if pred is nil.
+// is canceled, the [Agent] is closed, or the receive loop fails.
+// Already-recorded requests are checked first in arrival order. pred is
+// evaluated outside the agent mutex on detached copies. Calling
+// [Agent.ResetRequests] concurrently with WaitForRequest may still return a
+// request snapshotted before the reset; call [Agent.ResetRequests] before
+// starting the next WaitForRequest to separate test phases. Panics if pred is
+// nil.
 func (a *Agent) WaitForRequest(ctx context.Context, pred func(RecordedRequest) bool) (RecordedRequest, error) {
 	if pred == nil {
 		panic("snmptest: WaitForRequest predicate is nil")

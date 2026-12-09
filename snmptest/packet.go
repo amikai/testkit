@@ -173,8 +173,8 @@ const (
 	v3DefaultMaxSize int32 = 65507
 )
 
-// ErrEncryptedPDU is returned by UnmarshalPacket when an SNMPv3 message carries
-// an encrypted ScopedPDU that requires USM decryption.
+// ErrEncryptedPDU is returned by [UnmarshalPacket] when an SNMPv3 message
+// carries an encrypted ScopedPDU that requires USM decryption.
 var ErrEncryptedPDU = errors.New("snmptest: SNMPv3 PDU is encrypted")
 
 // V1TrapPDU holds the SNMPv1 Trap-PDU header fields (RFC 1157).

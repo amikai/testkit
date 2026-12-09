@@ -17,40 +17,46 @@ import (
 
 // Server is an in-process SMTP server test double for testing SMTP clients.
 // It accepts mail over plaintext TCP, STARTTLS (RFC 3207), implicit TLS
-// (RFC 8314), or an injected net.Listener, records every accepted message,
+// (RFC 8314), or an injected [net.Listener], records every accepted message,
 // and offers protocol replies to an OnExchange hook for fault injection.
 // Replies to framing errors and over-long command and AUTH continuation lines
-// bypass the hook; an over-long message line is reported at StageDataEnd. See
-// SetOnExchange.
+// bypass the hook; an over-long message line is reported at [StageDataEnd]. See
+// [Server.SetOnExchange].
 //
-// The New* constructors, and Start or StartTLS with a nil Listener, bind real
-// OS sockets and must not be used inside a testing/synctest bubble. Inside a
-// bubble, construct a server with NewUnstartedServer, assign a
-// wiretest.PipeListener to Listener before calling Start, and dial with the
-// listener's DialContext.
+// [NewServer], [NewTestServer], [NewSTARTTLSServer], [NewTestSTARTTLSServer],
+// [NewTLSServer], [NewTestTLSServer], and [Server.Start] or [Server.StartTLS]
+// with a nil [Server.Listener], bind real OS sockets and must not be used
+// inside a [testing/synctest] bubble. Inside a bubble, construct a server with
+// [NewUnstartedServer], assign a
+// [github.com/amikai/testkit/wiretest.PipeListener] to [Server.Listener] before
+// calling [Server.Start] or [Server.StartTLS], and dial with
+// [github.com/amikai/testkit/wiretest.PipeListener.DialContext].
 type Server struct {
-	// Addr is the dialable address populated by Start (read-only afterward).
-	// Unspecified IP addresses rewrite to 127.0.0.1:<port> or [::1]:<port>.
+	// Addr is the dialable address populated by [Server.Start] or
+	// [Server.StartTLS] (read-only afterward). Unspecified IP addresses rewrite
+	// to 127.0.0.1:<port> or [::1]:<port>.
 	Addr string
 
-	// Listener is an optional stream endpoint configured before Start. If nil,
-	// Start binds tcp4 127.0.0.1:0 (falling back to tcp6 [::1]:0).
+	// Listener is an optional stream endpoint configured before [Server.Start]
+	// or [Server.StartTLS]. If nil, [Server.Start] binds tcp4 127.0.0.1:0
+	// (falling back to tcp6 [::1]:0).
 	Listener net.Listener
 
-	// TLS enables STARTTLS under Start, or implicit TLS under StartTLS. If
-	// Certificates, GetCertificate, and GetConfigForClient are all empty, the
-	// server generates an ephemeral self-signed loopback certificate and
-	// disables TLS session tickets on a cloned config without mutating TLS.
+	// TLS enables STARTTLS under [Server.Start], or implicit TLS under
+	// [Server.StartTLS]. If Certificates, GetCertificate, and
+	// GetConfigForClient are all empty, the server generates an ephemeral
+	// self-signed loopback certificate and disables TLS session tickets on a
+	// cloned config without mutating TLS.
 	TLS *tls.Config
 
 	// Hostname is the domain announced in the greeting and EHLO reply.
 	// Defaults to "localhost". It must be printable ASCII without spaces;
-	// otherwise Start panics.
+	// otherwise [Server.Start] panics.
 	Hostname string
 
 	// MaxMessageSize caps the unstuffed message size in bytes and is
 	// advertised through the SIZE extension. Zero means 10 MiB; negative
-	// values panic at Start.
+	// values panic at [Server.Start].
 	MaxMessageSize int64
 
 	t           testing.TB
@@ -86,7 +92,7 @@ type Server struct {
 
 // Message is one accepted mail transaction.
 type Message struct {
-	Seq        int       // 1-based capture sequence, monotonic across Reset
+	Seq        int       // 1-based capture sequence, monotonic across [Server.Reset]
 	ConnID     int       // 1-based connection sequence
 	ReceivedAt time.Time // capture time in UTC
 	RemoteAddr string    // client address
@@ -102,17 +108,18 @@ type Message struct {
 	Data       []byte   // dot-unstuffed content with CRLF line endings, terminator removed
 }
 
-// NewServer starts and returns a plaintext Server bound to a loopback TCP
-// port. Do not call inside a testing/synctest bubble.
+// NewServer starts and returns a plaintext [Server] bound to a loopback TCP
+// port. Do not call inside a [testing/synctest] bubble.
 func NewServer() *Server {
 	s := NewUnstartedServer()
 	s.Start()
 	return s
 }
 
-// NewTestServer starts a plaintext loopback Server bound to t, registers
-// s.Close with t.Cleanup, and reports OnExchange panics and unexpected errors
-// via t.Errorf. Do not call inside a testing/synctest bubble.
+// NewTestServer starts a plaintext loopback [Server] bound to t, registers
+// [Server.Close] with t.Cleanup, reports OnExchange panics and unexpected
+// errors via t.Errorf, and logs per-connection failure transcripts via t.Logf
+// if the test fails. Do not call inside a [testing/synctest] bubble.
 func NewTestServer(t testing.TB) *Server {
 	t.Helper()
 	s := newTestServer(t)
@@ -121,9 +128,9 @@ func NewTestServer(t testing.TB) *Server {
 	return s
 }
 
-// NewSTARTTLSServer starts and returns a loopback Server that advertises
+// NewSTARTTLSServer starts and returns a loopback [Server] that advertises
 // STARTTLS with a generated self-signed loopback certificate. Do not call
-// inside a testing/synctest bubble.
+// inside a [testing/synctest] bubble.
 func NewSTARTTLSServer() *Server {
 	s := NewUnstartedServer()
 	s.TLS = &tls.Config{}
@@ -131,8 +138,8 @@ func NewSTARTTLSServer() *Server {
 	return s
 }
 
-// NewTestSTARTTLSServer starts a STARTTLS loopback Server bound to t like
-// NewTestServer. Do not call inside a testing/synctest bubble.
+// NewTestSTARTTLSServer starts a STARTTLS loopback [Server] bound to t like
+// [NewTestServer]. Do not call inside a [testing/synctest] bubble.
 func NewTestSTARTTLSServer(t testing.TB) *Server {
 	t.Helper()
 	s := newTestServer(t)
@@ -142,17 +149,17 @@ func NewTestSTARTTLSServer(t testing.TB) *Server {
 	return s
 }
 
-// NewTLSServer starts and returns an implicit-TLS ("smtps") loopback Server
+// NewTLSServer starts and returns an implicit-TLS ("smtps") loopback [Server]
 // with a generated self-signed loopback certificate. Do not call inside a
-// testing/synctest bubble.
+// [testing/synctest] bubble.
 func NewTLSServer() *Server {
 	s := NewUnstartedServer()
 	s.StartTLS()
 	return s
 }
 
-// NewTestTLSServer starts an implicit-TLS loopback Server bound to t like
-// NewTestServer. Do not call inside a testing/synctest bubble.
+// NewTestTLSServer starts an implicit-TLS loopback [Server] bound to t like
+// [NewTestServer]. Do not call inside a [testing/synctest] bubble.
 func NewTestTLSServer(t testing.TB) *Server {
 	t.Helper()
 	s := newTestServer(t)
@@ -175,8 +182,9 @@ func (s *Server) closeTest() {
 	}
 }
 
-// NewUnstartedServer returns an unstarted Server. Configure Listener, TLS,
-// Hostname, and MaxMessageSize before calling Start or StartTLS.
+// NewUnstartedServer returns an unstarted [Server]. Configure [Server.Listener],
+// [Server.TLS], [Server.Hostname], and [Server.MaxMessageSize] before calling
+// [Server.Start] or [Server.StartTLS].
 func NewUnstartedServer() *Server {
 	return &Server{
 		notify: make(chan struct{}),
@@ -273,9 +281,9 @@ func (s *Server) Certificate() *x509.Certificate {
 	return cert
 }
 
-// ClientTLSConfig returns a fresh tls.Config that trusts the generated loopback
-// certificate (valid for 127.0.0.1, ::1, and localhost), or nil if
-// Certificate() is nil.
+// ClientTLSConfig returns a fresh [tls.Config] that trusts the generated
+// loopback certificate (valid for 127.0.0.1, ::1, and localhost), or nil if
+// [Server.Certificate] returns nil.
 func (s *Server) ClientTLSConfig() *tls.Config {
 	cert := s.Certificate()
 	if cert == nil {
@@ -302,9 +310,9 @@ func (s *Server) ClientTLSConfig() *tls.Config {
 
 // Close stops accepting connections, closes the listener and active client
 // connections, interrupts hook delays and TLS handshakes, wakes blocked
-// Wait/WaitFor callers, and waits for all server goroutines to exit. Close is
-// idempotent and safe to call on unstarted servers or concurrently from
-// multiple goroutines.
+// [Server.Wait] and [Server.WaitFor] callers, and waits for all server
+// goroutines to exit. Close is idempotent and safe to call on unstarted servers
+// or concurrently from multiple goroutines.
 func (s *Server) Close() {
 	s.mu.Lock()
 	if s.closed {
@@ -344,11 +352,13 @@ func (s *Server) Close() {
 	}
 }
 
-// SetUser registers or replaces a user for AUTH. While at least one user is
-// registered, AUTH is advertised and MAIL from an unauthenticated session is
-// rejected with 530. On a STARTTLS server AUTH is advertised and accepted only
-// after STARTTLS. SetUser panics if username is empty, because an empty
-// authenticated user means "not authenticated".
+// SetUser registers or replaces a user for AUTH PLAIN (RFC 4616), LOGIN, and
+// CRAM-MD5 (RFC 2195, omitted under GODEBUG=fips140=only). While at least one
+// user is registered, AUTH is advertised and MAIL from an unauthenticated
+// session is rejected with 530 (a MAIL AUTH= parameter does not satisfy this).
+// On a STARTTLS server AUTH is advertised and accepted only after STARTTLS.
+// SetUser panics if username is empty, because an empty authenticated user
+// means "not authenticated".
 func (s *Server) SetUser(username, password string) {
 	if username == "" {
 		panic("smtptest: SetUser username must not be empty")
@@ -372,7 +382,9 @@ func (s *Server) DeleteUser(username string) {
 
 // SetRequireTLS configures whether commands other than EHLO, HELO, NOOP,
 // RSET, STARTTLS, and QUIT are rejected with 530 on a plaintext session.
-// While TLS is required, EHLO advertises AUTH only after TLS is active.
+// While TLS is required, EHLO advertises AUTH only after TLS is active. For
+// AUTH, 503 replies for an open mail transaction or an already-authenticated
+// session take precedence.
 func (s *Server) SetRequireTLS(require bool) {
 	s.mu.Lock()
 	s.requireTLS = require
@@ -383,32 +395,34 @@ func (s *Server) SetRequireTLS(require bool) {
 // continuation reply, and end-of-data reply. Framing errors (a bare CR or
 // LF), over-long command and AUTH continuation lines, and the STARTTLS
 // pipelining rejection are answered without consulting the hook. Pass nil to
-// restore default replies. See Exchange for the hook contract. Replies the
+// restore default replies. See [Exchange] for the hook contract. Replies the
 // hook sets appear in the failure transcript as sent, so do not echo
-// credentials or Exchange.Data in them.
+// credentials or [Exchange.Data] in them.
 func (s *Server) SetOnExchange(fn func(*Exchange)) {
 	s.mu.Lock()
 	s.onExchange = fn
 	s.mu.Unlock()
 }
 
-// Messages returns a snapshot copy of all messages accepted since Start or
-// the last Reset.
+// Messages returns a snapshot copy of all messages accepted since
+// [Server.Start] or the last [Server.Reset].
 func (s *Server) Messages() []Message {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.snapshotLocked()
 }
 
-// Count returns the number of messages accepted since Start or the last Reset.
+// Count returns the number of messages accepted since [Server.Start] or the
+// last [Server.Reset].
 func (s *Server) Count() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return len(s.msgs)
 }
 
-// Reset clears recorded messages and resets Count to 0. Message.Seq continues
-// increasing monotonically from Start. Reset wakes active Wait/WaitFor callers.
+// Reset clears recorded messages and resets [Server.Count] to 0. [Message.Seq]
+// continues increasing monotonically from [Server.Start]. Reset wakes active
+// [Server.Wait] and [Server.WaitFor] callers.
 func (s *Server) Reset() {
 	s.mu.Lock()
 	s.msgs = nil
@@ -417,12 +431,12 @@ func (s *Server) Reset() {
 	s.mu.Unlock()
 }
 
-// Wait blocks until at least n messages have been accepted since Start or the
-// last Reset, or until ctx is canceled, the Server is closed, or the accept
-// loop terminates unexpectedly. When satisfied, Wait returns a snapshot of all
-// currently captured messages (len >= n). When unmet on cancellation or close,
-// Wait returns the partial snapshot and an error wrapping ctx.Err(),
-// net.ErrClosed, or the terminal accept error.
+// Wait blocks until at least n messages have been accepted since [Server.Start]
+// or the last [Server.Reset], or until ctx is canceled, the [Server] is closed,
+// or the accept loop terminates unexpectedly. When satisfied, Wait returns a
+// snapshot of all currently captured messages (len >= n). When unmet on
+// cancellation or close, Wait returns the partial snapshot and an error
+// wrapping ctx.Err(), [net.ErrClosed], or the terminal accept error.
 func (s *Server) Wait(ctx context.Context, n int) ([]Message, error) {
 	if n <= 0 {
 		return s.Messages(), nil
@@ -464,11 +478,12 @@ func (s *Server) Wait(ctx context.Context, n int) ([]Message, error) {
 }
 
 // WaitFor blocks until an accepted message satisfies match, or until ctx is
-// canceled, the Server is closed, or the accept loop terminates unexpectedly.
+// canceled, the [Server] is closed, or the accept loop terminates unexpectedly.
 // Already-captured messages are checked first in arrival order. match is
-// evaluated outside Server's lock on detached Message copies. Calling Reset
-// concurrently with WaitFor may still return a message snapshotted before the
-// reset; call Reset before starting the next WaitFor to separate test phases.
+// evaluated outside Server's lock on detached [Message] copies. Calling
+// [Server.Reset] concurrently with WaitFor may still return a message
+// snapshotted before the reset; call [Server.Reset] before starting the next
+// WaitFor to separate test phases.
 func (s *Server) WaitFor(ctx context.Context, match func(Message) bool) (Message, error) {
 	if match == nil {
 		panic("smtptest: WaitFor match function is nil")

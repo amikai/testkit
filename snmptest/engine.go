@@ -16,8 +16,8 @@ import (
 
 const readBufferSize = 65536
 
-// ErrClosed is returned by WaitFor and WaitForRequest when the server is closed
-// before a matching packet arrives.
+// ErrClosed is returned by [TrapReceiver.WaitFor] and [Agent.WaitForRequest]
+// when the server is closed before a matching packet arrives.
 var ErrClosed = errors.New("snmptest: server closed")
 
 var (

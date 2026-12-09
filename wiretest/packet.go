@@ -19,9 +19,10 @@ type datagram struct {
 	from *net.UDPAddr
 }
 
-// PacketConn is an in-memory datagram connection implementing net.PacketConn
-// and net.Conn, backed by bubble-local channels and timers for
-// testing/synctest.
+// PacketConn is an in-memory datagram connection implementing [net.PacketConn]
+// and [net.Conn], backed by bubble-local channels and timers for
+// [testing/synctest]. Each endpoint buffers up to 64 datagrams in a ring buffer
+// before writes block.
 type PacketConn struct {
 	mu                  *sync.Mutex
 	localAddr           *net.UDPAddr

@@ -64,7 +64,7 @@ func validateOID(oid OID) error {
 	return nil
 }
 
-// MustParseOID parses s with ParseOID and panics on error.
+// MustParseOID parses s with [ParseOID] and panics on error.
 func MustParseOID(s string) OID {
 	oid, err := ParseOID(s)
 	if err != nil {

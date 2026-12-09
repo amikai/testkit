@@ -36,10 +36,10 @@ type serverConfig struct {
 }
 
 // Exchange describes a received NTP client request and its mutable reply plan
-// passed to a Server's OnPacket hook.
+// passed to a [Server] OnPacket hook set via [Server.SetOnPacket].
 //
 // Hooks run concurrently across per-packet goroutines. Do not block, do not
-// call Server.Close, and do not retain *Exchange after the hook returns.
+// call [Server.Close], and do not retain [*Exchange] after the hook returns.
 type Exchange struct {
 	Seq        int            // 1-based datagram sequence (counts discarded datagrams)
 	RemoteAddr netip.AddrPort // unmapped client address and port
@@ -61,16 +61,17 @@ type Exchange struct {
 }
 
 // Drop discards the request and skips ProcessingDelay and toClient delay.
-// The last call among Drop, Kiss, and SendRaw wins.
+// The last call among Drop, [Exchange.Kiss], and [Exchange.SendRaw] wins.
 func (e *Exchange) Drop() {
 	e.action = actionDrop
 	e.rawResp = nil
 }
 
 // Kiss replaces Response with an RFC 5905 §7.4 Kiss-o'-Death packet built from
-// the original request (Stratum 0, LeapAlarm, echoing original TransmitTime
+// the original request (Stratum 0, [LeapAlarm], echoing original TransmitTime
 // into OriginTime, ReceiveTime, and TransmitTime). Panics unless code is 1 to 4
-// printable ASCII bytes (0x21..0x7e). The last call among Drop, Kiss, and SendRaw wins.
+// printable ASCII bytes (0x21..0x7e). The last call among [Exchange.Drop],
+// Kiss, and [Exchange.SendRaw] wins.
 func (e *Exchange) Kiss(code string) {
 	if len(code) < 1 || len(code) > 4 {
 		panic(fmt.Sprintf("ntptest: invalid kiss code %q: must be 1 to 4 printable ASCII bytes", code))
@@ -97,7 +98,7 @@ func (e *Exchange) Kiss(code string) {
 }
 
 // SendRaw transmits a copy of b verbatim instead of marshaling Response.
-// The last call among Drop, Kiss, and SendRaw wins.
+// The last call among [Exchange.Drop], [Exchange.Kiss], and SendRaw wins.
 func (e *Exchange) SendRaw(b []byte) {
 	e.action = actionRaw
 	e.rawResp = append([]byte(nil), b...)
@@ -105,16 +106,19 @@ func (e *Exchange) SendRaw(b []byte) {
 
 // Server is an in-process NTPv4 server-mode UDP test double.
 //
-// NewServer, NewTestServer, and Start with a nil Conn bind real UDP sockets and
-// must not be used inside a testing/synctest bubble. Inject a custom
-// net.PacketConn via NewUnstartedServer and Conn before calling Start.
+// [NewServer], [NewTestServer], and [Server.Start] with a nil [Server.Conn]
+// bind real UDP sockets and must not be used inside a [testing/synctest]
+// bubble. Inject a custom [net.PacketConn] via [NewUnstartedServer] and
+// [Server.Conn] before calling [Server.Start].
 type Server struct {
-	// Addr is the dialable UDP address populated by Start (read-only afterward).
-	// Unspecified addresses rewrite to 127.0.0.1:<port> or [::1]:<port>.
+	// Addr is the dialable UDP address populated by [Server.Start] (read-only
+	// afterward). Unspecified addresses rewrite to 127.0.0.1:<port> or
+	// [::1]:<port>.
 	Addr string
 
-	// Conn is an optional net.PacketConn configured before Start. If nil, Start
-	// binds udp4 127.0.0.1:0 (falling back to udp6 [::1]:0).
+	// Conn is an optional [net.PacketConn] configured before [Server.Start].
+	// If nil, [Server.Start] binds udp4 127.0.0.1:0 (falling back to udp6
+	// [::1]:0).
 	Conn net.PacketConn
 
 	t testing.TB
@@ -131,17 +135,17 @@ type Server struct {
 	reqCount atomic.Int64
 }
 
-// NewServer starts and returns a Server bound to a loopback UDP port.
-// Do not call inside a testing/synctest bubble.
+// NewServer starts and returns a [Server] bound to a loopback UDP port.
+// Do not call inside a [testing/synctest] bubble.
 func NewServer() *Server {
 	s := NewUnstartedServer()
 	s.Start()
 	return s
 }
 
-// NewTestServer starts a Server bound to t, registers s.Close with t.Cleanup,
-// and reports OnPacket panics and unexpected socket errors via t.Errorf.
-// Do not call inside a testing/synctest bubble.
+// NewTestServer starts a [Server] bound to t, registers [Server.Close] with
+// t.Cleanup, and reports OnPacket panics and unexpected socket errors via
+// t.Errorf. Do not call inside a [testing/synctest] bubble.
 func NewTestServer(t testing.TB) *Server {
 	t.Helper()
 	s := NewUnstartedServer()
@@ -151,8 +155,8 @@ func NewTestServer(t testing.TB) *Server {
 	return s
 }
 
-// NewUnstartedServer returns an unstarted Server. Configure Conn or runtime
-// controls before calling Start.
+// NewUnstartedServer returns an unstarted [Server]. Configure [Server.Conn] or
+// runtime controls before calling [Server.Start].
 func NewUnstartedServer() *Server { return &Server{} }
 
 // Start binds a loopback UDP socket if Conn is nil and starts serving.
@@ -234,8 +238,8 @@ func (s *Server) Close() {
 	}
 }
 
-// SetOffset sets the server clock offset relative to time.Now, overwriting any
-// previous SetOffset or SetTime value.
+// SetOffset sets the server clock offset relative to [time.Now], overwriting
+// any previous SetOffset or [Server.SetTime] value.
 func (s *Server) SetOffset(d time.Duration) {
 	s.mu.Lock()
 	s.cfg.offset = d
@@ -243,7 +247,7 @@ func (s *Server) SetOffset(d time.Duration) {
 }
 
 // SetTime sets the server clock to read t now and continue ticking with
-// time.Now, overwriting any previous SetOffset or SetTime value.
+// [time.Now], overwriting any previous [Server.SetOffset] or SetTime value.
 func (s *Server) SetTime(t time.Time) {
 	d := t.Sub(time.Now())
 	s.mu.Lock()
@@ -252,7 +256,8 @@ func (s *Server) SetTime(t time.Time) {
 }
 
 // SetNetworkDelay configures simulated one-way propagation delays. Negative
-// durations clamp to 0.
+// durations clamp to 0. With asymmetric delays (toServer, toClient), a client
+// measures offset +(toServer-toClient)/2 and RTT toServer+toClient.
 func (s *Server) SetNetworkDelay(toServer, toClient time.Duration) {
 	s.mu.Lock()
 	s.cfg.toServerDelay = max(toServer, 0)
@@ -262,7 +267,7 @@ func (s *Server) SetNetworkDelay(toServer, toClient time.Duration) {
 
 // SetOnPacket sets a per-packet hook called concurrently across goroutines for
 // each valid client request. Pass nil to restore default replies. Hooks must
-// not block or call Server.Close.
+// not block or call [Server.Close].
 func (s *Server) SetOnPacket(fn func(*Exchange)) {
 	s.mu.Lock()
 	s.cfg.onPacket = fn

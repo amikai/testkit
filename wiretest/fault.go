@@ -12,9 +12,11 @@ import (
 	"time"
 )
 
-// ErrDisconnected is returned by FaultPacketConn and FaultConn operations
-// after an injected DisconnectAfter or DisconnectAfterBytes threshold closes
-// the connection. Calling Close explicitly produces net.ErrClosed instead.
+// ErrDisconnected is returned by [FaultPacketConn] and [FaultConn] operations
+// after an injected [PacketFault.DisconnectAfter] or
+// [StreamFault.DisconnectAfterBytes] threshold closes the connection. Calling
+// [FaultPacketConn.Close] or [FaultConn.Close] explicitly produces
+// [net.ErrClosed] instead.
 var ErrDisconnected = errors.New("wiretest: disconnected")
 
 var (
@@ -64,11 +66,12 @@ type PacketFault struct {
 	TruncateAt int
 
 	// DisconnectAfter closes the connection after this many delivered
-	// datagrams when positive. Subsequent operations return ErrDisconnected.
-	// With DirBoth, delivered inbound and outbound datagrams count toward the
-	// same total, and concurrent ReadFrom and WriteTo calls may both complete
-	// before disconnect triggers; use DirInbound or DirOutbound for an exact
-	// single-direction cutoff.
+	// datagrams when positive. Subsequent operations return [ErrDisconnected].
+	// With [DirBoth], delivered inbound and outbound datagrams count toward the
+	// same total, and concurrent [FaultPacketConn.ReadFrom] and
+	// [FaultPacketConn.WriteTo] calls may both complete before disconnect
+	// triggers; use [DirInbound] or [DirOutbound] for an exact single-direction
+	// cutoff.
 	DisconnectAfter int
 
 	// Direction selects which traffic direction this fault affects.
@@ -91,22 +94,24 @@ type StreamFault struct {
 	Jitter time.Duration
 
 	// MaxSegment caps each read and write chunk to MaxSegment bytes when
-	// positive. Over an unbuffered transport such as net.Pipe, peers must read
-	// and write concurrently when MaxSegment is set; buffered transports such
-	// as PipeListener accept up to their read buffer size before blocking.
+	// positive. Over an unbuffered transport such as [net.Pipe], peers must
+	// read and write concurrently when MaxSegment is set; buffered transports
+	// such as [PipeListener] accept up to their read buffer size before
+	// blocking.
 	MaxSegment int
 
 	// DisconnectAfterBytes closes the connection after transferring this many
-	// bytes when positive. Subsequent operations return ErrDisconnected. Under
-	// concurrent Read and Write with DirBoth, both operations may observe
-	// remaining DisconnectAfterBytes simultaneously; use DirInbound or
-	// DirOutbound for an exact single-direction byte cutoff.
+	// bytes when positive. Subsequent operations return [ErrDisconnected].
+	// Under concurrent [FaultConn.Read] and [FaultConn.Write] with [DirBoth],
+	// both operations may observe remaining DisconnectAfterBytes
+	// simultaneously; use [DirInbound] or [DirOutbound] for an exact
+	// single-direction byte cutoff.
 	DisconnectAfterBytes int64
 
 	// ResetOnDisconnect aborts the underlying connection with Reset (sending
-	// syscall.ECONNRESET and discarding unread peer bytes) instead of Close
+	// [syscall.ECONNRESET] and discarding unread peer bytes) instead of Close
 	// when DisconnectAfterBytes triggers, if the underlying Conn implements
-	// Reset() error (such as PipeConn). Otherwise it falls back to Close.
+	// Reset() error (such as [PipeConn]). Otherwise it falls back to Close.
 	ResetOnDisconnect bool
 
 	// Direction selects which traffic direction this fault affects.
@@ -484,10 +489,10 @@ func WrapPacketConn(pc net.PacketConn, fault PacketFault) *FaultPacketConn {
 // SetFault replaces the active fault configuration, re-seeds the PRNGs, and
 // resets DropFirst and DisconnectAfter counters. Call SetFault between
 // operations; it does not wake an active delay wait. If called while an
-// operation is already in flight, WriteTo does not re-evaluate its captured
-// drop, delay, or truncation, any buffered inbound datagram retains its
-// scheduled delivery time, and delivered datagrams count toward the active
-// fault's DisconnectAfter threshold.
+// operation is already in flight, [FaultPacketConn.WriteTo] does not
+// re-evaluate its captured drop, delay, or truncation, any buffered inbound
+// datagram retains its scheduled delivery time, and delivered datagrams count
+// toward the active fault's DisconnectAfter threshold.
 func (f *FaultPacketConn) SetFault(fault PacketFault) {
 	validatePacketFault(fault)
 	f.mu.Lock()
@@ -690,10 +695,10 @@ func (f *FaultPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	return n, nil
 }
 
-// Close closes the underlying PacketConn at most once and unblocks pending
-// operations with net.ErrClosed. Close is safe to call concurrently and returns
-// the cached result of the underlying Close call, including when an injected
-// DisconnectAfter closed it earlier.
+// Close closes the underlying [net.PacketConn] at most once and unblocks
+// pending operations with [net.ErrClosed]. Close is safe to call concurrently
+// and returns the cached result of the underlying Close call, including when an
+// injected [PacketFault.DisconnectAfter] closed it earlier.
 func (f *FaultPacketConn) Close() error {
 	f.mu.Lock()
 	f.closeLocked()
@@ -761,10 +766,10 @@ func wrapConn(c net.Conn, fault StreamFault, baseStream uint64) *FaultConn {
 // SetFault replaces the active fault configuration, re-seeds the PRNGs, and
 // resets the transferred byte counter. Call SetFault between operations; it
 // does not wake an active delay wait. If called while an operation is already
-// in flight, an active Write chunk does not re-evaluate its captured delay or
-// chunk size, an active or buffered Read does not retroactively re-segment or
-// re-delay already-read bytes, and completed bytes count toward the active
-// fault's DisconnectAfterBytes threshold.
+// in flight, an active [FaultConn.Write] chunk does not re-evaluate its
+// captured delay or chunk size, an active or buffered [FaultConn.Read] does not
+// retroactively re-segment or re-delay already-read bytes, and completed bytes
+// count toward the active fault's DisconnectAfterBytes threshold.
 func (f *FaultConn) SetFault(fault StreamFault) {
 	validateStreamFault(fault)
 	f.mu.Lock()
@@ -869,7 +874,7 @@ func (f *FaultConn) drainPending(b []byte) (int, error) {
 // Read reads from the connection with inbound faults applied. Concurrent Read
 // calls are serialized without guaranteeing strict FIFO order. If an inbound
 // delay is interrupted by a read deadline, the buffered bytes (and any
-// trailing io.EOF) are retained with their original delivery time for a later
+// trailing [io.EOF]) are retained with their original delivery time for a later
 // Read.
 func (f *FaultConn) Read(b []byte) (int, error) {
 	if err := f.acquireDir(true); err != nil {
@@ -981,10 +986,10 @@ func (f *FaultConn) Write(p []byte) (int, error) {
 	}
 }
 
-// Close closes the underlying Conn at most once and unblocks pending operations
-// with net.ErrClosed. Close is safe to call concurrently and returns the cached
-// result of the underlying Close call, including when an injected
-// DisconnectAfterBytes closed it earlier.
+// Close closes the underlying [net.Conn] at most once and unblocks pending
+// operations with [net.ErrClosed]. Close is safe to call concurrently and
+// returns the cached result of the underlying Close call, including when an
+// injected [StreamFault.DisconnectAfterBytes] closed it earlier.
 func (f *FaultConn) Close() error {
 	f.mu.Lock()
 	useReset := f.disconnectReset
@@ -1004,14 +1009,14 @@ type (
 	readBufferSizer interface{ SetReadBufferSize(int) error }
 )
 
-// Reset aborts the connection by forwarding Reset to the underlying net.Conn
-// when supported, marking FaultConn closed, discarding any staged FaultConn
-// read buffers, and waking pending operations with net.ErrClosed. The peer
-// observes syscall.ECONNRESET and loses unread buffered data. Like Close, the
-// underlying Close or Reset runs at most once and its result is cached. If the
-// underlying Conn does not implement Reset() error or returns
-// errors.ErrUnsupported, Reset returns that error and leaves FaultConn state
-// unchanged.
+// Reset aborts the connection by forwarding Reset to the underlying [net.Conn]
+// when supported, marking [FaultConn] closed, discarding any staged [FaultConn]
+// read buffers, and waking pending operations with [net.ErrClosed]. The peer
+// observes [syscall.ECONNRESET] and loses unread buffered data. Like
+// [FaultConn.Close], the underlying Close or Reset runs at most once and its
+// result is cached. If the underlying Conn does not implement Reset() error or
+// returns [errors.ErrUnsupported], Reset returns that error and leaves
+// [FaultConn] state unchanged.
 func (f *FaultConn) Reset() error {
 	closed, err := f.teardownUnderlying(true, false)
 	if !closed {
@@ -1026,14 +1031,14 @@ func (f *FaultConn) Reset() error {
 	return err
 }
 
-// CloseRead forwards CloseRead to the underlying net.Conn and, on success,
-// marks the inbound half of FaultConn closed, discards any staged FaultConn
-// read buffers, and wakes pending inbound fault waits with net.ErrClosed. If
+// CloseRead forwards CloseRead to the underlying [net.Conn] and, on success,
+// marks the inbound half of [FaultConn] closed, discards any staged [FaultConn]
+// read buffers, and wakes pending inbound fault waits with [net.ErrClosed]. If
 // an in-flight underlying Read is woken by the underlying CloseRead before
-// FaultConn updates its gate state, it may return the underlying error;
-// subsequent Read calls return net.ErrClosed (or ErrDisconnected after an
-// injected disconnect). If the underlying Conn lacks CloseRead or returns an
-// error, FaultConn state is left unchanged.
+// [FaultConn] updates its gate state, it may return the underlying error;
+// subsequent [FaultConn.Read] calls return [net.ErrClosed] (or
+// [ErrDisconnected] after an injected disconnect). If the underlying Conn lacks
+// CloseRead or returns an error, [FaultConn] state is left unchanged.
 func (f *FaultConn) CloseRead() error {
 	cr, ok := f.c.(readCloserConn)
 	if !ok {
@@ -1051,13 +1056,14 @@ func (f *FaultConn) CloseRead() error {
 	return nil
 }
 
-// CloseWrite forwards CloseWrite to the underlying net.Conn and, on success,
-// marks the outbound half of FaultConn closed and wakes pending outbound fault
-// waits with net.ErrClosed. If an in-flight underlying Write is woken by the
-// underlying CloseWrite before FaultConn updates its gate state, it may return
-// the underlying error; subsequent Write calls return net.ErrClosed (or
-// ErrDisconnected after an injected disconnect). If the underlying Conn lacks
-// CloseWrite or returns an error, FaultConn state is left unchanged.
+// CloseWrite forwards CloseWrite to the underlying [net.Conn] and, on success,
+// marks the outbound half of [FaultConn] closed and wakes pending outbound
+// fault waits with [net.ErrClosed]. If an in-flight underlying Write is woken
+// by the underlying CloseWrite before [FaultConn] updates its gate state, it
+// may return the underlying error; subsequent [FaultConn.Write] calls return
+// [net.ErrClosed] (or [ErrDisconnected] after an injected disconnect). If the
+// underlying Conn lacks CloseWrite or returns an error, [FaultConn] state is
+// left unchanged.
 func (f *FaultConn) CloseWrite() error {
 	cw, ok := f.c.(writeCloserConn)
 	if !ok {
@@ -1073,7 +1079,7 @@ func (f *FaultConn) CloseWrite() error {
 }
 
 // SetReadBufferSize forwards dynamic read-buffer sizing to the underlying
-// net.Conn when supported, or returns errors.ErrUnsupported.
+// [net.Conn] when supported, or returns [errors.ErrUnsupported].
 func (f *FaultConn) SetReadBufferSize(size int) error {
 	rs, ok := f.c.(readBufferSizer)
 	if !ok {
@@ -1133,10 +1139,10 @@ func (l *FaultListener) SetFault(fault StreamFault) {
 }
 
 // DialContext forwards to the underlying listener's DialContext method if it
-// implements one, such as PipeListener. The returned client-side connection is
-// unwrapped; faults apply to the server-side connection returned by Accept. If
-// the underlying listener does not implement DialContext, DialContext returns
-// an error wrapping errors.ErrUnsupported.
+// implements one, such as [PipeListener]. The returned client-side connection
+// is unwrapped; faults apply to the server-side connection returned by
+// [FaultListener.Accept]. If the underlying listener does not implement
+// DialContext, DialContext returns an error wrapping [errors.ErrUnsupported].
 func (l *FaultListener) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
 	d, ok := l.ln.(contextDialer)
 	if !ok {
