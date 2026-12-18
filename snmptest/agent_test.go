@@ -991,7 +991,6 @@ func (c *scriptedPacketConn) Close() error {
 }
 
 func TestAgentV3OperationsEngineIDAndTransportErrors(t *testing.T) {
-	// 1. SetEngineID before Start, SetCommunity, DeleteUser, and zero-struct Start.
 	customEngine := []byte{0x80, 0x00, 0x1f, 0x88, 0x04, 0xca, 0xfe}
 	unstarted := NewUnstartedAgent()
 	unstarted.SetEngineID(customEngine)
@@ -1010,7 +1009,6 @@ func TestAgentV3OperationsEngineIDAndTransportErrors(t *testing.T) {
 		t.Fatalf("EngineID after Start = %x, want %x", unstarted.EngineID(), customEngine)
 	}
 
-	// Zero-value struct Start initializes defaults cleanly.
 	synctest.Test(t, func(t *testing.T) {
 		srvConn, cliConn := wiretest.NewPacketPair(16301, 16302)
 		defer cliConn.Close()
@@ -1021,7 +1019,6 @@ func TestAgentV3OperationsEngineIDAndTransportErrors(t *testing.T) {
 			t.Fatalf("zeroAgent EngineID = %x, want %x", zeroAgent.EngineID(), defaultAgentEngineID)
 		}
 
-		// Concurrent Close must wait until the first Close completes Conn.Close().
 		start := time.Now()
 		var wg sync.WaitGroup
 		wg.Add(1)
@@ -1037,8 +1034,6 @@ func TestAgentV3OperationsEngineIDAndTransportErrors(t *testing.T) {
 		wg.Wait()
 	})
 
-	// 2. SNMPv3 GetNext, GetBulk MaxSize truncation, Set (writable + read-only), ContextEngineID, DeleteUser,
-	// non-empty wrong EngineID, all UnsupportedSecLevels branches, and non-request PDUs.
 	agent := NewTestAgent(t)
 	agent.SetEngineID(customEngine)
 	agent.Set("1.3.6.1.4.1.50.1", OctetString(strings.Repeat("A", 110)))
@@ -1064,7 +1059,6 @@ func TestAgentV3OperationsEngineIDAndTransportErrors(t *testing.T) {
 		return func(name string, _ []byte) (V3User, bool) { return u, name == u.Name }
 	}
 
-	// Non-empty wrong EngineID -> UnknownEngineIDs with IsDiscovery == false.
 	wrongEngResp := roundTripV3(t, conn, Packet{
 		Version:   Version3,
 		PDUType:   PDUGetRequest,
@@ -1079,8 +1073,6 @@ func TestAgentV3OperationsEngineIDAndTransportErrors(t *testing.T) {
 		t.Fatal("non-empty wrong EngineID must record IsDiscovery=false")
 	}
 
-	// Pre-auth UnsupportedSecLevels branches:
-	// (a) priv without auth flag
 	privNoAuthWire, _, _, err := marshalV3Envelope(&V3Header{
 		MsgID:    2,
 		Flags:    v3FlagPriv | v3FlagReportable,
@@ -1104,7 +1096,6 @@ func TestAgentV3OperationsEngineIDAndTransportErrors(t *testing.T) {
 		t.Fatalf("priv-without-auth Report = (%+v, %v)", pnaRep, err)
 	}
 
-	// (b) auth flag sent for AuthNone user
 	fakeAuthForPlain := V3User{Name: noAuthU.Name, AuthProtocol: AuthSHA1, AuthPass: " temporary123"}
 	rep := roundTripV3(t, conn, Packet{
 		Version: Version3, PDUType: PDUGetRequest, RequestID: 3,
@@ -1114,7 +1105,6 @@ func TestAgentV3OperationsEngineIDAndTransportErrors(t *testing.T) {
 		t.Fatalf("auth-for-noAuth Report = %+v", rep)
 	}
 
-	// (c) authPriv sent for authNoPriv user
 	fakePrivForAuthOnly := V3User{
 		Name: authOnlyU.Name, AuthProtocol: AuthSHA1, AuthPass: authOnlyU.AuthPass,
 		PrivProtocol: PrivAES128, PrivPass: "temporary123",
@@ -1127,7 +1117,6 @@ func TestAgentV3OperationsEngineIDAndTransportErrors(t *testing.T) {
 		t.Fatalf("priv-for-authOnly Report = %+v", rep)
 	}
 
-	// (d) noAuthNoPriv sent for authNoPriv user
 	rep = roundTripV3(t, conn, Packet{
 		Version: Version3, PDUType: PDUGetRequest, RequestID: 5,
 		V3: &V3Header{MsgID: 5, Flags: v3FlagReportable, EngineID: customEngine, EngineBoots: 1, UserName: authOnlyU.Name},
@@ -1136,7 +1125,6 @@ func TestAgentV3OperationsEngineIDAndTransportErrors(t *testing.T) {
 		t.Fatalf("noAuth-for-authOnly Report = %+v", rep)
 	}
 
-	// v3 GetNext with custom ContextEngineID preserved in response.
 	customCtxEng := []byte{0x80, 0x00, 0x77, 0x77}
 	gnResp := roundTripV3(t, conn, Packet{
 		Version:   Version3,
@@ -1156,7 +1144,6 @@ func TestAgentV3OperationsEngineIDAndTransportErrors(t *testing.T) {
 		t.Fatalf("v3 ContextEngineID/Name = (%x, %q)", gnResp.V3.ContextEngineID, gnResp.V3.ContextName)
 	}
 
-	// v3 GetBulk with MaxSize=520 (>256 -> maxBytes=264, fits 2 ~126B rows) vs MaxSize=256 (<=256 -> defaultBulkMaxBytes, all 4 rows).
 	gbSmall := roundTripV3(t, conn, Packet{
 		Version: Version3, PDUType: PDUGetBulkRequest, RequestID: 11, MaxRepetitions: 4,
 		VarBinds: []VarBind{{OID: MustParseOID("1.3.6.1.4.1.50"), Value: Null()}},
@@ -1180,7 +1167,6 @@ func TestAgentV3OperationsEngineIDAndTransportErrors(t *testing.T) {
 		t.Fatalf("v3 GetBulk MaxSize=256 len = %d, want 4", len(gbDefault.VarBinds))
 	}
 
-	// v3 SetRequest: writable succeeds, read-only returns ErrNotWritable.
 	setOK := roundTripV3(t, conn, Packet{
 		Version: Version3, PDUType: PDUSetRequest, RequestID: 13,
 		VarBinds: []VarBind{{OID: MustParseOID("1.3.6.1.4.1.50.1"), Value: OctetString("v3-updated")}},
@@ -1207,7 +1193,6 @@ func TestAgentV3OperationsEngineIDAndTransportErrors(t *testing.T) {
 		t.Fatalf("v3 read-only Set = (%v, %d), want (notWritable, 1)", setRO.ErrorStatus, setRO.ErrorIndex)
 	}
 
-	// v3 non-request PDUs (TrapV2, InformRequest, Report) are recorded without replies.
 	for idx, pduType := range []PDUType{PDUTrapV2, PDUInformRequest, PDUReport} {
 		w, err := encodeV3Message(Packet{
 			Version: Version3, PDUType: pduType, RequestID: int32(30 + idx),
@@ -1222,7 +1207,6 @@ func TestAgentV3OperationsEngineIDAndTransportErrors(t *testing.T) {
 		expectNoReply(t, conn, w)
 	}
 
-	// DeleteUser invalidates credentials immediately.
 	agent.DeleteUser(authOnlyU.Name)
 	delRep := roundTripV3(t, conn, Packet{
 		Version: Version3, PDUType: PDUGetRequest, RequestID: 40,
@@ -1234,7 +1218,6 @@ func TestAgentV3OperationsEngineIDAndTransportErrors(t *testing.T) {
 }
 
 func TestAgentWaitResetAndTransportFailures(t *testing.T) {
-	// 1. WaitForRequest rescans from index 0 after ResetRequests wakes a parked waiter.
 	synctest.Test(t, func(t *testing.T) {
 		srvConn, cliConn := wiretest.NewPacketPair(16311, 16312)
 		defer cliConn.Close()
@@ -1254,7 +1237,6 @@ func TestAgentWaitResetAndTransportFailures(t *testing.T) {
 			_, _ = cliConn.Read(b)
 		}
 
-		// Record 2 non-matching requests so WaitForRequest advances scannedIdx to 2.
 		sendReq(1)
 		sendReq(2)
 
@@ -1269,7 +1251,6 @@ func TestAgentWaitResetAndTransportFailures(t *testing.T) {
 		}()
 		synctest.Wait()
 
-		// Reset clears slice to len 0; if scannedIdx is not reset to 0, index 0 (id=99) would be skipped!
 		agent.ResetRequests()
 		synctest.Wait()
 		sendReq(99)
@@ -1285,7 +1266,6 @@ func TestAgentWaitResetAndTransportFailures(t *testing.T) {
 		}
 	})
 
-	// 2. Short write and WriteTo failure report errors via reportError.
 	spy := &spyTB{TB: t}
 	srvConn, cliConn := wiretest.NewPacketPair(16321, 16322)
 	defer cliConn.Close()
@@ -1315,7 +1295,6 @@ func TestAgentWaitResetAndTransportFailures(t *testing.T) {
 		t.Fatalf("expected ErrShortWrite reported, got %v", spy.errors)
 	}
 
-	// 3. ReadFrom unexpected error aborts WaitForRequest and logs via log.Printf when t == nil.
 	prevOut := log.Writer()
 	log.SetOutput(io.Discard)
 	defer log.SetOutput(prevOut)

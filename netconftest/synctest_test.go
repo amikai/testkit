@@ -184,9 +184,6 @@ func TestSynctestOutboundFaultDelayWithConcurrentNotify(t *testing.T) {
 		c.hello(netconftest.CapBase11)
 		c.rpc(`<create-subscription xmlns="urn:ietf:params:xml:ns:netconf:notification:1.0"/>`).ok(t)
 
-		// Queue notifications while simultaneously issuing an RPC so
-		// deliverNotifications and session.respond contend on wmu across virtual
-		// outbound write delays without freezing the synctest clock.
 		if got := srv.Notify(`<ev xmlns="urn:example"/>`); got != 1 {
 			t.Fatalf("Notify = %d, want 1", got)
 		}

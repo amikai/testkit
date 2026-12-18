@@ -123,10 +123,10 @@ func (m *ntpStateMachine) SetTime(rt *rapid.T) {
 	targets := []time.Time{
 		time.Date(1985, 6, 15, 12, 0, 0, 250_000_000, time.UTC),
 		time.Date(2025, 11, 20, 8, 30, 45, 750_000_000, time.UTC),
-		time.Date(2036, 2, 7, 6, 28, 15, 500_000_000, time.UTC), // End of NTP Era 0
-		time.Date(2036, 2, 7, 6, 28, 16, 0, time.UTC),           // Exact 2036 Era 0 -> Era 1 rollover
-		time.Date(2036, 2, 7, 6, 28, 20, 125_000_000, time.UTC), // Cross-era ReferenceTime (T2-64s in Era 0, T2 in Era 1)
-		time.Date(2038, 1, 19, 3, 14, 8, 0, time.UTC),           // Unix 32-bit rollover in Era 1
+		time.Date(2036, 2, 7, 6, 28, 15, 500_000_000, time.UTC),
+		time.Date(2036, 2, 7, 6, 28, 16, 0, time.UTC),
+		time.Date(2036, 2, 7, 6, 28, 20, 125_000_000, time.UTC),
+		time.Date(2038, 1, 19, 3, 14, 8, 0, time.UTC),
 	}
 	base := rapid.SampledFrom(targets).Draw(rt, "targetBase")
 	jitter := time.Duration(rapid.Int64Range(-500_000_000, 500_000_000).Draw(rt, "targetJitterNs"))

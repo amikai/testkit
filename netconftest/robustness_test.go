@@ -820,7 +820,6 @@ func TestReplyErrorValidationAndProtocolEdgeCases(t *testing.T) {
 	srv := netconftest.NewServer()
 	t.Cleanup(srv.Close)
 
-	// 1. Client hello in wrong namespace must terminate session immediately.
 	badHello := dial(t, srv)
 	_ = badHello.recv()
 	badHello.send(`<hello xmlns="urn:wrong:ns"><capabilities><capability>` + netconftest.CapBase10 + `</capability></capabilities></hello>`)
@@ -828,20 +827,16 @@ func TestReplyErrorValidationAndProtocolEdgeCases(t *testing.T) {
 
 	c := open(t, srv)
 
-	// 2. Inter-element and trailing XML whitespace (' ', '\t', '\r', '\n') on <rpc>.
 	c.send("<rpc xmlns=\"" + baseNS + "\" message-id=\"ws\"> \t\r\n <get/> \t\r\n </rpc> \t\r\n")
 	parseReply(t, c.recv()).data(t)
 
-	// 3. Unknown operation inside notification namespace must return operation-not-supported without subscribing.
 	c.rpc(`<unknown-notif-op xmlns="urn:ietf:params:xml:ns:netconf:notification:1.0"/>`).err(t, "operation-not-supported")
 	if got := srv.Notify(`<ev xmlns="urn:example"/>`); got != 0 {
 		t.Fatalf("Notify after rejected notifNS op = %d, want 0", got)
 	}
 
-	// 4. <validate> on unsupported datastore name must return invalid-value.
 	c.rpc(`<validate><source><nonexistent/></source></validate>`).err(t, "invalid-value")
 
-	// 5. <kill-session> with session-id 0 or uint32 overflow must return invalid-value ("needs a valid session-id").
 	for _, badID := range []string{"0", "4294967296"} {
 		rep := c.rpc(`<kill-session><session-id>` + badID + `</session-id></kill-session>`)
 		rep.err(t, "invalid-value")
@@ -850,9 +845,6 @@ func TestReplyErrorValidationAndProtocolEdgeCases(t *testing.T) {
 		}
 	}
 
-	// 6. copy-config namespace lifting: ignore decoy <source><config/> inside foreign sibling,
-	// preserve own xmlns:p on first child with unprefixed attribute k="1", and lift inherited
-	// default and prefixed namespaces onto second top-level sibling <b/> without polluting <child/>.
 	copyXML := `<nc:rpc xmlns:nc="` + baseNS + `" xmlns="urn:default-cfg" xmlns:inh="urn:inherited" message-id="ns1">` +
 		`<nc:copy-config>` +
 		`<f:decoy xmlns:f="urn:f" xmlns:leak="urn:leak"><nc:source><nc:config/></nc:source></f:decoy>` +
@@ -871,7 +863,6 @@ func TestReplyErrorValidationAndProtocolEdgeCases(t *testing.T) {
 		t.Fatalf("candidate = %s, want %s", gotCand, wantCand)
 	}
 
-	// 7. Request.ReplyError must panic when Type is empty, Tag is empty, or Info is malformed XML.
 	for _, badErr := range []netconftest.RPCError{
 		{Type: netconftest.ErrorTypeApplication},
 		{Tag: netconftest.ErrorTagOperationFailed},

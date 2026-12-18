@@ -46,10 +46,6 @@ func silenceStdLog(t testing.TB) {
 	t.Cleanup(func() { log.SetOutput(prev) })
 }
 
-// ============================================================================
-// 1. SNMPv2c/v3 Multi-Client Chaos & Time-Window DST
-// ============================================================================
-
 type snmpSimResult struct {
 	trace      []string
 	mibSummary string
@@ -258,10 +254,10 @@ func runSNMPDST(t *testing.T, seed uint64, steps int) snmpSimResult {
 			var vbs []snmptest.VarBind
 			kindPick := ctrl.IntN(6)
 			switch kindPick {
-			case 0: // Get
+			case 0:
 				pduType = snmptest.PDUGetRequest
 				vbs = []snmptest.VarBind{{OID: oidSys, Value: snmptest.Null()}, {OID: c.oidA, Value: snmptest.Null()}}
-			case 1: // GetNext / GetBulk
+			case 1:
 				if ctrl.IntN(2) == 0 {
 					pduType = snmptest.PDUGetNextRequest
 					vbs = []snmptest.VarBind{{OID: oidSys, Value: snmptest.Null()}}
@@ -269,18 +265,18 @@ func runSNMPDST(t *testing.T, seed uint64, steps int) snmpSimResult {
 					pduType = snmptest.PDUGetBulkRequest
 					vbs = []snmptest.VarBind{{OID: oidSys, Value: snmptest.Null()}}
 				}
-			case 2, 3: // Atomic valid 2-OID SET: oidA and oidB set to identical new value
+			case 2, 3:
 				c.pairVal++
 				v := snmptest.Integer(c.pairVal)
 				pduType = snmptest.PDUSetRequest
 				vbs = []snmptest.VarBind{{OID: c.oidA, Value: v}, {OID: c.oidB, Value: v}}
-			case 4: // Atomic rollback 2-OID SET: oidA paired with read-only OID must NOT mutate oidA!
+			case 4:
 				pduType = snmptest.PDUSetRequest
 				vbs = []snmptest.VarBind{
 					{OID: c.oidA, Value: snmptest.Integer(999999)},
 					{OID: oidRO, Value: snmptest.ObjectID("1.3.6.1.4.1.9999.1")},
 				}
-			case 5: // InformRequest to TrapReceiver (for v2c; v3 talks to Agent engineID so v2c sends Informs & v2c Traps)
+			case 5:
 				if !c.v3 {
 					dest = trapAddr
 					pduType = snmptest.PDUInformRequest
@@ -327,7 +323,6 @@ func runSNMPDST(t *testing.T, seed uint64, steps int) snmpSimResult {
 					resp, err = decodeAndVerifyV3(buf[:n], u)
 				}
 				if err != nil {
-					// Corrupted or truncated packet safely rejected.
 					res.trace = append(res.trace, fmt.Sprintf("t=%d|c=%d|bad-pkt", time.Since(epoch).Milliseconds(), c.id))
 					continue
 				}
@@ -335,9 +330,6 @@ func runSNMPDST(t *testing.T, seed uint64, steps int) snmpSimResult {
 				if c.v3 && resp.PDUType == snmptest.PDUReport && len(resp.VarBinds) > 0 {
 					repOID := resp.VarBinds[0].OID
 					if repOID.Equal(oidReportUnknownEngine) && resp.V3 != nil {
-						// Per RFC 3414 §3.2.7a, unauthenticated engine discovery updates
-						// EngineID (recovering from any earlier bit-flipped discovery reply)
-						// without updating authenticated EngineTime synchronization.
 						c.engineID = bytes.Clone(resp.V3.EngineID)
 						if c.engineBoots == 0 {
 							c.engineBoots = resp.V3.EngineBoots
@@ -359,8 +351,6 @@ func runSNMPDST(t *testing.T, seed uint64, steps int) snmpSimResult {
 							time.Since(epoch).Milliseconds(), c.id, c.engineTime))
 						continue
 					}
-					// Other USM error reports (e.g. usmStatsWrongDigests / decryptionErrors
-					// from an in-flight bit flip) indicate USM rejected the corrupted request.
 					res.trace = append(res.trace, fmt.Sprintf("t=%d|c=%d|usm-report:%s",
 						time.Since(epoch).Milliseconds(), c.id, repOID))
 					continue
@@ -381,14 +371,12 @@ func runSNMPDST(t *testing.T, seed uint64, steps int) snmpSimResult {
 			}
 		}
 
-		// Ensure v3 clients complete initial discovery before clock jump, while under chaos.
 		jumpedClock := false
 		jumpStep := steps / 2
 
 		for step := range steps {
 			if step == jumpStep && !jumpedClock {
 				jumpedClock = true
-				// Force discovery on any undiscovered v3 client before jumping >150s.
 				hub.HealAll()
 				for _, c := range clients {
 					if c.v3 && len(c.engineID) == 0 {
@@ -398,20 +386,17 @@ func runSNMPDST(t *testing.T, seed uint64, steps int) snmpSimResult {
 						c.syncAt = time.Now()
 					}
 				}
-				// Advance virtual clock by 185s (> 150s RFC 3414 timeliness window)
-				// while intentionally freezing client syncAt to simulate client clock skew!
 				frozenTime := time.Now()
 				time.Sleep(185 * time.Second)
 				synctest.Wait()
 				for _, c := range clients {
 					if c.v3 {
-						c.syncAt = frozenTime.Add(185 * time.Second) // keeps client sending stale EngineTime!
+						c.syncAt = frozenTime.Add(185 * time.Second)
 						c.pendingID = 0
 					}
 				}
 			}
 
-			// Randomly inject or heal asymmetric partitions.
 			if ctrl.IntN(4) == 0 {
 				if ctrl.IntN(3) == 0 {
 					hub.HealAll()
@@ -425,7 +410,6 @@ func runSNMPDST(t *testing.T, seed uint64, steps int) snmpSimResult {
 				}
 			}
 
-			// Also emit an unacknowledged TrapV2 periodically under chaos.
 			if step%4 == 0 {
 				trapPkt := snmptest.Packet{
 					Version:   snmptest.Version2c,
@@ -447,7 +431,6 @@ func runSNMPDST(t *testing.T, seed uint64, steps int) snmpSimResult {
 				if c.pendingID == 0 {
 					issueNewOp(c)
 				} else if !time.Now().Before(c.deadline) {
-					// Retry in-flight request on timeout.
 					c.deadline = time.Now().Add(45 * time.Millisecond)
 					if _, err := c.ep.WriteTo(c.pendingWire, c.pendingDest); err != nil {
 						t.Fatalf("retry WriteTo: %v", err)
@@ -473,8 +456,6 @@ func runSNMPDST(t *testing.T, seed uint64, steps int) snmpSimResult {
 			}
 		}
 
-		// Healing & convergence phase: clear partitions and packet faults, then
-		// verify every client converges (including v3 time-window resync + Inform ACK).
 		hub.HealAll()
 		hub.SetConfig(dstnet.LinkConfig{
 			MinDelay: 2 * time.Millisecond,
@@ -489,7 +470,6 @@ func runSNMPDST(t *testing.T, seed uint64, steps int) snmpSimResult {
 			c.pairVal += 10
 			finalVal := snmptest.Integer(c.pairVal)
 
-			// Converge with retry loop (handles discovery or usmStatsNotInTimeWindows Report automatically).
 			converged := false
 			for range 6 {
 				wire, reqID, _ := buildClientPacket(c, snmptest.PDUSetRequest, []snmptest.VarBind{
@@ -514,8 +494,6 @@ func runSNMPDST(t *testing.T, seed uint64, steps int) snmpSimResult {
 			if !converged {
 				t.Fatalf("client %d (v3=%v priv=%v) failed to converge after partition heal", c.id, c.v3, c.priv)
 			}
-			// Verify post-heal two-phase SET rollback on both v2c and v3 clients:
-			// pairing oidA with read-only oidRO must fail without mutating oidA.
 			rbWire, rbID, _ := buildClientPacket(c, snmptest.PDUSetRequest, []snmptest.VarBind{
 				{OID: c.oidA, Value: snmptest.Integer(777777)},
 				{OID: oidRO, Value: snmptest.ObjectID("1.3.6.1.4.1.9999.1")},
@@ -536,7 +514,6 @@ func runSNMPDST(t *testing.T, seed uint64, steps int) snmpSimResult {
 			}
 		}
 
-		// Verify TrapReceiver Inform convergence after heal.
 		informPkt := snmptest.Packet{
 			Version:   snmptest.Version2c,
 			Community: "public",
@@ -580,7 +557,6 @@ func runSNMPDST(t *testing.T, seed uint64, steps int) snmpSimResult {
 		res.mibSummary = strings.Join(mibParts, ";")
 		res.stats = hub.Stats()
 
-		// Clean teardown in 0 virtual nanoseconds.
 		closeStart := time.Now()
 		agent.Close()
 		trapRecv.Close()
@@ -695,10 +671,6 @@ func FuzzDSTSNMPChaos(f *testing.F) {
 	})
 }
 
-// ============================================================================
-// 2. RADIUS Multi-Client Auth/Challenge/Accounting DST
-// ============================================================================
-
 type radiusSentReq struct {
 	id         uint8
 	code       radiustest.Code
@@ -706,13 +678,13 @@ type radiusSentReq struct {
 	wire       []byte
 	sentMA     bool
 	ms         *dstMSCHAPv2
-	isOTPStage int // 1 = waiting Access-Challenge, 2 = waiting Access-Accept
+	isOTPStage int
 	deadline   time.Time
 }
 
 type radiusClientMachine struct {
 	id         int
-	kind       string // "pap", "chap", "mschapv2", "otp-acct"
+	kind       string
 	ep         *dstnet.PacketEndpoint
 	rng        *rand.Rand
 	nextID     uint8
@@ -905,7 +877,6 @@ func runRADIUSDST(t *testing.T, seed uint64, steps int) radiusSimResult {
 				needMA := sent.code == radiustest.CodeAccessRequest && sent.sentMA
 				pkt, verr := verifyRadiusReply(buf[:n], respID, sent.reqAuth, secret, needMA)
 				if verr != nil {
-					// Corrupted or truncated reply safely rejected by authenticator check!
 					res.trace = append(res.trace, fmt.Sprintf("t=%d|c=%d|corrupt-reject", time.Since(epoch).Milliseconds(), c.id))
 					continue
 				}
@@ -983,7 +954,6 @@ func runRADIUSDST(t *testing.T, seed uint64, steps int) radiusSimResult {
 					sendNew(c, false)
 				} else if sr := c.inFlight[c.activeID]; !time.Now().Before(sr.deadline) {
 					if requireMA && !sr.sentMA && sr.code == radiustest.CodeAccessRequest {
-						// Server toggled RequireMessageAuthenticator on; re-issue signed request.
 						sendNew(c, true)
 					} else {
 						sr.deadline = time.Now().Add(45 * time.Millisecond)
@@ -996,7 +966,6 @@ func runRADIUSDST(t *testing.T, seed uint64, steps int) radiusSimResult {
 			synctest.Wait()
 		}
 
-		// Heal and verify all 4 authentication/accounting flows converge cleanly.
 		hub.HealAll()
 		hub.SetConfig(dstnet.LinkConfig{
 			MinDelay: 2 * time.Millisecond,
@@ -1013,7 +982,7 @@ func runRADIUSDST(t *testing.T, seed uint64, steps int) radiusSimResult {
 			c.otpState = nil
 			needed := 1
 			if c.kind == "otp-acct" {
-				needed = 2 // Challenge -> Accept
+				needed = 2
 				c.completed = 0
 			}
 			for range needed {
@@ -1073,10 +1042,6 @@ func FuzzDSTRADIUSChaos(f *testing.F) {
 		checkRADIUSChaosSeed(t, seed, steps)
 	})
 }
-
-// ============================================================================
-// 3. NTP & Syslog UDP Multi-Client Chaos DST
-// ============================================================================
 
 type ntpSyslogSimResult struct {
 	trace       []string
@@ -1180,7 +1145,6 @@ func runNTPAndSyslogUDPDST(t *testing.T, seed uint64, steps int) ntpSyslogSimRes
 				}
 			}
 
-			// Concurrent UDP syslog emitters (RFC 5424 & RFC 3164).
 			msg5424 := fmt.Sprintf("<165>1 2026-12-18T18:00:00Z host1 app 100 ID%d - chaos-event-%d", step, step)
 			msg3164 := fmt.Sprintf("<34>Oct 11 22:14:15 host2 su: 'su root' step=%d", step)
 			_, _ = sysEmitters[0].WriteTo([]byte(msg5424), sysAddr)
@@ -1220,7 +1184,6 @@ func runNTPAndSyslogUDPDST(t *testing.T, seed uint64, steps int) ntpSyslogSimRes
 			synctest.Wait()
 		}
 
-		// Heal network, disable Kiss-o'-Death hook, and verify exact clock offset convergence + intact syslog UDP capture.
 		hub.HealAll()
 		hub.SetConfig(dstnet.LinkConfig{
 			MinDelay: 3 * time.Millisecond,
@@ -1231,7 +1194,6 @@ func runNTPAndSyslogUDPDST(t *testing.T, seed uint64, steps int) ntpSyslogSimRes
 		synctest.Wait()
 
 		for _, c := range ntpClients {
-			// Drain stale in-flight replies.
 			for {
 				if _, _, ok := c.ep.TryReadFrom(buf); !ok {
 					break
@@ -1311,10 +1273,6 @@ func TestDSTNTPAndSyslogUDPChaos(t *testing.T) {
 		}
 	})
 }
-
-// ============================================================================
-// 4. Stream Protocols Multi-Client Chaos DST (SMTP + Syslog TCP + NETCONF SSH)
-// ============================================================================
 
 var (
 	fixedTLSOnce sync.Once
@@ -1564,10 +1522,6 @@ func runStreamProtocolsDST(t *testing.T, seed uint64, rounds int) streamSimResul
 		})
 		defer sh.Close()
 
-		// 1. SMTP Plaintext & STARTTLS servers
-		// Multi-kilobyte DATA payloads (>4096-byte bufio.Writer / TLS record) end past
-		// inbound byte 6000, so MaxDisconnectByte=4500 injects disconnects across greeting,
-		// STARTTLS, AUTH, envelope commands, and multi-segment DATA before the final ".\r\n".
 		smtpChaosCfg := dstnet.StreamConfig{
 			MinDelay:          time.Millisecond,
 			MaxDelay:          4 * time.Millisecond,
@@ -1602,15 +1556,12 @@ func runStreamProtocolsDST(t *testing.T, seed uint64, rounds int) streamSimResul
 		smtpTLS.Start()
 		defer smtpTLS.Close()
 
-		// 2. Syslog TCP server (mixed RFC 6587 octet-counting & non-transparent)
 		lnSysTCP := sh.Listen("syslog-tcp")
 		sysTCP := syslogtest.NewUnstartedServer()
 		sysTCP.Listener = lnSysTCP
 		sysTCP.Start()
 		defer sysTCP.Close()
 
-		// 3. NETCONF SSH server (base:1.0 & base:1.1)
-		// Use higher byte thresholds for SSH handshake + mid-RPC disconnect chaos.
 		lnNC := sh.Listen("netconf-ssh")
 		lnNC.SetConfig(dstnet.StreamConfig{
 			MinDelay:          time.Millisecond,
@@ -1701,11 +1652,11 @@ func runStreamProtocolsDST(t *testing.T, seed uint64, rounds int) streamSimResul
 				msg := fmt.Sprintf("<165>1 2026-12-18T19:00:00Z node%d app 10 R%dF%d - stream-log-%d-%d", round, round, j, round, j)
 				var frame string
 				switch (round + j) % 3 {
-				case 0: // RFC 6587 octet-counting
+				case 0:
 					frame = fmt.Sprintf("%d %s", len(msg), msg)
-				case 1: // non-transparent LF
+				case 1:
 					frame = msg + "\n"
-				default: // non-transparent CRLF
+				default:
 					frame = msg + "\r\n"
 				}
 				if _, err := io.WriteString(conn, frame); err != nil {
@@ -1717,7 +1668,6 @@ func runStreamProtocolsDST(t *testing.T, seed uint64, rounds int) streamSimResul
 		}
 
 		for r := range rounds {
-			// A) SMTP Plaintext & STARTTLS deliveries under fragmentation & mid-DATA disconnects/resets
 			plainTag := fmt.Sprintf("plain-r%d", r)
 			okPlain := attemptSMTP(false, plainTag)
 			synctest.Wait()
@@ -1732,11 +1682,9 @@ func runStreamProtocolsDST(t *testing.T, seed uint64, rounds int) streamSimResul
 				ackTLS = append(ackTLS, tlsTag)
 			}
 
-			// B) Syslog TCP mixed framing
 			sysSent := attemptSyslogStream(r)
 			synctest.Wait()
 
-			// C) NETCONF SSH base:1.0 & base:1.1 competing sessions
 			capURI := netconftest.CapBase11
 			if r%2 == 1 {
 				capURI = netconftest.CapBase10
@@ -1748,7 +1696,6 @@ func runStreamProtocolsDST(t *testing.T, seed uint64, rounds int) streamSimResul
 				_, _, _, _ = sess.callRPC(`<create-subscription xmlns="urn:ietf:params:xml:ns:netconf:notification:1.0"/>`)
 				_ = ncSrv.Notify(fmt.Sprintf(`<ev xmlns="urn:dst"><r>%d</r></ev>`, r))
 
-				// Compete for candidate lock, edit candidate via copy-config, optionally commit or leave dirty on disconnect.
 				if ok, _, _, werr := sess.callRPC(`<lock><target><candidate/></target></lock>`); werr == nil && ok {
 					cfgXML := fmt.Sprintf(`<cfg xmlns="urn:dst"><ver>%d</ver></cfg>`, r+1)
 					_, _, _, werr = sess.callRPC(`<copy-config><target><candidate/></target><source><config>` + cfgXML + `</config></source></copy-config>`)
@@ -1758,7 +1705,6 @@ func runStreamProtocolsDST(t *testing.T, seed uint64, rounds int) streamSimResul
 						}
 						_, _, _, _ = sess.callRPC(`<unlock><target><candidate/></target></unlock>`)
 					} else {
-						// Disconnect or kill-session while holding candidate lock!
 						if len(openNCSessions) >= 2 && ctrl.IntN(2) == 0 {
 							killer := openNCSessions[0]
 							if killer.id != sess.id {
@@ -1777,7 +1723,6 @@ func runStreamProtocolsDST(t *testing.T, seed uint64, rounds int) streamSimResul
 				r, okPlain, okTLS, sysSent, ncStatus))
 		}
 
-		// Close all remaining chaotic NETCONF sessions so every dead/aborted session releases locks.
 		for _, s := range openNCSessions {
 			s.close()
 		}
@@ -1785,8 +1730,6 @@ func runStreamProtocolsDST(t *testing.T, seed uint64, rounds int) streamSimResul
 		time.Sleep(30 * time.Millisecond)
 		synctest.Wait()
 
-		// INVARIANT 1: SMTP Transaction Atomicity!
-		// Every message in srv.Messages() MUST correspond 1-to-1 to a transaction where client received 250!
 		checkSMTPAtomicity := func(name string, srv *smtptest.Server, acked []string, wantTLS bool) {
 			msgs := srv.Messages()
 			if len(msgs) != len(acked) {
@@ -1806,8 +1749,6 @@ func runStreamProtocolsDST(t *testing.T, seed uint64, rounds int) streamSimResul
 		checkSMTPAtomicity("Plaintext", smtpPlain, ackPlain, false)
 		checkSMTPAtomicity("STARTTLS", smtpTLS, ackTLS, true)
 
-		// Heal all stream listeners (keep small MaxSegment fragmentation, disable DisconnectRate)
-		// and prove recovery convergence on all 3 services!
 		healedCfg := dstnet.StreamConfig{
 			MinDelay:       time.Millisecond,
 			MaxDelay:       2 * time.Millisecond,
@@ -1818,7 +1759,6 @@ func runStreamProtocolsDST(t *testing.T, seed uint64, rounds int) streamSimResul
 		}
 		sh.SetConfig(healedCfg)
 
-		// Healed SMTP delivery
 		if !attemptSMTP(false, "plain-healed") || !attemptSMTP(true, "tls-healed") {
 			t.Fatal("healed SMTP deliveries failed")
 		}
@@ -1828,9 +1768,6 @@ func runStreamProtocolsDST(t *testing.T, seed uint64, rounds int) streamSimResul
 		checkSMTPAtomicity("Plaintext-postheal", smtpPlain, ackPlain, false)
 		checkSMTPAtomicity("STARTTLS-postheal", smtpTLS, ackTLS, true)
 
-		// INVARIANT 2: NETCONF Lock & Candidate Safety!
-		// Zero locks remain held by dead sessions, candidate matches running, and a fresh healthy session
-		// can lock both running and candidate, edit candidate, commit, unlock, and read back consistent config!
 		if ncSrv.Config(netconftest.Candidate) != ncSrv.Config(netconftest.Running) {
 			t.Fatalf("dirty candidate leaked after chaotic session disconnects: cand=%q run=%q",
 				ncSrv.Config(netconftest.Candidate), ncSrv.Config(netconftest.Running))
@@ -1859,7 +1796,6 @@ func runStreamProtocolsDST(t *testing.T, seed uint64, rounds int) streamSimResul
 		synctest.Wait()
 		res.finalNCXML = gotXML
 
-		// INVARIANT 3: Syslog TCP Framing (strictly monotonic Seq + post-heal mixed octet-counting & non-transparent frames intact)
 		sysVerifyConn, err := lnSysTCP.DialContext(context.Background(), "tcp", sysTCP.Addr)
 		if err != nil {
 			t.Fatalf("dial healed syslog TCP: %v", err)
@@ -1894,7 +1830,6 @@ func runStreamProtocolsDST(t *testing.T, seed uint64, rounds int) streamSimResul
 		res.sysStats = lnSysTCP.Stats()
 		res.ncStats = lnNC.Stats()
 
-		// Clean shutdown in 0 virtual ns.
 		closeStart := time.Now()
 		smtpPlain.Close()
 		smtpTLS.Close()
@@ -1940,4 +1875,122 @@ func FuzzDSTStreamProtocolsChaos(f *testing.F) {
 		rounds := 4 + int(rawRounds%4)
 		checkStreamChaosSeed(t, seed, rounds)
 	})
+}
+
+func TestDSTSMTPOutboundDisconnectAtLeastOnce(t *testing.T) {
+	silenceStdLog(t)
+
+	runOnce := func(seed uint64, resetRate float64) ([]string, int, dstnet.StreamStats) {
+		var acked []string
+		var committedCount int
+		var st dstnet.StreamStats
+		synctest.Test(t, func(t *testing.T) {
+			ln := dstnet.NewSeededStreamListener(seed, dstnet.StreamConfig{
+				MinDelay:          time.Millisecond,
+				MaxDelay:          3 * time.Millisecond,
+				MaxJitter:         time.Millisecond,
+				MinSegment:        8,
+				MaxSegment:        48,
+				DisconnectRate:    0.75,
+				MinDisconnectByte: 30,
+				MaxDisconnectByte: 220,
+				ResetRate:         resetRate,
+				Direction:         wiretest.DirOutbound,
+			})
+			defer ln.Close()
+
+			srv := smtptest.NewUnstartedServer()
+			srv.Listener = ln
+			srv.Start()
+			defer srv.Close()
+
+			sentTags := make(map[string]string)
+			for r := range 10 {
+				tag := fmt.Sprintf("outdisc-r%d", r)
+				wantBody := fmt.Sprintf("Subject: %s\r\n\r\n.dot-%s\r\n%s",
+					tag, tag, strings.Repeat("0123456789abcdef\r\n", 18))
+				sentTags[tag] = wantBody
+
+				ok := func() bool {
+					conn, err := ln.DialContext(context.Background(), "tcp", srv.Addr)
+					if err != nil {
+						return false
+					}
+					defer conn.Close()
+					cli, err := smtp.NewClient(conn, "localhost")
+					if err != nil {
+						return false
+					}
+					if err := cli.Mail("a@example.com"); err != nil {
+						return false
+					}
+					if err := cli.Rcpt("b@example.com"); err != nil {
+						return false
+					}
+					wc, err := cli.Data()
+					if err != nil {
+						return false
+					}
+					if _, err := io.WriteString(wc, wantBody); err != nil {
+						return false
+					}
+					if err := wc.Close(); err != nil {
+						return false
+					}
+					_ = cli.Quit()
+					return true
+				}()
+				synctest.Wait()
+				if ok {
+					acked = append(acked, tag)
+				}
+			}
+
+			committed := make(map[string]bool)
+			msgs := srv.Messages()
+			committedCount = len(msgs)
+			for i, m := range msgs {
+				matched := false
+				for tag, want := range sentTags {
+					if string(m.Data) == want {
+						committed[tag] = true
+						matched = true
+						break
+					}
+				}
+				if !matched {
+					t.Fatalf("message[%d] has partial or corrupted DATA payload: %q", i, string(m.Data))
+				}
+			}
+			for _, tag := range acked {
+				if !committed[tag] {
+					t.Fatalf("client received 250 for %q but server did not commit it", tag)
+				}
+			}
+			st = ln.Stats()
+		})
+		return acked, committedCount, st
+	}
+
+	var sawTwoGeneralsGap bool
+	rapid.Check(t, func(rt *rapid.T) {
+		seed := rapid.Uint64().Draw(rt, "seed")
+		a1, c1, s1 := runOnce(seed, 0)
+		a2, c2, s2 := runOnce(seed, 0)
+		if !slices.Equal(a1, a2) || c1 != c2 || s1 != s2 {
+			rt.Fatalf("graceful outbound cutoff seed %d diverged: (%v, %d, %+v) vs (%v, %d, %+v)", seed, a1, c1, s1, a2, c2, s2)
+		}
+		if c1 > len(a1) {
+			sawTwoGeneralsGap = true
+		}
+
+		_, rc1, rs1 := runOnce(seed, 1.0)
+		_, rc2, rs2 := runOnce(seed, 1.0)
+		if rc1 != rc2 || rs1 != rs2 {
+			rt.Fatalf("abrupt RST outbound cutoff seed %d server state diverged: (%d, %+v) vs (%d, %+v)", seed, rc1, rs1, rc2, rs2)
+		}
+	})
+	if !sawTwoGeneralsGap {
+		t.Fatal("outbound disconnect range never triggered post-DATA Two-Generals commit-before-250 window")
+	}
 }

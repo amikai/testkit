@@ -451,7 +451,6 @@ func TestTrapReceiverMalformedResetWaitForAndPanic(t *testing.T) {
 }
 
 func TestTrapReceiverEdgeCasesAndTransportErrors(t *testing.T) {
-	// 1. SetEngineID before Start, SetUser replacement & DeleteUser, and zero-struct concurrent Close.
 	customEngine := []byte{0x80, 0x00, 0x1f, 0x88, 0x04, 0xbe, 0xef}
 	unstarted := NewUnstartedTrapReceiver()
 	unstarted.SetEngineID(customEngine)
@@ -494,8 +493,6 @@ func TestTrapReceiverEdgeCasesAndTransportErrors(t *testing.T) {
 		wg.Wait()
 	})
 
-	// 2. Non-reportable v3 InformRequest (auth & noAuth, custom ContextEngineID),
-	// reportable v3 TrapV2 (no ACK) & GetRequest (ignored), pinned user lookup & DeleteUser.
 	recv := NewTestTrapReceiver(t)
 	recv.SetEngineID(customEngine)
 	pinnedEngine := []byte{0x80, 0x00, 0x1f, 0x88, 0x04, 0x11, 0x11}
@@ -503,11 +500,9 @@ func TestTrapReceiverEdgeCasesAndTransportErrors(t *testing.T) {
 	authUser := V3User{Name: "inf-nr", AuthProtocol: AuthSHA1, AuthPass: "oldpassword1"}
 	recv.SetUser(pinnedNoAuth)
 	recv.SetUser(authUser)
-	// Replace existing user with same EngineID to verify in-place replacement.
 	authUser.AuthPass = "newpassword1"
 	recv.SetUser(authUser)
 
-	// Pinned-only user lookup: empty EngineID matches list[0], mismatched non-empty EngineID fails.
 	if u, ok := recv.lookupUser("pinned-plain", nil); !ok || u.Name != "pinned-plain" {
 		t.Fatalf("lookupUser(pinned-only, empty engine) = (%+v, %v)", u, ok)
 	}
@@ -518,7 +513,6 @@ func TestTrapReceiverEdgeCasesAndTransportErrors(t *testing.T) {
 	conn := dialUDP(t, recv.Addr)
 	lookup := func(name string, _ []byte) (V3User, bool) { return authUser, name == authUser.Name }
 
-	// Non-reportable v3 InformRequest (authenticated, custom ContextEngineID & empty ContextEngineID).
 	customCtx := []byte{0x80, 0x00, 0x55, 0x66}
 	nrAck1 := roundTripV3(t, conn, Packet{
 		Version:   Version3,
@@ -548,7 +542,6 @@ func TestTrapReceiverEdgeCasesAndTransportErrors(t *testing.T) {
 		t.Fatalf("non-reportable noAuth Inform ACK = %+v (V3=%+v)", nrAck2, nrAck2.V3)
 	}
 
-	// Reportable v3 InformRequest with custom ContextEngineID preserves ContextEngineID.
 	repAck := roundTripV3(t, conn, Packet{
 		Version:   Version3,
 		PDUType:   PDUInformRequest,
@@ -563,7 +556,6 @@ func TestTrapReceiverEdgeCasesAndTransportErrors(t *testing.T) {
 		t.Fatalf("reportable Inform custom ContextEngineID ACK = %+v (V3=%+v)", repAck, repAck.V3)
 	}
 
-	// Reportable v3 TrapV2 is recorded without sending an ACK; reportable v3 GetRequest is ignored.
 	repTrapWire, err := encodeV3Message(Packet{
 		Version:   Version3,
 		PDUType:   PDUTrapV2,
@@ -607,7 +599,6 @@ func TestTrapReceiverEdgeCasesAndTransportErrors(t *testing.T) {
 		t.Fatal("user still found after DeleteUser")
 	}
 
-	// 3. RFC 3584 trapFromPacket boundary checks.
 	ent := MustParseOID("1.3.6.1.4.1.8072")
 	addr := netip.MustParseAddr("10.0.0.1")
 	v1Cases := []struct {
@@ -643,7 +634,6 @@ func TestTrapReceiverEdgeCasesAndTransportErrors(t *testing.T) {
 		t.Fatalf("wrong-typed/unrelated v2 trap varbinds extracted = (%d, %v)", wrongTypes.SysUpTime, wrongTypes.TrapOID)
 	}
 
-	// 4. WaitFor rescans index 0 after Reset, plus short-write and ReadFrom error paths.
 	synctest.Test(t, func(t *testing.T) {
 		srvConn, cliConn := wiretest.NewPacketPair(16411, 16412)
 		defer cliConn.Close()

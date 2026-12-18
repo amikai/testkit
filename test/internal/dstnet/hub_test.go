@@ -71,7 +71,6 @@ func TestPacketHubMultiClientRoutingAndConnect(t *testing.T) {
 			t.Fatalf("cli2 source = %v, want %v", got["from-cli2"], cli2.LocalAddr())
 		}
 
-		// Rogue packet to connected cli1 must be filtered out; srv reply must arrive.
 		if _, err := rogue.WriteTo([]byte("spoof"), cli1.LocalAddr()); err != nil {
 			t.Fatalf("rogue WriteTo: %v", err)
 		}
@@ -197,7 +196,6 @@ func TestPacketHubDuplicationTruncationAndOneBitCorruption(t *testing.T) {
 			t.Fatalf("1-bit corruption produced %d bit flips, want 1", bitDiffs)
 		}
 
-		// Reconfigure for guaranteed truncation capped at MaxTruncate=6.
 		hub.SetConfig(dstnet.LinkConfig{
 			TruncateRate: 1.0,
 			MaxTruncate:  6,
@@ -228,7 +226,6 @@ func TestPacketHubAsymmetricPartitionAndHealAll(t *testing.T) {
 		a := hub.Bind(12001)
 		b := hub.Bind(12002)
 
-		// Block A -> B only; B -> A must still flow.
 		hub.SetPartition(a.LocalAddr(), b.LocalAddr(), true)
 
 		if _, err := a.WriteTo([]byte("blocked"), b.LocalAddr()); err != nil {
@@ -276,15 +273,12 @@ func TestPacketHubDeadlinesCloseWakeupAndZeroLeak(t *testing.T) {
 		a := hub.Bind(13001)
 		b := hub.Bind(13002)
 
-		// Past write deadline fails with os.ErrDeadlineExceeded.
 		_ = a.SetWriteDeadline(time.Now().Add(-time.Millisecond))
 		if _, err := a.WriteTo([]byte("expired"), b.LocalAddr()); !errors.Is(err, os.ErrDeadlineExceeded) {
 			t.Fatalf("expired WriteTo err = %v, want os.ErrDeadlineExceeded", err)
 		}
 		_ = a.SetDeadline(time.Time{})
 
-		// Put a 1h packet in flight; hub.Close must cancel it in 0 virtual ns
-		// and wake blocked ReadFrom with net.ErrClosed.
 		if _, err := a.WriteTo([]byte("long-flight"), b.LocalAddr()); err != nil {
 			t.Fatal(err)
 		}
@@ -341,7 +335,6 @@ func TestPacketHubQueueOverflowAndDynamicDeadlineWakeup(t *testing.T) {
 			}
 		}
 
-		// Blocked ReadFrom with 1h deadline woken early at +15ms by SetReadDeadline.
 		start := time.Now()
 		_ = b.SetReadDeadline(start.Add(time.Hour))
 		errCh := make(chan error, 1)
@@ -401,7 +394,6 @@ func TestSeededStreamListenerSegmentationAndReset(t *testing.T) {
 			t.Fatal("expected server FaultConn to disconnect mid-stream")
 		}
 
-		// Peer should observe ECONNRESET due to ResetRate=1.0 on PipeConn.
 		_, rerr := cliConn.Read(make([]byte, 16))
 		if !errors.Is(rerr, syscall.ECONNRESET) {
 			t.Fatalf("client Read after server ResetOnDisconnect = %v, want ECONNRESET", rerr)
@@ -455,7 +447,7 @@ func runPacketReplayWorkload(t *testing.T, seed uint64, steps int) packetTraceRe
 		buf := make([]byte, 64)
 		for step := range steps {
 			switch ctrl.IntN(5) {
-			case 0, 1: // send burst of 1..3 datagrams across random endpoints
+			case 0, 1:
 				burst := 1 + ctrl.IntN(3)
 				for b := range burst {
 					srcIdx := ctrl.IntN(len(eps))
@@ -466,7 +458,7 @@ func runPacketReplayWorkload(t *testing.T, seed uint64, steps int) packetTraceRe
 					}
 				}
 
-			case 2: // timed receive on one endpoint
+			case 2:
 				rxIdx := ctrl.IntN(len(eps))
 				wait := time.Duration(3+ctrl.IntN(20)) * time.Millisecond
 				_ = eps[rxIdx].SetReadDeadline(time.Now().Add(wait))
@@ -487,7 +479,7 @@ func runPacketReplayWorkload(t *testing.T, seed uint64, steps int) packetTraceRe
 				}
 				out.events = append(out.events, ev)
 
-			case 3: // toggle asymmetric partition or heal
+			case 3:
 				if ctrl.IntN(3) == 0 {
 					hub.HealAll()
 				} else {
@@ -496,13 +488,12 @@ func runPacketReplayWorkload(t *testing.T, seed uint64, steps int) packetTraceRe
 					hub.SetPartition(eps[i].LocalAddr(), eps[j].LocalAddr(), ctrl.IntN(2) == 0)
 				}
 
-			case 4: // virtual clock advance + settle
+			case 4:
 				time.Sleep(time.Duration(1+ctrl.IntN(15)) * time.Millisecond)
 				synctest.Wait()
 			}
 		}
 
-		// Drain remaining in-flight packets after advancing past MaxDelay*2.
 		hub.HealAll()
 		time.Sleep(120 * time.Millisecond)
 		synctest.Wait()

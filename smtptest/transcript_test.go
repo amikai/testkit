@@ -371,7 +371,6 @@ func TestTranscriptTruncated(t *testing.T) {
 		t.Fatalf("transcript does not end with the last fitting NOOP and the marker: ...%q", tr[max(0, len(tr)-80):])
 	}
 
-	// Overflowing the reserved budget by 1 byte must truncate one entry earlier.
 	ft2 := newFakeTB(t)
 	srv2 := smtptest.NewTestServer(ft2)
 	w2 := dialWire(t, srv2)

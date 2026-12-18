@@ -73,8 +73,6 @@ type failAfterErrReader struct{ err error }
 
 func (f failAfterErrReader) Read([]byte) (int, error) { return 0, f.err }
 
-// exactByteStream yields n copies of ch (delivering the final byte alone so
-// bufio.Reader does not prefetch past n) and then returns afterErr.
 type exactByteStream struct {
 	ch       byte
 	rem      int
@@ -99,27 +97,23 @@ func (s *exactByteStream) Read(p []byte) (int, error) {
 }
 
 func TestReadEOMLimit(t *testing.T) {
-	// Exact maxMessageSize payload + EOM must succeed.
 	exact := io.MultiReader(io.LimitReader(repeatByteReader('a'), maxMessageSize), strings.NewReader(eom))
 	got, err := readEOM(bufio.NewReader(exact))
 	if err != nil || len(got) != maxMessageSize {
 		t.Fatalf("exact maxMessageSize EOM: len=%d err=%v, want (%d, nil)", len(got), err, maxMessageSize)
 	}
 
-	// maxMessageSize + 1 payload + EOM must fail with errMessageTooLarge.
 	overWithEOM := io.MultiReader(io.LimitReader(repeatByteReader('a'), maxMessageSize+1), strings.NewReader(eom))
 	if _, err := readEOM(bufio.NewReader(overWithEOM)); !errors.Is(err, errMessageTooLarge) {
 		t.Errorf("message of maxMessageSize+1 bytes with EOM: err = %v", err)
 	}
 
-	// Unterminated stream exceeding maxMessageSize+len(eom) must abort immediately at byte maxMessageSize+len(eom)+1.
 	sentinel := errors.New("read past EOM cap")
 	unterminated := &exactByteStream{ch: 'a', rem: maxMessageSize + len(eom) + 1, afterErr: sentinel}
 	if _, err := readEOM(bufio.NewReader(unterminated)); !errors.Is(err, errMessageTooLarge) {
 		t.Errorf("unterminated oversized EOM stream: err = %v, want errMessageTooLarge", err)
 	}
 
-	// Exact maxMessageSize chunked message must succeed.
 	hdr := fmt.Sprintf("\n#%d\n", maxMessageSize)
 	exactChunk := io.MultiReader(strings.NewReader(hdr), io.LimitReader(repeatByteReader('b'), maxMessageSize), strings.NewReader("\n##\n"))
 	gotChunk, err := readChunked(bufio.NewReader(exactChunk))
@@ -127,7 +121,6 @@ func TestReadEOMLimit(t *testing.T) {
 		t.Fatalf("exact maxMessageSize chunked: len=%d err=%v, want (%d, nil)", len(gotChunk), err, maxMessageSize)
 	}
 
-	// readChunkSize must reject non-digit (< '0') and 11th digit immediately without reading subsequent bytes.
 	for _, prefix := range []string{"\n#1/", "\n#12345678901"} {
 		r := io.MultiReader(strings.NewReader(prefix), failAfterErrReader{err: sentinel})
 		if _, err := readChunked(bufio.NewReader(iotest.OneByteReader(r))); !errors.Is(err, errBadChunk) {

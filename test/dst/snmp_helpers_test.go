@@ -104,9 +104,6 @@ func aes128CFB128(key16 []byte, boots, engTime int32, salt []byte, src []byte, d
 	return out, nil
 }
 
-// encodeDeterministicV3 encodes an SNMPv3 packet (discovery, SecAuthNoPriv, or
-// SecAuthPriv with AuthSHA256 + PrivAES128) using caller-supplied salt for full
-// wire determinism.
 func encodeDeterministicV3(pkt snmptest.Packet, user *snmptest.V3User, saltUint uint64) ([]byte, error) {
 	pkt = pkt.Clone()
 	pkt.Version = snmptest.Version3
@@ -125,7 +122,6 @@ func encodeDeterministicV3(pkt snmptest.Packet, user *snmptest.V3User, saltUint 
 		return nil, errors.New("authenticated v3 requires user and engineID")
 	}
 
-	// Build unique marker for AuthParams so we can locate its exact offset in BER.
 	marker := make([]byte, dstSHA256MACLen)
 	for i := range marker {
 		marker[i] = byte(0xA0 + i)
@@ -145,7 +141,6 @@ func encodeDeterministicV3(pkt snmptest.Packet, user *snmptest.V3User, saltUint 
 		binary.BigEndian.PutUint64(salt[:], saltUint)
 		pkt.V3.PrivParams = salt[:]
 
-		// Marshal unencrypted first to extract ScopedPDU TLV cleanly.
 		plainClone := pkt.Clone()
 		plainClone.V3.Flags &^= dstV3FlagPriv
 		plainWire, err := snmptest.MarshalPacket(plainClone)
@@ -162,7 +157,6 @@ func encodeDeterministicV3(pkt snmptest.Packet, user *snmptest.V3User, saltUint 
 			return nil, err
 		}
 		encMsgData := appendBEROctetTLV(ciphertext)
-		// Rebuild outer sequence with original Flags (including Priv) and encrypted msgData.
 		raw, err = rebuildOuterSequenceWithFlagsAndData(msgPrefix, pkt.V3.Flags, encMsgData)
 		if err != nil {
 			return nil, err
@@ -181,8 +175,6 @@ func encodeDeterministicV3(pkt snmptest.Packet, user *snmptest.V3User, saltUint 
 	return raw, nil
 }
 
-// decodeAndVerifyV3 decodes and authenticates/decrypts an SNMPv3 response or
-// Report PDU using AuthSHA256 and optional PrivAES128.
 func decodeAndVerifyV3(raw []byte, user *snmptest.V3User) (snmptest.Packet, error) {
 	pkt, err := snmptest.UnmarshalPacket(raw)
 	if err == nil {
@@ -203,8 +195,6 @@ func decodeAndVerifyV3(raw []byte, user *snmptest.V3User) (snmptest.Packet, erro
 		return snmptest.Packet{}, errors.New("encrypted v3 PDU without user")
 	}
 
-	// Encrypted v3 message: split outer envelope, verify HMAC, decrypt ScopedPDU,
-	// then graft plaintext ScopedPDU back so snmptest.UnmarshalPacket parses it.
 	encDataTLV, prefix, flags, boots, engTime, engineID, authParams, privParams, err := parseEncryptedV3Envelope(raw)
 	if err != nil {
 		return snmptest.Packet{}, err
@@ -323,7 +313,6 @@ func splitV3MsgData(raw []byte) (scopedTLV []byte, prefixBody []byte, err error)
 		return nil, nil, errors.New("invalid v3 outer sequence")
 	}
 	off := 0
-	// 1: msgVersion, 2: msgGlobalData, 3: msgSecurityParameters
 	for range 3 {
 		_, _, off, err = readBERTLVAt(seqBody, off)
 		if err != nil {
@@ -335,7 +324,6 @@ func splitV3MsgData(raw []byte) (scopedTLV []byte, prefixBody []byte, err error)
 
 func rebuildOuterSequenceWithFlagsAndData(prefixBody []byte, flags byte, msgDataTLV []byte) ([]byte, error) {
 	p := bytes.Clone(prefixBody)
-	// Element 0: version, Element 1: globalData sequence (msgID, maxSize, msgFlags(1-byte octet string), secModel)
 	_, _, offVer, err := readBERTLVAt(p, 0)
 	if err != nil {
 		return nil, err
@@ -345,7 +333,7 @@ func rebuildOuterSequenceWithFlagsAndData(prefixBody []byte, flags byte, msgData
 		return nil, errors.New("invalid msgGlobalData")
 	}
 	gOff := 0
-	for range 2 { // skip msgID, maxSize
+	for range 2 {
 		_, _, gOff, err = readBERTLVAt(gBody, gOff)
 		if err != nil {
 			return nil, err
@@ -355,7 +343,6 @@ func rebuildOuterSequenceWithFlagsAndData(prefixBody []byte, flags byte, msgData
 	if err != nil || fTag != 0x04 || len(fContent) != 1 {
 		return nil, errors.New("invalid msgFlags")
 	}
-	// Mutate the single flags byte in place inside p (length is unchanged: 1 byte).
 	fContent[0] = flags
 	_ = offGlobalEnd
 
@@ -392,12 +379,10 @@ func parseEncryptedV3Envelope(raw []byte) (
 		err = errors.New("invalid outer sequence")
 		return
 	}
-	// 1. version
 	_, _, off, err := readBERTLVAt(seqBody, 0)
 	if err != nil {
 		return
 	}
-	// 2. msgGlobalData
 	gTag, gBody, off, err := readBERTLVAt(seqBody, off)
 	if err != nil || gTag != 0x30 {
 		err = errors.New("invalid globalData")
@@ -417,7 +402,6 @@ func parseEncryptedV3Envelope(raw []byte) (
 	}
 	flags = fBytes[0]
 
-	// 3. msgSecurityParameters (OCTET STRING wrapping USM SEQUENCE)
 	spTag, spBytes, offAfterSec, err := readBERTLVAt(seqBody, off)
 	if err != nil || spTag != 0x04 {
 		err = errors.New("invalid secParams")
@@ -450,7 +434,7 @@ func parseEncryptedV3Envelope(raw []byte) (
 	if err != nil {
 		return
 	}
-	_, _, uOff, err = readBERTLVAt(uBody, uOff) // userName
+	_, _, uOff, err = readBERTLVAt(uBody, uOff)
 	if err != nil {
 		return
 	}
@@ -464,7 +448,6 @@ func parseEncryptedV3Envelope(raw []byte) (
 	}
 
 	prefixBody = bytes.Clone(seqBody[:offAfterSec])
-	// Clear priv flag inside prefixBody copy so UnmarshalPacket treats grafted ScopedPDU as plaintext.
 	_, gBodyCopy, _, _ := readBERTLVAt(prefixBody, offAfterVersion(prefixBody))
 	gOff2 := 0
 	for range 2 {

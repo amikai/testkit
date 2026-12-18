@@ -182,7 +182,6 @@ func FuzzParsePathAndCommandLimit(f *testing.F) {
 			}
 		}
 
-		// Quoted local parts must never smuggle SIZE= or AUTH= line-length allowances.
 		var quoted strings.Builder
 		for i := 0; i < len(localRaw); i++ {
 			c := localRaw[i]
@@ -350,10 +349,6 @@ func FuzzSessionRawStream(f *testing.F) {
 	})
 }
 
-// buildFuzzClientStream scrubs accidental raw occurrences of forbidden secret
-// strings while expanding 2-byte 0xff markers at CRLF boundaries into
-// credential, MAIL AUTH=, DATA body, and post-quarantine payloads containing
-// the secret canary.
 func buildFuzzClientStream(raw []byte, user, secret, b64User, b64Secret, b64Plain string, forbidden []string) []byte {
 	cleaned := raw
 	for _, s := range forbidden {

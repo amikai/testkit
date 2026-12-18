@@ -2063,7 +2063,6 @@ func TestDelayPlusJitterMaxDurationBoundary(t *testing.T) {
 	defer srvS.Close()
 	defer cliS.Close()
 
-	// Exact non-overflowing upper bounds: Delay + (Jitter - 1) <= math.MaxInt64.
 	for _, tc := range []struct {
 		delay  time.Duration
 		jitter time.Duration
@@ -2079,7 +2078,6 @@ func TestDelayPlusJitterMaxDurationBoundary(t *testing.T) {
 		fc.SetFault(wiretest.StreamFault{Delay: tc.delay, Jitter: tc.jitter})
 	}
 
-	// Delay + (Jitter - 1) == math.MaxInt64 + 1 must panic on both packet and stream faults.
 	assertPanics := func(fn func()) {
 		t.Helper()
 		defer func() {
@@ -2120,7 +2118,6 @@ func TestFaultPacketConnWriteToUnderlyingErrorAndTruncateBoundary(t *testing.T) 
 		defer srv.Close()
 		defer cli.Close()
 
-		// 1. Underlying WriteTo returns an error while gate is open: error and n propagate as-is.
 		customErr := errors.New("custom underlying packet write failure")
 		openStub := &stubWritePacketConn{PacketConn: cli, writeN: 1, writeErr: customErr}
 		fpcOpen := wiretest.WrapPacketConn(openStub, wiretest.PacketFault{TruncateAt: 4})
@@ -2128,7 +2125,6 @@ func TestFaultPacketConnWriteToUnderlyingErrorAndTruncateBoundary(t *testing.T) 
 			t.Fatalf("open gate WriteTo error = (%d, %v), want (1, %v)", n, err, customErr)
 		}
 
-		// 2. Underlying WriteTo fails because fpc closed mid-write: gateErr() translates error to net.ErrClosed.
 		var fpcClosing *wiretest.FaultPacketConn
 		closingStub := &stubWritePacketConn{
 			PacketConn: cli,
@@ -2141,7 +2137,6 @@ func TestFaultPacketConnWriteToUnderlyingErrorAndTruncateBoundary(t *testing.T) 
 			t.Fatalf("closed mid-WriteTo = (%d, %v), want (0, net.ErrClosed)", n, err)
 		}
 
-		// 3. len(p) == TruncateAt is NOT truncated, so underlying short-write byte count n is preserved.
 		srv2, cli2 := wiretest.NewPacketPair(30085, 30086)
 		defer srv2.Close()
 		defer cli2.Close()
@@ -2184,6 +2179,43 @@ func TestFaultConnSetFaultReplaysIdenticalOutboundJitter(t *testing.T) {
 		replayed := sample()
 		if !slices.Equal(initial, replayed) {
 			t.Fatalf("SetFault outbound jitter replay = %v, want %v", replayed, initial)
+		}
+	})
+}
+
+type dataAndEOFConn struct {
+	net.Conn
+	payload []byte
+	read    bool
+}
+
+func (c *dataAndEOFConn) Read(b []byte) (int, error) {
+	if c.read {
+		return 0, io.EOF
+	}
+	c.read = true
+	return copy(b, c.payload), io.EOF
+}
+
+func TestFaultConnDelayedReadWithDataAndEOF(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		srv, cli := wiretest.NewPipePair()
+		defer srv.Close()
+		defer cli.Close()
+
+		fc := wiretest.WrapConn(&dataAndEOFConn{Conn: cli, payload: []byte("tail")}, wiretest.StreamFault{
+			Delay:     25 * time.Millisecond,
+			Direction: wiretest.DirInbound,
+		})
+
+		start := time.Now()
+		buf := make([]byte, 8)
+		n, err := fc.Read(buf)
+		if !errors.Is(err, io.EOF) || string(buf[:n]) != "tail" {
+			t.Fatalf("Read = (%d, %q, %v), want (4, \"tail\", io.EOF)", n, buf[:n], err)
+		}
+		if d := time.Since(start); d != 25*time.Millisecond {
+			t.Fatalf("elapsed = %v, want 25ms", d)
 		}
 	})
 }

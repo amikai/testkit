@@ -149,7 +149,6 @@ func TestBERLengths(t *testing.T) {
 		}
 	}
 
-	// 3-byte vs 4-byte definite length encoding and 4-byte length decoding boundaries.
 	if got := appendBERLength(nil, 0xffffff); !bytes.Equal(got, []byte{0x83, 0xff, 0xff, 0xff}) || berHeaderLen(0xffffff) != 5 {
 		t.Fatalf("0xffffff length = %x (hdr=%d)", got, berHeaderLen(0xffffff))
 	}
@@ -157,7 +156,6 @@ func TestBERLengths(t *testing.T) {
 		t.Fatalf("0x1000000 length = %x (hdr=%d)", got, berHeaderLen(0x1000000))
 	}
 
-	// Non-minimal definite lengths on decode (2-byte zero length and 4-byte length).
 	rZero := newBERReader([]byte{0x04, 0x82, 0x00, 0x00})
 	if got, _, err := rZero.readOctetString(); err != nil || len(got) != 0 || rZero.remaining() != 0 {
 		t.Fatalf("2-byte zero length decode = (%x, rem=%d, err=%v)", got, rZero.remaining(), err)

@@ -331,7 +331,6 @@ func FuzzV3MessageDecode(f *testing.F) {
 			}
 		}
 
-		// Structured round-trip across all auth/priv combinations using fuzz bytes as payload parameters.
 		u := users[int(selector)%len(users)]
 		var reqID, boots, engTime int32
 		if len(raw) >= 4 {

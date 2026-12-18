@@ -199,8 +199,6 @@ func TestTimestampHalfPeriodFractionalUnwrap(t *testing.T) {
 		t.Fatalf("rollover pivot unwrap = %v, want %v", got, want)
 	}
 
-	// Half-up rounding of pivot nanoseconds (1ns -> pivotFrac=4 vs truncated 3)
-	// decides the era tie at delta == -2^31 when ntpFrac == 3.
 	lsbPivot := time.Date(2025, 6, 15, 12, 0, 0, 1, time.UTC)
 	lsbPivotSec := uint32(TimestampFromTime(lsbPivot) >> 32)
 	halfTie := Timestamp(uint64(lsbPivotSec-(1<<31))<<32 | 3)

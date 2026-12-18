@@ -143,7 +143,6 @@ func TestVSAEncodeDecode(t *testing.T) {
 		t.Fatal("GetVSA(9, 11) unexpectedly matched")
 	}
 
-	// Exact 253-byte VSA value and empty-value sub-attribute round-trip.
 	maxVSA := VSA(VendorMicrosoft, VendorAttribute{Type: 1, Value: bytes.Repeat([]byte{'m'}, 247)})
 	if len(maxVSA.Value) != maxAttrValueLen {
 		t.Fatalf("maxVSA len = %d, want %d", len(maxVSA.Value), maxAttrValueLen)
@@ -310,7 +309,6 @@ func TestPacketErrors(t *testing.T) {
 		t.Fatalf("oversized packet err = %v, want ErrPacketTooLong", err)
 	}
 
-	// Exact boundary successes: 253-byte attribute, 0-byte attribute, and 4096-byte packet.
 	boundaryAttrs := make([]Attribute, 0, 18)
 	boundaryAttrs = append(boundaryAttrs, Attribute{Type: AttrReplyMessage, Value: bytes.Repeat([]byte{'a'}, 253)})
 	boundaryAttrs = append(boundaryAttrs, Attribute{Type: AttrClass, Value: nil})
@@ -497,7 +495,6 @@ func TestSignResponseAndVerifyRequest(t *testing.T) {
 		t.Fatalf("VerifyRequest tampered Accounting-Request MA = %v, want ErrBadMessageAuthenticator", err)
 	}
 
-	// Direct VerifyRequest header and attribute boundary validation.
 	if err := VerifyRequest(make([]byte, HeaderSize-1), secret); !errors.Is(err, ErrPacketTooShort) {
 		t.Fatalf("VerifyRequest(19B) = %v, want ErrPacketTooShort", err)
 	}

@@ -369,7 +369,6 @@ func TestWaitUnblockedByTerminalReceiveError(t *testing.T) {
 		t.Fatalf("expected terminal receive error reported to testing.TB, got %v", ft.errors)
 	}
 
-	// Server without testing.TB logs terminal error to standard logger without panicking.
 	prevLog := log.Writer()
 	log.SetOutput(io.Discard)
 	defer log.SetOutput(prevLog)
@@ -888,7 +887,6 @@ func (c *slowClosePacketConn) Close() error {
 }
 
 func TestServerBoundaryLifecycleTLSAndAddrHelpers(t *testing.T) {
-	// Zero-value Server starts with nil notify channel and works cleanly.
 	var zero Server
 	zero.Start()
 	if got, err := zero.Wait(t.Context(), -1); err != nil || len(got) != 0 {
@@ -897,7 +895,6 @@ func TestServerBoundaryLifecycleTLSAndAddrHelpers(t *testing.T) {
 	}
 	zero.Close()
 
-	// WaitFor(nil) panics.
 	func() {
 		defer func() {
 			if recover() == nil {
@@ -908,7 +905,6 @@ func TestServerBoundaryLifecycleTLSAndAddrHelpers(t *testing.T) {
 		_, _ = s.WaitFor(t.Context(), nil)
 	}()
 
-	// Custom GetCertificate or GetConfigForClient must not trigger auto-generated Certificate().
 	customCert, _ := generateTestClientCert(t, "localhost")
 	for _, cfg := range []*tls.Config{
 		{GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return &customCert, nil }},
@@ -927,7 +923,6 @@ func TestServerBoundaryLifecycleTLSAndAddrHelpers(t *testing.T) {
 		s.Close()
 	}
 
-	// ClientTLSConfig over non-host:port listener address falls back to ServerName "localhost".
 	pipeTLS := NewUnstartedServer()
 	pipeTLS.Listener = &customAddrListener{PipeListener: wiretest.NewPipeListener(), addr: customSyslogAddr("/tmp/syslog-tls.sock")}
 	pipeTLS.TLS = &tls.Config{}
@@ -938,8 +933,6 @@ func TestServerBoundaryLifecycleTLSAndAddrHelpers(t *testing.T) {
 	}
 	pipeTLS.Close()
 
-	// Second frame starting with 0x16 on plaintext TCP is accepted as data (ClientHello check applies only to frame 1),
-	// and TLS server accepts frame 1 starting with 0x16.
 	synctest.Test(t, func(t *testing.T) {
 		ft := &fakeTB{TB: t}
 		ln := wiretest.NewPipeListener()
@@ -974,7 +967,6 @@ func TestServerBoundaryLifecycleTLSAndAddrHelpers(t *testing.T) {
 		}
 	})
 
-	// OnMessage Goexit reported via testing.TB.Errorf.
 	synctest.Test(t, func(t *testing.T) {
 		ft := &fakeTB{TB: t}
 		srvConn, cliConn := wiretest.NewPacketPair(51490, 51491)
@@ -992,7 +984,6 @@ func TestServerBoundaryLifecycleTLSAndAddrHelpers(t *testing.T) {
 		}
 	})
 
-	// Concurrent Close waits for in-progress Close.
 	enter := make(chan struct{})
 	unblk := make(chan struct{})
 	sc := &slowClosePacketConn{
@@ -1025,7 +1016,6 @@ func TestServerBoundaryLifecycleTLSAndAddrHelpers(t *testing.T) {
 	<-firstDone
 	<-secondDone
 
-	// Direct dialableAddr, formatRemoteAddr, and addrToAddrPort boundary coverage.
 	if got := dialableAddr(&net.UDPAddr{IP: net.IPv4zero, Port: 5140}); got != "127.0.0.1:5140" {
 		t.Fatalf("dialableAddr(0.0.0.0) = %q", got)
 	}

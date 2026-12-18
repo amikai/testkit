@@ -278,7 +278,6 @@ func TestAuthenticateRequestPAPCHAPAndEdgeCases(t *testing.T) {
 		t.Fatalf("conflict MS-CHAPv2+PAP = %+v, want MS-CHAPv2 unauthenticated", res)
 	}
 
-	// Valid MS-CHAPv2 credentials combined with both CHAP and PAP must still be rejected as multi-method conflict.
 	authCh := []byte("0123456789abcdef")
 	peerCh := []byte("fedcba9876543210")
 	ntResp := generateNTResponse(authCh, peerCh, []byte("alice"), []byte("hunter2"))

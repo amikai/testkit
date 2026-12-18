@@ -60,12 +60,10 @@ func TestMessageParserExactBoundaries(t *testing.T) {
 				t.Fatalf("ParseMessage(%q) err = %v, want ErrInvalidPRI", badPRI, err)
 			}
 		}
-		// 3-byte valid PRI with empty body fails RFC 3164, not PRI.
 		if msg, err := ParseMessage([]byte("<0>")); !errors.Is(err, ErrInvalidRFC3164) || msg.Facility != FacKern {
 			t.Fatalf("ParseMessage(\"<0>\") = (%+v, %v)", msg, err)
 		}
 
-		// Version parsing: 1..3 digits followed by SP are RFC 5424; 0-prefixed or 4+ digits fall back to RFC 3164.
 		for _, tc := range []struct {
 			raw     string
 			wantVer string
@@ -105,13 +103,11 @@ func TestMessageParserExactBoundaries(t *testing.T) {
 			t.Fatal("max-cap tokens were not preserved")
 		}
 
-		// Single-char non-dash and leading-dash tokens are preserved (not mistaken for NILVALUE "-").
 		dashMsg, err := ParseMessage([]byte("<14>1 2026-12-02T19:40:00-09:19 x -a y -m - body"))
 		if err != nil || dashMsg.Hostname != "x" || dashMsg.AppName != "-a" || dashMsg.ProcID != "y" || dashMsg.MsgID != "-m" {
 			t.Fatalf("dash tokens = (%+v, %v)", dashMsg, err)
 		}
 
-		// Soft length-cap violations at max+1 for each field, plus first-error-wins precedence.
 		softViolations := []struct {
 			raw     string
 			wantSub string
@@ -133,7 +129,6 @@ func TestMessageParserExactBoundaries(t *testing.T) {
 			}
 		}
 
-		// Fatal header token truncation, double spaces, and non-printable ASCII boundaries (0x20, 0x1f, 0x7f).
 		fatalHeaders := []string{
 			"<14>1  - - - - -",
 			"<14>1 -",
@@ -218,7 +213,6 @@ func TestMessageParserExactBoundaries(t *testing.T) {
 			t.Fatalf("SDParam = (%q, %v)", v, ok)
 		}
 
-		// Both SD-ID and SD-PARAM > 32: first soft error (SD-ID) wins.
 		bothLong := `<14>1 - - - - - [` + strings.Repeat("i", 33) + ` ` + strings.Repeat("k", 33) + `="v"]`
 		if _, err := ParseMessage([]byte(bothLong)); !errors.Is(err, ErrInvalidRFC5424) || !strings.Contains(err.Error(), "SD-ID") {
 			t.Fatalf("bothLong err = %v, want SD-ID error first", err)
@@ -299,7 +293,6 @@ func TestMessageParserExactBoundaries(t *testing.T) {
 			}
 		}
 
-		// Exact 256-char BSD tag with boundary ASCII '!' (0x21) and '~' (0x7e) vs 257-char non-tag.
 		tag256 := "!" + strings.Repeat("t", 254) + "~"
 		m256, err := ParseMessage([]byte("<14>Oct 11 22:14:15 host " + tag256 + ": ok"))
 		if err != nil || m256.AppName != tag256 || m256.Msg != "ok" {
@@ -311,7 +304,6 @@ func TestMessageParserExactBoundaries(t *testing.T) {
 			t.Fatalf("257-char token should not be parsed as tag: AppName=%q err=%v", m257.AppName, err)
 		}
 
-		// Tokens that must NOT split as BSD tags (leading colon, leading bracket, unclosed bracket, bad chars).
 		nonTags := []string{
 			":leading-colon",
 			"[123]: leading-bracket",

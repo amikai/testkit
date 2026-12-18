@@ -2094,9 +2094,6 @@ func TestPipeConnConcurrentMultiChunkWritesDoNotInterleave(t *testing.T) {
 			t.Fatalf("record counts = (A=%d, B=%d), want (%d, %d)", countA, countB, perWriter, perWriter)
 		}
 
-		// While one multi-chunk Write holds the write lock on a full buffer, a
-		// concurrent zero-length Write must still queue behind acquireWrite and
-		// time out rather than bypassing write serialization.
 		blockedDone := make(chan error, 1)
 		go func() {
 			_, err := cli.Write([]byte("12345678"))

@@ -1038,7 +1038,7 @@ func TestAddrBoundariesConcurrentCloseAndTransportErrors(t *testing.T) {
 		}
 	})
 	errSrv.Start()
-	<-rec.errCh // Wait for seq 1 sign error before allowing ReadFrom #2.
+	<-rec.errCh
 	close(seq1Reported)
 	for errCount.Load() < 2 {
 		<-rec.errCh

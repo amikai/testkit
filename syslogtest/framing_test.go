@@ -138,14 +138,12 @@ func TestReadFrameEdgeCasesAndErrors(t *testing.T) {
 	})
 
 	t.Run("OctetCountMaxSizeExactBoundaries", func(t *testing.T) {
-		// Single-digit exact maxSize == 9.
 		br9 := bufio.NewReader(strings.NewReader("9 123456789"))
 		got9, fr9, err := readFrame(br9, 9)
 		if err != nil || fr9 != FramingOctetCounting || string(got9) != "123456789" {
 			t.Fatalf("maxSize=9: got (%q, %v, %v)", got9, fr9, err)
 		}
 
-		// Multi-digit exact boundary: maxSize=25 allows 25 and rejects 26; maxSize=24 rejects 25 and 100.
 		br25 := bufio.NewReader(strings.NewReader("25 " + strings.Repeat("x", 25)))
 		got25, _, err := readFrame(br25, 25)
 		if err != nil || len(got25) != 25 {
@@ -161,7 +159,6 @@ func TestReadFrameEdgeCasesAndErrors(t *testing.T) {
 	t.Run("ReaderErrorsAndMaxSizeCRBoundary", func(t *testing.T) {
 		errBoom := errors.New("boom-io")
 
-		// Direct readOctetCountedFrame on empty EOF and missing digit before space.
 		if _, _, err := readOctetCountedFrame(bufio.NewReader(strings.NewReader("")), 16); !errors.Is(err, io.EOF) {
 			t.Fatalf("empty readOctetCountedFrame err = %v, want io.EOF", err)
 		}
@@ -169,13 +166,11 @@ func TestReadFrameEdgeCasesAndErrors(t *testing.T) {
 			t.Fatalf("space-first readOctetCountedFrame err = %v, want errInvalidFraming", err)
 		}
 
-		// Non-EOF read error mid-digits in readOctetCountedFrame must propagate errBoom, not ErrUnexpectedEOF.
 		rOctErr := io.MultiReader(strings.NewReader("1"), iotest.ErrReader(errBoom))
 		if _, _, err := readFrame(bufio.NewReader(rOctErr), 64); !errors.Is(err, errBoom) {
 			t.Fatalf("octet ErrReader err = %v, want errBoom", err)
 		}
 
-		// Empty EOF and non-EOF error mid-frame in readNonTransparentFrame.
 		if _, err := readNonTransparentFrame(bufio.NewReader(strings.NewReader("")), 16); !errors.Is(err, io.EOF) {
 			t.Fatalf("empty readNonTransparentFrame err = %v, want io.EOF", err)
 		}
@@ -184,7 +179,6 @@ func TestReadFrameEdgeCasesAndErrors(t *testing.T) {
 			t.Fatalf("non-transparent ErrReader err = %v, want errBoom", err)
 		}
 
-		// CR right at maxSize followed by EOF or non-LF byte, or non-CR at maxSize followed by LF, must return errFrameTooLarge.
 		for _, input := range []string{"abcd\r", "abcd\rX\n", "abcdX\n"} {
 			br := bufio.NewReader(strings.NewReader(input))
 			if _, _, err := readFrame(br, 4); !errors.Is(err, errFrameTooLarge) {
@@ -205,7 +199,6 @@ func FuzzReadFrame(f *testing.F) {
 	f.Fuzz(func(t *testing.T, raw []byte, rawMax uint16) {
 		maxSize := 1 + int(rawMax%512)
 
-		// 1. Arbitrary stream parsing invariants.
 		br := bufio.NewReader(bytes.NewReader(raw))
 		firstRead := true
 		for {
@@ -236,7 +229,6 @@ func FuzzReadFrame(f *testing.F) {
 			}
 		}
 
-		// 2. Mixed RFC 6587 octet-counting + LF/CRLF/NUL round-trip recovery.
 		type expectedFrame struct {
 			payload []byte
 			framing Framing
@@ -251,7 +243,7 @@ func FuzzReadFrame(f *testing.F) {
 			wantLen := 1
 			if i < len(raw) {
 				if raw[i]%5 == 0 {
-					wantLen = maxSize // Exercise exact maxSize boundary (including maxSize + "\r\n").
+					wantLen = maxSize
 				} else {
 					wantLen = 1 + int(raw[i])%maxSize
 				}

@@ -291,7 +291,6 @@ func TestPacketErrorsAndClone(t *testing.T) {
 		t.Error("expected error for invalid TrapV1 AgentAddr")
 	}
 
-	// Default MaxSize (0 -> 65507) vs explicit MaxSize preserved.
 	zeroMaxWire, err := MarshalPacket(Packet{
 		Version: Version3,
 		PDUType: PDUReport,

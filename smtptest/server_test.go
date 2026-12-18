@@ -875,8 +875,6 @@ func TestWaitAndWaitForEdgeCases(t *testing.T) {
 			t.Fatalf("Wait(2) on canceled ctx = (len %d, %v), want (1, Canceled)", len(msgs), err)
 		}
 
-		// A Wait started before Start, plus two concurrent Wait callers blocked
-		// simultaneously, must all wake up when the first message arrives.
 		ln2 := wiretest.NewPipeListener()
 		srv2 := smtptest.NewUnstartedServer()
 		srv2.Listener = ln2
@@ -929,8 +927,6 @@ func TestWaitAndWaitForEdgeCases(t *testing.T) {
 		w.cmd("EHLO client.test", 250)
 		w.sendMessage("first@example.com", "b@example.com", "1\r\n.\r\n", 250)
 
-		// Match null reverse-path (From == ""); zero-value Message also has From == "",
-		// so mis-sizing batch in WaitFor would return a phantom Seq == 0 Message.
 		firstScanned := make(chan struct{})
 		resCh := make(chan smtptest.Message, 1)
 		errCh := make(chan error, 1)

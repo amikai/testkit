@@ -44,8 +44,6 @@ const (
 	usmOIDDecryptionErrors     = "1.3.6.1.6.3.15.1.1.6.0"
 )
 
-// --- 1. Stateful MIB & SNMPv1/v2c Agent Model (TestRapidMIBStateMachine) ---
-
 type refEntry struct {
 	oid      snmptest.OID
 	val      snmptest.Value
@@ -122,15 +120,12 @@ func (m *mibModelMachine) isNoSuchInstance(reqOID snmptest.OID) bool {
 		return false
 	}
 	for _, e := range m.entries {
-		// Sibling instance: same parent prefix and same length.
 		if len(reqOID) >= 2 && len(e.oid) == len(reqOID) && e.oid[:len(reqOID)-1].Equal(reqOID[:len(reqOID)-1]) {
 			return true
 		}
-		// Direct child instance: reqOID is missing a single trailing instance sub-arc (e.g. .0).
 		if len(e.oid) == len(reqOID)+1 && e.oid.HasPrefix(reqOID) {
 			return true
 		}
-		// Ancestor instance: reqOID extends an existing leaf OID with extra sub-arcs.
 		if len(e.oid) < len(reqOID) && reqOID.HasPrefix(e.oid) {
 			return true
 		}
@@ -145,12 +140,10 @@ func isExceptionType(t snmptest.ValueType) bool {
 func drawSubtreeOID(rt *rapid.T, label string) snmptest.OID {
 	switch rapid.IntRange(0, 5).Draw(rt, label+"_branch") {
 	case 0:
-		// Disjoint enterprise branch to exercise NoSuchObject.
 		a := rapid.SampledFrom([]uint32{0, 1, 2, 10}).Draw(rt, label+"_d0")
 		b := rapid.SampledFrom([]uint32{0, 1, 99}).Draw(rt, label+"_d1")
 		return snmptest.OID{1, 3, 6, 1, 4, 1, 88888, a, b}
 	case 1:
-		// Root-arc boundary OIDs (0.x, 1.x, 2.x).
 		first := uint32(rapid.IntRange(0, 2).Draw(rt, label+"_r0"))
 		maxSecond := 39
 		if first == 2 {
@@ -163,7 +156,6 @@ func drawSubtreeOID(rt *rapid.T, label string) snmptest.OID {
 		}
 		return snmptest.OID{first, second}
 	default:
-		// Dense shared subtree under 1.3.6.1.4.1.99999 with multi-digit arcs {0,1,2,10}.
 		depth := rapid.IntRange(1, 4).Draw(rt, label+"_depth")
 		oid := make(snmptest.OID, 7, 7+depth)
 		copy(oid, snmptest.OID{1, 3, 6, 1, 4, 1, 99999})
@@ -182,9 +174,9 @@ func (m *mibModelMachine) drawQueryOID(rt *rapid.T, label string) snmptest.OID {
 	mode := rapid.IntRange(0, 6).Draw(rt, label+"_qmode")
 	base := m.entries[rapid.IntRange(0, len(m.entries)-1).Draw(rt, label+"_qidx")].oid
 	switch mode {
-	case 0: // Exact hit.
+	case 0:
 		return base.Clone()
-	case 1: // Sibling OID (exercises hasSiblingInstance -> NoSuchInstance).
+	case 1:
 		sib := base.Clone()
 		delta := rapid.SampledFrom([]uint32{1, 2, 99}).Draw(rt, label+"_sib")
 		sib[len(sib)-1] ^= delta
@@ -192,23 +184,23 @@ func (m *mibModelMachine) drawQueryOID(rt *rapid.T, label string) snmptest.OID {
 			sib[1] = (base[1] + 1) % 40
 		}
 		return sib
-	case 2: // Direct parent OID (exercises hasChildInstance -> NoSuchInstance).
+	case 2:
 		if len(base) > 2 {
 			return base[:len(base)-1].Clone()
 		}
 		return base.Clone()
-	case 3: // Grandparent OID (exercises len+2 -> NoSuchObject unless another entry matches).
+	case 3:
 		if len(base) > 3 {
 			return base[:len(base)-2].Clone()
 		}
 		return drawSubtreeOID(rt, label)
-	case 4: // Descendant of existing OID (exercises hasAncestorInstance -> NoSuchInstance).
+	case 4:
 		child := append(base.Clone(), rapid.SampledFrom([]uint32{0, 1, 5}).Draw(rt, label+"_desc"))
 		if rapid.Bool().Draw(rt, label+"_desc2") {
 			child = append(child, 0)
 		}
 		return child
-	case 5: // Past-end OID (exercises EndOfMibView / v1 ErrNoSuchName).
+	case 5:
 		return snmptest.OID{2, 999999, 999999}
 	default:
 		return drawSubtreeOID(rt, label)
@@ -518,7 +510,6 @@ func (m *mibModelMachine) GetBulk(rt *rapid.T) {
 	maxRep := int32(rapid.IntRange(-1, 7).Draw(rt, "maxRep"))
 
 	if rapid.IntRange(0, 9).Draw(rt, "v1Bulk") == 0 {
-		// SNMPv1 rejects GetBulk silently.
 		m.expectDropped(rt, snmptest.Packet{
 			Version:        snmptest.Version1,
 			Community:      testReadCommunity,
@@ -661,7 +652,6 @@ func (m *mibModelMachine) AtomicSet(rt *rapid.T) {
 	assertVarBindsMatch(rt, "AtomicSet echoed varbinds", resp.VarBinds, vbs)
 
 	if wantStatus != snmptest.ErrNoError {
-		// Failed SET must have rolled back completely: verify zero partial writes on targeted OIDs.
 		for _, vb := range vbs {
 			idx, found := m.search(vb.OID)
 			gotVal, gotOK := m.agent.Get(vb.OID.String())
@@ -691,7 +681,6 @@ func (m *mibModelMachine) Check(rt *rapid.T) {
 			rt.Fatalf("Check: OID %s = (%v, %s), want (%v, %s)", e.oid, got.Type(), got, e.val.Type(), e.val)
 		}
 	}
-	// Verify Agent has no extra stale entries by walking from 0.0 via GetNextV2c when small.
 	cursor := snmptest.OID{0, 0}
 	var walked []refEntry
 	if val, ok := m.agent.Get("0.0"); ok {
@@ -743,8 +732,6 @@ func TestRapidMIBStateMachine(t *testing.T) {
 func FuzzRapidMIBStateMachine(f *testing.F) {
 	f.Fuzz(rapid.MakeFuzz(runMIBStateMachineProp(false)))
 }
-
-// --- 2. SNMPv3 USM Precedence & Virtual-Clock Time-Window Property (TestRapidV3USMInvariants) ---
 
 type testKulKey struct {
 	proto    snmptest.AuthProtocol
@@ -849,7 +836,6 @@ func extractPlainScopedPDU(rt *rapid.T, pkt snmptest.Packet) []byte {
 	if err != nil {
 		rt.Fatalf("MarshalPacket plain v3: %v", err)
 	}
-	// Walk top-level Sequence -> version, globalData, secParams, msgData (ScopedPDU TLV).
 	pos := 1
 	if raw[pos]&0x80 != 0 {
 		pos += 1 + int(raw[pos]&0x7f)
@@ -857,7 +843,7 @@ func extractPlainScopedPDU(rt *rapid.T, pkt snmptest.Packet) []byte {
 		pos++
 	}
 	for range 3 {
-		pos++ // tag
+		pos++
 		var l int
 		if raw[pos]&0x80 != 0 {
 			nb := int(raw[pos] & 0x7f)
@@ -884,10 +870,10 @@ type rawV3Spec struct {
 	userName   string
 	authProto  snmptest.AuthProtocol
 	authPass   string
-	macMode    int // 0=valid, 1=flipBit, 2=wrongLen
+	macMode    int
 	privProto  snmptest.PrivProtocol
 	privPass   string
-	privTamper int // 0=valid, 1=shortSalt, 2=flipSaltAfterEncrypt, 3=plaintextWhenPriv, 4=encryptedWhenNoPriv, 5=badCipherLen
+	privTamper int
 	scopedPDU  []byte
 	salt       uint64
 }
@@ -939,11 +925,11 @@ func buildRawV3Message(spec rawV3Spec) []byte {
 		}
 
 		switch spec.privTamper {
-		case 1: // short salt
+		case 1:
 			privParams = saltBytes[:4]
-		case 2: // flip salt after encryption so decrypted bytes are garbage while HMAC remains valid
+		case 2:
 			privParams[0] ^= 0xff
-		case 5: // invalid ciphertext length (7 bytes for DES, 0 bytes for AES)
+		case 5:
 			if spec.privProto == snmptest.PrivDES {
 				ciphertext = ciphertext[:7]
 			} else {
@@ -1061,9 +1047,9 @@ func verifyAndDecodeRawV3Reply(rt *rapid.T, raw []byte, user *snmptest.V3User) s
 	}
 
 	_, top, _ := readTLVField(raw, 0)
-	_, _, off := readTLVField(top, 0)             // msgVersion
-	_, globalBytes, off := readTLVField(top, off) // msgGlobalData
-	_, secParams, off := readTLVField(top, off)   // msgSecurityParameters
+	_, _, off := readTLVField(top, 0)
+	_, globalBytes, off := readTLVField(top, off)
+	_, secParams, off := readTLVField(top, off)
 	msgTag, cipherBytes, _ := readTLVField(top, off)
 	if msgTag != 0x04 {
 		rt.Fatalf("encrypted msgData tag = 0x%02x, want 0x04", msgTag)
@@ -1096,7 +1082,6 @@ func verifyAndDecodeRawV3Reply(rt *rapid.T, raw []byte, user *snmptest.V3User) s
 		}
 		decrypted = make([]byte, len(cipherBytes))
 		cipher.NewCBCDecrypter(block, iv[:]).CryptBlocks(decrypted, cipherBytes)
-		// Trim trailing DES block padding after the ScopedPDU TLV.
 		_, scopedContent, scopedEnd := readTLVField(decrypted, 0)
 		_ = scopedContent
 		decrypted = decrypted[:scopedEnd]
@@ -1110,7 +1095,6 @@ func verifyAndDecodeRawV3Reply(rt *rapid.T, raw []byte, user *snmptest.V3User) s
 		cipher.NewCFBDecrypter(block, iv[:]).XORKeyStream(decrypted, cipherBytes)
 	}
 
-	// Re-wrap decrypted ScopedPDU in a plaintext v3 envelope and decode via UnmarshalPacket.
 	plainWire := buildRawV3Message(rawV3Spec{
 		msgID:     decodeBERInt32Test(msgIDB),
 		flags:     0,
@@ -1232,7 +1216,6 @@ func runV3USMInvariantsProp(rt *rapid.T) {
 				agent.SetEngineBoots(agentBoots)
 			}
 
-			// Draw user (mostly known so deeper RFC 3414 §3.2 checks execute frequently).
 			var user snmptest.V3User
 			hasUser := true
 			userName := ""
@@ -1244,23 +1227,20 @@ func runV3USMInvariantsProp(rt *rapid.T) {
 				userName = user.Name
 			}
 
-			// Draw EngineID match mode (biased toward match so post-engine checks run often).
 			var reqEngineID []byte
 			switch rapid.IntRange(0, 7).Draw(rt, prefix+"engMode") {
 			case 0:
-				reqEngineID = nil // discovery
+				reqEngineID = nil
 			case 1:
 				reqEngineID = wrongEngineID
 			default:
 				reqEngineID = agentEngineID
 			}
 
-			// Draw flags (occasionally mismatched, usually aligned with user).
 			var flagAuth, flagPriv bool
 			if hasUser && rapid.IntRange(0, 3).Draw(rt, prefix+"alignFlags") < 3 {
 				flagAuth = user.AuthProtocol != snmptest.AuthNone
 				flagPriv = user.PrivProtocol != snmptest.PrivNone
-				// Specifically inject authNoPriv probe for authPriv user 25% of aligned cases.
 				if flagPriv && rapid.IntRange(0, 3).Draw(rt, prefix+"probeNoPriv") == 0 {
 					flagPriv = false
 				}
@@ -1320,7 +1300,6 @@ func runV3USMInvariantsProp(rt *rapid.T) {
 				salt:       saltSeq,
 			})
 
-			// Reference RFC 3414 §3.2 Report precedence oracle.
 			wantReportOID := ""
 			wantReportAuth := false
 			switch {
@@ -1375,12 +1354,11 @@ func runV3USMInvariantsProp(rt *rapid.T) {
 				if err := cliConn.SetReadDeadline(time.Now().Add(20 * time.Millisecond)); err != nil {
 					rt.Fatalf("SetReadDeadline: %v", err)
 				}
-				elapsedSec += 0 // 20ms < 1s
+				elapsedSec += 0
 				buf := make([]byte, 2048)
 				if n, err := cliConn.Read(buf); !errors.Is(err, os.ErrDeadlineExceeded) {
 					rt.Fatalf("step %d: non-reportable failure (%s) emitted %d-byte reply (err=%v)", step, wantReportOID, n, err)
 				}
-				// Reset virtual sub-second drift by sleeping 980ms so elapsedSec stays integer-aligned!
 				time.Sleep(980 * time.Millisecond)
 				elapsedSec++
 				continue
@@ -1445,8 +1423,6 @@ func TestRapidV3USMInvariants(t *testing.T) {
 func FuzzRapidV3USMInvariants(f *testing.F) {
 	f.Fuzz(rapid.MakeFuzz(runV3USMInvariantsProp))
 }
-
-// --- 3. Differential BER Codec & Live gosnmp Interop Property (TestRapidGosnmpInterop) ---
 
 func valueToGoSNMPPDU(oid string, v snmptest.Value) gosnmp.SnmpPDU {
 	switch v.Type() {
@@ -1565,13 +1541,11 @@ func assertGoSNMPVariableEquals(rt *rapid.T, label string, got gosnmp.SnmpPDU, w
 }
 
 func drawAllTypesBatch(rt *rapid.T, basePrefix snmptest.OID) []refEntry {
-	// Deterministically cover all 10 standard Value types on random OIDs, then add random extras.
 	constructors := []func(*rapid.T, int) snmptest.Value{
 		func(rt *rapid.T, _ int) snmptest.Value {
 			return snmptest.Integer(rapid.Int32().Draw(rt, "v_int"))
 		},
 		func(rt *rapid.T, _ int) snmptest.Value {
-			// Exercise both short and >128-byte multi-byte BER lengths.
 			sz := rapid.SampledFrom([]int{0, 1, 5, 135}).Draw(rt, "v_oct_len")
 			return snmptest.Bytes(rapid.SliceOfN(rapid.Byte(), sz, sz).Draw(rt, "v_oct"))
 		},
@@ -1661,7 +1635,6 @@ func TestRapidGosnmpInterop(t *testing.T) {
 				VarBinds:  vbs,
 			}
 
-			// Direction 1: snmptest.MarshalPacket -> gosnmp.SnmpDecodePacket.
 			wire, err := snmptest.MarshalPacket(pkt)
 			if err != nil {
 				rt.Fatalf("snmptest.MarshalPacket: %v", err)
@@ -1682,7 +1655,6 @@ func TestRapidGosnmpInterop(t *testing.T) {
 				assertGoSNMPVariableEquals(rt, fmt.Sprintf("snmptest->gosnmp[%d]", i), gpkt.Variables[i], vb.OID, vb.Value)
 			}
 
-			// Direction 2: gosnmp.SnmpEncodePacket -> snmptest.UnmarshalPacket.
 			gpdus := make([]gosnmp.SnmpPDU, len(vbs))
 			for i, vb := range vbs {
 				gpdus[i] = valueToGoSNMPPDU("."+vb.OID.String(), vb.Value)
@@ -1788,7 +1760,6 @@ func TestRapidGosnmpInterop(t *testing.T) {
 
 			cli := clients[rapid.IntRange(0, len(clients)-1).Draw(rt, "clientIdx")]
 
-			// 1. Get across all populated OIDs (covering all 10 Value types) + missing sibling & missing object.
 			missingSibling := append(tree[0].oid[:len(tree[0].oid)-1].Clone(), 9999)
 			missingObject := snmptest.OID{1, 3, 6, 1, 4, 1, 66666, 1, 0}
 			queryOIDs := make([]string, 0, len(tree)+2)
@@ -1810,7 +1781,6 @@ func TestRapidGosnmpInterop(t *testing.T) {
 			assertGoSNMPVariableEquals(rt, "live NoSuchInstance", gotPkt.Variables[len(tree)], missingSibling, snmptest.NoSuchInstance())
 			assertGoSNMPVariableEquals(rt, "live NoSuchObject", gotPkt.Variables[len(tree)+1], missingObject, snmptest.NoSuchObject())
 
-			// 2. BulkWalkAll across the generated MIB subtree verifies GetBulk ordering & EndOfMibView termination.
 			cli.MaxRepetitions = uint32(rapid.IntRange(2, 6).Draw(rt, "maxRep"))
 			walked, err := cli.BulkWalkAll(rootStr)
 			if err != nil {

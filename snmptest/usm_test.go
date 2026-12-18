@@ -451,7 +451,6 @@ func TestUSMSecurityRejections(t *testing.T) {
 		t.Fatalf("got PDUType %v, want Report", gotReport.PDUType)
 	}
 
-	// encodeV3Message edge cases: nil user with auth or priv flag, user.EngineID fallback, explicit PrivParams.
 	if _, err := encodeV3Message(Packet{Version: Version3, PDUType: PDUGetRequest, V3: &V3Header{Flags: v3FlagAuth, EngineID: engineID}}, nil); !errors.Is(err, ErrUnknownUserName) {
 		t.Errorf("nil user with auth flag err = %v, want ErrUnknownUserName", err)
 	}
@@ -500,7 +499,6 @@ func TestUSMSecurityRejections(t *testing.T) {
 		t.Error("expected error for 4-byte PrivParams")
 	}
 
-	// Direct boundary checks on computeUSMMAC and decryptDES.
 	key := make([]byte, 32)
 	msg24 := make([]byte, 24)
 	if _, err := computeUSMMAC(AuthSHA256, key, msg24, 0, 24); err != nil {

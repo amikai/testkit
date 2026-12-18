@@ -469,7 +469,6 @@ func TestOnPacketScriptSendRawOverridesAndKissValidation(t *testing.T) {
 		}
 	})
 
-	// Valid boundary kiss codes: 1-byte and printable ASCII boundaries 0x21 ('!') and 0x7e ('~').
 	for _, validCode := range []string{"X", "!~"} {
 		var ex Exchange
 		ex.Kiss(validCode)
@@ -901,7 +900,6 @@ func (a customStringAddr) Network() string { return "custom" }
 func (a customStringAddr) String() string  { return string(a) }
 
 func TestVersion1AddrBoundariesAndTransportErrors(t *testing.T) {
-	// NTPv1 client requests must be accepted and echoed with Version 1.
 	srv := NewTestServer(t)
 	resV1 := queryNTP(t, srv.Addr, Packet{Version: 1, Mode: ModeClient, TransmitTime: 0x42})
 	validateNormalReply(t, resV1)
@@ -909,7 +907,6 @@ func TestVersion1AddrBoundariesAndTransportErrors(t *testing.T) {
 		t.Fatalf("NTPv1 reply version = %d, want 1", resV1.resp.Version)
 	}
 
-	// Non-unspecified IP (127.0.0.2) and non-IP custom addresses must not be rewritten to 127.0.0.1 / ::1.
 	for _, tc := range []struct {
 		addr net.Addr
 		want string
@@ -929,7 +926,6 @@ func TestVersion1AddrBoundariesAndTransportErrors(t *testing.T) {
 		}
 	}
 
-	// Direct addrToAddrPort coverage for nil, typed-nil *net.UDPAddr, empty *net.UDPAddr, and custom addrs.
 	var typedNilUDP *net.UDPAddr
 	for _, badAddr := range []net.Addr{nil, typedNilUDP, &net.UDPAddr{}, customStringAddr("not-an-addrport")} {
 		if ap, ok := addrToAddrPort(badAddr); ok || ap.IsValid() {
@@ -940,7 +936,6 @@ func TestVersion1AddrBoundariesAndTransportErrors(t *testing.T) {
 		t.Fatalf("addrToAddrPort(custom 127.0.0.1:9123) = (%v, %v)", ap, ok)
 	}
 
-	// Concurrent Close must wait until the first Close completes tearing down Conn.
 	enter := make(chan struct{})
 	unblk := make(chan struct{})
 	slowConn := &scriptedPacketConn{
@@ -975,8 +970,6 @@ func TestVersion1AddrBoundariesAndTransportErrors(t *testing.T) {
 	<-firstDone
 	<-secondDone
 
-	// ReadFrom returning (n > 0, addr, err) must still dispatch the final packet,
-	// while marshal errors and short writes are reported cleanly via t.Errorf.
 	reqWire, _ := (Packet{Version: 4, Mode: ModeClient, TransmitTime: 0x55}).MarshalBinary()
 	rec := &recordingTB{TB: t, errCh: make(chan struct{}, 4)}
 	seq1Reported := make(chan struct{})
@@ -991,7 +984,7 @@ func TestVersion1AddrBoundariesAndTransportErrors(t *testing.T) {
 		writeFn: func(p []byte, _ net.Addr) (int, error) {
 			wroteShort.Add(1)
 			close(doneWrite)
-			return len(p) - 1, nil // Trigger io.ErrShortWrite.
+			return len(p) - 1, nil
 		},
 		closedCh: make(chan struct{}),
 	}
@@ -1000,14 +993,14 @@ func TestVersion1AddrBoundariesAndTransportErrors(t *testing.T) {
 	errSrv.Conn = sc
 	errSrv.SetOnPacket(func(ex *Exchange) {
 		if ex.Seq == 1 {
-			ex.Response.Leap = 99 // Trigger MarshalBinary ErrInvalidHeader.
+			ex.Response.Leap = 99
 		}
 	})
 	errSrv.Start()
-	<-rec.errCh // Wait for seq 1 marshal error before allowing ReadFrom #2 to return terminal err.
+	<-rec.errCh
 	close(seq1Reported)
 	<-doneWrite
-	<-rec.errCh // Wait for short write or ReadFrom error.
+	<-rec.errCh
 	errSrv.Close()
 
 	if wroteShort.Load() != 1 {

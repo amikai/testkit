@@ -179,7 +179,6 @@ func buildRadiusRequest(
 		return nil, [16]byte{}, err
 	}
 	if maAttrIdx >= 0 {
-		// Locate zeroed Message-Authenticator value at end of packet.
 		maOff := len(wire) - 16
 		mac := hmac.New(md5.New, []byte(secret))
 		mac.Write(wire)
@@ -200,9 +199,6 @@ func buildRadiusRequest(
 	return wire, sentAuth, nil
 }
 
-// verifyRadiusReply validates wire framing, RFC 2865 Response Authenticator
-// against reqAuth, and RFC 3579 Message-Authenticator HMAC-MD5 when present or
-// required.
 func verifyRadiusReply(raw []byte, wantID uint8, reqAuth [16]byte, secret string, requireMA bool) (radiustest.Packet, error) {
 	pkt, err := radiustest.ParsePacket(raw)
 	if err != nil {
@@ -228,7 +224,6 @@ func verifyRadiusReply(raw []byte, wantID uint8, reqAuth [16]byte, secret string
 		return radiustest.Packet{}, errors.New("missing required Message-Authenticator in reply")
 	}
 	if hasMA {
-		// Verify Message-Authenticator is attribute #0 of length 18 and valid HMAC-MD5.
 		if len(wire) < radiustest.HeaderSize+18 ||
 			radiustest.AttrType(wire[radiustest.HeaderSize]) != radiustest.AttrMessageAuthenticator ||
 			wire[radiustest.HeaderSize+1] != 18 {

@@ -440,8 +440,6 @@ func (m *smtpSessionMachine) resetModelTx() {
 	}
 }
 
-// --- State machine actions ---
-
 func (m *smtpSessionMachine) Greet(rt *rapid.T) {
 	useEHLO := rapid.IntRange(0, 4).Draw(rt, "ehloWeight") > 0
 	badSyntax := rapid.IntRange(0, 7).Draw(rt, "badGreet") == 0
@@ -461,7 +459,6 @@ func (m *smtpSessionMachine) Greet(rt *rapid.T) {
 
 	domain := rapid.SampledFrom([]string{"client.test", "mx.example.org", "[127.0.0.1]"}).Draw(rt, "domain")
 	if m.model.quarantined && rapid.Bool().Draw(rt, "echoCanaryAfterQuarantine") {
-		// After quarantine, even server replies echoing the EHLO domain must be redacted.
 		domain = m.freshCanary("ehlo") + ".test"
 	}
 	msg := m.expectCode(rt, verb+" "+domain, 250)
@@ -510,8 +507,6 @@ func (m *smtpSessionMachine) StartTLS(rt *rapid.T) {
 		return
 	}
 
-	// Sub-action: test CVE-2011-0411 pipelined bytes behind STARTTLS when unsegmented
-	// or segment > len("STARTTLS\r\n") so bytes arrive buffered with STARTTLS.
 	if (m.maxSeg == 0 || m.maxSeg >= 16) && rapid.IntRange(0, 4).Draw(rt, "pipelinedAttack") == 0 {
 		if _, err := io.WriteString(m.conn, "STARTTLS\r\nNOOP\r\n"); err != nil {
 			rt.Fatalf("write pipelined STARTTLS: %v", err)
@@ -535,7 +530,6 @@ func (m *smtpSessionMachine) StartTLS(rt *rapid.T) {
 	m.conn = tc
 	m.tp = textproto.NewConn(tc)
 
-	// RFC 3207 §4.2: prior EHLO/AUTH state is discarded; quarantine persists.
 	m.model.tlsActive = true
 	m.model.phase = phaseInit
 	m.model.helo = ""
@@ -571,7 +565,6 @@ func (m *smtpSessionMachine) Auth(rt *rapid.T) {
 		chosenPass = realPass
 	}
 
-	// Pre-check sequencing and TLS gates in cmdAUTH order.
 	preReject := 0
 	switch {
 	case m.model.authedUser != "":
@@ -589,7 +582,6 @@ func (m *smtpSessionMachine) Auth(rt *rapid.T) {
 	}
 
 	if preReject != 0 {
-		// Include an initial-response canary half the time to verify redaction on rejected AUTH!
 		line := "AUTH " + mech
 		if rapid.Bool().Draw(rt, "includeIR") {
 			ir := base64.StdEncoding.EncodeToString([]byte("\x00" + targetUser + "\x00" + chosenPass))
@@ -801,8 +793,8 @@ func (m *smtpSessionMachine) Data(rt *rapid.T) {
 	}
 
 	switch kind {
-	case 0: // empty body
-	case 1: // dot-stuffing edge cases + secret canary inside body
+	case 0:
+	case 1:
 		canary := m.freshCanary("databody")
 		lines := rapid.SliceOfN(rapid.SampledFrom([]string{
 			"",
@@ -812,19 +804,19 @@ func (m *smtpSessionMachine) Data(rt *rapid.T) {
 			".leading-dot",
 			"normal line",
 			"Subject: " + canary,
-			"." + strings.Repeat("d", 997), // 998 unstuffed + CRLF = 1000 octets (exact maxTextLine, 1001 wire octets!)
+			"." + strings.Repeat("d", 997),
 		}), 1, 5).Draw(rt, "dotLines")
 		for _, l := range lines {
 			if unstuffed.Len()+len(l)+2 <= m.model.maxSize {
 				appendDataLine(l)
 			}
 		}
-	case 2: // overlong >1000-octet line -> 554 + quarantine
+	case 2:
 		overLen := rapid.SampledFrom([]int{999, 1005, 1300}).Draw(rt, "overLineLen")
 		wire.WriteString(strings.Repeat("L", overLen) + "\r\n")
 		expectEndCode = 554
 		overlongLine = true
-	case 3: // oversize body (> maxSize, each line <= 1000 octets) -> 552
+	case 3:
 		chunk := strings.Repeat("B", 120)
 		written := 0
 		for written <= m.model.maxSize {
@@ -832,7 +824,7 @@ func (m *smtpSessionMachine) Data(rt *rapid.T) {
 			written += len(chunk) + 2
 		}
 		expectEndCode = 552
-	default: // standard valid message within maxSize
+	default:
 		canary := m.freshCanary("msg")
 		candidates := []string{
 			"Subject: rapid test",
@@ -891,7 +883,7 @@ func (m *smtpSessionMachine) Data(rt *rapid.T) {
 
 func (m *smtpSessionMachine) RsetNoopAndAuxVerbs(rt *rapid.T) {
 	switch rapid.IntRange(0, 4).Draw(rt, "auxKind") {
-	case 0: // RSET
+	case 0:
 		if rapid.IntRange(0, 6).Draw(rt, "rsetBadArg") == 0 {
 			m.expectCode(rt, "RSET unexpected", 501)
 			return
@@ -899,14 +891,14 @@ func (m *smtpSessionMachine) RsetNoopAndAuxVerbs(rt *rapid.T) {
 		m.expectCode(rt, "RSET", 250)
 		m.resetModelTx()
 
-	case 1: // NOOP (carries canary ONLY when quarantined, proving quarantine redacts client lines)
+	case 1:
 		line := "NOOP"
 		if m.model.quarantined {
 			line = "NOOP " + m.freshCanary("postquarantine")
 		}
 		m.expectCode(rt, line, 250)
 
-	case 2: // VRFY
+	case 2:
 		want := 252
 		line := "VRFY user@example.com"
 		if rapid.IntRange(0, 4).Draw(rt, "vrfyEmpty") == 0 {
@@ -918,14 +910,14 @@ func (m *smtpSessionMachine) RsetNoopAndAuxVerbs(rt *rapid.T) {
 		}
 		m.expectCode(rt, line, want)
 
-	case 3: // HELP
+	case 3:
 		want := 214
 		if !m.model.tlsActive && m.model.requireTLS {
 			want = 530
 		}
 		m.expectCode(rt, "HELP", want)
 
-	case 4: // Unimplemented 502 verbs (unrecognized commands redact their line to byte length)
+	case 4:
 		verb := rapid.SampledFrom([]string{"EXPN", "TURN", "ETRN", "BDAT", "SEND", "SOML", "SAML"}).Draw(rt, "unimplVerb")
 		canary := m.freshCanary("unimpl")
 		m.expectCode(rt, verb+" "+canary, 502)
@@ -935,13 +927,13 @@ func (m *smtpSessionMachine) RsetNoopAndAuxVerbs(rt *rapid.T) {
 func (m *smtpSessionMachine) TriggerQuarantineAndProbeCanary(rt *rapid.T) {
 	trigger := rapid.IntRange(0, 2).Draw(rt, "quarantineTrigger")
 	switch trigger {
-	case 0: // leading-whitespace / tab malformed DATA (" DATA", "\tDATA", "DATA\t")
+	case 0:
 		raw := rapid.SampledFrom([]string{" DATA", "\tDATA", "DATA\t"}).Draw(rt, "malformedData")
 		m.expectCode(rt, raw, 500)
-	case 1: // leading-whitespace / malformed AUTH (" AUTH\t", " AUTH LOGIN", "AUTHX")
+	case 1:
 		raw := rapid.SampledFrom([]string{" AUTH\t", " AUTH LOGIN", "AUTHX"}).Draw(rt, "malformedAuth")
 		m.expectCode(rt, raw, 500)
-	case 2: // overlong command line (> 512 octets)
+	case 2:
 		overLen := rapid.SampledFrom([]int{520, 1200}).Draw(rt, "overCmdLen")
 		m.expectCode(rt, "NOOP "+strings.Repeat("Q", overLen), 500)
 	}
