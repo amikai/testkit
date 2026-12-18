@@ -794,3 +794,100 @@ func TestAbortEndsSessionDespiteStalledNotification(t *testing.T) {
 		})
 	}
 }
+
+type customAddrListener struct {
+	net.Listener
+	addr net.Addr
+}
+
+func (l customAddrListener) Addr() net.Addr { return l.addr }
+
+func TestUnspecifiedIPv6ListenerRewritesToIPv6Loopback(t *testing.T) {
+	ln := wiretest.NewPipeListener()
+	srv := netconftest.NewUnstartedServer()
+	srv.Listener = customAddrListener{
+		Listener: ln,
+		addr:     &net.TCPAddr{IP: net.IPv6unspecified, Port: 8300},
+	}
+	srv.Start()
+	defer srv.Close()
+	if srv.Addr != "[::1]:8300" {
+		t.Fatalf("srv.Addr = %q, want [::1]:8300", srv.Addr)
+	}
+}
+
+func TestReplyErrorValidationAndProtocolEdgeCases(t *testing.T) {
+	srv := netconftest.NewServer()
+	t.Cleanup(srv.Close)
+
+	// 1. Client hello in wrong namespace must terminate session immediately.
+	badHello := dial(t, srv)
+	_ = badHello.recv()
+	badHello.send(`<hello xmlns="urn:wrong:ns"><capabilities><capability>` + netconftest.CapBase10 + `</capability></capabilities></hello>`)
+	badHello.expectClosed()
+
+	c := open(t, srv)
+
+	// 2. Inter-element and trailing XML whitespace (' ', '\t', '\r', '\n') on <rpc>.
+	c.send("<rpc xmlns=\"" + baseNS + "\" message-id=\"ws\"> \t\r\n <get/> \t\r\n </rpc> \t\r\n")
+	parseReply(t, c.recv()).data(t)
+
+	// 3. Unknown operation inside notification namespace must return operation-not-supported without subscribing.
+	c.rpc(`<unknown-notif-op xmlns="urn:ietf:params:xml:ns:netconf:notification:1.0"/>`).err(t, "operation-not-supported")
+	if got := srv.Notify(`<ev xmlns="urn:example"/>`); got != 0 {
+		t.Fatalf("Notify after rejected notifNS op = %d, want 0", got)
+	}
+
+	// 4. <validate> on unsupported datastore name must return invalid-value.
+	c.rpc(`<validate><source><nonexistent/></source></validate>`).err(t, "invalid-value")
+
+	// 5. <kill-session> with session-id 0 or uint32 overflow must return invalid-value ("needs a valid session-id").
+	for _, badID := range []string{"0", "4294967296"} {
+		rep := c.rpc(`<kill-session><session-id>` + badID + `</session-id></kill-session>`)
+		rep.err(t, "invalid-value")
+		if len(rep.Errors) == 0 || !strings.Contains(rep.Errors[0].Message, "valid session-id") {
+			t.Fatalf("kill-session(%s) message = %+v, want valid session-id error", badID, rep.Errors)
+		}
+	}
+
+	// 6. copy-config namespace lifting: ignore decoy <source><config/> inside foreign sibling,
+	// preserve own xmlns:p on first child with unprefixed attribute k="1", and lift inherited
+	// default and prefixed namespaces onto second top-level sibling <b/> without polluting <child/>.
+	copyXML := `<nc:rpc xmlns:nc="` + baseNS + `" xmlns="urn:default-cfg" xmlns:inh="urn:inherited" message-id="ns1">` +
+		`<nc:copy-config>` +
+		`<f:decoy xmlns:f="urn:f" xmlns:leak="urn:leak"><nc:source><nc:config/></nc:source></f:decoy>` +
+		`<nc:target><nc:candidate/></nc:target>` +
+		`<nc:source><nc:config><a xmlns:inh="urn:own" k="1"><child/></a><b/></nc:config></nc:source>` +
+		`</nc:copy-config></nc:rpc>`
+	c.send(copyXML)
+	parseReply(t, c.recv()).ok(t)
+	gotCand := srv.Config(netconftest.Candidate)
+	if strings.Contains(gotCand, "urn:leak") {
+		t.Fatalf("decoy foreign <source><config/> leaked namespace into candidate: %s", gotCand)
+	}
+	wantCand := `<a xmlns="urn:default-cfg" xmlns:nc="` + baseNS + `" xmlns:inh="urn:own" k="1"><child/></a>` +
+		`<b xmlns="urn:default-cfg" xmlns:inh="urn:inherited" xmlns:nc="` + baseNS + `"/>`
+	if gotCand != wantCand {
+		t.Fatalf("candidate = %s, want %s", gotCand, wantCand)
+	}
+
+	// 7. Request.ReplyError must panic when Type is empty, Tag is empty, or Info is malformed XML.
+	for _, badErr := range []netconftest.RPCError{
+		{Type: netconftest.ErrorTypeApplication},
+		{Tag: netconftest.ErrorTagOperationFailed},
+		{Type: netconftest.ErrorTypeApplication, Tag: netconftest.ErrorTagOperationFailed, Info: "<unclosed>"},
+	} {
+		panicked := make(chan bool, 1)
+		srv.SetRPCHandler(func(r *netconftest.Request) {
+			defer func() {
+				panicked <- (recover() != nil)
+				r.ReplyOK()
+			}()
+			r.ReplyError(badErr)
+		})
+		c.rpc(`<get/>`).ok(t)
+		if !<-panicked {
+			t.Fatalf("ReplyError(%+v) did not panic", badErr)
+		}
+	}
+}

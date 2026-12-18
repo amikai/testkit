@@ -25,9 +25,11 @@ func TestReadChunked(t *testing.T) {
 		{"zero size", "\n#0\n\n##\n", "", errBadChunk},
 		{"leading zero", "\n#01\na\n##\n", "", errBadChunk},
 		{"too large", "\n#4294967296\n", "", errBadChunk},
+		{"max chunk size exceeds message limit", "\n#4294967295\n", "", errMessageTooLarge},
 		{"above message limit", "\n#3000000000\n", "", errMessageTooLarge},
 		{"too many digits", "\n#12345678901\n", "", errBadChunk},
 		{"non-digit", "\n#1a\n", "", errBadChunk},
+		{"below-zero non-digit", "\n#1/\n", "", errBadChunk},
 		{"no chunks", "\n##\n", "", errBadChunk},
 		{"missing LF", "#5\nhello\n##\n", "", errBadChunk},
 		{"EOM framing", "<hello/>]]>]]>", "", errBadChunk},
@@ -107,6 +109,7 @@ func TestCheckFragment(t *testing.T) {
 		"", "text", "<a/>", `<a xmlns="urn:x"><b>1</b></a><c/>`,
 		`<p:a xmlns:p="urn:p" p:k="1" k="2" xml:lang="en"><!-- c --><![CDATA[<x>]]><?pi x?></p:a>`,
 		`<a xmlns="urn:x" xmlns:p="xmlns" p:xmlns="1"/>`, `<a xmlns:p="xmlns" xmlns:foo="urn:foo" p:foo="1"/>`,
+		`<a xmlns:k="urn:k" k="1"/>`,
 		"<\u00e9l\u00e9ment xmlns=\"urn:x\"\n  a=\"1\"\n  b=\"2\"/>", `<a>&#x1F600;&amp;</a>`, `<a><!-- &#xD800; --></a>`,
 	} {
 		if err := checkFragment(ok); err != nil {
@@ -114,7 +117,7 @@ func TestCheckFragment(t *testing.T) {
 		}
 	}
 	for _, bad := range []string{
-		"<a>", "<a></b>", "</x><injected/><x>", "</x>",
+		"<a>", "<a></b>", "<root xmlns:p=\"urn:1\" xmlns:q=\"urn:2\"><p:a></q:a></root>", "</x><injected/><x>", "</x>",
 		"<!DOCTYPE model>", `<?xml version="1.0"?><a/>`, `<a k="1" k="2"/>`,
 		`<a xmlns:p="urn:p" xmlns:q="urn:p" p:k="1" q:k="2"/>`, "<u:a/>", `<a u:k="1"/>`,
 		`<?XML version="1.0"?>`, `<a b="&#0;"/>`,

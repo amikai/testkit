@@ -499,12 +499,6 @@ func parseRPC(raw []byte) (*parsedRPC, error) {
 	case !errors.Is(err, errEndElement):
 		return nil, fail(malformed("%v", err).rpcErr)
 	}
-	if _, _, _, err := nextStart(d, raw); !errors.Is(err, io.EOF) {
-		if err == nil {
-			err = errors.New("content after </rpc>")
-		}
-		return nil, fail(malformed("%v", err).rpcErr)
-	}
 	return p, nil
 }
 

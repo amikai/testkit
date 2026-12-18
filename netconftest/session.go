@@ -90,12 +90,28 @@ type session struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	// wmu serializes writes. Take it before srv.mu, never after.
-	wmu sync.Mutex
+	// wmu serializes writes using a bubble-local 1-buffered channel so
+	// contention while a peer write sleeps on a virtual timer remains durably
+	// blocking under testing/synctest. Take it before srv.mu, never after.
+	wmu chanMutex
 
 	subscribed bool     // guarded by srv.mu
 	notifQ     [][]byte // guarded by srv.mu; drained by deliverNotifications
 	notifWake  chan struct{}
+}
+
+type chanMutex struct {
+	once sync.Once
+	ch   chan struct{}
+}
+
+func (m *chanMutex) Lock() {
+	m.once.Do(func() { m.ch = make(chan struct{}, 1) })
+	m.ch <- struct{}{}
+}
+
+func (m *chanMutex) Unlock() {
+	<-m.ch
 }
 
 func (se *session) write(msg []byte) error {

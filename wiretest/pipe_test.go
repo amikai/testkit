@@ -2034,3 +2034,113 @@ func TestFaultConnReset(t *testing.T) {
 		})
 	})
 }
+
+func TestPipeConnConcurrentMultiChunkWritesDoNotInterleave(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		srv, cli := wiretest.NewPipePair()
+		defer srv.Close()
+		defer cli.Close()
+		if err := srv.SetReadBufferSize(4); err != nil {
+			t.Fatal(err)
+		}
+
+		const (
+			recordLen = 12
+			perWriter = 8
+		)
+		msgA := bytes.Repeat([]byte("A"), recordLen)
+		msgB := bytes.Repeat([]byte("B"), recordLen)
+
+		var wg sync.WaitGroup
+		for _, msg := range [][]byte{msgA, msgB} {
+			wg.Add(1)
+			go func(payload []byte) {
+				defer wg.Done()
+				for range perWriter {
+					n, err := cli.Write(payload)
+					if err != nil || n != len(payload) {
+						t.Errorf("Write = (%d, %v), want (%d, nil)", n, err, len(payload))
+						return
+					}
+				}
+			}(msg)
+		}
+
+		totalBytes := 2 * perWriter * recordLen
+		received := make([]byte, 0, totalBytes)
+		chunk := make([]byte, 3)
+		for len(received) < totalBytes {
+			n, err := srv.Read(chunk)
+			if err != nil {
+				t.Fatalf("Read at %d/%d: %v", len(received), totalBytes, err)
+			}
+			received = append(received, chunk[:n]...)
+		}
+		wg.Wait()
+
+		countA, countB := 0, 0
+		for off := 0; off < len(received); off += recordLen {
+			rec := received[off : off+recordLen]
+			switch {
+			case bytes.Equal(rec, msgA):
+				countA++
+			case bytes.Equal(rec, msgB):
+				countB++
+			default:
+				t.Fatalf("interleaved multi-chunk write record at offset %d: %q", off, rec)
+			}
+		}
+		if countA != perWriter || countB != perWriter {
+			t.Fatalf("record counts = (A=%d, B=%d), want (%d, %d)", countA, countB, perWriter, perWriter)
+		}
+
+		// While one multi-chunk Write holds the write lock on a full buffer, a
+		// concurrent zero-length Write must still queue behind acquireWrite and
+		// time out rather than bypassing write serialization.
+		blockedDone := make(chan error, 1)
+		go func() {
+			_, err := cli.Write([]byte("12345678"))
+			blockedDone <- err
+		}()
+		synctest.Wait()
+
+		start := time.Now()
+		if err := cli.SetWriteDeadline(start.Add(25 * time.Millisecond)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := cli.Write(nil); !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("concurrent zero-len Write while busy = %v, want os.ErrDeadlineExceeded", err)
+		}
+		if elapsed := time.Since(start); elapsed != 25*time.Millisecond {
+			t.Fatalf("zero-len Write elapsed = %v, want 25ms", elapsed)
+		}
+		if err := <-blockedDone; !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("blocked writer err = %v, want os.ErrDeadlineExceeded", err)
+		}
+	})
+}
+
+func TestPipeConnConcurrentBidirectionalReset(t *testing.T) {
+	for range 256 {
+		srv, cli := wiretest.NewPipePair()
+		_, _ = cli.Write([]byte("in-flight"))
+		_, _ = srv.Write([]byte("reverse"))
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_ = srv.Reset()
+		}()
+		go func() {
+			defer wg.Done()
+			_ = cli.Reset()
+		}()
+		wg.Wait()
+		if _, err := srv.Read(make([]byte, 4)); !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("srv.Read after bilateral Reset = %v, want net.ErrClosed", err)
+		}
+		if _, err := cli.Read(make([]byte, 4)); !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("cli.Read after bilateral Reset = %v, want net.ErrClosed", err)
+		}
+	}
+}

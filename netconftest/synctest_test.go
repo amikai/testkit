@@ -163,3 +163,46 @@ func TestHalfCloseStillReceivesDelayedReply(t *testing.T) {
 		}
 	})
 }
+
+func TestSynctestOutboundFaultDelayWithConcurrentNotify(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fln := wiretest.WrapListener(wiretest.NewPipeListener(), wiretest.StreamFault{
+			Delay:     5 * time.Millisecond,
+			Direction: wiretest.DirOutbound,
+		})
+		srv := netconftest.NewUnstartedServer()
+		srv.Listener = fln
+		srv.Start()
+		defer srv.Close()
+		srv.SetConfig(netconftest.Running, runningCfg)
+
+		rawConn, err := fln.DialContext(t.Context(), "tcp", srv.Addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := dialConn(t, srv, rawConn)
+		c.hello(netconftest.CapBase11)
+		c.rpc(`<create-subscription xmlns="urn:ietf:params:xml:ns:netconf:notification:1.0"/>`).ok(t)
+
+		// Queue notifications while simultaneously issuing an RPC so
+		// deliverNotifications and session.respond contend on wmu across virtual
+		// outbound write delays without freezing the synctest clock.
+		if got := srv.Notify(`<ev xmlns="urn:example"/>`); got != 1 {
+			t.Fatalf("Notify = %d, want 1", got)
+		}
+		c.send(`<rpc xmlns="` + baseNS + `" message-id="c1"><get-config><source><running/></source></get-config></rpc>`)
+
+		sawNotif, sawReply := false, false
+		for range 2 {
+			frame := c.recv()
+			if frame[1] == 'n' {
+				sawNotif = true
+			} else if parseReply(t, frame).data(t) == runningCfg {
+				sawReply = true
+			}
+		}
+		if !sawNotif || !sawReply {
+			t.Fatalf("sawNotif=%v sawReply=%v, want both true", sawNotif, sawReply)
+		}
+	})
+}

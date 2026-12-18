@@ -2053,3 +2053,137 @@ func TestPacketTruncateAtClearsTailBytes(t *testing.T) {
 		})
 	}
 }
+
+func TestDelayPlusJitterMaxDurationBoundary(t *testing.T) {
+	srvP, cliP := wiretest.NewPacketPair(30081, 30082)
+	defer srvP.Close()
+	defer cliP.Close()
+
+	srvS, cliS := wiretest.NewPipePair()
+	defer srvS.Close()
+	defer cliS.Close()
+
+	// Exact non-overflowing upper bounds: Delay + (Jitter - 1) <= math.MaxInt64.
+	for _, tc := range []struct {
+		delay  time.Duration
+		jitter time.Duration
+	}{
+		{delay: time.Duration(math.MaxInt64), jitter: 1},
+		{delay: time.Duration(math.MaxInt64 - 1), jitter: 1},
+		{delay: time.Duration(math.MaxInt64 - 1), jitter: 2},
+	} {
+		fpc := wiretest.WrapPacketConn(cliP, wiretest.PacketFault{Delay: tc.delay, Jitter: tc.jitter})
+		fpc.SetFault(wiretest.PacketFault{Delay: tc.delay, Jitter: tc.jitter})
+
+		fc := wiretest.WrapConn(cliS, wiretest.StreamFault{Delay: tc.delay, Jitter: tc.jitter})
+		fc.SetFault(wiretest.StreamFault{Delay: tc.delay, Jitter: tc.jitter})
+	}
+
+	// Delay + (Jitter - 1) == math.MaxInt64 + 1 must panic on both packet and stream faults.
+	assertPanics := func(fn func()) {
+		t.Helper()
+		defer func() {
+			if recover() == nil {
+				t.Fatal("expected overflow panic, got nil")
+			}
+		}()
+		fn()
+	}
+	assertPanics(func() {
+		wiretest.WrapPacketConn(cliP, wiretest.PacketFault{Delay: time.Duration(math.MaxInt64), Jitter: 2})
+	})
+	assertPanics(func() {
+		wiretest.WrapConn(cliS, wiretest.StreamFault{Delay: time.Duration(math.MaxInt64), Jitter: 2})
+	})
+}
+
+type stubWritePacketConn struct {
+	net.PacketConn
+	writeN   int
+	writeErr error
+	onWrite  func()
+}
+
+func (s *stubWritePacketConn) WriteTo(p []byte, _ net.Addr) (int, error) {
+	if s.onWrite != nil {
+		s.onWrite()
+	}
+	if s.writeErr != nil {
+		return s.writeN, s.writeErr
+	}
+	return s.writeN, nil
+}
+
+func TestFaultPacketConnWriteToUnderlyingErrorAndTruncateBoundary(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		srv, cli := wiretest.NewPacketPair(30083, 30084)
+		defer srv.Close()
+		defer cli.Close()
+
+		// 1. Underlying WriteTo returns an error while gate is open: error and n propagate as-is.
+		customErr := errors.New("custom underlying packet write failure")
+		openStub := &stubWritePacketConn{PacketConn: cli, writeN: 1, writeErr: customErr}
+		fpcOpen := wiretest.WrapPacketConn(openStub, wiretest.PacketFault{TruncateAt: 4})
+		if n, err := fpcOpen.WriteTo([]byte("abcd"), srv.LocalAddr()); n != 1 || !errors.Is(err, customErr) {
+			t.Fatalf("open gate WriteTo error = (%d, %v), want (1, %v)", n, err, customErr)
+		}
+
+		// 2. Underlying WriteTo fails because fpc closed mid-write: gateErr() translates error to net.ErrClosed.
+		var fpcClosing *wiretest.FaultPacketConn
+		closingStub := &stubWritePacketConn{
+			PacketConn: cli,
+			writeN:     2,
+			writeErr:   customErr,
+			onWrite:    func() { _ = fpcClosing.Close() },
+		}
+		fpcClosing = wiretest.WrapPacketConn(closingStub, wiretest.PacketFault{})
+		if n, err := fpcClosing.WriteTo([]byte("abcd"), srv.LocalAddr()); n != 0 || !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("closed mid-WriteTo = (%d, %v), want (0, net.ErrClosed)", n, err)
+		}
+
+		// 3. len(p) == TruncateAt is NOT truncated, so underlying short-write byte count n is preserved.
+		srv2, cli2 := wiretest.NewPacketPair(30085, 30086)
+		defer srv2.Close()
+		defer cli2.Close()
+		exactStub := &stubWritePacketConn{PacketConn: cli2, writeN: 2}
+		fpcExact := wiretest.WrapPacketConn(exactStub, wiretest.PacketFault{TruncateAt: 4, Direction: wiretest.DirOutbound})
+		if n, err := fpcExact.WriteTo([]byte("abcd"), srv2.LocalAddr()); err != nil || n != 2 {
+			t.Fatalf("len(p)==TruncateAt WriteTo = (%d, %v), want (2, nil)", n, err)
+		}
+	})
+}
+
+func TestFaultConnSetFaultReplaysIdenticalOutboundJitter(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		srv, cli := wiretest.NewPipePair()
+		defer srv.Close()
+		defer cli.Close()
+
+		fault := wiretest.StreamFault{
+			Delay:     5 * time.Millisecond,
+			Jitter:    40 * time.Millisecond,
+			Direction: wiretest.DirOutbound,
+			Seed:      424242,
+		}
+		fc := wiretest.WrapConn(cli, fault)
+
+		sample := func() []time.Duration {
+			out := make([]time.Duration, 10)
+			for i := range out {
+				start := time.Now()
+				if _, err := fc.Write([]byte("x")); err != nil {
+					t.Fatalf("Write[%d]: %v", i, err)
+				}
+				out[i] = time.Since(start)
+			}
+			return out
+		}
+
+		initial := sample()
+		fc.SetFault(fault)
+		replayed := sample()
+		if !slices.Equal(initial, replayed) {
+			t.Fatalf("SetFault outbound jitter replay = %v, want %v", replayed, initial)
+		}
+	})
+}
