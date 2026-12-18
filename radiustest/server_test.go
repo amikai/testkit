@@ -164,6 +164,14 @@ func TestEndToEndPAPReplyAttributesProxyStateAndUserMutations(t *testing.T) {
 	}
 
 	srv.SetUser("bob", "pw")
+	bobPSWire := buildPAPWire(t, 13, reqAuth, secret, "bob", "pw",
+		StringAttr(AttrProxyState, "ps1"),
+		StringAttr(AttrProxyState, "ps2"),
+	)
+	bobPSResp := verifyResponseWire(t, exchangeUDP(t, srv.Addr, bobPSWire), reqAuth, secret, false)
+	if bobPSResp.Code != CodeAccessAccept || len(bobPSResp.GetAll(AttrProxyState)) != 2 {
+		t.Fatalf("0-reply-attr + 2 Proxy-State accept = %+v", bobPSResp)
+	}
 	srv.DeleteUser("alice")
 	delResp := verifyResponseWire(t, exchangeUDP(t, srv.Addr, wire), reqAuth, secret, false)
 	if delResp.Code != CodeAccessReject {
@@ -347,6 +355,10 @@ func TestOnPacketOverridesAndFaultInjection(t *testing.T) {
 		case 6:
 			ex.Accept()
 			ex.ResponseSecret = "mismatched-secret"
+		case 7:
+			ex.Challenge(nil, StringAttr(AttrReplyMessage, "stateless-challenge"))
+		case 8:
+			ex.Challenge([]byte("only-state"))
 		}
 	})
 
@@ -410,6 +422,19 @@ func TestOnPacketOverridesAndFaultInjection(t *testing.T) {
 	h.Write([]byte(secret))
 	if bytes.Equal(r6Raw[4:20], h.Sum(nil)) {
 		t.Fatal("seq 6 unexpectedly validated under original secret")
+	}
+
+	r7 := verifyResponseWire(t, exchangeUDP(t, srv.Addr, wire), reqAuth, secret, false)
+	if r7.Code != CodeAccessChallenge {
+		t.Fatalf("seq 7 code = %v, want Access-Challenge", r7.Code)
+	}
+	if _, hasState := r7.Get(AttrState); hasState {
+		t.Fatal("seq 7 Challenge(nil) unexpectedly emitted AttrState")
+	}
+
+	r8 := verifyResponseWire(t, exchangeUDP(t, srv.Addr, wire), reqAuth, secret, false)
+	if st, ok := r8.GetString(AttrState); r8.Code != CodeAccessChallenge || !ok || st != "only-state" {
+		t.Fatalf("seq 8 Challenge(state) = (%v, %q, %v)", r8.Code, st, ok)
 	}
 }
 
@@ -856,3 +881,183 @@ func (c *failingReadConn) LocalAddr() net.Addr {
 func (c *failingReadConn) SetDeadline(time.Time) error      { return nil }
 func (c *failingReadConn) SetReadDeadline(time.Time) error  { return nil }
 func (c *failingReadConn) SetWriteDeadline(time.Time) error { return nil }
+
+type scriptedRadiusConn struct {
+	localAddr  net.Addr
+	reads      []scriptedRadiusRead
+	readIdx    atomic.Int32
+	writeFn    func([]byte, net.Addr) (int, error)
+	closeEnter chan struct{}
+	closeUnblk chan struct{}
+	closedCh   chan struct{}
+	closeOnce  sync.Once
+}
+
+type scriptedRadiusRead struct {
+	wait <-chan struct{}
+	data []byte
+	addr net.Addr
+	err  error
+}
+
+func (c *scriptedRadiusConn) LocalAddr() net.Addr              { return c.localAddr }
+func (c *scriptedRadiusConn) SetDeadline(time.Time) error      { return nil }
+func (c *scriptedRadiusConn) SetReadDeadline(time.Time) error  { return nil }
+func (c *scriptedRadiusConn) SetWriteDeadline(time.Time) error { return nil }
+func (c *scriptedRadiusConn) Close() error {
+	c.closeOnce.Do(func() {
+		if c.closeEnter != nil {
+			close(c.closeEnter)
+		}
+		if c.closeUnblk != nil {
+			<-c.closeUnblk
+		}
+		if c.closedCh != nil {
+			close(c.closedCh)
+		}
+	})
+	return nil
+}
+func (c *scriptedRadiusConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	idx := int(c.readIdx.Add(1)) - 1
+	if idx < len(c.reads) {
+		r := c.reads[idx]
+		if r.wait != nil {
+			<-r.wait
+		}
+		return copy(p, r.data), r.addr, r.err
+	}
+	if c.closedCh != nil {
+		<-c.closedCh
+	}
+	return 0, nil, net.ErrClosed
+}
+func (c *scriptedRadiusConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	if c.writeFn != nil {
+		return c.writeFn(p, addr)
+	}
+	return len(p), nil
+}
+
+type customRadiusAddr string
+
+func (a customRadiusAddr) Network() string { return "custom" }
+func (a customRadiusAddr) String() string  { return string(a) }
+
+func TestAddrBoundariesConcurrentCloseAndTransportErrors(t *testing.T) {
+	for _, tc := range []struct {
+		addr net.Addr
+		want string
+	}{
+		{&net.UDPAddr{IP: net.IPv4(127, 0, 0, 2).To4(), Port: 18177}, "127.0.0.2:18177"},
+		{customRadiusAddr("unix:///tmp/radius.sock"), "unix:///tmp/radius.sock"},
+		{customRadiusAddr("127.0.0.3:18178"), "127.0.0.3:18178"},
+	} {
+		sc := &scriptedRadiusConn{localAddr: tc.addr, closedCh: make(chan struct{})}
+		s := NewUnstartedServer("secret")
+		s.Conn = sc
+		s.Start()
+		got := s.Addr
+		s.Close()
+		if got != tc.want {
+			t.Fatalf("Addr for %v = %q, want %q", tc.addr, got, tc.want)
+		}
+	}
+
+	var typedNilUDP *net.UDPAddr
+	for _, bad := range []net.Addr{nil, typedNilUDP, &net.UDPAddr{}, customRadiusAddr("invalid-addr")} {
+		if ap, ok := addrToAddrPort(bad); ok || ap.IsValid() {
+			t.Fatalf("addrToAddrPort(%#v) = (%v, %v), want invalid", bad, ap, ok)
+		}
+	}
+	if ap, ok := addrToAddrPort(customRadiusAddr("127.0.0.1:1812")); !ok || ap.Port() != 1812 {
+		t.Fatalf("addrToAddrPort(custom 127.0.0.1:1812) = (%v, %v)", ap, ok)
+	}
+
+	enter := make(chan struct{})
+	unblk := make(chan struct{})
+	slowConn := &scriptedRadiusConn{
+		localAddr:  &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 18180},
+		closeEnter: enter,
+		closeUnblk: unblk,
+		closedCh:   make(chan struct{}),
+	}
+	slowSrv := NewUnstartedServer("secret")
+	slowSrv.Conn = slowConn
+	slowSrv.Start()
+
+	firstDone := make(chan struct{})
+	go func() {
+		slowSrv.Close()
+		close(firstDone)
+	}()
+	<-enter
+
+	secondDone := make(chan struct{})
+	go func() {
+		slowSrv.Close()
+		close(secondDone)
+	}()
+	time.Sleep(5 * time.Millisecond)
+	select {
+	case <-secondDone:
+		t.Fatal("second Close returned while first Close was still blocked")
+	default:
+	}
+	close(unblk)
+	<-firstDone
+	<-secondDone
+
+	reqWire := buildPAPWire(t, 1, [16]byte{1, 2, 3}, "secret", "alice", "pw")
+	rec := &recordingTB{TB: t, errCh: make(chan struct{}, 4)}
+	seq1Reported := make(chan struct{})
+	shortReported := make(chan struct{})
+	var errCount atomic.Int32
+	var shortWrites atomic.Int32
+	sc := &scriptedRadiusConn{
+		localAddr: &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 18181},
+		reads: []scriptedRadiusRead{
+			{data: reqWire, addr: customRadiusAddr("127.0.0.1:55001"), err: nil},
+			{wait: seq1Reported, data: reqWire, addr: customRadiusAddr("127.0.0.1:55002"), err: errors.New("eof after datagram")},
+		},
+		writeFn: func(p []byte, _ net.Addr) (int, error) {
+			shortWrites.Add(1)
+			return len(p) - 1, nil
+		},
+		closedCh: make(chan struct{}),
+	}
+	errSrv := NewUnstartedServer("secret")
+	errSrv.t = rec
+	errSrv.Conn = sc
+	errSrv.SetOnPacket(func(ex *Exchange) {
+		if ex.Seq == 1 {
+			ex.Response.Attributes = append(ex.Response.Attributes, Attribute{
+				Type:  AttrReplyMessage,
+				Value: make([]byte, 254),
+			})
+		}
+	})
+	errSrv.Start()
+	<-rec.errCh // Wait for seq 1 sign error before allowing ReadFrom #2.
+	close(seq1Reported)
+	for errCount.Load() < 2 {
+		<-rec.errCh
+		errCount.Add(1)
+	}
+	close(shortReported)
+	<-shortReported
+	errSrv.Close()
+
+	if shortWrites.Load() != 1 {
+		t.Fatalf("shortWrites = %d, want 1", shortWrites.Load())
+	}
+	rec.mu.Lock()
+	joined := strings.Join(rec.errors, "\n")
+	rec.mu.Unlock()
+	if !strings.Contains(joined, "sign response failed") {
+		t.Fatalf("missing sign error in %q", joined)
+	}
+	if !strings.Contains(joined, "short write") {
+		t.Fatalf("missing short write error in %q", joined)
+	}
+}

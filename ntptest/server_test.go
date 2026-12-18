@@ -469,8 +469,17 @@ func TestOnPacketScriptSendRawOverridesAndKissValidation(t *testing.T) {
 		}
 	})
 
+	// Valid boundary kiss codes: 1-byte and printable ASCII boundaries 0x21 ('!') and 0x7e ('~').
+	for _, validCode := range []string{"X", "!~"} {
+		var ex Exchange
+		ex.Kiss(validCode)
+		if ex.Response.ReferenceID.String() != validCode {
+			t.Fatalf("Kiss(%q) ReferenceID = %q", validCode, ex.Response.ReferenceID.String())
+		}
+	}
+
 	// Kiss code validation panics on invalid inputs.
-	for _, bad := range []string{"", "TOOLONG", "A B", "AB\x00", "AB\x7f", "é"} {
+	for _, bad := range []string{"", " ", "TOOLONG", "A B", "AB\x00", "AB\x7f", "é"} {
 		t.Run("bad_kiss_"+fmt.Sprintf("%q", bad), func(t *testing.T) {
 			defer func() {
 				if recover() == nil {
@@ -488,13 +497,21 @@ type recordingTB struct {
 	mu     sync.Mutex
 	errors []string
 	logs   []string
+	errCh  chan struct{}
 }
 
 func (r *recordingTB) Helper() {}
 func (r *recordingTB) Errorf(format string, args ...any) {
 	r.mu.Lock()
 	r.errors = append(r.errors, fmt.Sprintf(format, args...))
+	ch := r.errCh
 	r.mu.Unlock()
+	if ch != nil {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
 }
 func (r *recordingTB) Logf(format string, args ...any) {
 	r.mu.Lock()
@@ -819,3 +836,190 @@ func (c *failingReadConn) LocalAddr() net.Addr {
 func (c *failingReadConn) SetDeadline(time.Time) error      { return nil }
 func (c *failingReadConn) SetReadDeadline(time.Time) error  { return nil }
 func (c *failingReadConn) SetWriteDeadline(time.Time) error { return nil }
+
+type scriptedPacketConn struct {
+	localAddr  net.Addr
+	reads      []scriptedRead
+	readIdx    atomic.Int32
+	writeFn    func([]byte, net.Addr) (int, error)
+	closeEnter chan struct{}
+	closeUnblk chan struct{}
+	closedCh   chan struct{}
+	closeOnce  sync.Once
+}
+
+type scriptedRead struct {
+	wait <-chan struct{}
+	data []byte
+	addr net.Addr
+	err  error
+}
+
+func (c *scriptedPacketConn) LocalAddr() net.Addr              { return c.localAddr }
+func (c *scriptedPacketConn) SetDeadline(time.Time) error      { return nil }
+func (c *scriptedPacketConn) SetReadDeadline(time.Time) error  { return nil }
+func (c *scriptedPacketConn) SetWriteDeadline(time.Time) error { return nil }
+func (c *scriptedPacketConn) Close() error {
+	c.closeOnce.Do(func() {
+		if c.closeEnter != nil {
+			close(c.closeEnter)
+		}
+		if c.closeUnblk != nil {
+			<-c.closeUnblk
+		}
+		if c.closedCh != nil {
+			close(c.closedCh)
+		}
+	})
+	return nil
+}
+func (c *scriptedPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	idx := int(c.readIdx.Add(1)) - 1
+	if idx < len(c.reads) {
+		r := c.reads[idx]
+		if r.wait != nil {
+			<-r.wait
+		}
+		n := copy(p, r.data)
+		return n, r.addr, r.err
+	}
+	if c.closedCh != nil {
+		<-c.closedCh
+	}
+	return 0, nil, net.ErrClosed
+}
+func (c *scriptedPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	if c.writeFn != nil {
+		return c.writeFn(p, addr)
+	}
+	return len(p), nil
+}
+
+type customStringAddr string
+
+func (a customStringAddr) Network() string { return "custom" }
+func (a customStringAddr) String() string  { return string(a) }
+
+func TestVersion1AddrBoundariesAndTransportErrors(t *testing.T) {
+	// NTPv1 client requests must be accepted and echoed with Version 1.
+	srv := NewTestServer(t)
+	resV1 := queryNTP(t, srv.Addr, Packet{Version: 1, Mode: ModeClient, TransmitTime: 0x42})
+	validateNormalReply(t, resV1)
+	if resV1.resp.Version != 1 {
+		t.Fatalf("NTPv1 reply version = %d, want 1", resV1.resp.Version)
+	}
+
+	// Non-unspecified IP (127.0.0.2) and non-IP custom addresses must not be rewritten to 127.0.0.1 / ::1.
+	for _, tc := range []struct {
+		addr net.Addr
+		want string
+	}{
+		{&net.UDPAddr{IP: net.IPv4(127, 0, 0, 2).To4(), Port: 12377}, "127.0.0.2:12377"},
+		{customStringAddr("unix:///tmp/ntptest.sock"), "unix:///tmp/ntptest.sock"},
+		{customStringAddr("127.0.0.3:12378"), "127.0.0.3:12378"},
+	} {
+		sc := &scriptedPacketConn{localAddr: tc.addr, closedCh: make(chan struct{})}
+		s := NewUnstartedServer()
+		s.Conn = sc
+		s.Start()
+		got := s.Addr
+		s.Close()
+		if got != tc.want {
+			t.Fatalf("Addr for %v = %q, want %q", tc.addr, got, tc.want)
+		}
+	}
+
+	// Direct addrToAddrPort coverage for nil, typed-nil *net.UDPAddr, empty *net.UDPAddr, and custom addrs.
+	var typedNilUDP *net.UDPAddr
+	for _, badAddr := range []net.Addr{nil, typedNilUDP, &net.UDPAddr{}, customStringAddr("not-an-addrport")} {
+		if ap, ok := addrToAddrPort(badAddr); ok || ap.IsValid() {
+			t.Fatalf("addrToAddrPort(%#v) = (%v, %v), want invalid", badAddr, ap, ok)
+		}
+	}
+	if ap, ok := addrToAddrPort(customStringAddr("127.0.0.1:9123")); !ok || ap.Port() != 9123 {
+		t.Fatalf("addrToAddrPort(custom 127.0.0.1:9123) = (%v, %v)", ap, ok)
+	}
+
+	// Concurrent Close must wait until the first Close completes tearing down Conn.
+	enter := make(chan struct{})
+	unblk := make(chan struct{})
+	slowConn := &scriptedPacketConn{
+		localAddr:  &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 12380},
+		closeEnter: enter,
+		closeUnblk: unblk,
+		closedCh:   make(chan struct{}),
+	}
+	slowSrv := NewUnstartedServer()
+	slowSrv.Conn = slowConn
+	slowSrv.Start()
+
+	firstDone := make(chan struct{})
+	go func() {
+		slowSrv.Close()
+		close(firstDone)
+	}()
+	<-enter
+
+	secondDone := make(chan struct{})
+	go func() {
+		slowSrv.Close()
+		close(secondDone)
+	}()
+	time.Sleep(5 * time.Millisecond)
+	select {
+	case <-secondDone:
+		t.Fatal("second Close returned while first Close was still in progress")
+	default:
+	}
+	close(unblk)
+	<-firstDone
+	<-secondDone
+
+	// ReadFrom returning (n > 0, addr, err) must still dispatch the final packet,
+	// while marshal errors and short writes are reported cleanly via t.Errorf.
+	reqWire, _ := (Packet{Version: 4, Mode: ModeClient, TransmitTime: 0x55}).MarshalBinary()
+	rec := &recordingTB{TB: t, errCh: make(chan struct{}, 4)}
+	seq1Reported := make(chan struct{})
+	var wroteShort atomic.Int32
+	doneWrite := make(chan struct{})
+	sc := &scriptedPacketConn{
+		localAddr: &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 12381},
+		reads: []scriptedRead{
+			{data: reqWire, addr: customStringAddr("127.0.0.1:50001"), err: nil},
+			{wait: seq1Reported, data: reqWire, addr: customStringAddr("127.0.0.1:50002"), err: errors.New("eof after datagram")},
+		},
+		writeFn: func(p []byte, _ net.Addr) (int, error) {
+			wroteShort.Add(1)
+			close(doneWrite)
+			return len(p) - 1, nil // Trigger io.ErrShortWrite.
+		},
+		closedCh: make(chan struct{}),
+	}
+	errSrv := NewUnstartedServer()
+	errSrv.t = rec
+	errSrv.Conn = sc
+	errSrv.SetOnPacket(func(ex *Exchange) {
+		if ex.Seq == 1 {
+			ex.Response.Leap = 99 // Trigger MarshalBinary ErrInvalidHeader.
+		}
+	})
+	errSrv.Start()
+	<-rec.errCh // Wait for seq 1 marshal error before allowing ReadFrom #2 to return terminal err.
+	close(seq1Reported)
+	<-doneWrite
+	<-rec.errCh // Wait for short write or ReadFrom error.
+	errSrv.Close()
+
+	if wroteShort.Load() != 1 {
+		t.Fatalf("wroteShort = %d, want 1 (seq 2 dispatched on n>0 with err!=nil)", wroteShort.Load())
+	}
+	rec.mu.Lock()
+	joined := strings.Join(rec.errors, "\n")
+	rec.mu.Unlock()
+	if !strings.Contains(joined, "marshal response failed") {
+		t.Fatalf("missing marshal error in %q", joined)
+	}
+	if !strings.Contains(joined, "short write") {
+		t.Fatalf("missing short write error in %q", joined)
+	}
+}

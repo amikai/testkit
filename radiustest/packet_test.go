@@ -143,6 +143,22 @@ func TestVSAEncodeDecode(t *testing.T) {
 		t.Fatal("GetVSA(9, 11) unexpectedly matched")
 	}
 
+	// Exact 253-byte VSA value and empty-value sub-attribute round-trip.
+	maxVSA := VSA(VendorMicrosoft, VendorAttribute{Type: 1, Value: bytes.Repeat([]byte{'m'}, 247)})
+	if len(maxVSA.Value) != maxAttrValueLen {
+		t.Fatalf("maxVSA len = %d, want %d", len(maxVSA.Value), maxAttrValueLen)
+	}
+	if vid2, subs2, ok2 := ParseVSA(maxVSA); !ok2 || vid2 != VendorMicrosoft || len(subs2) != 1 || len(subs2[0].Value) != 247 {
+		t.Fatalf("ParseVSA(maxVSA) = (%d, len=%d, %v)", vid2, len(subs2), ok2)
+	}
+	emptySubVSA := VSA(VendorMicrosoft, VendorAttribute{Type: 7, Value: nil})
+	if vid3, subs3, ok3 := ParseVSA(emptySubVSA); !ok3 || vid3 != VendorMicrosoft || len(subs3) != 1 || subs3[0].Type != 7 || len(subs3[0].Value) != 0 {
+		t.Fatalf("ParseVSA(emptySubVSA) = (%d, %+v, %v)", vid3, subs3, ok3)
+	}
+	if vid4, subs4, ok4 := ParseVSA(Attribute{Type: AttrVendorSpecific, Value: []byte{0, 0, 1, 55}}); !ok4 || vid4 != VendorMicrosoft || len(subs4) != 0 {
+		t.Fatalf("ParseVSA(4-byte vendor-only) = (%d, %+v, %v)", vid4, subs4, ok4)
+	}
+
 	for _, bad := range []Attribute{
 		{Type: AttrUserName, Value: vsa.Value},
 		{Type: AttrVendorSpecific, Value: []byte{1, 2, 3}},
@@ -167,6 +183,9 @@ func TestVSAEncodeDecode(t *testing.T) {
 		})
 	}
 	assertVSAPanics("no_sub_attrs", func() { _ = VSA(VendorMicrosoft) })
+	assertVSAPanics("single_sub_over_253", func() {
+		_ = VSA(VendorMicrosoft, VendorAttribute{Type: 1, Value: make([]byte, 254)})
+	})
 	assertVSAPanics("aggregate_over_253", func() {
 		_ = VSA(VendorMicrosoft, VendorAttribute{Type: 1, Value: make([]byte, 248)})
 	})
@@ -290,6 +309,27 @@ func TestPacketErrors(t *testing.T) {
 	if _, err := tooLong.MarshalBinary(); !errors.Is(err, ErrPacketTooLong) {
 		t.Fatalf("oversized packet err = %v, want ErrPacketTooLong", err)
 	}
+
+	// Exact boundary successes: 253-byte attribute, 0-byte attribute, and 4096-byte packet.
+	boundaryAttrs := make([]Attribute, 0, 18)
+	boundaryAttrs = append(boundaryAttrs, Attribute{Type: AttrReplyMessage, Value: bytes.Repeat([]byte{'a'}, 253)})
+	boundaryAttrs = append(boundaryAttrs, Attribute{Type: AttrClass, Value: nil})
+	for range 15 {
+		boundaryAttrs = append(boundaryAttrs, Attribute{Type: AttrReplyMessage, Value: bytes.Repeat([]byte{'b'}, 252)})
+	}
+	boundaryAttrs = append(boundaryAttrs, Attribute{Type: AttrReplyMessage, Value: bytes.Repeat([]byte{'c'}, 7)})
+	exact4096 := Packet{Code: CodeAccessRequest, Identifier: 99, Attributes: boundaryAttrs}
+	wire4096, err := exact4096.MarshalBinary()
+	if err != nil || len(wire4096) != MaxPacketLength {
+		t.Fatalf("MarshalBinary(exact4096) = (len=%d, err=%v), want (%d, nil)", len(wire4096), err, MaxPacketLength)
+	}
+	parsed4096, err := ParsePacket(wire4096)
+	if err != nil || len(parsed4096.Attributes) != len(boundaryAttrs) || len(parsed4096.Attributes[1].Value) != 0 {
+		t.Fatalf("ParsePacket(exact4096) = (attrs=%d, err=%v)", len(parsed4096.Attributes), err)
+	}
+	if err := VerifyRequest(wire4096, "secret"); err != nil {
+		t.Fatalf("VerifyRequest(exact4096) = %v, want nil", err)
+	}
 }
 
 func TestUserPasswordEncryptDecrypt(t *testing.T) {
@@ -354,6 +394,9 @@ func TestSignResponseAndVerifyRequest(t *testing.T) {
 	}
 	if len(parsed.Attributes) != 2 || parsed.Attributes[0].Type != AttrMessageAuthenticator {
 		t.Fatalf("response attrs = %+v, want Message-Authenticator first", parsed.Attributes)
+	}
+	if parsed.Attributes[1].Type != AttrReplyMessage || string(parsed.Attributes[1].Value) != "ok" {
+		t.Fatalf("response attrs[1] = %+v, want Reply-Message=ok", parsed.Attributes[1])
 	}
 	h := md5.New()
 	h.Write(wire[:4])
@@ -452,6 +495,49 @@ func TestSignResponseAndVerifyRequest(t *testing.T) {
 	copy(tampered[4:20], h2.Sum(nil))
 	if err := VerifyRequest(tampered, secret); !errors.Is(err, ErrBadMessageAuthenticator) {
 		t.Fatalf("VerifyRequest tampered Accounting-Request MA = %v, want ErrBadMessageAuthenticator", err)
+	}
+
+	// Direct VerifyRequest header and attribute boundary validation.
+	if err := VerifyRequest(make([]byte, HeaderSize-1), secret); !errors.Is(err, ErrPacketTooShort) {
+		t.Fatalf("VerifyRequest(19B) = %v, want ErrPacketTooShort", err)
+	}
+	minWire, _ := (Packet{Code: CodeAccessRequest, Identifier: 1}).MarshalBinary()
+	if err := VerifyRequest(minWire, secret); err != nil {
+		t.Fatalf("VerifyRequest(20B valid) = %v, want nil", err)
+	}
+	for _, badLen := range []uint16{0, 19, 4097} {
+		b := make([]byte, 24)
+		b[0] = byte(CodeAccessRequest)
+		binary.BigEndian.PutUint16(b[2:4], badLen)
+		if err := VerifyRequest(b, secret); !errors.Is(err, ErrInvalidLength) {
+			t.Fatalf("VerifyRequest(badLen=%d) = %v, want ErrInvalidLength", badLen, err)
+		}
+	}
+	truncReq := make([]byte, 24)
+	truncReq[0] = byte(CodeAccessRequest)
+	binary.BigEndian.PutUint16(truncReq[2:4], 30)
+	if err := VerifyRequest(truncReq, secret); !errors.Is(err, ErrInvalidLength) {
+		t.Fatalf("VerifyRequest(truncated) = %v, want ErrInvalidLength", err)
+	}
+
+	emptyAttrWire, _ := (Packet{
+		Code:       CodeAccessRequest,
+		Attributes: []Attribute{{Type: AttrReplyMessage, Value: nil}},
+	}).MarshalBinary()
+	if parsedEmpty, err := ParsePacket(emptyAttrWire); err != nil || len(parsedEmpty.Attributes) != 1 || len(parsedEmpty.Attributes[0].Value) != 0 {
+		t.Fatalf("ParsePacket(trailing empty attr) = (%+v, %v)", parsedEmpty, err)
+	}
+	if err := VerifyRequest(emptyAttrWire, secret); err != nil {
+		t.Fatalf("VerifyRequest(empty attr len=2) = %v, want nil", err)
+	}
+	for _, rawAttr := range [][]byte{{1}, {1, 1}, {1, 5, 0, 0}} {
+		b := make([]byte, HeaderSize+len(rawAttr))
+		b[0] = byte(CodeAccessRequest)
+		binary.BigEndian.PutUint16(b[2:4], uint16(len(b)))
+		copy(b[HeaderSize:], rawAttr)
+		if err := VerifyRequest(b, secret); !errors.Is(err, ErrInvalidAttribute) {
+			t.Fatalf("VerifyRequest(bad attr %x) = %v, want ErrInvalidAttribute", rawAttr, err)
+		}
 	}
 }
 

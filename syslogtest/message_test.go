@@ -406,16 +406,16 @@ func TestParseMessagePRIAndMutationIsolation(t *testing.T) {
 }
 
 func TestEnumStringers(t *testing.T) {
-	if FacLocal7.String() != "local7" || Facility(99).String() != "facility(99)" {
-		t.Fatalf("unexpected Facility strings: %q %q", FacLocal7, Facility(99))
+	if FacLocal7.String() != "local7" || Facility(24).String() != "facility(24)" || Facility(99).String() != "facility(99)" {
+		t.Fatalf("unexpected Facility strings: %q %q", FacLocal7, Facility(24))
 	}
-	if SevDebug.String() != "debug" || Severity(99).String() != "severity(99)" {
-		t.Fatalf("unexpected Severity strings: %q %q", SevDebug, Severity(99))
+	if SevDebug.String() != "debug" || Severity(8).String() != "severity(8)" || Severity(99).String() != "severity(99)" {
+		t.Fatalf("unexpected Severity strings: %q %q", SevDebug, Severity(8))
 	}
 	if FormatRFC5424.String() != "rfc5424" || FormatRFC3164.String() != "rfc3164" || FormatUnknown.String() != "unknown" {
 		t.Fatalf("unexpected Format strings")
 	}
-	if FramingNone.String() != "none" || FramingOctetCounting.String() != "octet-counting" || FramingNonTransparent.String() != "non-transparent" {
+	if FramingNone.String() != "none" || FramingOctetCounting.String() != "octet-counting" || FramingNonTransparent.String() != "non-transparent" || Framing(99).String() != "framing(99)" {
 		t.Fatalf("unexpected Framing strings")
 	}
 }

@@ -263,6 +263,45 @@ func TestAuthenticateRequestPAPCHAPAndEdgeCases(t *testing.T) {
 		t.Fatalf("conflict CHAP+PAP = %+v, want CHAP unauthenticated", res)
 	}
 
+	msAndPAP := Packet{
+		Code:          CodeAccessRequest,
+		Authenticator: reqAuth,
+		Attributes: []Attribute{
+			{Type: AttrUserPassword, Value: encOK},
+			VSA(VendorMicrosoft,
+				VendorAttribute{Type: msAttrCHAPChallenge, Value: make([]byte, 16)},
+				VendorAttribute{Type: msAttrCHAP2Response, Value: make([]byte, 50)},
+			),
+		},
+	}
+	if res := authenticateRequest(msAndPAP, secret, "alice", u, true); res.method != AuthMSCHAPv2 || res.authenticated {
+		t.Fatalf("conflict MS-CHAPv2+PAP = %+v, want MS-CHAPv2 unauthenticated", res)
+	}
+
+	// Valid MS-CHAPv2 credentials combined with both CHAP and PAP must still be rejected as multi-method conflict.
+	authCh := []byte("0123456789abcdef")
+	peerCh := []byte("fedcba9876543210")
+	ntResp := generateNTResponse(authCh, peerCh, []byte("alice"), []byte("hunter2"))
+	validMSResp := make([]byte, 50)
+	validMSResp[0] = 1
+	copy(validMSResp[2:18], peerCh)
+	copy(validMSResp[26:50], ntResp[:])
+	threeWayConflict := Packet{
+		Code:          CodeAccessRequest,
+		Authenticator: reqAuth,
+		Attributes: []Attribute{
+			{Type: AttrUserPassword, Value: encOK},
+			{Type: AttrCHAPPassword, Value: chapHash(6, "hunter2", reqAuth[:])},
+			VSA(VendorMicrosoft,
+				VendorAttribute{Type: msAttrCHAPChallenge, Value: authCh},
+				VendorAttribute{Type: msAttrCHAP2Response, Value: validMSResp},
+			),
+		},
+	}
+	if res := authenticateRequest(threeWayConflict, secret, "alice", u, true); res.method != AuthMSCHAPv2 || res.authenticated {
+		t.Fatalf("three-way conflict MS-CHAPv2+CHAP+PAP = %+v, want unauthenticated", res)
+	}
+
 	noneReq := Packet{Code: CodeAccessRequest, Attributes: []Attribute{StringAttr(AttrUserName, "alice")}}
 	if res := authenticateRequest(noneReq, secret, "alice", u, true); res.method != AuthNone || res.authenticated {
 		t.Fatalf("AuthNone = %+v", res)

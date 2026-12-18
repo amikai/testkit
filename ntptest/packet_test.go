@@ -198,6 +198,15 @@ func TestTimestampHalfPeriodFractionalUnwrap(t *testing.T) {
 	if got := TimestampFromTime(want).Time(rolloverPivot); !got.Equal(want) {
 		t.Fatalf("rollover pivot unwrap = %v, want %v", got, want)
 	}
+
+	// Half-up rounding of pivot nanoseconds (1ns -> pivotFrac=4 vs truncated 3)
+	// decides the era tie at delta == -2^31 when ntpFrac == 3.
+	lsbPivot := time.Date(2025, 6, 15, 12, 0, 0, 1, time.UTC)
+	lsbPivotSec := uint32(TimestampFromTime(lsbPivot) >> 32)
+	halfTie := Timestamp(uint64(lsbPivotSec-(1<<31))<<32 | 3)
+	if got := halfTie.Time(lsbPivot); !got.After(lsbPivot) {
+		t.Fatalf("1ns pivot half-up unwrap = %v, want forward era (> %v)", got, lsbPivot)
+	}
 }
 
 func TestTimestampFractionCarryAndPrecision(t *testing.T) {
@@ -276,6 +285,12 @@ func TestShortFormat(t *testing.T) {
 	if got := ShortFormatFromDuration(65535*time.Second + 999_999_999*time.Nanosecond); got != 0xffffffff {
 		t.Fatalf("overflow carry = %#x, want 0xffffffff", got)
 	}
+	if got := ShortFormatFromDuration(1*time.Second + 999_999_999*time.Nanosecond); got != 0x00020000 {
+		t.Fatalf("carry into even second = %#x, want 0x00020000", got)
+	}
+	if got := ShortFormatFromDuration(999_999_999 * time.Nanosecond); got != 0x00010000 {
+		t.Fatalf("carry from 0s into 1s = %#x, want 0x00010000", got)
+	}
 
 	exact := []struct {
 		dur  time.Duration
@@ -319,6 +334,10 @@ func TestReferenceID(t *testing.T) {
 		{ReferenceID{127, 0, 0, 1}, "127.0.0.1"},
 		{ReferenceID{192, 0, 2, 1}, "192.0.2.1"},
 		{ReferenceID{0, 0, 0, 0}, "0.0.0.0"},
+		{ReferenceID{'A', ' ', 'B', 0}, "A B"},
+		{ReferenceID{'~', 0, 0, 0}, "~"},
+		{ReferenceID{0x1f, 0, 0, 0}, "31.0.0.0"},
+		{ReferenceID{0x7f, 0, 0, 0}, "127.0.0.0"},
 	}
 	for _, tc := range cases {
 		if got := tc.id.String(); got != tc.want {
@@ -363,6 +382,21 @@ func TestPacketHeaderValidationAndTrailingIgnored(t *testing.T) {
 	}
 	if parsed != pkt {
 		t.Fatalf("parsed mismatch:\n got: %+v\nwant: %+v", parsed, pkt)
+	}
+
+	maxValid := Packet{
+		Leap:         LeapAlarm,
+		Version:      7,
+		Mode:         ModePrivate,
+		TransmitTime: 0x0102030405060708,
+	}
+	maxWire, err := maxValid.MarshalBinary()
+	if err != nil {
+		t.Fatalf("MarshalBinary(maxValid): %v", err)
+	}
+	gotMax, err := ParsePacket(maxWire)
+	if err != nil || gotMax != maxValid {
+		t.Fatalf("ParsePacket(maxValid) = (%+v, %v), want %+v", gotMax, err, maxValid)
 	}
 }
 

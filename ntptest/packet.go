@@ -61,10 +61,6 @@ func TimestampFromTime(t time.Time) Timestamp {
 	sec := t.Unix() + ntpEpochOffset
 	nsec := uint64(t.Nanosecond())
 	frac := ((nsec << 32) + 5e8) / 1e9
-	if frac >= 1<<32 {
-		sec++
-		frac -= 1 << 32
-	}
 	return Timestamp(uint64(uint32(sec))<<32 | frac)
 }
 
@@ -81,10 +77,6 @@ func (ts Timestamp) Time(pivot time.Time) time.Time {
 	}
 	pivotNTP := pivot.Unix() + ntpEpochOffset
 	pivotFrac := ((uint64(pivot.Nanosecond()) << 32) + 5e8) / 1e9
-	if pivotFrac >= 1<<32 {
-		pivotNTP++
-		pivotFrac -= 1 << 32
-	}
 	ntpSec, ntpFrac := uint32(ts>>32), uint32(ts)
 	delta := int64(int32(ntpSec - uint32(pivotNTP)))
 	if delta == -(int64(1)<<31) && ntpFrac < uint32(pivotFrac) {
@@ -92,10 +84,6 @@ func (ts Timestamp) Time(pivot time.Time) time.Time {
 	}
 	unixSec := (pivotNTP + delta) - ntpEpochOffset
 	nsec := ((uint64(ntpFrac) * 1e9) + (1 << 31)) >> 32
-	if nsec >= 1e9 {
-		unixSec++
-		nsec -= 1e9
-	}
 	return time.Unix(unixSec, int64(nsec)).UTC()
 }
 

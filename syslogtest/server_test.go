@@ -10,6 +10,8 @@ import (
 	"crypto/x509/pkix"
 	"errors"
 	"fmt"
+	"io"
+	"log"
 	"math/big"
 	"net"
 	"os"
@@ -103,8 +105,9 @@ func TestServerTLSAndMTLS(t *testing.T) {
 	t.Run("DefaultSelfSignedTLS", func(t *testing.T) {
 		srv := NewTestTLSServer(t)
 		cert := srv.Certificate()
-		if cert == nil || srv.ClientTLSConfig() == nil {
-			t.Fatal("expected Certificate and ClientTLSConfig on TLS server")
+		cliCfg := srv.ClientTLSConfig()
+		if cert == nil || cliCfg == nil || cliCfg.ServerName != "127.0.0.1" {
+			t.Fatalf("expected Certificate and ClientTLSConfig(ServerName=127.0.0.1), got %+v", cliCfg)
 		}
 		cert.Raw[0] ^= 0xff
 
@@ -362,6 +365,19 @@ func TestWaitUnblockedByTerminalReceiveError(t *testing.T) {
 	if _, err := srv.WaitFor(ctx, func(Message) bool { return true }); !errors.Is(err, termErr) {
 		t.Fatalf("WaitFor err = %v, want %v", err, termErr)
 	}
+	if !ft.hasError("packet receive loop exited") {
+		t.Fatalf("expected terminal receive error reported to testing.TB, got %v", ft.errors)
+	}
+
+	// Server without testing.TB logs terminal error to standard logger without panicking.
+	prevLog := log.Writer()
+	log.SetOutput(io.Discard)
+	defer log.SetOutput(prevLog)
+	noTBSrv := NewUnstartedServer()
+	noTBSrv.PacketConn = failingPacketConn{err: termErr}
+	noTBSrv.Start()
+	_, _ = noTBSrv.Wait(ctx, 1)
+	noTBSrv.Close()
 }
 
 type failingPacketConn struct {
@@ -683,15 +699,19 @@ func TestServerSynctestDeterministic(t *testing.T) {
 			}
 
 			payload := "<14>1 2000-01-01T00:00:00Z host app - SYNC_TLS - ok"
-			if _, err := fmt.Fprintf(tlsCli, "%d %s", len(payload), payload); err != nil {
+			if _, err := fmt.Fprintf(tlsCli, "\x16tls-raw\n%d %s", len(payload), payload); err != nil {
 				t.Fatal(err)
 			}
 
 			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 			defer cancel()
-			msg, err := srv.WaitFor(ctx, func(m Message) bool { return m.MsgID == "SYNC_TLS" })
-			if err != nil || msg.ParseErr != nil || msg.TLS == nil {
-				t.Fatalf("WaitFor TLS = (%+v, %v)", msg, err)
+			var matchCalls int
+			msg, err := srv.WaitFor(ctx, func(m Message) bool {
+				matchCalls++
+				return m.MsgID == "SYNC_TLS"
+			})
+			if err != nil || msg.ParseErr != nil || msg.TLS == nil || matchCalls != 2 {
+				t.Fatalf("WaitFor TLS = (%+v, %v, calls=%d)", msg, err, matchCalls)
 			}
 
 			srv.Close()
@@ -829,3 +849,216 @@ func (f *fakeTB) hasError(substr string) bool {
 	}
 	return false
 }
+
+type customSyslogAddr string
+
+func (a customSyslogAddr) Network() string { return "custom" }
+func (a customSyslogAddr) String() string  { return string(a) }
+
+type slowClosePacketConn struct {
+	localAddr  net.Addr
+	closeEnter chan struct{}
+	closeUnblk chan struct{}
+	closedCh   chan struct{}
+	once       sync.Once
+}
+
+func (c *slowClosePacketConn) LocalAddr() net.Addr              { return c.localAddr }
+func (c *slowClosePacketConn) SetDeadline(time.Time) error      { return nil }
+func (c *slowClosePacketConn) SetReadDeadline(time.Time) error  { return nil }
+func (c *slowClosePacketConn) SetWriteDeadline(time.Time) error { return nil }
+func (c *slowClosePacketConn) WriteTo(p []byte, _ net.Addr) (int, error) {
+	return len(p), nil
+}
+func (c *slowClosePacketConn) ReadFrom([]byte) (int, net.Addr, error) {
+	<-c.closedCh
+	return 0, nil, net.ErrClosed
+}
+func (c *slowClosePacketConn) Close() error {
+	c.once.Do(func() {
+		if c.closeEnter != nil {
+			close(c.closeEnter)
+		}
+		if c.closeUnblk != nil {
+			<-c.closeUnblk
+		}
+		close(c.closedCh)
+	})
+	return nil
+}
+
+func TestServerBoundaryLifecycleTLSAndAddrHelpers(t *testing.T) {
+	// Zero-value Server starts with nil notify channel and works cleanly.
+	var zero Server
+	zero.Start()
+	if got, err := zero.Wait(t.Context(), -1); err != nil || len(got) != 0 {
+		zero.Close()
+		t.Fatalf("Wait(-1) = (%d, %v)", len(got), err)
+	}
+	zero.Close()
+
+	// WaitFor(nil) panics.
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("WaitFor(nil) did not panic")
+			}
+		}()
+		s := NewUnstartedServer()
+		_, _ = s.WaitFor(t.Context(), nil)
+	}()
+
+	// Custom GetCertificate or GetConfigForClient must not trigger auto-generated Certificate().
+	customCert, _ := generateTestClientCert(t, "localhost")
+	for _, cfg := range []*tls.Config{
+		{GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return &customCert, nil }},
+		{GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) {
+			return &tls.Config{Certificates: []tls.Certificate{customCert}}, nil
+		}},
+	} {
+		s := NewUnstartedServer()
+		s.Listener = wiretest.NewPipeListener()
+		s.TLS = cfg
+		s.Start()
+		if s.Certificate() != nil || s.ClientTLSConfig() != nil {
+			s.Close()
+			t.Fatal("expected nil Certificate() when custom TLS callback is provided")
+		}
+		s.Close()
+	}
+
+	// ClientTLSConfig over non-host:port listener address falls back to ServerName "localhost".
+	pipeTLS := NewUnstartedServer()
+	pipeTLS.Listener = &customAddrListener{PipeListener: wiretest.NewPipeListener(), addr: customSyslogAddr("/tmp/syslog-tls.sock")}
+	pipeTLS.TLS = &tls.Config{}
+	pipeTLS.Start()
+	if cfg := pipeTLS.ClientTLSConfig(); cfg == nil || cfg.ServerName != "localhost" {
+		pipeTLS.Close()
+		t.Fatalf("ClientTLSConfig ServerName = %+v, want localhost", cfg)
+	}
+	pipeTLS.Close()
+
+	// Second frame starting with 0x16 on plaintext TCP is accepted as data (ClientHello check applies only to frame 1),
+	// and TLS server accepts frame 1 starting with 0x16.
+	synctest.Test(t, func(t *testing.T) {
+		ft := &fakeTB{TB: t}
+		ln := wiretest.NewPipeListener()
+		srv := NewUnstartedServer()
+		srv.t = ft
+		srv.Listener = ln
+		srv.Start()
+		defer srv.Close()
+
+		cli, err := ln.DialContext(t.Context(), "tcp", srv.Addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := cli.Write([]byte("<14>1 - - - - M1 - first\n\x16second\n<14>partial-on-close")); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		msgs, err := srv.Wait(ctx, 2)
+		if err != nil || len(msgs) != 2 || string(msgs[1].Raw) != "\x16second" {
+			t.Fatalf("second frame 0x16 = (%+v, %v)", msgs, err)
+		}
+		synctest.Wait()
+		srv.Close()
+		_ = cli.Close()
+
+		ft.mu.Lock()
+		logsJoined := strings.Join(ft.logs, "\n")
+		ft.mu.Unlock()
+		if !strings.Contains(logsJoined, "discarding") {
+			t.Fatalf("expected discarding unterminated frame log on Close, got %q", logsJoined)
+		}
+	})
+
+	// OnMessage Goexit reported via testing.TB.Errorf.
+	synctest.Test(t, func(t *testing.T) {
+		ft := &fakeTB{TB: t}
+		srvConn, cliConn := wiretest.NewPacketPair(51490, 51491)
+		srv := NewUnstartedServer()
+		srv.t = ft
+		srv.PacketConn = srvConn
+		srv.SetOnMessage(func(Message) { runtime.Goexit() })
+		srv.Start()
+		_, _ = cliConn.Write([]byte("<14>1 - - - - - - goexit"))
+		synctest.Wait()
+		srv.Close()
+		_ = cliConn.Close()
+		if !ft.hasError("runtime.Goexit") {
+			t.Fatalf("expected Goexit error, got %v", ft.errors)
+		}
+	})
+
+	// Concurrent Close waits for in-progress Close.
+	enter := make(chan struct{})
+	unblk := make(chan struct{})
+	sc := &slowClosePacketConn{
+		localAddr:  &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 51499},
+		closeEnter: enter,
+		closeUnblk: unblk,
+		closedCh:   make(chan struct{}),
+	}
+	slowSrv := NewUnstartedServer()
+	slowSrv.PacketConn = sc
+	slowSrv.Start()
+	firstDone := make(chan struct{})
+	go func() {
+		slowSrv.Close()
+		close(firstDone)
+	}()
+	<-enter
+	secondDone := make(chan struct{})
+	go func() {
+		slowSrv.Close()
+		close(secondDone)
+	}()
+	time.Sleep(5 * time.Millisecond)
+	select {
+	case <-secondDone:
+		t.Fatal("second Close returned while first Close was blocked")
+	default:
+	}
+	close(unblk)
+	<-firstDone
+	<-secondDone
+
+	// Direct dialableAddr, formatRemoteAddr, and addrToAddrPort boundary coverage.
+	if got := dialableAddr(&net.UDPAddr{IP: net.IPv4zero, Port: 5140}); got != "127.0.0.1:5140" {
+		t.Fatalf("dialableAddr(0.0.0.0) = %q", got)
+	}
+	if got := dialableAddr(&net.TCPAddr{IP: net.IPv6unspecified, Port: 5141}); got != "[::1]:5141" {
+		t.Fatalf("dialableAddr(::) = %q", got)
+	}
+	if got := dialableAddr(&net.UDPAddr{IP: net.IPv4(127, 0, 0, 2).To4(), Port: 5142}); got != "127.0.0.2:5142" {
+		t.Fatalf("dialableAddr(127.0.0.2) = %q", got)
+	}
+	if got := dialableAddr(customSyslogAddr("/tmp/syslog.sock")); got != "/tmp/syslog.sock" {
+		t.Fatalf("dialableAddr(unix) = %q", got)
+	}
+	if got := formatRemoteAddr(nil); got != "" {
+		t.Fatalf("formatRemoteAddr(nil) = %q", got)
+	}
+	if got := formatRemoteAddr(customSyslogAddr("127.0.0.1:6514")); got != "127.0.0.1:6514" {
+		t.Fatalf("formatRemoteAddr(custom ip:port) = %q", got)
+	}
+	if got := formatRemoteAddr(customSyslogAddr("unix-peer")); got != "unix-peer" {
+		t.Fatalf("formatRemoteAddr(unix-peer) = %q", got)
+	}
+	var nilUDP *net.UDPAddr
+	var nilTCP *net.TCPAddr
+	for _, bad := range []net.Addr{nil, nilUDP, nilTCP, &net.UDPAddr{}, &net.TCPAddr{}, customSyslogAddr("bad")} {
+		if ap, ok := addrToAddrPort(bad); ok || ap.IsValid() {
+			t.Fatalf("addrToAddrPort(%#v) = (%v, %v), want invalid", bad, ap, ok)
+		}
+	}
+}
+
+type customAddrListener struct {
+	*wiretest.PipeListener
+	addr net.Addr
+}
+
+func (l *customAddrListener) Addr() net.Addr { return l.addr }
