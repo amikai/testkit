@@ -237,7 +237,7 @@ func TestPacketRoundTripAllPDUs(t *testing.T) {
 				},
 				V3: &V3Header{
 					MsgID:           77,
-					MaxSize:         65507,
+					MaxSize:         1472,
 					Flags:           0,
 					SecurityModel:   3,
 					EngineID:        []byte{0x80, 0x00, 0x1f, 0x88, 0x04, 0x74, 0x65, 0x73, 0x74},
@@ -275,6 +275,34 @@ func TestPacketErrorsAndClone(t *testing.T) {
 	}
 	if _, err := MarshalPacket(Packet{Version: Version1, PDUType: PDUTrapV1}); err == nil {
 		t.Error("expected error for nil TrapV1 header")
+	}
+	if _, err := MarshalPacket(Packet{
+		Version: Version1,
+		PDUType: PDUTrapV1,
+		TrapV1:  &V1TrapPDU{Enterprise: MustParseOID("1.3.6.1.4.1"), AgentAddr: netip.MustParseAddr("2001:db8::1")},
+	}); err == nil {
+		t.Error("expected error for IPv6 TrapV1 AgentAddr")
+	}
+	if _, err := MarshalPacket(Packet{
+		Version: Version1,
+		PDUType: PDUTrapV1,
+		TrapV1:  &V1TrapPDU{Enterprise: MustParseOID("1.3.6.1.4.1")},
+	}); err == nil {
+		t.Error("expected error for invalid TrapV1 AgentAddr")
+	}
+
+	// Default MaxSize (0 -> 65507) vs explicit MaxSize preserved.
+	zeroMaxWire, err := MarshalPacket(Packet{
+		Version: Version3,
+		PDUType: PDUReport,
+		V3:      &V3Header{MsgID: 1},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	zeroMaxGot, err := UnmarshalPacket(zeroMaxWire)
+	if err != nil || zeroMaxGot.V3.MaxSize != v3DefaultMaxSize {
+		t.Fatalf("MaxSize=0 round-trip = (%+v, %v), want MaxSize=%d", zeroMaxGot.V3, err, v3DefaultMaxSize)
 	}
 
 	// Trailing garbage rejected.

@@ -264,12 +264,8 @@ func (v Value) Equal(other Value) bool {
 // Clone returns an independent copy of v.
 func (v Value) Clone() Value {
 	out := v
-	if v.bytesVal != nil {
-		out.bytesVal = bytes.Clone(v.bytesVal)
-	}
-	if v.oidVal != nil {
-		out.oidVal = v.oidVal.Clone()
-	}
+	out.bytesVal = bytes.Clone(v.bytesVal)
+	out.oidVal = v.oidVal.Clone()
 	return out
 }
 

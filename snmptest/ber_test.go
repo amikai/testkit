@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"math"
+	"net/netip"
 	"testing"
 )
 
@@ -148,6 +149,24 @@ func TestBERLengths(t *testing.T) {
 		}
 	}
 
+	// 3-byte vs 4-byte definite length encoding and 4-byte length decoding boundaries.
+	if got := appendBERLength(nil, 0xffffff); !bytes.Equal(got, []byte{0x83, 0xff, 0xff, 0xff}) || berHeaderLen(0xffffff) != 5 {
+		t.Fatalf("0xffffff length = %x (hdr=%d)", got, berHeaderLen(0xffffff))
+	}
+	if got := appendBERLength(nil, 0x1000000); !bytes.Equal(got, []byte{0x84, 0x01, 0x00, 0x00, 0x00}) || berHeaderLen(0x1000000) != 6 {
+		t.Fatalf("0x1000000 length = %x (hdr=%d)", got, berHeaderLen(0x1000000))
+	}
+
+	// Non-minimal definite lengths on decode (2-byte zero length and 4-byte length).
+	rZero := newBERReader([]byte{0x04, 0x82, 0x00, 0x00})
+	if got, _, err := rZero.readOctetString(); err != nil || len(got) != 0 || rZero.remaining() != 0 {
+		t.Fatalf("2-byte zero length decode = (%x, rem=%d, err=%v)", got, rZero.remaining(), err)
+	}
+	rFour := newBERReader([]byte{0x04, 0x84, 0x00, 0x00, 0x00, 0x01, 'z'})
+	if got, _, err := rFour.readOctetString(); err != nil || string(got) != "z" || rFour.remaining() != 0 {
+		t.Fatalf("4-byte definite length decode = (%q, rem=%d, err=%v)", got, rFour.remaining(), err)
+	}
+
 	// Non-minimal definite length on decode (0x82 0x00 0x03).
 	r := newBERReader([]byte{0x04, 0x82, 0x00, 0x03, 'a', 'b', 'c'})
 	got, _, err := r.readOctetString()
@@ -164,6 +183,7 @@ func TestBERLengths(t *testing.T) {
 		{"indefinite", []byte{0x30, 0x80, 0x00, 0x00}, errBERIndefiniteLen},
 		{"reserved 0xff", []byte{0x30, 0xff, 0x01}, errBERInvalidLength},
 		{"5-byte length", []byte{0x30, 0x85, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00}, errBERInvalidLength},
+		{"tag without length", []byte{0x04}, errBERTruncated},
 		{"truncated length", []byte{0x04, 0x82, 0x00}, errBERTruncated},
 		{"truncated payload", []byte{0x04, 0x05, 'a', 'b'}, errBERTruncated},
 		{"empty", nil, errBERTruncated},
@@ -182,6 +202,7 @@ func TestBEROID(t *testing.T) {
 		"1.3.6.1.2.1.1.1.0",
 		"0.0",
 		"0.39",
+		"1.0",
 		"1.39",
 		"2.0",
 		"2.999.128.16384.4294967295",
@@ -278,5 +299,11 @@ func TestBERAllValueTypes(t *testing.T) {
 	}
 	if _, err := decodeBERValue(0x7f, nil); err == nil {
 		t.Error("expected error for unknown value tag")
+	}
+	if _, err := appendBERValue(nil, Value{typ: TypeIPAddress, ipVal: netip.MustParseAddr("2001:db8::1")}); err == nil {
+		t.Error("expected error for IPv6 Value in appendBERValue")
+	}
+	if _, err := appendBERValue(nil, Value{typ: TypeIPAddress}); err == nil {
+		t.Error("expected error for zero IP Value in appendBERValue")
 	}
 }

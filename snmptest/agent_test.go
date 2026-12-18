@@ -5,12 +5,18 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"log"
 	"net"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"github.com/amikai/testkit/wiretest"
 )
 
 type spyTB struct {
@@ -949,5 +955,381 @@ func TestAgentConcurrentClients(t *testing.T) {
 
 	if got := len(agent.Requests()); got != 40 {
 		t.Fatalf("recorded requests = %d, want 40", got)
+	}
+}
+
+type scriptedPacketConn struct {
+	net.PacketConn
+	closeDelay time.Duration
+	readErr    error
+	shortWrite bool
+	writeErr   error
+}
+
+func (c *scriptedPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	if c.readErr != nil {
+		return 0, nil, c.readErr
+	}
+	return c.PacketConn.ReadFrom(p)
+}
+
+func (c *scriptedPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	if c.writeErr != nil {
+		return 0, c.writeErr
+	}
+	if c.shortWrite && len(p) > 1 {
+		return 1, nil
+	}
+	return c.PacketConn.WriteTo(p, addr)
+}
+
+func (c *scriptedPacketConn) Close() error {
+	if c.closeDelay > 0 {
+		time.Sleep(c.closeDelay)
+	}
+	return c.PacketConn.Close()
+}
+
+func TestAgentV3OperationsEngineIDAndTransportErrors(t *testing.T) {
+	// 1. SetEngineID before Start, SetCommunity, DeleteUser, and zero-struct Start.
+	customEngine := []byte{0x80, 0x00, 0x1f, 0x88, 0x04, 0xca, 0xfe}
+	unstarted := NewUnstartedAgent()
+	unstarted.SetEngineID(customEngine)
+	unstarted.SetCommunity("shared-rw")
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("SetEngineID(nil) did not panic")
+			}
+		}()
+		unstarted.SetEngineID(nil)
+	}()
+	unstarted.Start()
+	defer unstarted.Close()
+	if !bytes.Equal(unstarted.EngineID(), customEngine) {
+		t.Fatalf("EngineID after Start = %x, want %x", unstarted.EngineID(), customEngine)
+	}
+
+	// Zero-value struct Start initializes defaults cleanly.
+	synctest.Test(t, func(t *testing.T) {
+		srvConn, cliConn := wiretest.NewPacketPair(16301, 16302)
+		defer cliConn.Close()
+		delayed := &scriptedPacketConn{PacketConn: srvConn, closeDelay: 50 * time.Millisecond}
+		zeroAgent := &Agent{Conn: delayed}
+		zeroAgent.Start()
+		if !bytes.Equal(zeroAgent.EngineID(), defaultAgentEngineID) {
+			t.Fatalf("zeroAgent EngineID = %x, want %x", zeroAgent.EngineID(), defaultAgentEngineID)
+		}
+
+		// Concurrent Close must wait until the first Close completes Conn.Close().
+		start := time.Now()
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			zeroAgent.Close()
+		}()
+		synctest.Wait()
+		zeroAgent.Close()
+		if elapsed := time.Since(start); elapsed < 50*time.Millisecond {
+			t.Fatalf("concurrent Agent.Close returned early after %v, want >= 50ms", elapsed)
+		}
+		wg.Wait()
+	})
+
+	// 2. SNMPv3 GetNext, GetBulk MaxSize truncation, Set (writable + read-only), ContextEngineID, DeleteUser,
+	// non-empty wrong EngineID, all UnsupportedSecLevels branches, and non-request PDUs.
+	agent := NewTestAgent(t)
+	agent.SetEngineID(customEngine)
+	agent.Set("1.3.6.1.4.1.50.1", OctetString(strings.Repeat("A", 110)))
+	agent.Set("1.3.6.1.4.1.50.2", OctetString(strings.Repeat("B", 110)))
+	agent.Set("1.3.6.1.4.1.50.3", OctetString(strings.Repeat("C", 110)))
+	agent.SetReadOnly("1.3.6.1.4.1.50.9", Integer(9))
+
+	noAuthU := V3User{Name: "plain"}
+	authOnlyU := V3User{Name: "authonly", AuthProtocol: AuthSHA1, AuthPass: "authonly1234"}
+	privU := V3User{
+		Name:         "privu",
+		AuthProtocol: AuthSHA256,
+		AuthPass:     "privuauth123",
+		PrivProtocol: PrivAES128,
+		PrivPass:     "privupriv123",
+	}
+	agent.SetUser(noAuthU)
+	agent.SetUser(authOnlyU)
+	agent.SetUser(privU)
+
+	conn := dialUDP(t, agent.Addr)
+	lookup := func(u V3User) v3UserLookup {
+		return func(name string, _ []byte) (V3User, bool) { return u, name == u.Name }
+	}
+
+	// Non-empty wrong EngineID -> UnknownEngineIDs with IsDiscovery == false.
+	wrongEngResp := roundTripV3(t, conn, Packet{
+		Version:   Version3,
+		PDUType:   PDUGetRequest,
+		RequestID: 1,
+		V3:        &V3Header{MsgID: 1, Flags: v3FlagReportable, EngineID: []byte{0x80, 0x00, 0x99}, UserName: privU.Name},
+	}, nil, nil)
+	if wrongEngResp.PDUType != PDUReport || !wrongEngResp.VarBinds[0].OID.Equal(oidUsmStatsUnknownEngineIDs) {
+		t.Fatalf("wrong EngineID Report = %+v", wrongEngResp)
+	}
+	reqs := agent.Requests()
+	if reqs[len(reqs)-1].IsDiscovery {
+		t.Fatal("non-empty wrong EngineID must record IsDiscovery=false")
+	}
+
+	// Pre-auth UnsupportedSecLevels branches:
+	// (a) priv without auth flag
+	privNoAuthWire, _, _, err := marshalV3Envelope(&V3Header{
+		MsgID:    2,
+		Flags:    v3FlagPriv | v3FlagReportable,
+		EngineID: customEngine,
+		UserName: privU.Name,
+	}, appendBEROctetString(nil, berTagOctetString, []byte{1, 2, 3, 4}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Write(privNoAuthWire); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, readBufferSize)
+	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+	n, err := conn.Read(buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pnaRep, err := UnmarshalPacket(buf[:n])
+	if err != nil || pnaRep.PDUType != PDUReport || !pnaRep.VarBinds[0].OID.Equal(oidUsmStatsUnsupportedSecLevels) {
+		t.Fatalf("priv-without-auth Report = (%+v, %v)", pnaRep, err)
+	}
+
+	// (b) auth flag sent for AuthNone user
+	fakeAuthForPlain := V3User{Name: noAuthU.Name, AuthProtocol: AuthSHA1, AuthPass: " temporary123"}
+	rep := roundTripV3(t, conn, Packet{
+		Version: Version3, PDUType: PDUGetRequest, RequestID: 3,
+		V3: &V3Header{MsgID: 3, Flags: v3FlagAuth | v3FlagReportable, EngineID: customEngine, EngineBoots: 1, UserName: noAuthU.Name},
+	}, &fakeAuthForPlain, nil)
+	if rep.PDUType != PDUReport || !rep.VarBinds[0].OID.Equal(oidUsmStatsUnsupportedSecLevels) {
+		t.Fatalf("auth-for-noAuth Report = %+v", rep)
+	}
+
+	// (c) authPriv sent for authNoPriv user
+	fakePrivForAuthOnly := V3User{
+		Name: authOnlyU.Name, AuthProtocol: AuthSHA1, AuthPass: authOnlyU.AuthPass,
+		PrivProtocol: PrivAES128, PrivPass: "temporary123",
+	}
+	rep = roundTripV3(t, conn, Packet{
+		Version: Version3, PDUType: PDUGetRequest, RequestID: 4,
+		V3: &V3Header{MsgID: 4, Flags: v3FlagAuth | v3FlagPriv | v3FlagReportable, EngineID: customEngine, EngineBoots: 1, UserName: authOnlyU.Name},
+	}, &fakePrivForAuthOnly, nil)
+	if rep.PDUType != PDUReport || !rep.VarBinds[0].OID.Equal(oidUsmStatsUnsupportedSecLevels) {
+		t.Fatalf("priv-for-authOnly Report = %+v", rep)
+	}
+
+	// (d) noAuthNoPriv sent for authNoPriv user
+	rep = roundTripV3(t, conn, Packet{
+		Version: Version3, PDUType: PDUGetRequest, RequestID: 5,
+		V3: &V3Header{MsgID: 5, Flags: v3FlagReportable, EngineID: customEngine, EngineBoots: 1, UserName: authOnlyU.Name},
+	}, nil, nil)
+	if rep.PDUType != PDUReport || !rep.VarBinds[0].OID.Equal(oidUsmStatsUnsupportedSecLevels) {
+		t.Fatalf("noAuth-for-authOnly Report = %+v", rep)
+	}
+
+	// v3 GetNext with custom ContextEngineID preserved in response.
+	customCtxEng := []byte{0x80, 0x00, 0x77, 0x77}
+	gnResp := roundTripV3(t, conn, Packet{
+		Version:   Version3,
+		PDUType:   PDUGetNextRequest,
+		RequestID: 10,
+		VarBinds:  []VarBind{{OID: MustParseOID("1.3.6.1.4.1.50"), Value: Null()}},
+		V3: &V3Header{
+			MsgID: 10, Flags: v3FlagAuth | v3FlagPriv | v3FlagReportable,
+			EngineID: customEngine, EngineBoots: 1, UserName: privU.Name,
+			ContextEngineID: customCtxEng, ContextName: "subctx",
+		},
+	}, &privU, lookup(privU))
+	if gnResp.PDUType != PDUGetResponse || gnResp.VarBinds[0].OID.String() != "1.3.6.1.4.1.50.1" {
+		t.Fatalf("v3 GetNext = %+v", gnResp)
+	}
+	if !bytes.Equal(gnResp.V3.ContextEngineID, customCtxEng) || gnResp.V3.ContextName != "subctx" {
+		t.Fatalf("v3 ContextEngineID/Name = (%x, %q)", gnResp.V3.ContextEngineID, gnResp.V3.ContextName)
+	}
+
+	// v3 GetBulk with MaxSize=520 (>256 -> maxBytes=264, fits 2 ~126B rows) vs MaxSize=256 (<=256 -> defaultBulkMaxBytes, all 4 rows).
+	gbSmall := roundTripV3(t, conn, Packet{
+		Version: Version3, PDUType: PDUGetBulkRequest, RequestID: 11, MaxRepetitions: 4,
+		VarBinds: []VarBind{{OID: MustParseOID("1.3.6.1.4.1.50"), Value: Null()}},
+		V3: &V3Header{
+			MsgID: 11, MaxSize: 520, Flags: v3FlagAuth | v3FlagPriv | v3FlagReportable,
+			EngineID: customEngine, EngineBoots: 1, UserName: privU.Name,
+		},
+	}, &privU, lookup(privU))
+	if len(gbSmall.VarBinds) != 2 {
+		t.Fatalf("v3 GetBulk MaxSize=520 len = %d, want 2", len(gbSmall.VarBinds))
+	}
+	gbDefault := roundTripV3(t, conn, Packet{
+		Version: Version3, PDUType: PDUGetBulkRequest, RequestID: 12, MaxRepetitions: 4,
+		VarBinds: []VarBind{{OID: MustParseOID("1.3.6.1.4.1.50"), Value: Null()}},
+		V3: &V3Header{
+			MsgID: 12, MaxSize: 256, Flags: v3FlagAuth | v3FlagPriv | v3FlagReportable,
+			EngineID: customEngine, EngineBoots: 1, UserName: privU.Name,
+		},
+	}, &privU, lookup(privU))
+	if len(gbDefault.VarBinds) != 4 {
+		t.Fatalf("v3 GetBulk MaxSize=256 len = %d, want 4", len(gbDefault.VarBinds))
+	}
+
+	// v3 SetRequest: writable succeeds, read-only returns ErrNotWritable.
+	setOK := roundTripV3(t, conn, Packet{
+		Version: Version3, PDUType: PDUSetRequest, RequestID: 13,
+		VarBinds: []VarBind{{OID: MustParseOID("1.3.6.1.4.1.50.1"), Value: OctetString("v3-updated")}},
+		V3: &V3Header{
+			MsgID: 13, Flags: v3FlagAuth | v3FlagPriv | v3FlagReportable,
+			EngineID: customEngine, EngineBoots: 1, UserName: privU.Name,
+		},
+	}, &privU, lookup(privU))
+	if setOK.ErrorStatus != ErrNoError {
+		t.Fatalf("v3 writable Set = %v", setOK.ErrorStatus)
+	}
+	if gotV3Set, ok := agent.Get("1.3.6.1.4.1.50.1"); !ok || gotV3Set.String() != "v3-updated" {
+		t.Fatalf("Agent.Get after v3 Set = (%v, %v), want v3-updated", gotV3Set, ok)
+	}
+	setRO := roundTripV3(t, conn, Packet{
+		Version: Version3, PDUType: PDUSetRequest, RequestID: 14,
+		VarBinds: []VarBind{{OID: MustParseOID("1.3.6.1.4.1.50.9"), Value: Integer(99)}},
+		V3: &V3Header{
+			MsgID: 14, Flags: v3FlagAuth | v3FlagPriv | v3FlagReportable,
+			EngineID: customEngine, EngineBoots: 1, UserName: privU.Name,
+		},
+	}, &privU, lookup(privU))
+	if setRO.ErrorStatus != ErrNotWritable || setRO.ErrorIndex != 1 {
+		t.Fatalf("v3 read-only Set = (%v, %d), want (notWritable, 1)", setRO.ErrorStatus, setRO.ErrorIndex)
+	}
+
+	// v3 non-request PDUs (TrapV2, InformRequest, Report) are recorded without replies.
+	for idx, pduType := range []PDUType{PDUTrapV2, PDUInformRequest, PDUReport} {
+		w, err := encodeV3Message(Packet{
+			Version: Version3, PDUType: pduType, RequestID: int32(30 + idx),
+			V3: &V3Header{
+				MsgID: int32(30 + idx), Flags: v3FlagAuth,
+				EngineID: customEngine, EngineBoots: 1, UserName: authOnlyU.Name,
+			},
+		}, &authOnlyU)
+		if err != nil {
+			t.Fatal(err)
+		}
+		expectNoReply(t, conn, w)
+	}
+
+	// DeleteUser invalidates credentials immediately.
+	agent.DeleteUser(authOnlyU.Name)
+	delRep := roundTripV3(t, conn, Packet{
+		Version: Version3, PDUType: PDUGetRequest, RequestID: 40,
+		V3: &V3Header{MsgID: 40, Flags: v3FlagAuth | v3FlagReportable, EngineID: customEngine, EngineBoots: 1, UserName: authOnlyU.Name},
+	}, &authOnlyU, nil)
+	if delRep.PDUType != PDUReport || !delRep.VarBinds[0].OID.Equal(oidUsmStatsUnknownUserNames) {
+		t.Fatalf("after DeleteUser Report = %+v", delRep)
+	}
+}
+
+func TestAgentWaitResetAndTransportFailures(t *testing.T) {
+	// 1. WaitForRequest rescans from index 0 after ResetRequests wakes a parked waiter.
+	synctest.Test(t, func(t *testing.T) {
+		srvConn, cliConn := wiretest.NewPacketPair(16311, 16312)
+		defer cliConn.Close()
+		agent := NewUnstartedAgent()
+		agent.Conn = srvConn
+		agent.Set("1.3.6.1.2.1.1.1.0", OctetString("v"))
+		agent.Start()
+		defer agent.Close()
+
+		sendReq := func(id int32) {
+			w, _ := MarshalPacket(Packet{
+				Version: Version2c, Community: "public", PDUType: PDUGetRequest, RequestID: id,
+				VarBinds: []VarBind{{OID: MustParseOID("1.3.6.1.2.1.1.1.0"), Value: Null()}},
+			})
+			_, _ = cliConn.Write(w)
+			b := make([]byte, 1024)
+			_, _ = cliConn.Read(b)
+		}
+
+		// Record 2 non-matching requests so WaitForRequest advances scannedIdx to 2.
+		sendReq(1)
+		sendReq(2)
+
+		resCh := make(chan RecordedRequest, 1)
+		go func() {
+			r, err := agent.WaitForRequest(t.Context(), func(r RecordedRequest) bool {
+				return r.Packet.RequestID == 99
+			})
+			if err == nil {
+				resCh <- r
+			}
+		}()
+		synctest.Wait()
+
+		// Reset clears slice to len 0; if scannedIdx is not reset to 0, index 0 (id=99) would be skipped!
+		agent.ResetRequests()
+		synctest.Wait()
+		sendReq(99)
+		synctest.Wait()
+
+		select {
+		case got := <-resCh:
+			if got.Packet.RequestID != 99 || got.Seq != 3 {
+				t.Fatalf("got %+v, want RequestID=99 Seq=3", got)
+			}
+		default:
+			t.Fatal("WaitForRequest missed request at index 0 after ResetRequests")
+		}
+	})
+
+	// 2. Short write and WriteTo failure report errors via reportError.
+	spy := &spyTB{TB: t}
+	srvConn, cliConn := wiretest.NewPacketPair(16321, 16322)
+	defer cliConn.Close()
+	sc := &scriptedPacketConn{PacketConn: srvConn, shortWrite: true}
+	agent := NewUnstartedAgent()
+	agent.t = spy
+	agent.Conn = sc
+	agent.Set("1.3.6.1.2.1.1.1.0", OctetString("short"))
+	agent.Start()
+
+	reqWire, _ := MarshalPacket(Packet{
+		Version: Version2c, Community: "public", PDUType: PDUGetRequest, RequestID: 1,
+		VarBinds: []VarBind{{OID: MustParseOID("1.3.6.1.2.1.1.1.0"), Value: Null()}},
+	})
+	_, _ = cliConn.Write(reqWire)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if _, err := agent.WaitForRequest(ctx, func(r RecordedRequest) bool { return r.Seq == 1 }); err != nil {
+		t.Fatal(err)
+	}
+	agent.Close()
+
+	spy.mu.Lock()
+	sawShort := len(spy.errors) == 1 && strings.Contains(spy.errors[0], io.ErrShortWrite.Error())
+	spy.mu.Unlock()
+	if !sawShort {
+		t.Fatalf("expected ErrShortWrite reported, got %v", spy.errors)
+	}
+
+	// 3. ReadFrom unexpected error aborts WaitForRequest and logs via log.Printf when t == nil.
+	prevOut := log.Writer()
+	log.SetOutput(io.Discard)
+	defer log.SetOutput(prevOut)
+
+	srvConn2, cliConn2 := wiretest.NewPacketPair(16331, 16332)
+	defer cliConn2.Close()
+	readBoom := errors.New("socket read boom")
+	failAgent := NewUnstartedAgent()
+	failAgent.Conn = &scriptedPacketConn{PacketConn: srvConn2, readErr: readBoom}
+	failAgent.Start()
+	defer failAgent.Close()
+
+	_, waitErr := failAgent.WaitForRequest(ctx, func(RecordedRequest) bool { return true })
+	if !errors.Is(waitErr, readBoom) {
+		t.Fatalf("WaitForRequest on ReadFrom failure = %v, want %v", waitErr, readBoom)
 	}
 }

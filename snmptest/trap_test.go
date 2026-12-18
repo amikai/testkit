@@ -4,10 +4,17 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
+	"log"
 	"net"
 	"net/netip"
+	"strings"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"github.com/amikai/testkit/wiretest"
 )
 
 func TestTrapReceiverLifecycleAndAddrHelpers(t *testing.T) {
@@ -440,5 +447,274 @@ func TestTrapReceiverMalformedResetWaitForAndPanic(t *testing.T) {
 	defer spy.mu.Unlock()
 	if len(spy.errors) != 1 {
 		t.Fatalf("expected 1 reported OnTrap panic, got %v", spy.errors)
+	}
+}
+
+func TestTrapReceiverEdgeCasesAndTransportErrors(t *testing.T) {
+	// 1. SetEngineID before Start, SetUser replacement & DeleteUser, and zero-struct concurrent Close.
+	customEngine := []byte{0x80, 0x00, 0x1f, 0x88, 0x04, 0xbe, 0xef}
+	unstarted := NewUnstartedTrapReceiver()
+	unstarted.SetEngineID(customEngine)
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("TrapReceiver.SetEngineID(nil) did not panic")
+			}
+		}()
+		unstarted.SetEngineID(nil)
+	}()
+	unstarted.Start()
+	defer unstarted.Close()
+	if !bytes.Equal(unstarted.EngineID(), customEngine) {
+		t.Fatalf("EngineID after Start = %x, want %x", unstarted.EngineID(), customEngine)
+	}
+
+	synctest.Test(t, func(t *testing.T) {
+		srvConn, cliConn := wiretest.NewPacketPair(16401, 16402)
+		defer cliConn.Close()
+		delayed := &scriptedPacketConn{PacketConn: srvConn, closeDelay: 50 * time.Millisecond}
+		zeroRecv := &TrapReceiver{Conn: delayed}
+		zeroRecv.Start()
+		if !bytes.Equal(zeroRecv.EngineID(), defaultTrapEngineID) {
+			t.Fatalf("zeroRecv EngineID = %x, want %x", zeroRecv.EngineID(), defaultTrapEngineID)
+		}
+
+		start := time.Now()
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			zeroRecv.Close()
+		}()
+		synctest.Wait()
+		zeroRecv.Close()
+		if elapsed := time.Since(start); elapsed < 50*time.Millisecond {
+			t.Fatalf("concurrent TrapReceiver.Close returned early after %v", elapsed)
+		}
+		wg.Wait()
+	})
+
+	// 2. Non-reportable v3 InformRequest (auth & noAuth, custom ContextEngineID),
+	// reportable v3 TrapV2 (no ACK) & GetRequest (ignored), pinned user lookup & DeleteUser.
+	recv := NewTestTrapReceiver(t)
+	recv.SetEngineID(customEngine)
+	pinnedEngine := []byte{0x80, 0x00, 0x1f, 0x88, 0x04, 0x11, 0x11}
+	pinnedNoAuth := V3User{Name: "pinned-plain", EngineID: pinnedEngine}
+	authUser := V3User{Name: "inf-nr", AuthProtocol: AuthSHA1, AuthPass: "oldpassword1"}
+	recv.SetUser(pinnedNoAuth)
+	recv.SetUser(authUser)
+	// Replace existing user with same EngineID to verify in-place replacement.
+	authUser.AuthPass = "newpassword1"
+	recv.SetUser(authUser)
+
+	// Pinned-only user lookup: empty EngineID matches list[0], mismatched non-empty EngineID fails.
+	if u, ok := recv.lookupUser("pinned-plain", nil); !ok || u.Name != "pinned-plain" {
+		t.Fatalf("lookupUser(pinned-only, empty engine) = (%+v, %v)", u, ok)
+	}
+	if _, ok := recv.lookupUser("pinned-plain", []byte{0x80, 0x99}); ok {
+		t.Fatal("lookupUser(pinned-only, wrong engine) should be false")
+	}
+
+	conn := dialUDP(t, recv.Addr)
+	lookup := func(name string, _ []byte) (V3User, bool) { return authUser, name == authUser.Name }
+
+	// Non-reportable v3 InformRequest (authenticated, custom ContextEngineID & empty ContextEngineID).
+	customCtx := []byte{0x80, 0x00, 0x55, 0x66}
+	nrAck1 := roundTripV3(t, conn, Packet{
+		Version:   Version3,
+		PDUType:   PDUInformRequest,
+		RequestID: 101,
+		VarBinds:  []VarBind{{OID: oidSysUpTime, Value: TimeTicks(111)}},
+		V3: &V3Header{
+			MsgID: 101, Flags: v3FlagAuth,
+			EngineID: customEngine, EngineBoots: 1, UserName: authUser.Name,
+			ContextEngineID: customCtx, ContextName: "nr-ctx",
+		},
+	}, &authUser, lookup)
+	if nrAck1.PDUType != PDUGetResponse || !bytes.Equal(nrAck1.V3.ContextEngineID, customCtx) || nrAck1.V3.Flags != v3FlagAuth {
+		t.Fatalf("non-reportable auth Inform ACK = %+v (V3=%+v)", nrAck1, nrAck1.V3)
+	}
+
+	nrAck2 := roundTripV3(t, conn, Packet{
+		Version:   Version3,
+		PDUType:   PDUInformRequest,
+		RequestID: 102,
+		V3: &V3Header{
+			MsgID: 102, Flags: 0,
+			EngineID: pinnedEngine, EngineBoots: 1, UserName: pinnedNoAuth.Name,
+		},
+	}, nil, nil)
+	if nrAck2.PDUType != PDUGetResponse || !bytes.Equal(nrAck2.V3.EngineID, pinnedEngine) || nrAck2.V3.Flags != 0 {
+		t.Fatalf("non-reportable noAuth Inform ACK = %+v (V3=%+v)", nrAck2, nrAck2.V3)
+	}
+
+	// Reportable v3 InformRequest with custom ContextEngineID preserves ContextEngineID.
+	repAck := roundTripV3(t, conn, Packet{
+		Version:   Version3,
+		PDUType:   PDUInformRequest,
+		RequestID: 103,
+		V3: &V3Header{
+			MsgID: 103, Flags: v3FlagAuth | v3FlagReportable,
+			EngineID: customEngine, EngineBoots: 1, UserName: authUser.Name,
+			ContextEngineID: customCtx,
+		},
+	}, &authUser, lookup)
+	if repAck.PDUType != PDUGetResponse || !bytes.Equal(repAck.V3.ContextEngineID, customCtx) {
+		t.Fatalf("reportable Inform custom ContextEngineID ACK = %+v (V3=%+v)", repAck, repAck.V3)
+	}
+
+	// Reportable v3 TrapV2 is recorded without sending an ACK; reportable v3 GetRequest is ignored.
+	repTrapWire, err := encodeV3Message(Packet{
+		Version:   Version3,
+		PDUType:   PDUTrapV2,
+		RequestID: 104,
+		VarBinds:  []VarBind{{OID: oidSnmpTrap, Value: ObjectID("1.3.6.1.6.3.1.1.5.2")}},
+		V3: &V3Header{
+			MsgID: 104, Flags: v3FlagAuth | v3FlagReportable,
+			EngineID: customEngine, EngineBoots: 1, UserName: authUser.Name,
+		},
+	}, &authUser)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expectNoReply(t, conn, repTrapWire)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	if _, err := recv.WaitFor(ctx, func(tr Trap) bool { return tr.RequestID == 104 }); err != nil {
+		t.Fatalf("reportable v3 TrapV2 not recorded: %v", err)
+	}
+
+	beforeGet := recv.Count()
+	repGetWire, err := encodeV3Message(Packet{
+		Version:   Version3,
+		PDUType:   PDUGetRequest,
+		RequestID: 105,
+		V3: &V3Header{
+			MsgID: 105, Flags: v3FlagAuth | v3FlagReportable,
+			EngineID: customEngine, EngineBoots: 1, UserName: authUser.Name,
+		},
+	}, &authUser)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expectNoReply(t, conn, repGetWire)
+	if recv.Count() != beforeGet {
+		t.Fatalf("TrapReceiver recorded GetRequest: count=%d, want %d", recv.Count(), beforeGet)
+	}
+
+	recv.DeleteUser(authUser.Name)
+	if _, ok := recv.lookupUser(authUser.Name, customEngine); ok {
+		t.Fatal("user still found after DeleteUser")
+	}
+
+	// 3. RFC 3584 trapFromPacket boundary checks.
+	ent := MustParseOID("1.3.6.1.4.1.8072")
+	addr := netip.MustParseAddr("10.0.0.1")
+	v1Cases := []struct {
+		trap *V1TrapPDU
+		want string
+	}{
+		{nil, ""},
+		{&V1TrapPDU{Enterprise: ent, AgentAddr: addr, GenericTrap: 0}, "1.3.6.1.6.3.1.1.5.1"},
+		{&V1TrapPDU{Enterprise: ent, AgentAddr: addr, GenericTrap: 5}, "1.3.6.1.6.3.1.1.5.6"},
+		{&V1TrapPDU{Enterprise: ent, AgentAddr: addr, GenericTrap: -1}, ""},
+		{&V1TrapPDU{Enterprise: ent, AgentAddr: addr, GenericTrap: 7}, ""},
+		{&V1TrapPDU{Enterprise: ent, AgentAddr: addr, GenericTrap: 6, SpecificTrap: 0}, "1.3.6.1.4.1.8072.0.0"},
+		{&V1TrapPDU{Enterprise: ent, AgentAddr: addr, GenericTrap: 6, SpecificTrap: -1}, ""},
+		{&V1TrapPDU{Enterprise: nil, AgentAddr: addr, GenericTrap: 6, SpecificTrap: 1}, ""},
+	}
+	for i, tc := range v1Cases {
+		got := trapFromPacket(netip.AddrPort{}, Packet{Version: Version1, PDUType: PDUTrapV1, TrapV1: tc.trap}, nil)
+		if got.TrapOID.String() != tc.want {
+			t.Errorf("v1Cases[%d] TrapOID = %q, want %q", i, got.TrapOID.String(), tc.want)
+		}
+	}
+	wrongTypes := trapFromPacket(netip.AddrPort{}, Packet{
+		Version: Version2c,
+		PDUType: PDUTrapV2,
+		VarBinds: []VarBind{
+			{OID: oidSysUpTime, Value: Counter32(99)},
+			{OID: oidSnmpTrap, Value: OctetString("not-an-oid")},
+			{OID: MustParseOID("1.3.6.1.4.1.8072.9.1"), Value: TimeTicks(555)},
+			{OID: MustParseOID("1.3.6.1.4.1.8072.9.2"), Value: ObjectID("1.3.6.1.4.1.8072.9.9")},
+		},
+	}, nil)
+	if wrongTypes.SysUpTime != 0 || len(wrongTypes.TrapOID) != 0 {
+		t.Fatalf("wrong-typed/unrelated v2 trap varbinds extracted = (%d, %v)", wrongTypes.SysUpTime, wrongTypes.TrapOID)
+	}
+
+	// 4. WaitFor rescans index 0 after Reset, plus short-write and ReadFrom error paths.
+	synctest.Test(t, func(t *testing.T) {
+		srvConn, cliConn := wiretest.NewPacketPair(16411, 16412)
+		defer cliConn.Close()
+		r := NewUnstartedTrapReceiver()
+		r.Conn = srvConn
+		r.Start()
+		defer r.Close()
+
+		sendV2Trap := func(id int32) {
+			w, _ := MarshalPacket(Packet{Version: Version2c, Community: "public", PDUType: PDUTrapV2, RequestID: id})
+			_, _ = cliConn.Write(w)
+		}
+		sendV2Trap(1)
+		sendV2Trap(2)
+		synctest.Wait()
+
+		foundCh := make(chan Trap, 1)
+		go func() {
+			tr, err := r.WaitFor(t.Context(), func(tr Trap) bool { return tr.RequestID == 77 })
+			if err == nil {
+				foundCh <- tr
+			}
+		}()
+		synctest.Wait()
+		r.Reset()
+		synctest.Wait()
+		sendV2Trap(77)
+		synctest.Wait()
+
+		select {
+		case tr := <-foundCh:
+			if tr.RequestID != 77 || tr.Seq != 3 {
+				t.Fatalf("got %+v, want RequestID=77 Seq=3", tr)
+			}
+		default:
+			t.Fatal("WaitFor missed trap at index 0 after Reset")
+		}
+	})
+
+	spy := &spyTB{TB: t}
+	srvConn, cliConn := wiretest.NewPacketPair(16421, 16422)
+	defer cliConn.Close()
+	rShort := NewUnstartedTrapReceiver()
+	rShort.t = spy
+	rShort.Conn = &scriptedPacketConn{PacketConn: srvConn, shortWrite: true}
+	rShort.Start()
+	infWire, _ := MarshalPacket(Packet{Version: Version2c, Community: "public", PDUType: PDUInformRequest, RequestID: 1})
+	_, _ = cliConn.Write(infWire)
+	if _, err := rShort.WaitFor(ctx, func(tr Trap) bool { return tr.Seq == 1 }); err != nil {
+		t.Fatal(err)
+	}
+	rShort.Close()
+	spy.mu.Lock()
+	sawShort := len(spy.errors) == 1 && strings.Contains(spy.errors[0], io.ErrShortWrite.Error())
+	spy.mu.Unlock()
+	if !sawShort {
+		t.Fatalf("expected TrapReceiver ErrShortWrite reported, got %v", spy.errors)
+	}
+
+	prevOut := log.Writer()
+	log.SetOutput(io.Discard)
+	defer log.SetOutput(prevOut)
+
+	srvConn2, cliConn2 := wiretest.NewPacketPair(16431, 16432)
+	defer cliConn2.Close()
+	readBoom := errors.New("trap socket read boom")
+	rFail := NewUnstartedTrapReceiver()
+	rFail.Conn = &scriptedPacketConn{PacketConn: srvConn2, readErr: readBoom}
+	rFail.Start()
+	defer rFail.Close()
+	if _, err := rFail.WaitFor(ctx, func(Trap) bool { return true }); !errors.Is(err, readBoom) {
+		t.Fatalf("WaitFor on ReadFrom failure = %v, want %v", err, readBoom)
 	}
 }

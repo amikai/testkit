@@ -268,17 +268,14 @@ func decodeBERInt32(b []byte) (int32, error) {
 	if len(b) > 4 {
 		return 0, errBERIntegerOverflow
 	}
-	var v int64
+	var u uint32
 	if b[0]&0x80 != 0 {
-		v = -1
+		u = ^uint32(0)
 	}
 	for _, c := range b {
-		v = (v << 8) | int64(c)
+		u = (u << 8) | uint32(c)
 	}
-	if v < math.MinInt32 || v > math.MaxInt32 {
-		return 0, errBERIntegerOverflow
-	}
-	return int32(v), nil
+	return int32(u), nil
 }
 
 func decodeBERUint32(b []byte) (uint32, error) {

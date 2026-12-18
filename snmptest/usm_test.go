@@ -299,6 +299,9 @@ func TestUSMRoundTripAllAuthAndPrivCombinations(t *testing.T) {
 					if err != nil {
 						t.Fatalf("decode error: %v", err)
 					}
+					if got.V3.Flags&v3FlagReportable == 0 || got.V3.Flags&v3FlagAuth == 0 {
+						t.Errorf("V3.Flags = 0x%02x, expected reportable|auth preserved", got.V3.Flags)
+					}
 					if len(got.V3.AuthParams) != authDigestLen(auth) {
 						t.Errorf("AuthParams len = %d, want %d", len(got.V3.AuthParams), authDigestLen(auth))
 					}
@@ -446,6 +449,77 @@ func TestUSMSecurityRejections(t *testing.T) {
 	}
 	if gotReport.PDUType != PDUReport {
 		t.Fatalf("got PDUType %v, want Report", gotReport.PDUType)
+	}
+
+	// encodeV3Message edge cases: nil user with auth or priv flag, user.EngineID fallback, explicit PrivParams.
+	if _, err := encodeV3Message(Packet{Version: Version3, PDUType: PDUGetRequest, V3: &V3Header{Flags: v3FlagAuth, EngineID: engineID}}, nil); !errors.Is(err, ErrUnknownUserName) {
+		t.Errorf("nil user with auth flag err = %v, want ErrUnknownUserName", err)
+	}
+	userWithEngine := V3User{
+		Name:         "pinned",
+		AuthProtocol: AuthSHA256,
+		AuthPass:     "authsecret",
+		PrivProtocol: PrivAES128,
+		PrivPass:     "privsecret",
+		EngineID:     engineID,
+	}
+	fallbackPkt := Packet{
+		Version:  Version3,
+		PDUType:  PDUGetRequest,
+		VarBinds: []VarBind{{OID: MustParseOID("1.3.6.1.2.1.1.1.0"), Value: Null()}},
+		V3:       &V3Header{MsgID: 55, PrivParams: []byte{1, 2, 3, 4, 5, 6, 7, 8}},
+	}
+	fallbackRaw, err := encodeV3Message(fallbackPkt, &userWithEngine)
+	if err != nil {
+		t.Fatalf("encodeV3Message with user.EngineID fallback: %v", err)
+	}
+	fallbackGot, err := decodeV3Message(fallbackRaw, func(name string, _ []byte) (V3User, bool) {
+		return userWithEngine, name == userWithEngine.Name
+	})
+	if err != nil || !bytes.Equal(fallbackGot.V3.EngineID, engineID) || !bytes.Equal(fallbackGot.V3.PrivParams, []byte{1, 2, 3, 4, 5, 6, 7, 8}) {
+		t.Fatalf("fallbackGot = (%+v, %v)", fallbackGot.V3, err)
+	}
+
+	otherEngine := []byte{0x80, 0x00, 0x1f, 0x88, 0x04, 0x11, 0x22}
+	explicitPkt := fallbackPkt.Clone()
+	explicitPkt.V3.EngineID = otherEngine
+	explicitRaw, err := encodeV3Message(explicitPkt, &userWithEngine)
+	if err != nil {
+		t.Fatalf("encodeV3Message explicit EngineID: %v", err)
+	}
+	explicitGot, err := decodeV3Message(explicitRaw, func(name string, _ []byte) (V3User, bool) {
+		return userWithEngine, name == userWithEngine.Name
+	})
+	if err != nil || !bytes.Equal(explicitGot.V3.EngineID, otherEngine) {
+		t.Fatalf("explicit EngineID overwritten: got %x, want %x (err=%v)", explicitGot.V3.EngineID, otherEngine, err)
+	}
+
+	badSaltPkt := fallbackPkt.Clone()
+	badSaltPkt.V3.PrivParams = []byte{1, 2, 3, 4}
+	if _, err := encodeV3Message(badSaltPkt, &userWithEngine); err == nil {
+		t.Error("expected error for 4-byte PrivParams")
+	}
+
+	// Direct boundary checks on computeUSMMAC and decryptDES.
+	key := make([]byte, 32)
+	msg24 := make([]byte, 24)
+	if _, err := computeUSMMAC(AuthSHA256, key, msg24, 0, 24); err != nil {
+		t.Errorf("computeUSMMAC exact buffer match failed: %v", err)
+	}
+	if _, err := computeUSMMAC(AuthSHA256, key, msg24, -1, 24); !errors.Is(err, ErrAuthenticationFailure) {
+		t.Errorf("computeUSMMAC negative offset = %v, want ErrAuthenticationFailure", err)
+	}
+	if _, err := computeUSMMAC(AuthSHA256, key, msg24, 1, 24); !errors.Is(err, ErrAuthenticationFailure) {
+		t.Errorf("computeUSMMAC past-end offset = %v, want ErrAuthenticationFailure", err)
+	}
+	if _, err := computeUSMMAC(AuthSHA256, key, msg24, 0, 12); !errors.Is(err, ErrAuthenticationFailure) {
+		t.Errorf("computeUSMMAC wrong digest len = %v, want ErrAuthenticationFailure", err)
+	}
+	if _, err := decryptDES(key[:16], make([]byte, 8), nil); !errors.Is(err, ErrDecryptionFailure) {
+		t.Errorf("decryptDES empty ciphertext = %v, want ErrDecryptionFailure", err)
+	}
+	if _, err := decryptDES(key[:16], make([]byte, 8), make([]byte, 7)); !errors.Is(err, ErrDecryptionFailure) {
+		t.Errorf("decryptDES 7-byte ciphertext = %v, want ErrDecryptionFailure", err)
 	}
 }
 

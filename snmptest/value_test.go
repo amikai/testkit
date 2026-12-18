@@ -170,10 +170,18 @@ func TestVarBindClone(t *testing.T) {
 	}
 	cp := vb.Clone()
 	cp.OID[0] = 2
+	cp.Value.bytesVal[0] = 'X'
 	if vb.OID[0] != 1 {
 		t.Fatal("VarBind.Clone aliased OID")
 	}
-	if !cp.Value.Equal(vb.Value) {
-		t.Fatal("VarBind.Clone value mismatch")
+	if vb.Value.String() != "hello" {
+		t.Fatalf("VarBind.Clone aliased Value bytes: got %q", vb.Value.String())
+	}
+
+	oidVal := OIDValue(MustParseOID("1.3.6.1.4.1"))
+	oidCp := oidVal.Clone()
+	oidCp.oidVal[0] = 2
+	if oidVal.String() != "1.3.6.1.4.1" {
+		t.Fatalf("Value.Clone aliased OIDValue: got %q", oidVal.String())
 	}
 }
