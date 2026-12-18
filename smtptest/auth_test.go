@@ -136,6 +136,18 @@ func TestAuthCRAMMD5(t *testing.T) {
 	_, w := newAuthServer(t)
 	w.cmd("AUTH CRAM-MD5 "+b64("alice x"), 501)
 
+	for _, bad := range []string{
+		"nospace",
+		"alice abcd",
+		"alice zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+	} {
+		_ = unb64(t, w.cmd("AUTH CRAM-MD5", 334))
+		w.cmd(b64(bad), 501)
+	}
+
+	_ = unb64(t, w.cmd("AUTH CRAM-MD5", 334))
+	w.cmd(b64(" 0123456789abcdef0123456789abcdef"), 535)
+
 	chal := unb64(t, w.cmd("AUTH CRAM-MD5", 334))
 	if !regexp.MustCompile(`^<\d+\.\d+@localhost>$`).MatchString(chal) {
 		t.Fatalf("challenge = %q", chal)
@@ -226,6 +238,8 @@ func TestAuthCommandErrors(t *testing.T) {
 	})
 	t.Run("ContinuationTooLong", func(t *testing.T) {
 		_, w := newAuthServer(t)
+		w.cmd("AUTH LOGIN "+b64("alice"), 334)
+		w.cmd(strings.Repeat("B", 12288), 535)
 		w.cmd("AUTH PLAIN", 334)
 		if msg := w.cmd(strings.Repeat("A", 12289), 500); !strings.HasPrefix(msg, "5.5.6") {
 			t.Fatalf("reply = %q", msg)
@@ -233,6 +247,14 @@ func TestAuthCommandErrors(t *testing.T) {
 		w.cmd("NOOP", 250)
 		w.cmd("AUTH PLAIN", 334)
 		w.cmd(b64("\x00alice\x00s3cret"), 235)
+	})
+	t.Run("DisconnectDuringContinuation", func(t *testing.T) {
+		srv, w := newAuthServer(t)
+		w.cmd("AUTH LOGIN", 334)
+		_ = w.conn.Close()
+
+		w2 := greet(t, srv)
+		w2.cmd("NOOP", 250)
 	})
 }
 

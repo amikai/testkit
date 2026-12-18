@@ -300,6 +300,26 @@ func TestCommandLineTooLongContinues(t *testing.T) {
 	}
 	w.cmd(mail(512+26+1), 500)
 	w.cmd(mail(512+26), 250)
+	w.cmd("RSET", 250)
+
+	srv.SetUser("alice", "pw")
+	w.cmd("EHLO client.test", 250)
+	w.cmd("AUTH PLAIN "+b64("\x00alice\x00pw"), 235)
+
+	mailAuth := func(n int) string {
+		const frame = len("MAIL FROM:<a@> AUTH=<>\r\n")
+		return "MAIL FROM:<a@" + strings.Repeat("x", n-frame) + "> AUTH=<>"
+	}
+	w.cmd(mailAuth(512+500+1), 500)
+	w.cmd(mailAuth(512+500), 250)
+	w.cmd("RSET", 250)
+
+	mailBoth := func(n int) string {
+		const frame = len("MAIL FROM:<a@> SIZE=1 AUTH=<>\r\n")
+		return "MAIL FROM:<a@" + strings.Repeat("x", n-frame) + "> SIZE=1 AUTH=<>"
+	}
+	w.cmd(mailBoth(512+26+500+1), 500)
+	w.cmd(mailBoth(512+26+500), 250)
 }
 
 func TestMailParameterAllowanceIgnoresQuotedLocalPart(t *testing.T) {
@@ -379,19 +399,19 @@ func TestMessageSizeLimit(t *testing.T) {
 	w.cmd("MAIL FROM:<a@example.com> SIZE=", 501)
 	w.cmd("MAIL FROM:<a@example.com> SIZE=12a", 501)
 
-	w.sendMessage("a@example.com", "b@example.com", strings.Repeat("0123456789\r\n", 9)+".\r\n", 552)
+	w.sendMessage("a@example.com", "b@example.com", strings.Repeat("01234567\r\n", 9)+"012345678\r\n.\r\n", 552)
 	w.cmd("RCPT TO:<b@example.com>", 503)
 	if srv.Count() != 0 {
-		t.Fatalf("oversized message captured")
+		t.Fatalf("oversized 101-byte message captured")
 	}
 
 	w.cmd("MAIL FROM:<a@example.com> SIZE=100", 250)
 	w.cmd("RCPT TO:<b@example.com>", 250)
 	w.cmd("DATA", 354)
-	w.send(strings.Repeat("0123456789\r\n", 8) + ".\r\n")
+	w.send(strings.Repeat("01234567\r\n", 10) + ".\r\n")
 	w.expect(250)
-	if srv.Count() != 1 {
-		t.Fatalf("Count = %d, want 1", srv.Count())
+	if srv.Count() != 1 || len(srv.Messages()[0].Data) != 100 {
+		t.Fatalf("Count = %d, len = %d, want 1 and 100", srv.Count(), len(srv.Messages()[0].Data))
 	}
 }
 
@@ -402,6 +422,13 @@ func TestMailParameters(t *testing.T) {
 	w.cmd("MAIL FROM:<a@example.com> BODY=7BIT BODY=7BIT", 501)
 	w.cmd("MAIL FROM:<a@example.com> body=binarymime", 501)
 	w.cmd("MAIL FROM:<a@example.com> AUTH=<>", 555)
+	w.cmd("MAIL X", 501)
+	w.cmd("MAIL FROM:", 501)
+	w.cmd("MAIL FROM:   ", 501)
+	w.cmd("MAIL FROM:<", 501)
+	w.cmd("MAIL FROM:< ", 501)
+	w.cmd("MAIL FROM:<unclosed@example.com", 501)
+	w.cmd(`MAIL FROM:<"unclosed\"@example.com>`, 501)
 	w.cmd("MAIL FROM:a@example.com", 501)
 	w.cmd("MAIL FROM:<no-at-sign>", 501)
 	w.cmd("MAIL FROM:<a@example.com>junk", 501)
@@ -417,6 +444,7 @@ func TestMailParameters(t *testing.T) {
 	w.cmd("RCPT TO:<>", 501)
 	w.cmd("RCPT TO:<not-an-address>", 501)
 	w.cmd(`RCPT TO:<"odd>local"@example.com>`, 250)
+	w.cmd(`RCPT TO:<"esc\"quote"@example.com>`, 250)
 }
 
 func TestMailAuthParameterWhenOffered(t *testing.T) {
@@ -424,10 +452,31 @@ func TestMailAuthParameterWhenOffered(t *testing.T) {
 	srv.SetUser("alice", "pw")
 	w := greet(t, srv)
 	w.cmd("AUTH PLAIN AGFsaWNlAHB3", 235)
-	w.cmd("MAIL FROM:<a@example.com> AUTH=not=xtext", 501)
-	w.cmd("MAIL FROM:<a@example.com> AUTH=alice+40example.com", 250)
-	w.cmd("RSET", 250)
-	w.cmd("MAIL FROM:<a@example.com> AUTH=<>", 250)
+	for _, bad := range []string{
+		"",
+		"not=xtext",
+		"+",
+		"+0",
+		"+0/",
+		"+:0",
+		"+@A",
+		"+G0",
+		"+0G",
+		"+af",
+		"a\x1fb",
+		"a\x7fb",
+	} {
+		w.cmd("MAIL FROM:<a@example.com> AUTH="+bad, 501)
+	}
+	for _, good := range []string{
+		"alice+40example.com",
+		"!~",
+		"+00+09+AF",
+		"<>",
+	} {
+		w.cmd("MAIL FROM:<a@example.com> AUTH="+good, 250)
+		w.cmd("RSET", 250)
+	}
 }
 
 func TestSTARTTLSInjectionDefense(t *testing.T) {
@@ -612,16 +661,35 @@ func TestAuthInTransactionBeforeRequireTLSGate(t *testing.T) {
 
 func TestTLSHandshakeFailureCloses(t *testing.T) {
 	t.Run("Implicit", func(t *testing.T) {
-		srv := smtptest.NewTestTLSServer(t)
+		ft := newFakeTB(t)
+		srv := smtptest.NewTestTLSServer(ft)
 		w := dialWire(t, srv)
 		w.send("EHLO client.test\r\n")
 		w.expectClosed()
+		srv.Close()
+		if !slicesContainsSubstr(ft.logged(), "TLS handshake failed on connection") {
+			t.Fatalf("missing TLS handshake failure log in %q", ft.logged())
+		}
 	})
 	t.Run("STARTTLS", func(t *testing.T) {
-		srv := smtptest.NewTestSTARTTLSServer(t)
+		ft := newFakeTB(t)
+		srv := smtptest.NewTestSTARTTLSServer(ft)
 		w := greet(t, srv)
 		w.cmd("STARTTLS", 220)
 		w.send("EHLO client.test\r\n")
 		w.expectClosed()
+		srv.Close()
+		if !slicesContainsSubstr(ft.logged(), "TLS handshake failed on connection") {
+			t.Fatalf("missing TLS handshake failure log in %q", ft.logged())
+		}
 	})
+}
+
+func slicesContainsSubstr(lines []string, sub string) bool {
+	for _, l := range lines {
+		if strings.Contains(l, sub) {
+			return true
+		}
+	}
+	return false
 }

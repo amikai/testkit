@@ -62,7 +62,7 @@ func TestTranscriptLoggedOnFailure(t *testing.T) {
 				w.cmd("DATA", 354)
 				w.send("Subject: private body\r\n\r\n.\r\n")
 				w.expect(250)
-				w.cmd("VRFY a\x01b", 252)
+				w.cmd("VRFY a\x01b\x7fc", 252)
 				w.send("NO\rOP\r\n")
 				w.expect(500)
 				w.expectClosed()
@@ -81,7 +81,7 @@ func TestTranscriptLoggedOnFailure(t *testing.T) {
 				"S: 354 ",
 				"C: [message data: 2 lines, 25 bytes]",
 				"S: 250 2.0.0 Ok: queued",
-				`C: VRFY a\x01b`,
+				`C: VRFY a\x01b\x7fc`,
 				"S: 252 ",
 				"C: [bare CR or LF]",
 				"S: 500 5.5.2 Bare CR or LF not allowed",
@@ -370,6 +370,29 @@ func TestTranscriptTruncated(t *testing.T) {
 	if want := "C: NOOP " + last + "\n" + ok + marker + "\n"; !strings.HasSuffix(tr, want) {
 		t.Fatalf("transcript does not end with the last fitting NOOP and the marker: ...%q", tr[max(0, len(tr)-80):])
 	}
+
+	// Overflowing the reserved budget by 1 byte must truncate one entry earlier.
+	ft2 := newFakeTB(t)
+	srv2 := smtptest.NewTestServer(ft2)
+	w2 := dialWire(t, srv2)
+	w2.expect(220)
+	room2 := limit - len(marker+"\n") - len(greeting)
+	for room2-pair(full) > pair("z") {
+		w2.cmd("NOOP "+full, 250)
+		room2 -= pair(full)
+	}
+	overByOne := strings.Repeat("y", room2-pair("")+1)
+	w2.cmd("NOOP "+overByOne, 250)
+	w2.cmd("QUIT", 221)
+
+	got2, _ := failAndCollect(ft2, true)
+	tr2 := got2[1] + "\n"
+	if wantLen := limit - len(ok) + 1; len(tr2) != wantLen {
+		t.Fatalf("1-byte overflow transcript is %d bytes, want %d", len(tr2), wantLen)
+	}
+	if want := "C: NOOP " + overByOne + "\n" + marker + "\n"; !strings.HasSuffix(tr2, want) {
+		t.Fatalf("1-byte overflow transcript suffix = ...%q", tr2[max(0, len(tr2)-80):])
+	}
 }
 
 func TestTranscriptKeepsRecentConnections(t *testing.T) {
@@ -405,6 +428,7 @@ func TestTranscriptMasksMailAuthValues(t *testing.T) {
 	w.cmd("MAIL FROM:<a@example.com>\tx=y,aUtH=other-sentinel z", 501)
 	w.cmd("MAIL FROM:<a@example.com AUTH=bracket-sentinel>", 501)
 	w.cmd("MAIL FROM:<a@example.com\tAUTH=tab-sentinel>", 501)
+	w.cmd("MAIL FROM:<a@example.com> AUTH=", 555)
 	w.cmd("QUIT", 221)
 
 	tr := failAndAssertHidden(t, ft, "quoted-sentinel", "alice", "review-sentinel", "other-sentinel", "bracket-sentinel", "tab-sentinel")
@@ -414,6 +438,7 @@ func TestTranscriptMasksMailAuthValues(t *testing.T) {
 		`C: MAIL FROM:<a@example.com>\x09x=y,AUTH=<redacted> z`,
 		`C: MAIL FROM:<a@example.com AUTH=<redacted>`,
 		`C: MAIL FROM:<a@example.com\x09AUTH=<redacted>`,
+		`C: MAIL FROM:<a@example.com> AUTH=<redacted>`,
 	)
 }
 
@@ -527,7 +552,7 @@ func TestTranscriptQuarantineIgnoresHookVerbRewrite(t *testing.T) {
 }
 
 func TestTranscriptQuarantineMalformedAuthAndData(t *testing.T) {
-	for _, verb := range []string{"DATA\t", "DATA\t ", "dataX", "DATA\u00a0", "AUTHX", " DATA", "\tDATA", " AUTH LOGIN"} {
+	for _, verb := range []string{"DATA\t", "DATA\t ", "dataX", "DATA\u00a0", "AUTHX", " DATA", "\tDATA", " AUTH", " AUTH LOGIN"} {
 		t.Run(fmt.Sprintf("%q", verb), func(t *testing.T) {
 			ft := newFakeTB(t)
 			srv := smtptest.NewTestServer(ft)
@@ -567,7 +592,11 @@ func TestTranscriptQuarantineOverlongMessageLine(t *testing.T) {
 			w.expect(554)
 			w.expect(250)
 			tr := failAndAssertHidden(t, ft, "sentinel.test")
-			assertEntries(t, tr, "S: 554 5.6.0 Message line too long", "C: [", "S: 250 [text redacted]")
+			wantDataEntry := "C: [message data: 1 lines, 1202 bytes]"
+			if name == "AfterUnstuffed" {
+				wantDataEntry = "C: [message data: 1 lines, 1003 bytes]"
+			}
+			assertEntries(t, tr, wantDataEntry, "S: 554 5.6.0 Message line too long", "C: [", "S: 250 [text redacted]")
 			if !strings.Contains(tr, "redacted after over-long line") {
 				t.Fatalf("transcript lacks quarantine reason:\n%s", tr)
 			}

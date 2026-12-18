@@ -1,14 +1,22 @@
 package smtptest_test
 
 import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"errors"
+	"math/big"
 	"net"
 	"net/smtp"
 	"net/textproto"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -648,6 +656,456 @@ func TestCertificateOnlyForGeneratedTLS(t *testing.T) {
 	cert := srv.Certificate()
 	if cert == nil || cert.VerifyHostname("127.0.0.1") != nil || cert.VerifyHostname("localhost") != nil {
 		t.Fatalf("Certificate = %v", cert)
+	}
+	host, _, err := net.SplitHostPort(srv.Addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := srv.ClientTLSConfig().ServerName; got != host {
+		t.Fatalf("ClientTLSConfig().ServerName = %q, want %q", got, host)
+	}
+
+	customCert, _ := makeSelfSignedCert(t)
+	for name, cfg := range map[string]*tls.Config{
+		"Certificates": {Certificates: []tls.Certificate{customCert}},
+		"GetCertificate": {GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+			return &customCert, nil
+		}},
+		"GetConfigForClient": {GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) {
+			return &tls.Config{Certificates: []tls.Certificate{customCert}}, nil
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := smtptest.NewUnstartedServer()
+			s.Listener = wiretest.NewPipeListener()
+			s.TLS = cfg
+			s.StartTLS()
+			defer s.Close()
+			if s.Certificate() != nil || s.ClientTLSConfig() != nil {
+				t.Fatalf("caller-supplied %s produced generated Certificate/ClientTLSConfig", name)
+			}
+		})
+	}
+}
+
+func makeSelfSignedCert(t *testing.T) (tls.Certificate, *x509.Certificate) {
+	t.Helper()
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "localhost"},
+		NotBefore:             time.Date(1970, 1, 1, 0, 0, 0, 0, time.UTC),
+		NotAfter:              time.Date(2084, 1, 1, 0, 0, 0, 0, time.UTC),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+		DNSNames:              []string{"localhost"},
+		IPAddresses:           []net.IP{net.IPv4(127, 0, 0, 1), net.IPv6loopback},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: priv, Leaf: leaf}, leaf
+}
+
+func TestMTLSMessagePeerCertsSnapshotDetached(t *testing.T) {
+	srvCert, srvLeaf := makeSelfSignedCert(t)
+	cliCert, cliLeaf := makeSelfSignedCert(t)
+
+	clientCAPool := x509.NewCertPool()
+	clientCAPool.AddCert(cliLeaf)
+	serverRootPool := x509.NewCertPool()
+	serverRootPool.AddCert(srvLeaf)
+
+	ln := wiretest.NewPipeListener()
+	srv := smtptest.NewUnstartedServer()
+	srv.Listener = ln
+	srv.TLS = &tls.Config{
+		Certificates: []tls.Certificate{srvCert},
+		ClientCAs:    clientCAPool,
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+	}
+	srv.StartTLS()
+	defer srv.Close()
+
+	raw, err := ln.DialContext(t.Context(), "tcp", srv.Addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tc := tls.Client(raw, &tls.Config{
+		RootCAs:      serverRootPool,
+		ServerName:   "localhost",
+		Certificates: []tls.Certificate{cliCert},
+	})
+	c, err := smtp.NewClient(tc, "localhost")
+	if err != nil {
+		t.Fatal(err)
+	}
+	deliver(t, c, "a@example.com", "b@example.com", "mtls\r\n")
+	_ = c.Quit()
+
+	snap := srv.Messages()
+	if len(snap) != 1 || len(snap[0].TLS.PeerCertificates) == 0 || len(snap[0].TLS.VerifiedChains) == 0 {
+		t.Fatalf("missing mTLS PeerCertificates/VerifiedChains: %+v", snap)
+	}
+	snap[0].TLS.PeerCertificates[0] = nil
+	snap[0].TLS.VerifiedChains[0][0] = nil
+
+	again := srv.Messages()
+	if again[0].TLS.PeerCertificates[0] == nil || again[0].TLS.VerifiedChains[0][0] == nil {
+		t.Fatal("mutating PeerCertificates/VerifiedChains mutated later snapshots")
+	}
+}
+
+func TestHookReplyBoundariesGenericTextAndExchangeTLS(t *testing.T) {
+	t.Run("ValidBoundariesAndGenericText", func(t *testing.T) {
+		for _, tc := range []struct {
+			code       int
+			wantText   string
+			wantCloses bool
+		}{
+			{200, "OK", true},
+			{354, "Continue", true},
+			{451, "Temporary failure", false},
+			{599, "Permanent failure", false},
+		} {
+			srv := smtptest.NewTestServer(t)
+			srv.SetOnExchange(func(ex *smtptest.Exchange) {
+				if ex.Verb == "NOOP" {
+					ex.Respond(tc.code)
+				}
+			})
+			w := greet(t, srv)
+			if got := w.cmd("NOOP", tc.code); got != tc.wantText {
+				t.Fatalf("Respond(%d) text = %q, want %q", tc.code, got, tc.wantText)
+			}
+			if tc.wantCloses {
+				w.expectClosed()
+			} else {
+				w.cmd("RSET", 250)
+			}
+		}
+	})
+
+	t.Run("InvalidBoundaries", func(t *testing.T) {
+		for _, tc := range []struct {
+			fn      func(*smtptest.Exchange)
+			wantErr string
+		}{
+			{func(ex *smtptest.Exchange) { ex.Respond(199) }, "invalid reply code 199"},
+			{func(ex *smtptest.Exchange) { ex.Respond(600) }, "invalid reply code 600"},
+			{func(ex *smtptest.Exchange) { ex.Respond(250, "bad\nline") }, "contains CR or LF"},
+		} {
+			ft := newFakeTB(t)
+			srv := smtptest.NewTestServer(ft)
+			srv.SetOnExchange(func(ex *smtptest.Exchange) {
+				if ex.Verb == "NOOP" {
+					tc.fn(ex)
+				}
+			})
+			w := greet(t, srv)
+			w.send("NOOP\r\n")
+			w.expectClosed()
+			srv.Close()
+			if !ft.hasError(tc.wantErr) {
+				t.Fatalf("missing validation error %q on fakeTB", tc.wantErr)
+			}
+		}
+	})
+
+	t.Run("ExchangeTLSAcrossSTARTTLS", func(t *testing.T) {
+		srv := smtptest.NewTestSTARTTLSServer(t)
+		var mu sync.Mutex
+		var tlsFlags []bool
+		srv.SetOnExchange(func(ex *smtptest.Exchange) {
+			mu.Lock()
+			tlsFlags = append(tlsFlags, ex.TLS)
+			mu.Unlock()
+		})
+		w := greet(t, srv)
+		w.cmd("STARTTLS", 220)
+		w.startTLS(srv.ClientTLSConfig())
+		w.cmd("EHLO secure.test", 250)
+		w.cmd("QUIT", 221)
+
+		mu.Lock()
+		defer mu.Unlock()
+		want := []bool{false, false, false, true, true}
+		if !slices.Equal(tlsFlags, want) {
+			t.Fatalf("Exchange.TLS sequence = %v, want %v", tlsFlags, want)
+		}
+	})
+}
+
+func TestWaitAndWaitForEdgeCases(t *testing.T) {
+	t.Run("ZeroValueServerAndWaitCancellation", func(t *testing.T) {
+		ln := wiretest.NewPipeListener()
+		srv := &smtptest.Server{Listener: ln}
+		preCtx, preCancel := context.WithCancel(t.Context())
+		preCancel()
+		if msgs, err := srv.Wait(preCtx, 1); !errors.Is(err, context.Canceled) || len(msgs) != 0 {
+			t.Fatalf("pre-Start Wait = (%v, %v), want (empty, Canceled)", msgs, err)
+		}
+
+		srv.Start()
+		defer srv.Close()
+
+		conn, err := ln.DialContext(t.Context(), "tcp", srv.Addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := newWire(t, conn)
+		w.expect(220)
+		w.cmd("EHLO client.test", 250)
+		w.sendMessage("a@example.com", "b@example.com", "one\r\n.\r\n", 250)
+
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		msgs, err := srv.Wait(ctx, 2)
+		if !errors.Is(err, context.Canceled) || len(msgs) != 1 {
+			t.Fatalf("Wait(2) on canceled ctx = (len %d, %v), want (1, Canceled)", len(msgs), err)
+		}
+
+		// A Wait started before Start, plus two concurrent Wait callers blocked
+		// simultaneously, must all wake up when the first message arrives.
+		ln2 := wiretest.NewPipeListener()
+		srv2 := smtptest.NewUnstartedServer()
+		srv2.Listener = ln2
+		waitErrs := make(chan error, 2)
+		ready := make(chan struct{}, 2)
+		for range 2 {
+			go func() {
+				ready <- struct{}{}
+				got, err := srv2.Wait(waitCtx(t), 1)
+				if err == nil && len(got) != 1 {
+					err = errors.New("unexpected message count")
+				}
+				waitErrs <- err
+			}()
+		}
+		<-ready
+		<-ready
+		time.Sleep(5 * time.Millisecond)
+		srv2.Start()
+		defer srv2.Close()
+
+		conn2, err := ln2.DialContext(t.Context(), "tcp", srv2.Addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w2 := newWire(t, conn2)
+		w2.expect(220)
+		w2.cmd("EHLO client.test", 250)
+		w2.sendMessage("a@example.com", "b@example.com", "wake\r\n.\r\n", 250)
+		for range 2 {
+			if err := <-waitErrs; err != nil {
+				t.Fatalf("concurrent pre-Start Wait failed: %v", err)
+			}
+		}
+	})
+
+	t.Run("WaitForIncrementalBatchesAndConcurrentReset", func(t *testing.T) {
+		ln := wiretest.NewPipeListener()
+		srv := smtptest.NewUnstartedServer()
+		srv.Listener = ln
+		srv.Start()
+		defer srv.Close()
+
+		conn, err := ln.DialContext(t.Context(), "tcp", srv.Addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := newWire(t, conn)
+		w.expect(220)
+		w.cmd("EHLO client.test", 250)
+		w.sendMessage("first@example.com", "b@example.com", "1\r\n.\r\n", 250)
+
+		// Match null reverse-path (From == ""); zero-value Message also has From == "",
+		// so mis-sizing batch in WaitFor would return a phantom Seq == 0 Message.
+		firstScanned := make(chan struct{})
+		resCh := make(chan smtptest.Message, 1)
+		errCh := make(chan error, 1)
+		var calls atomic.Int32
+		go func() {
+			m, err := srv.WaitFor(waitCtx(t), func(m smtptest.Message) bool {
+				if calls.Add(1) == 1 {
+					close(firstScanned)
+				}
+				return m.From == ""
+			})
+			if err != nil {
+				errCh <- err
+				return
+			}
+			resCh <- m
+		}()
+
+		<-firstScanned
+		w.sendMessage("second@example.com", "b@example.com", "2\r\n.\r\n", 250)
+		for calls.Load() < 2 {
+			time.Sleep(time.Millisecond)
+		}
+		srv.Reset()
+		w.cmd("MAIL FROM:<>", 250)
+		w.cmd("RCPT TO:<b@example.com>", 250)
+		w.cmd("DATA", 354)
+		w.send("bounce\r\n.\r\n")
+		w.expect(250)
+
+		select {
+		case err := <-errCh:
+			t.Fatal(err)
+		case got := <-resCh:
+			if got.Seq != 3 || got.From != "" || string(got.Data) != "bounce\r\n" {
+				t.Fatalf("WaitFor = %+v, want Seq=3 bounce", got)
+			}
+		}
+	})
+
+	t.Run("ConcurrentCloseWaitsForInFlightSession", func(t *testing.T) {
+		ln := wiretest.NewPipeListener()
+		srv := smtptest.NewUnstartedServer()
+		srv.Listener = ln
+		inHook := make(chan struct{})
+		releaseHook := make(chan struct{})
+		var hookDone atomic.Bool
+		srv.SetOnExchange(func(ex *smtptest.Exchange) {
+			if ex.Stage == smtptest.StageGreeting {
+				close(inHook)
+				<-releaseHook
+				hookDone.Store(true)
+			}
+		})
+		srv.Start()
+
+		conn, err := ln.DialContext(t.Context(), "tcp", srv.Addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		<-inHook
+
+		firstCloseStarted := make(chan struct{})
+		go func() {
+			close(firstCloseStarted)
+			srv.Close()
+		}()
+		<-firstCloseStarted
+		time.Sleep(5 * time.Millisecond)
+
+		secondCloseDone := make(chan bool, 1)
+		go func() {
+			srv.Close()
+			secondCloseDone <- hookDone.Load()
+		}()
+
+		select {
+		case <-secondCloseDone:
+			t.Fatal("second Close returned while OnExchange goroutine was still running")
+		case <-time.After(10 * time.Millisecond):
+		}
+		close(releaseHook)
+		if finished := <-secondCloseDone; !finished {
+			t.Fatal("second Close returned before hook completed")
+		}
+	})
+
+	t.Run("AcceptFailureAbortsWaitAndWaitFor", func(t *testing.T) {
+		errAccept := errors.New("synthetic accept failure")
+		fl := &failingAcceptListener{err: errAccept, addr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 2525}}
+		s2 := smtptest.NewUnstartedServer()
+		s2.Listener = fl
+		s2.Start()
+		defer s2.Close()
+
+		if _, err := s2.Wait(waitCtx(t), 1); !errors.Is(err, errAccept) {
+			t.Fatalf("Wait on accept failure = %v, want %v", err, errAccept)
+		}
+		if _, err := s2.WaitFor(waitCtx(t), func(smtptest.Message) bool { return true }); !errors.Is(err, errAccept) {
+			t.Fatalf("WaitFor on accept failure = %v, want %v", err, errAccept)
+		}
+	})
+}
+
+type failingAcceptListener struct {
+	err  error
+	addr net.Addr
+}
+
+func (l *failingAcceptListener) Accept() (net.Conn, error) { return nil, l.err }
+func (l *failingAcceptListener) Close() error              { return nil }
+func (l *failingAcceptListener) Addr() net.Addr            { return l.addr }
+
+type stringAddr string
+
+func (a stringAddr) Network() string { return "custom" }
+func (a stringAddr) String() string  { return string(a) }
+
+type customAddrListener struct {
+	*wiretest.PipeListener
+	localAddr  net.Addr
+	remoteAddr net.Addr
+}
+
+func (l customAddrListener) Addr() net.Addr { return l.localAddr }
+
+func (l customAddrListener) Accept() (net.Conn, error) {
+	c, err := l.PipeListener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return customAddrConn{Conn: c, remote: l.remoteAddr}, nil
+}
+
+type customAddrConn struct {
+	net.Conn
+	remote net.Addr
+}
+
+func (c customAddrConn) RemoteAddr() net.Addr { return c.remote }
+
+func TestUnspecifiedListenerAddrRewritingAndNilRemoteAddr(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		local    net.Addr
+		remote   net.Addr
+		wantAddr string
+	}{
+		{"TCPv4Unspecified", &net.TCPAddr{IP: net.IPv4zero, Port: 2525}, nil, "127.0.0.1:2525"},
+		{"TCPv6Unspecified", &net.TCPAddr{IP: net.IPv6unspecified, Port: 2526}, (*net.TCPAddr)(nil), "[::1]:2526"},
+		{"CustomStringUnspecified", stringAddr("0.0.0.0:2527"), stringAddr("custom-peer"), "127.0.0.1:2527"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pipeLn := wiretest.NewPipeListener()
+			srv := smtptest.NewUnstartedServer()
+			srv.Listener = customAddrListener{PipeListener: pipeLn, localAddr: tc.local, remoteAddr: tc.remote}
+			srv.Start()
+			defer srv.Close()
+
+			if srv.Addr != tc.wantAddr {
+				t.Fatalf("Server.Addr = %q, want %q", srv.Addr, tc.wantAddr)
+			}
+			conn, err := pipeLn.DialContext(t.Context(), "tcp", srv.Addr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			w := newWire(t, conn)
+			w.expect(220)
+			w.cmd("EHLO client.test", 250)
+			w.sendMessage("a@example.com", "b@example.com", "x\r\n.\r\n", 250)
+			if srv.Count() != 1 {
+				t.Fatalf("Count = %d, want 1", srv.Count())
+			}
+		})
 	}
 }
 
