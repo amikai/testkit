@@ -11,7 +11,7 @@ Checks the concurrent session and datastore protocol of `netconftest` with TLA+ 
 
 - **Pinned covered-file SHA-256 digests (LF-normalized, enforced in CI via `--strict-drift`):**
   - `netconftest/server.go`: `0daf1ca67c355e6c4b176be5b5234f21f1f03a33cf71487005ea71ba17888faf` (`(*Server).Close`, `(*Server).SetConfig`, `(*Server).Config`, `(*Server).Notify`, `(*Server).RPCs`, `(*Server).WaitRPC`)
-  - `netconftest/session.go`: `aa6e89c0c08c6b4195e45ebf3e8bccc7e1bc620197ca619e67158df75bbd0bfa` (`type session`, `type chanMutex`, `(*Server).runSession`, `(*Server).endSession`, `(*session).teardownLocked`, `(*Server).releaseLocksLocked`, `(*Server).unlockLocked`, `(*session).handleMessage`, `(*session).handleParseError`, `(*session).respond`, `(*session).abortWith`, `(*session).queueNotificationLocked`, `(*session).deliverNotifications`, `(*session).sleep`)
+  - `netconftest/session.go`: `e363d98fa816903bda74d6a6e7de184acc725fe280b7a08cf260504917c998c8` (`type session`, `type chanMutex`, `(*Server).runSession`, `(*Server).endSession`, `(*session).teardownLocked`, `(*Server).releaseLocksLocked`, `(*Server).unlockLocked`, `(*session).handleMessage`, `(*session).handleParseError`, `(*session).respond`, `(*session).abortWith`, `(*session).queueNotificationLocked`, `(*session).deliverNotifications`, `(*session).sleep`)
   - `netconftest/ops.go`: `3e75e25af8efaa5ac189e38bc440e6e00d3863442a61a2ed660e09ff3f0a18d1` (`(*session).builtinLocked`, `(*session).killSessionLocked`, `(*session).writableLocked`, `(*session).notLockedByOtherLocked`)
 
 Check whether covered files drifted from the pinned model digests (CI runs `--thorough --strict-drift`):
