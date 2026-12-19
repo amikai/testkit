@@ -11,13 +11,23 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Check out code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install golang
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
           cache-dependency-path: test/go.sum
+
+      - name: Cache pinned TLA+ tools
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/testkit-tla
+          key: tla2tools-v1.7.4
+
+      - name: Verify NETCONF TLA+ session protocol model
+        run: |
+          go run ./.agents/skills/netconftest-session-protocol/scripts/check.go --thorough --strict-drift
 
       - name: Test and lint
         run: |

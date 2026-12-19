@@ -9,16 +9,15 @@ Checks the concurrent session and datastore protocol of `netconftest` with TLA+ 
 
 ## Coverage and Sync Record
 
-- **Sync commit:** `44bef11ee5e4cfa593425d8ca424c000035ab4df`
-- **Covered files and functions:**
-  - `netconftest/server.go`: `(*Server).Close`, `(*Server).SetConfig`, `(*Server).Config`, `(*Server).Notify`, `(*Server).RPCs`, `(*Server).WaitRPC`
-  - `netconftest/session.go`: `type session`, `type chanMutex`, `(*Server).runSession`, `(*Server).endSession`, `(*session).teardownLocked`, `(*Server).releaseLocksLocked`, `(*Server).unlockLocked`, `(*session).handleMessage`, `(*session).handleParseError`, `(*session).respond`, `(*session).abortWith`, `(*session).queueNotificationLocked`, `(*session).deliverNotifications`, `(*session).sleep`
-  - `netconftest/ops.go`: `(*session).builtinLocked` (`lock`, `unlock`, `edit-config`, `copy-config`, `commit`, `discard-changes`, `create-subscription`, `close-session`, `kill-session`), `(*session).killSessionLocked`, `(*session).writableLocked`, `(*session).notLockedByOtherLocked`
+- **Pinned covered-file SHA-256 digests (LF-normalized, enforced in CI via `--strict-drift`):**
+  - `netconftest/server.go`: `0daf1ca67c355e6c4b176be5b5234f21f1f03a33cf71487005ea71ba17888faf` (`(*Server).Close`, `(*Server).SetConfig`, `(*Server).Config`, `(*Server).Notify`, `(*Server).RPCs`, `(*Server).WaitRPC`)
+  - `netconftest/session.go`: `aa6e89c0c08c6b4195e45ebf3e8bccc7e1bc620197ca619e67158df75bbd0bfa` (`type session`, `type chanMutex`, `(*Server).runSession`, `(*Server).endSession`, `(*session).teardownLocked`, `(*Server).releaseLocksLocked`, `(*Server).unlockLocked`, `(*session).handleMessage`, `(*session).handleParseError`, `(*session).respond`, `(*session).abortWith`, `(*session).queueNotificationLocked`, `(*session).deliverNotifications`, `(*session).sleep`)
+  - `netconftest/ops.go`: `3e75e25af8efaa5ac189e38bc440e6e00d3863442a61a2ed660e09ff3f0a18d1` (`(*session).builtinLocked`, `(*session).killSessionLocked`, `(*session).writableLocked`, `(*session).notLockedByOtherLocked`)
 
-Check whether a change touches covered code:
+Check whether covered files drifted from the pinned model digests (CI runs `--thorough --strict-drift`):
 
 ```sh
-git diff 44bef11ee5e4cfa593425d8ca424c000035ab4df -- netconftest/server.go netconftest/session.go netconftest/ops.go
+go run ./.agents/skills/netconftest-session-protocol/scripts/check.go --strict-drift
 ```
 
 ## Run the Check
@@ -65,4 +64,4 @@ Then run `/statechart` on `/tmp/netconf-tla-stage/NetconfSessionProtocol.tla` (u
 1. Read the shortest counterexample path with `/statechart`.
 2. Replay each step of the counterexample against the real Go server inside `netconftest/formal_test.go` or a `synctest.Test` in `netconftest/synctest_test.go` using `wiretest.NewPipeListener` (or `wiretest.WrapListener` for outbound write delays).
 3. If the Go test reproduces the bad wire order, leaked lock, dirty candidate, recorded interrupted RPC, or `synctest` deadlock, the defect is in product code. Report or fix the root cause in `netconftest`.
-4. If the Go code rejects or prevents the transition because of a new guard or changed lock structure not yet captured by `check.go` or `NetconfSessionProtocol.tla`, update `scripts/check.go` and `model/NetconfSessionProtocol.tla` so every indivisible step matches the new Go critical sections, rerun `--thorough`, verify each invariant still fails when its guard is broken, and only then update `syncCommit` in both `SKILL.md` and `scripts/check.go` (and `syncCommit` in `SKILL.md` must match `scripts/check.go`).
+4. If the Go code rejects or prevents the transition because of a new guard or changed lock structure not yet captured by `check.go` or `NetconfSessionProtocol.tla`, update `scripts/check.go` and `model/NetconfSessionProtocol.tla` so every indivisible step matches the new Go critical sections, rerun `--thorough`, verify each invariant still fails when its guard is broken, and only then update the pinned SHA-256 digests in both `SKILL.md` and `scripts/check.go` (so `--thorough --strict-drift` passes).

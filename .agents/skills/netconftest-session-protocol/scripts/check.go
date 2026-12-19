@@ -23,17 +23,20 @@ import (
 )
 
 const (
-	syncCommit = "44bef11ee5e4cfa593425d8ca424c000035ab4df"
-
 	tlaVersion = "1.7.4"
 	tlaURL     = "https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar"
 	tlaSHA256  = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
 )
 
-var coveredFiles = []string{
-	"netconftest/server.go",
-	"netconftest/session.go",
-	"netconftest/ops.go",
+type coveredFile struct {
+	path   string
+	sha256 string
+}
+
+var coveredFiles = []coveredFile{
+	{path: "netconftest/server.go", sha256: "0daf1ca67c355e6c4b176be5b5234f21f1f03a33cf71487005ea71ba17888faf"},
+	{path: "netconftest/session.go", sha256: "aa6e89c0c08c6b4195e45ebf3e8bccc7e1bc620197ca619e67158df75bbd0bfa"},
+	{path: "netconftest/ops.go", sha256: "3e75e25af8efaa5ac189e38bc440e6e00d3863442a61a2ed660e09ff3f0a18d1"},
 }
 
 type extractedFacts struct {
@@ -74,21 +77,29 @@ CommitChecksRunningAndCandidateLocks == %s
 }
 
 func main() {
+	os.Exit(run())
+}
+
+func run() int {
 	thorough := flag.Bool("thorough", false, "run MaxRPCs=3 2.3M-state sweep instead of fast MaxRPCs=2 check")
+	strictDrift := flag.Bool("strict-drift", false, "exit non-zero if covered Go files or SKILL.md drift from pinned SHA-256 digests")
 	exportDir := flag.String("export-dir", "", "optional scratch directory outside the repo to stage TLA+ files")
 	workers := flag.Int("workers", min(max(runtime.NumCPU()/2, 1), 4), "number of TLC worker threads")
 	flag.Parse()
 
 	repoRoot, skillDir, err := resolvePaths()
 	if err != nil {
-		fatalf("resolve paths: %v", err)
+		return failf("resolve paths: %v", err)
 	}
 
-	checkGitDrift(repoRoot)
+	driftReport, err := checkCoveredDigests(repoRoot, skillDir, *strictDrift)
+	if err != nil {
+		return failf("check covered digests: %v", err)
+	}
 
 	facts, err := extractCodeFacts(repoRoot)
 	if err != nil {
-		fatalf("extract Go AST facts: %v", err)
+		return failf("extract Go AST facts: %v", err)
 	}
 	fmt.Printf("Extracted Go AST facts:\n")
 	fmt.Printf("  WmuIsChannelMutex                    = %v\n", facts.WmuIsChannelMutex)
@@ -104,21 +115,21 @@ func main() {
 	if stageDir == "" {
 		tmp, err := os.MkdirTemp("", "testkit-netconf-tlc-*")
 		if err != nil {
-			fatalf("create temp dir: %v", err)
+			return failf("create temp dir: %v", err)
 		}
 		stageDir = tmp
 		cleanup = func() { _ = os.RemoveAll(tmp) }
 	} else {
 		absExport, err := filepath.Abs(stageDir)
 		if err != nil {
-			fatalf("resolve export-dir: %v", err)
+			return failf("resolve export-dir: %v", err)
 		}
 		rel, relErr := filepath.Rel(repoRoot, absExport)
 		if relErr == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-			fatalf("--export-dir (%s) must point outside the repository (%s)", absExport, repoRoot)
+			return failf("--export-dir (%s) must point outside the repository (%s)", absExport, repoRoot)
 		}
 		if err := os.MkdirAll(absExport, 0o755); err != nil {
-			fatalf("create export-dir: %v", err)
+			return failf("create export-dir: %v", err)
 		}
 		stageDir = absExport
 	}
@@ -135,14 +146,14 @@ func main() {
 		src := filepath.Join(modelDir, name)
 		data, err := os.ReadFile(src)
 		if err != nil {
-			fatalf("read %s: %v", src, err)
+			return failf("read %s: %v", src, err)
 		}
 		if err := os.WriteFile(filepath.Join(stageDir, name), data, 0o644); err != nil {
-			fatalf("write staged %s: %v", name, err)
+			return failf("write staged %s: %v", name, err)
 		}
 	}
 	if err := os.WriteFile(filepath.Join(stageDir, "CodeFacts.tla"), []byte(facts.renderTLA()), 0o644); err != nil {
-		fatalf("write CodeFacts.tla: %v", err)
+		return failf("write CodeFacts.tla: %v", err)
 	}
 
 	if *exportDir != "" {
@@ -151,7 +162,7 @@ func main() {
 
 	jarPath, err := resolveTLA2Tools()
 	if err != nil {
-		fatalf("resolve tla2tools.jar: %v", err)
+		return failf("resolve tla2tools.jar: %v", err)
 	}
 
 	cfgName := "NetconfSessionProtocol.cfg"
@@ -177,7 +188,14 @@ func main() {
 	runErr := cmd.Run()
 	elapsed := time.Since(start).Round(10 * time.Millisecond)
 
-	reportTLCResult(cfgName, elapsed, out.String(), runErr)
+	if !reportTLCResult(cfgName, elapsed, out.String(), runErr) {
+		return 1
+	}
+	if *strictDrift && driftReport != "" {
+		fmt.Fprintf(os.Stderr, "FAIL (--strict-drift):\n%s", driftReport)
+		return 1
+	}
+	return 0
 }
 
 func resolvePaths() (repoRoot, skillDir string, err error) {
@@ -194,28 +212,69 @@ func resolvePaths() (repoRoot, skillDir string, err error) {
 	return repoRoot, skillDir, nil
 }
 
-func checkGitDrift(repoRoot string) {
-	fmt.Printf("Sync commit: %s\n", syncCommit)
-	args := append([]string{"-C", repoRoot, "diff", "--name-only", syncCommit, "--"}, coveredFiles...)
-	out, err := exec.Command("git", args...).Output()
+func checkCoveredDigests(repoRoot, skillDir string, strict bool) (string, error) {
+	skillPath := filepath.Join(skillDir, "SKILL.md")
+	skillRaw, err := os.ReadFile(skillPath)
 	if err != nil {
-		fmt.Printf("Drift check: unable to diff against %s (%v); review covered files manually.\n", syncCommit, err)
-		return
+		return "", fmt.Errorf("read %s: %w", skillPath, err)
 	}
-	changed := strings.Fields(strings.TrimSpace(string(out)))
-	if len(changed) == 0 {
-		fmt.Printf("Drift check: covered files match sync commit.\n")
-		return
+	skillText := string(skillRaw)
+
+	var changed []string
+	var skillMissing []string
+	current := make([]coveredFile, 0, len(coveredFiles))
+
+	for _, cf := range coveredFiles {
+		raw, err := os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(cf.path)))
+		if err != nil {
+			return "", fmt.Errorf("read %s: %w", cf.path, err)
+		}
+		normalized := bytes.ReplaceAll(raw, []byte("\r\n"), []byte("\n"))
+		sum := sha256.Sum256(normalized)
+		got := hex.EncodeToString(sum[:])
+		current = append(current, coveredFile{path: cf.path, sha256: got})
+		if got != cf.sha256 {
+			changed = append(changed, fmt.Sprintf("%s (pinned %s, current %s)", cf.path, cf.sha256[:12], got[:12]))
+		}
+		if !strings.Contains(skillText, cf.sha256) {
+			skillMissing = append(skillMissing, fmt.Sprintf("%s (%s)", cf.path, cf.sha256[:12]))
+		}
 	}
-	fmt.Printf("Drift notice: covered files changed since %s: %s\n", syncCommit, strings.Join(changed, ", "))
-	fmt.Printf("  Confirm NetconfSessionProtocol.tla still describes every modified path before updating syncCommit.\n")
+
+	if len(changed) == 0 && len(skillMissing) == 0 {
+		fmt.Printf("Drift check: covered files and SKILL.md match pinned SHA-256 digests.\n")
+		return "", nil
+	}
+
+	var b strings.Builder
+	if len(changed) > 0 {
+		fmt.Fprintf(&b, "  Covered Go files changed: %s\n", strings.Join(changed, ", "))
+	}
+	if len(skillMissing) > 0 {
+		fmt.Fprintf(&b, "  SKILL.md missing pinned SHA-256 digest for: %s\n", strings.Join(skillMissing, ", "))
+	}
+	fmt.Fprintf(&b, "  Confirm NetconfSessionProtocol.tla describes every modified path, rerun --thorough,\n")
+	fmt.Fprintf(&b, "  and update the pinned digests in both scripts/check.go and SKILL.md:\n")
+	for _, cf := range current {
+		fmt.Fprintf(&b, "    %s: %s\n", cf.path, cf.sha256)
+	}
+	msg := b.String()
+	if !strict {
+		fmt.Printf("Drift notice:\n%s", msg)
+	}
+	return msg, nil
 }
 
 func resolveTLA2Tools() (string, error) {
 	if env := os.Getenv("TLA2TOOLS_JAR"); env != "" {
-		if _, err := os.Stat(env); err == nil {
-			return env, nil
+		ok, err := verifySHA256(env, tlaSHA256)
+		if err != nil {
+			return "", fmt.Errorf("verify TLA2TOOLS_JAR (%s): %w", env, err)
 		}
+		if !ok {
+			return "", fmt.Errorf("TLA2TOOLS_JAR (%s) SHA-256 mismatch: want %s", env, tlaSHA256)
+		}
+		return env, nil
 	}
 	home, err := os.UserHomeDir()
 	if err == nil {
@@ -271,7 +330,7 @@ func verifySHA256(path, wantHex string) (bool, error) {
 	return hex.EncodeToString(h.Sum(nil)) == wantHex, nil
 }
 
-func reportTLCResult(cfgName string, elapsed time.Duration, raw string, runErr error) {
+func reportTLCResult(cfgName string, elapsed time.Duration, raw string, runErr error) bool {
 	lines := strings.Split(raw, "\n")
 	var statsLine string
 	var errLines []string
@@ -297,7 +356,7 @@ func reportTLCResult(cfgName string, elapsed time.Duration, raw string, runErr e
 
 	if runErr == nil && len(errLines) == 0 {
 		fmt.Printf("PASS (%s, %v): %s\n", cfgName, elapsed, statsLine)
-		return
+		return true
 	}
 
 	fmt.Fprintf(os.Stderr, "FAIL (%s, %v): %s\n", cfgName, elapsed, statsLine)
@@ -307,7 +366,7 @@ func reportTLCResult(cfgName string, elapsed time.Duration, raw string, runErr e
 	if len(errLines) == 0 {
 		fmt.Fprintln(os.Stderr, raw)
 	}
-	os.Exit(1)
+	return false
 }
 
 func extractCodeFacts(repoRoot string) (extractedFacts, error) {
@@ -798,7 +857,7 @@ func nodeCallsWithIdentArg(node ast.Node, method, argIdent string) bool {
 	return found
 }
 
-func fatalf(format string, args ...any) {
+func failf(format string, args ...any) int {
 	fmt.Fprintf(os.Stderr, "netconftest-session-protocol: "+format+"\n", args...)
-	os.Exit(2)
+	return 2
 }
