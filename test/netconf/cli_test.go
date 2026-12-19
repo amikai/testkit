@@ -4,6 +4,7 @@ package netconf_test
 
 import (
 	"context"
+	"net"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -131,4 +132,137 @@ func TestOpenSSHSubsystem(t *testing.T) {
 	assert.Equal(t, `<rpc-reply xmlns="urn:ietf:params:xml:ns:netconf:base:1.0" message-id="1"><data>`+runningCfg+`</data></rpc-reply>`, msgs[1])
 	assert.Equal(t, `<rpc-reply xmlns="urn:ietf:params:xml:ns:netconf:base:1.0" message-id="2"><ok/></rpc-reply>`, msgs[2])
 	assert.Equal(t, "tester", srv.Sessions()[0].User)
+}
+
+const pythonNetopeer2Driver = `
+import os, pty, select, sys, time
+
+host, port, user, pw = sys.argv[1:5]
+pid, master = pty.fork()
+if pid == 0:
+    os.environ["TERM"] = "dumb"
+    os.execvp("netopeer2-cli", ["netopeer2-cli"])
+
+def read_until(timeout=5.0, markers=()):
+    buf = b""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        r, _, _ = select.select([master], [], [], max(0.05, deadline - time.time()))
+        if not r:
+            continue
+        try:
+            chunk = os.read(master, 4096)
+        except OSError:
+            break
+        if not chunk:
+            break
+        buf += chunk
+        if any(m in buf for m in markers):
+            break
+    return buf.decode("utf-8", "replace")
+
+def send(line):
+    os.write(master, (line + "\r").encode())
+
+print(read_until(5.0, (b"> ",)), end="", flush=True)
+send(f"connect --ssh --host {host} --port {port} --login {user}")
+for _ in range(6):
+    out = read_until(5.0, (b"(yes/no)?", b"assword:", b"\n> "))
+    print(out, end="", flush=True)
+    if "(yes/no)?" in out:
+        send("yes")
+    elif "assword:" in out:
+        send(pw)
+    elif "\n> " in out:
+        break
+
+for cmd in [
+    "status",
+    "lock --target candidate",
+    "validate --source candidate",
+    "commit",
+    "discard-changes",
+    "unlock --target candidate",
+    "disconnect",
+    "quit",
+]:
+    send(cmd)
+    out = read_until(3.0, (b"\n> ",))
+    print(out, end="", flush=True)
+
+os.waitpid(pid, 0)
+os.close(master)
+`
+
+const netopeer2DockerImage = "sysrepo/sysrepo-netopeer2:latest"
+
+// TestNetopeer2CLI verifies interoperability with CESNET's netopeer2-cli
+// (libnetconf2 C reference client), using a local binary if present or a
+// locally cached Docker image otherwise.
+func TestNetopeer2CLI(t *testing.T) {
+	_, localBinErr := exec.LookPath("netopeer2-cli")
+	useDocker := localBinErr != nil
+	if useDocker {
+		dockerBin, err := exec.LookPath("docker")
+		if err != nil {
+			t.Skip("netopeer2-cli not installed and docker not available")
+		}
+		if err := exec.Command(dockerBin, "image", "inspect", netopeer2DockerImage).Run(); err != nil {
+			t.Skipf("netopeer2-cli not installed and docker image %s not cached locally", netopeer2DockerImage)
+		}
+	}
+
+	caps := append(netconftest.DefaultCapabilities(),
+		"urn:ietf:params:xml:ns:netconf:base:1.0?module=ietf-netconf&revision=2011-06-01&features=writable-running,candidate,validate,startup",
+	)
+	srv := netconftest.NewUnstartedServer()
+	srv.Capabilities = caps
+	var host string
+	if useDocker {
+		ln, err := net.Listen("tcp4", "0.0.0.0:0")
+		require.NoError(t, err)
+		srv.Listener = ln
+		host = "host.docker.internal"
+	}
+	srv.Start()
+	t.Cleanup(srv.Close)
+	srv.SetUser(user, pass)
+	srv.SetConfig(netconftest.Running, runningCfg)
+
+	listenHost, port := hostPort(t, srv)
+	if !useDocker {
+		host = listenHost
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+
+	var cmd *exec.Cmd
+	if useDocker {
+		cmd = exec.CommandContext(ctx, "docker", "run", "--rm", "--platform", "linux/amd64",
+			"--entrypoint", "python3",
+			netopeer2DockerImage,
+			"-c", pythonNetopeer2Driver, host, strconv.Itoa(port), user, pass,
+		)
+	} else {
+		py := clitest.LookPath(t, "python3")
+		cmd = exec.CommandContext(ctx, py, "-c", pythonNetopeer2Driver, host, strconv.Itoa(port), user, pass)
+	}
+
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, "netopeer2-cli failed:\n%s", out)
+
+	got := string(out)
+	assert.Contains(t, got, "Current NETCONF session:")
+	assert.Contains(t, got, "Transport   : SSH")
+
+	sessions := srv.Sessions()
+	require.Len(t, sessions, 1)
+	assert.Equal(t, user, sessions[0].User)
+	assert.True(t, sessions[0].Chunked)
+
+	ops := operations(srv)
+	for _, want := range []string{"lock", "validate", "commit", "discard-changes", "unlock", "close-session"} {
+		assert.Contains(t, ops, want)
+	}
 }
