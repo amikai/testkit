@@ -10,14 +10,10 @@ import (
 	"io"
 	"log"
 	"net"
-	"net/netip"
-	"strconv"
 	"sync"
 	"testing"
 	"time"
 )
-
-const readBufferSize = 65536
 
 // Server is an in-process syslog collector test double supporting UDP
 // (RFC 5426), TCP (RFC 6587), TLS over TCP (RFC 5425), and injected
@@ -65,11 +61,8 @@ type Server struct {
 	tlsConfig *tls.Config
 	certDER   []byte
 
-	msgs      []Message
-	seq       int
-	gen       uint64
-	notify    chan struct{}
-	onMessage func(Message)
+	core   serverCore
+	notify chan struct{}
 
 	hookMu sync.Mutex
 }
@@ -328,7 +321,7 @@ func (s *Server) Close() {
 func (s *Server) Messages() []Message {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.snapshotLocked()
+	return s.core.snapshot()
 }
 
 // Count returns the number of messages received since [Server.Start] or the
@@ -336,7 +329,7 @@ func (s *Server) Messages() []Message {
 func (s *Server) Count() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return len(s.msgs)
+	return len(s.core.msgs)
 }
 
 // Reset clears recorded messages and resets [Server.Count] to 0. [Message.Seq]
@@ -345,8 +338,7 @@ func (s *Server) Count() int {
 // arrive after Reset.
 func (s *Server) Reset() {
 	s.mu.Lock()
-	s.msgs = nil
-	s.gen++
+	s.core.reset()
 	s.broadcastLocked()
 	s.mu.Unlock()
 }
@@ -358,7 +350,7 @@ func (s *Server) Reset() {
 // or t.Fatal.
 func (s *Server) SetOnMessage(fn func(Message)) {
 	s.mu.Lock()
-	s.onMessage = fn
+	s.core.onMessage = fn
 	s.mu.Unlock()
 }
 
@@ -374,18 +366,18 @@ func (s *Server) Wait(ctx context.Context, n int) ([]Message, error) {
 	}
 	for {
 		s.mu.Lock()
-		if len(s.msgs) >= n {
-			snap := s.snapshotLocked()
+		if len(s.core.msgs) >= n {
+			snap := s.core.snapshot()
 			s.mu.Unlock()
 			return snap, nil
 		}
 		if s.closed {
-			snap := s.snapshotLocked()
+			snap := s.core.snapshot()
 			s.mu.Unlock()
 			return snap, fmt.Errorf("syslogtest: wait for %d messages (got %d): %w", n, len(snap), net.ErrClosed)
 		}
 		if s.serveErr != nil {
-			snap := s.snapshotLocked()
+			snap := s.core.snapshot()
 			err := s.serveErr
 			s.mu.Unlock()
 			return snap, fmt.Errorf("syslogtest: wait for %d messages (got %d): %w", n, len(snap), err)
@@ -397,7 +389,7 @@ func (s *Server) Wait(ctx context.Context, n int) ([]Message, error) {
 		case <-ch:
 		case <-ctx.Done():
 			s.mu.Lock()
-			snap := s.snapshotLocked()
+			snap := s.core.snapshot()
 			satisfied := len(snap) >= n
 			s.mu.Unlock()
 			if satisfied {
@@ -427,20 +419,20 @@ func (s *Server) WaitFor(ctx context.Context, match func(Message) bool) (Message
 	for {
 		s.mu.Lock()
 		if !haveGen {
-			gen = s.gen
+			gen = s.core.gen
 			haveGen = true
-		} else if s.gen != gen {
-			gen = s.gen
+		} else if s.core.gen != gen {
+			gen = s.core.gen
 			scannedIdx = 0
 		}
 
 		var batch []Message
-		if scannedIdx < len(s.msgs) {
-			batch = make([]Message, len(s.msgs)-scannedIdx)
-			for i, m := range s.msgs[scannedIdx:] {
+		if scannedIdx < len(s.core.msgs) {
+			batch = make([]Message, len(s.core.msgs)-scannedIdx)
+			for i, m := range s.core.msgs[scannedIdx:] {
 				batch[i] = cloneMessage(m)
 			}
-			scannedIdx = len(s.msgs)
+			scannedIdx = len(s.core.msgs)
 		}
 		closed := s.closed
 		serveErr := s.serveErr
@@ -489,17 +481,6 @@ func (s *Server) failServe(err error) {
 		s.broadcastLocked()
 	}
 	s.mu.Unlock()
-}
-
-func (s *Server) snapshotLocked() []Message {
-	if len(s.msgs) == 0 {
-		return nil
-	}
-	out := make([]Message, len(s.msgs))
-	for i, m := range s.msgs {
-		out[i] = cloneMessage(m)
-	}
-	return out
 }
 
 func (s *Server) servePacket(ctx context.Context, conn net.PacketConn) {
@@ -605,21 +586,14 @@ func (s *Server) handleStreamConn(ctx context.Context, rawConn net.Conn, tlsCfg 
 }
 
 func (s *Server) record(raw []byte, remote string, framing Framing, tlsState *tls.ConnectionState) {
-	msg, _ := ParseMessage(raw)
-	msg.ReceivedAt = time.Now().UTC()
-	msg.RemoteAddr = remote
-	msg.Framing = framing
-	msg.TLS = tlsState
+	msg := buildSyslogMessage(time.Now(), raw, remote, framing, tlsState)
 
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
 		return
 	}
-	s.seq++
-	msg.Seq = s.seq
-	s.msgs = append(s.msgs, msg)
-	fn := s.onMessage
+	msg, fn := s.core.record(msg)
 	s.broadcastLocked()
 	s.mu.Unlock()
 
@@ -660,76 +634,4 @@ func (s *Server) reportError(format string, args ...any) {
 	} else {
 		log.Printf(format, args...)
 	}
-}
-
-func listenLoopbackUDP() net.PacketConn {
-	conn, err := net.ListenPacket("udp4", "127.0.0.1:0")
-	if err == nil {
-		return conn
-	}
-	conn6, err6 := net.ListenPacket("udp6", "[::1]:0")
-	if err6 == nil {
-		return conn6
-	}
-	panic(fmt.Sprintf("syslogtest: failed to listen on loopback UDP: %v; %v", err, err6))
-}
-
-func listenLoopbackTCP() net.Listener {
-	ln, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err == nil {
-		return ln
-	}
-	ln6, err6 := net.Listen("tcp6", "[::1]:0")
-	if err6 == nil {
-		return ln6
-	}
-	panic(fmt.Sprintf("syslogtest: failed to listen on loopback TCP: %v; %v", err, err6))
-}
-
-func dialableAddr(addr net.Addr) string {
-	if ap, ok := addrToAddrPort(addr); ok && ap.Addr().IsUnspecified() {
-		host := "::1"
-		if ap.Addr().Is4() {
-			host = "127.0.0.1"
-		}
-		return net.JoinHostPort(host, strconv.Itoa(int(ap.Port())))
-	}
-	return addr.String()
-}
-
-func formatRemoteAddr(addr net.Addr) string {
-	if addr == nil {
-		return ""
-	}
-	if ap, ok := addrToAddrPort(addr); ok {
-		return ap.String()
-	}
-	return addr.String()
-}
-
-func addrToAddrPort(addr net.Addr) (netip.AddrPort, bool) {
-	if addr == nil {
-		return netip.AddrPort{}, false
-	}
-	switch a := addr.(type) {
-	case *net.UDPAddr:
-		if a != nil {
-			if ap := a.AddrPort(); ap.IsValid() {
-				return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()), true
-			}
-		}
-		return netip.AddrPort{}, false
-	case *net.TCPAddr:
-		if a != nil {
-			if ap := a.AddrPort(); ap.IsValid() {
-				return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()), true
-			}
-		}
-		return netip.AddrPort{}, false
-	}
-	ap, err := netip.ParseAddrPort(addr.String())
-	if err != nil {
-		return netip.AddrPort{}, false
-	}
-	return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()), true
 }

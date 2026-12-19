@@ -678,25 +678,28 @@ func TestTrapReceiverEdgeCasesAndTransportErrors(t *testing.T) {
 		}
 	})
 
-	spy := &spyTB{TB: t}
-	srvConn, cliConn := wiretest.NewPacketPair(16421, 16422)
-	defer cliConn.Close()
-	rShort := NewUnstartedTrapReceiver()
-	rShort.t = spy
-	rShort.Conn = &scriptedPacketConn{PacketConn: srvConn, shortWrite: true}
-	rShort.Start()
-	infWire, _ := MarshalPacket(Packet{Version: Version2c, Community: "public", PDUType: PDUInformRequest, RequestID: 1})
-	_, _ = cliConn.Write(infWire)
-	if _, err := rShort.WaitFor(ctx, func(tr Trap) bool { return tr.Seq == 1 }); err != nil {
-		t.Fatal(err)
-	}
-	rShort.Close()
-	spy.mu.Lock()
-	sawShort := len(spy.errors) == 1 && strings.Contains(spy.errors[0], io.ErrShortWrite.Error())
-	spy.mu.Unlock()
-	if !sawShort {
-		t.Fatalf("expected TrapReceiver ErrShortWrite reported, got %v", spy.errors)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		spy := &spyTB{TB: t}
+		srvConn, cliConn := wiretest.NewPacketPair(16421, 16422)
+		defer cliConn.Close()
+		rShort := NewUnstartedTrapReceiver()
+		rShort.t = spy
+		rShort.Conn = &scriptedPacketConn{PacketConn: srvConn, shortWrite: true}
+		rShort.Start()
+		infWire, _ := MarshalPacket(Packet{Version: Version2c, Community: "public", PDUType: PDUInformRequest, RequestID: 1})
+		_, _ = cliConn.Write(infWire)
+		if _, err := rShort.WaitFor(t.Context(), func(tr Trap) bool { return tr.Seq == 1 }); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		rShort.Close()
+		spy.mu.Lock()
+		sawShort := len(spy.errors) == 1 && strings.Contains(spy.errors[0], io.ErrShortWrite.Error())
+		spy.mu.Unlock()
+		if !sawShort {
+			t.Fatalf("expected TrapReceiver ErrShortWrite reported, got %v", spy.errors)
+		}
+	})
 
 	prevOut := log.Writer()
 	log.SetOutput(io.Discard)
