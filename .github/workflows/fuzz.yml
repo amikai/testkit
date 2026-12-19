@@ -1,0 +1,80 @@
+name: Continuous Fuzzing
+
+on:
+  schedule:
+    - cron: '0 4 * * 0'
+  workflow_dispatch:
+    inputs:
+      fuzz_seconds:
+        description: 'Fuzz duration in seconds per target'
+        required: false
+        default: '15'
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      FUZZ_SECONDS: ${{ inputs.fuzz_seconds || '15' }}
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v4
+
+      - name: Install golang
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: test/go.sum
+
+      - name: Fuzz root module
+        run: |
+          set -euo pipefail
+          if [[ ! "${FUZZ_SECONDS}" =~ ^[1-9][0-9]*$ ]]; then
+            echo "invalid fuzz_seconds: ${FUZZ_SECONDS}" >&2
+            exit 1
+          fi
+          discovered=0
+          for pkg in $(go list ./...); do
+            list_out="$(go test -list '^Fuzz' "$pkg")"
+            while IFS= read -r fn; do
+              if [[ "$fn" =~ ^Fuzz[A-Za-z0-9_]*$ ]]; then
+                discovered=$((discovered + 1))
+                echo "=== Fuzzing ${pkg} ${fn} (${FUZZ_SECONDS}s) ==="
+                go test -run='^$' -fuzz="^${fn}$" -fuzztime="${FUZZ_SECONDS}s" "$pkg"
+              fi
+            done <<< "$list_out"
+          done
+          if [[ "$discovered" -eq 0 ]]; then
+            echo "no Fuzz* targets discovered in root module" >&2
+            exit 1
+          fi
+          echo "Fuzzed ${discovered} targets in root module."
+
+      - name: Fuzz interop test module
+        working-directory: test
+        run: |
+          set -euo pipefail
+          if [[ ! "${FUZZ_SECONDS}" =~ ^[1-9][0-9]*$ ]]; then
+            echo "invalid fuzz_seconds: ${FUZZ_SECONDS}" >&2
+            exit 1
+          fi
+          discovered=0
+          for pkg in $(go list ./...); do
+            list_out="$(go test -list '^Fuzz' "$pkg")"
+            while IFS= read -r fn; do
+              if [[ "$fn" =~ ^Fuzz[A-Za-z0-9_]*$ ]]; then
+                discovered=$((discovered + 1))
+                echo "=== Fuzzing ${pkg} ${fn} (${FUZZ_SECONDS}s) ==="
+                go test -run='^$' -fuzz="^${fn}$" -fuzztime="${FUZZ_SECONDS}s" "$pkg"
+              fi
+            done <<< "$list_out"
+          done
+          if [[ "$discovered" -eq 0 ]]; then
+            echo "no Fuzz* targets discovered in test module" >&2
+            exit 1
+          fi
+          echo "Fuzzed ${discovered} targets in test module."
