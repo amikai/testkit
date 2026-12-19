@@ -18,6 +18,7 @@ Go test doubles for network protocols, in the style of `net/http/httptest`, depe
 | [`smtptest`](./smtptest) | SMTP / ESMTP | Plaintext, STARTTLS, implicit TLS, PLAIN/LOGIN/CRAM-MD5 AUTH, failure transcripts, `WaitFor` |
 | [`snmptest`](./snmptest) | SNMP v1/v2c/v3 (UDP) | Agent (`Get`/`GetNext`/`GetBulk`/`Set`) & trap/inform receiver, USM auth/priv, fault hooks |
 | [`syslogtest`](./syslogtest) | Syslog (UDP/TCP/TLS) | RFC 5424 & RFC 3164 collector, auto-framing, `WaitFor`, preserves `ParseErr` on malformed frames |
+| [`tacacstest`](./tacacstest) | TACACS+ (TCP/TLS 1.3) | RFC 8907 & RFC 9887, MD5 obfuscation, single-connect, Authen (ASCII/PAP/CHAP/Enable), Author, Acct, `SetOnPacket`, `WaitFor` |
 | [`wiretest`](./wiretest) | Virtual net (UDP/TCP) | In-memory `PacketConn` & `PipeListener`, deterministic delay, jitter, drop, truncation, and disconnect faults for `testing/synctest` |
 
 ## Quick start
@@ -114,6 +115,22 @@ trap, err := recv.WaitFor(ctx, func(tr snmptest.Trap) bool {
 srv := syslogtest.NewTestUDPServer(t) // or NewTestTCPServer / NewTestTLSServer
 msg, err := srv.WaitFor(ctx, func(m syslogtest.Message) bool {
 	return m.MsgID == "AUTH_LOGIN"
+})
+```
+
+### tacacstest
+
+```go
+srv := tacacstest.NewTestServer(t, "testing123") // or NewTestTLSServer(t) for RFC 9887 TLS 1.3
+srv.SetUser("alice", "s3cr3t",
+	tacacstest.WithAuthorArgs("service=shell", "cmd=show"),
+	tacacstest.WithPrivLevel(15),
+)
+srv.SetEnablePassword("enablepw")
+// Point your TACACS+ client at srv.Addr with shared secret "testing123", then:
+
+rec, err := srv.WaitFor(ctx, func(r tacacstest.Record) bool {
+	return r.User == "alice" && r.Authenticated
 })
 ```
 

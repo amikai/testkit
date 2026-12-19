@@ -1,0 +1,459 @@
+package tacacstest
+
+import (
+	"crypto/md5"
+	"errors"
+	"fmt"
+	"net/netip"
+	"strings"
+	"testing"
+)
+
+type formalActionKind uint8
+
+const (
+	actStartASCIIEmpty formalActionKind = iota
+	actStartASCIIUser
+	actStartEnable
+	actStartPAPOK
+	actStartPAPBad
+	actStartCHAPOK
+	actStartCHAPBad
+	actStartAuthorOK
+	actStartAuthorBad
+	actStartAcct
+	actContinueUser
+	actContinuePassOK
+	actContinuePassBad
+	actContinueEnableOK
+	actContinueAbort
+	actHookDrop
+	actHookShortCircuitPass
+	actStartUnencrypted
+	actBadSeqEven
+	actBadSeqMissing
+	actDuplicateStart
+	actSeq253WrapGuard
+	actTLSMissingUnencrypted
+)
+
+type formalStep struct {
+	kind     formalActionKind
+	sid      uint32
+	clientSC bool
+}
+
+func (s formalStep) String() string {
+	return fmt.Sprintf("sid=%d kind=%d sc=%v", s.sid, s.kind, s.clientSC)
+}
+
+func formalCHAP(pppID byte, password string, challenge []byte) []byte {
+	h := md5.New()
+	_, _ = h.Write([]byte{pppID})
+	_, _ = h.Write([]byte(password))
+	_, _ = h.Write(challenge)
+	sum := h.Sum(nil)
+	out := make([]byte, 1+len(challenge)+len(sum))
+	out[0] = pppID
+	copy(out[1:], challenge)
+	copy(out[1+len(challenge):], sum)
+	return out
+}
+
+func cloneConnState(src *connState) *connState {
+	dst := newConnState()
+	for sid, sess := range src.sessions {
+		cp := *sess
+		dst.sessions[sid] = &cp
+	}
+	return dst
+}
+
+// canonicalConnKey builds an exact structural key for BFS deduplication so
+// distinct session phase/seq/single-connect combinations are all explored once.
+func canonicalConnKey(c *connState) string {
+	var b strings.Builder
+	for _, sid := range []uint32{1, 2} {
+		sess, ok := c.sessions[sid]
+		if !ok {
+			fmt.Fprintf(&b, "%d:-|", sid)
+			continue
+		}
+		fmt.Fprintf(&b, "%d:%d:%d:%d:%d:%s:%v|",
+			sid, sess.typ, sess.nextClientSeq, sess.phase, sess.service, sess.user, sess.singleConnect)
+	}
+	return b.String()
+}
+
+func buildFormalPacket(c *connState, step formalStep, isTLS bool) (Header, []byte, func(*Exchange), bool) {
+	var flags uint8
+	if step.clientSC {
+		flags |= FlagSingleConnect
+	}
+	if isTLS && step.kind != actTLSMissingUnencrypted {
+		flags |= FlagUnencrypted
+	}
+	ver := VersionByte(MajorVersion, MinorVersionDefault)
+	verOne := VersionByte(MajorVersion, MinorVersionOne)
+
+	switch step.kind {
+	case actStartASCIIEmpty:
+		body, _ := (AuthenStart{Action: AuthenActionLogin, Type: AuthenTypeASCII, Service: AuthenServiceLogin}).Encode()
+		return Header{Version: ver, Type: TypeAuthentication, SeqNo: 1, Flags: flags, SessionID: step.sid}, body, nil, true
+	case actStartASCIIUser:
+		body, _ := (AuthenStart{Action: AuthenActionLogin, Type: AuthenTypeASCII, Service: AuthenServiceLogin, User: "alice"}).Encode()
+		return Header{Version: ver, Type: TypeAuthentication, SeqNo: 1, Flags: flags, SessionID: step.sid}, body, nil, true
+	case actStartEnable:
+		body, _ := (AuthenStart{Action: AuthenActionLogin, Type: AuthenTypeASCII, Service: AuthenServiceEnable, User: "alice"}).Encode()
+		return Header{Version: ver, Type: TypeAuthentication, SeqNo: 1, Flags: flags, SessionID: step.sid}, body, nil, true
+	case actStartPAPOK:
+		body, _ := (AuthenStart{Action: AuthenActionLogin, Type: AuthenTypePAP, Service: AuthenServiceLogin, User: "alice", Data: []byte("pw")}).Encode()
+		return Header{Version: verOne, Type: TypeAuthentication, SeqNo: 1, Flags: flags, SessionID: step.sid}, body, nil, true
+	case actStartPAPBad:
+		body, _ := (AuthenStart{Action: AuthenActionLogin, Type: AuthenTypePAP, Service: AuthenServiceLogin, User: "alice", Data: []byte("bad")}).Encode()
+		return Header{Version: verOne, Type: TypeAuthentication, SeqNo: 1, Flags: flags, SessionID: step.sid}, body, nil, true
+	case actStartCHAPOK:
+		body, _ := (AuthenStart{Action: AuthenActionLogin, Type: AuthenTypeCHAP, Service: AuthenServiceLogin, User: "alice", Data: formalCHAP(1, "pw", []byte("ch"))}).Encode()
+		return Header{Version: verOne, Type: TypeAuthentication, SeqNo: 1, Flags: flags, SessionID: step.sid}, body, nil, true
+	case actStartCHAPBad:
+		body, _ := (AuthenStart{Action: AuthenActionLogin, Type: AuthenTypeCHAP, Service: AuthenServiceLogin, User: "alice", Data: formalCHAP(1, "bad", []byte("ch"))}).Encode()
+		return Header{Version: verOne, Type: TypeAuthentication, SeqNo: 1, Flags: flags, SessionID: step.sid}, body, nil, true
+	case actStartAuthorOK:
+		body, _ := (AuthorRequest{User: "alice", Args: []string{"service=shell"}}).Encode()
+		return Header{Version: ver, Type: TypeAuthorization, SeqNo: 1, Flags: flags, SessionID: step.sid}, body, nil, true
+	case actStartAuthorBad:
+		body, _ := (AuthorRequest{User: "nobody", Args: []string{"service=shell"}}).Encode()
+		return Header{Version: ver, Type: TypeAuthorization, SeqNo: 1, Flags: flags, SessionID: step.sid}, body, nil, true
+	case actStartAcct:
+		body, _ := (AcctRequest{Flags: AcctFlagStart, User: "alice", Args: []string{"task_id=1"}}).Encode()
+		return Header{Version: ver, Type: TypeAccounting, SeqNo: 1, Flags: flags, SessionID: step.sid}, body, nil, true
+	case actStartUnencrypted:
+		body, _ := (AuthenStart{Action: AuthenActionLogin, Type: AuthenTypePAP, Service: AuthenServiceLogin, User: "alice", Data: []byte("pw")}).Encode()
+		return Header{Version: verOne, Type: TypeAuthentication, SeqNo: 1, Flags: flags | FlagUnencrypted, SessionID: step.sid}, body, nil, true
+	case actTLSMissingUnencrypted:
+		if !isTLS {
+			return Header{}, nil, nil, false
+		}
+		body, _ := (AuthenStart{Action: AuthenActionLogin, Type: AuthenTypePAP, Service: AuthenServiceLogin, User: "alice", Data: []byte("pw")}).Encode()
+		return Header{Version: verOne, Type: TypeAuthentication, SeqNo: 1, Flags: flags &^ FlagUnencrypted, SessionID: step.sid}, body, nil, true
+	case actDuplicateStart:
+		if _, ok := c.sessions[step.sid]; !ok {
+			return Header{}, nil, nil, false
+		}
+		body, _ := (AuthenStart{Action: AuthenActionLogin, Type: AuthenTypeASCII, Service: AuthenServiceLogin, User: "alice"}).Encode()
+		return Header{Version: ver, Type: TypeAuthentication, SeqNo: 1, Flags: flags, SessionID: step.sid}, body, nil, true
+	case actBadSeqEven:
+		body, _ := (AuthenContinue{UserMsg: "x"}).Encode()
+		return Header{Version: ver, Type: TypeAuthentication, SeqNo: 2, Flags: flags, SessionID: step.sid}, body, nil, true
+	case actBadSeqMissing:
+		if _, ok := c.sessions[step.sid]; ok {
+			return Header{}, nil, nil, false
+		}
+		body, _ := (AuthenContinue{UserMsg: "x"}).Encode()
+		return Header{Version: ver, Type: TypeAuthentication, SeqNo: 3, Flags: flags, SessionID: step.sid}, body, nil, true
+	case actSeq253WrapGuard:
+		sess, ok := c.sessions[step.sid]
+		if !ok || sess.typ != TypeAuthentication || sess.phase != phaseAwaitPass {
+			return Header{}, nil, nil, false
+		}
+		// Jump session cursor to the last non-wrapping odd client sequence (253).
+		sess.nextClientSeq = 253
+		body, _ := (AuthenContinue{UserMsg: "x"}).Encode()
+		return Header{Version: ver, Type: TypeAuthentication, SeqNo: 253, Flags: flags, SessionID: step.sid}, body, func(ex *Exchange) {
+			ex.GetPass("again: ", true)
+		}, true
+	}
+
+	sess, ok := c.sessions[step.sid]
+	if !ok || sess.typ != TypeAuthentication {
+		return Header{}, nil, nil, false
+	}
+	if sess.nextClientSeq >= 253 {
+		return Header{}, nil, nil, false
+	}
+	switch step.kind {
+	case actContinueUser:
+		if sess.phase != phaseAwaitUser {
+			return Header{}, nil, nil, false
+		}
+		body, _ := (AuthenContinue{UserMsg: "alice"}).Encode()
+		return Header{Version: ver, Type: TypeAuthentication, SeqNo: sess.nextClientSeq, Flags: flags, SessionID: step.sid}, body, nil, true
+	case actContinuePassOK:
+		if sess.phase != phaseAwaitPass || sess.service == AuthenServiceEnable {
+			return Header{}, nil, nil, false
+		}
+		body, _ := (AuthenContinue{UserMsg: "pw"}).Encode()
+		return Header{Version: ver, Type: TypeAuthentication, SeqNo: sess.nextClientSeq, Flags: flags, SessionID: step.sid}, body, nil, true
+	case actContinuePassBad:
+		if sess.phase != phaseAwaitPass {
+			return Header{}, nil, nil, false
+		}
+		body, _ := (AuthenContinue{UserMsg: "wrong"}).Encode()
+		return Header{Version: ver, Type: TypeAuthentication, SeqNo: sess.nextClientSeq, Flags: flags, SessionID: step.sid}, body, nil, true
+	case actContinueEnableOK:
+		if sess.phase != phaseAwaitPass || sess.service != AuthenServiceEnable {
+			return Header{}, nil, nil, false
+		}
+		body, _ := (AuthenContinue{UserMsg: "enpw"}).Encode()
+		return Header{Version: ver, Type: TypeAuthentication, SeqNo: sess.nextClientSeq, Flags: flags, SessionID: step.sid}, body, nil, true
+	case actContinueAbort:
+		body, _ := (AuthenContinue{Flags: AuthenContinueFlagAbort}).Encode()
+		return Header{Version: ver, Type: TypeAuthentication, SeqNo: sess.nextClientSeq, Flags: flags, SessionID: step.sid}, body, nil, true
+	case actHookDrop:
+		body, _ := (AuthenContinue{UserMsg: "pw"}).Encode()
+		return Header{Version: ver, Type: TypeAuthentication, SeqNo: sess.nextClientSeq, Flags: flags, SessionID: step.sid}, body, func(ex *Exchange) {
+			ex.Drop()
+		}, true
+	case actHookShortCircuitPass:
+		body, _ := (AuthenContinue{UserMsg: "override"}).Encode()
+		return Header{Version: ver, Type: TypeAuthentication, SeqNo: sess.nextClientSeq, Flags: flags, SessionID: step.sid}, body, func(ex *Exchange) {
+			ex.Pass("hook")
+		}, true
+	}
+	return Header{}, nil, nil, false
+}
+
+// TestFormalBFSStateMachine explores reachable connState transitions across
+// two multiplexed session IDs directly against the real coreConfig.processPacket
+// and commitPlan logic (no abstract model drift).
+func TestFormalBFSStateMachine(t *testing.T) {
+	t.Parallel()
+
+	type coverage struct {
+		awaitUser      bool
+		awaitPass      bool
+		multiSession   bool
+		abortCleaned   bool
+		hookDropKept   bool
+		hookPassClosed bool
+		unencRejected          bool
+		tlsMissingUnencReject  bool
+		badSeqRejected         bool
+		missingSession bool
+		seq253Closed   bool
+	}
+
+	var cov coverage
+	totalStates := 0
+	totalTransitions := 0
+
+	allKinds := []formalActionKind{
+		actStartASCIIEmpty, actStartASCIIUser, actStartEnable,
+		actStartPAPOK, actStartPAPBad, actStartCHAPOK, actStartCHAPBad,
+		actStartAuthorOK, actStartAuthorBad, actStartAcct,
+		actContinueUser, actContinuePassOK, actContinuePassBad, actContinueEnableOK,
+		actContinueAbort, actHookDrop, actHookShortCircuitPass,
+		actStartUnencrypted, actBadSeqEven, actBadSeqMissing, actDuplicateStart,
+		actSeq253WrapGuard, actTLSMissingUnencrypted,
+	}
+
+	for _, allowSC := range []bool{false, true} {
+		for _, isTLS := range []bool{false, true} {
+			cfg := &coreConfig{
+				secret:             "secret",
+				allowSingleConnect: allowSC,
+				enablePassword:     "enpw",
+				hasEnablePassword:  true,
+				users: map[string]userRecord{
+					"alice": {Password: "pw", AuthorArgs: []string{"service=shell"}, PrivLevel: 15, HasPrivLevel: true},
+				},
+			}
+
+			type node struct {
+				state *connState
+				trace []string
+			}
+			init := newConnState()
+			visited := map[string]bool{canonicalConnKey(init): true}
+			queue := []node{{state: init}}
+			const maxStates = 800
+
+			for len(queue) > 0 && len(visited) < maxStates {
+				cur := queue[0]
+				queue = queue[1:]
+				totalStates++
+
+				for _, sid := range []uint32{1, 2} {
+					for _, clientSC := range []bool{false, true} {
+						for _, kind := range allKinds {
+							next := cloneConnState(cur.state)
+							// Skip starting a duplicate session unless testing actDuplicateStart.
+							if _, exists := next.sessions[sid]; exists &&
+								kind >= actStartASCIIEmpty && kind <= actStartAcct {
+								continue
+							}
+							if kind == actStartUnencrypted || kind == actTLSMissingUnencrypted {
+								if _, exists := next.sessions[sid]; exists {
+									continue
+								}
+							}
+							// Skip seq>1 cap blowup on normal continue loops: keep nextClientSeq <= 5.
+							if kind != actSeq253WrapGuard {
+								if sess, ok := next.sessions[sid]; ok && sess.nextClientSeq > 5 &&
+									kind >= actContinueUser && kind <= actHookShortCircuitPass {
+									continue
+								}
+							}
+
+							hdr, body, hook, ok := buildFormalPacket(next, formalStep{kind: kind, sid: sid, clientSC: clientSC}, isTLS)
+							if !ok {
+								continue
+							}
+							totalTransitions++
+							beforeKey := canonicalConnKey(next)
+							beforeSess, hadBefore := next.sessions[sid]
+							var beforeSC bool
+							if hadBefore {
+								beforeSC = beforeSess.singleConnect
+							}
+
+							plan := cfg.processPacket(totalTransitions, netip.AddrPort{}, next, hdr, nil, body, isTLS)
+							if plan.exchange == nil {
+								// Error path invariants.
+								if plan.err == nil {
+									t.Fatalf("nil exchange without error: step=%v trace=%v", kind, cur.trace)
+								}
+								if kind == actBadSeqEven || kind == actDuplicateStart {
+									if !errors.Is(plan.err, ErrBadSequence) {
+										t.Fatalf("expected ErrBadSequence for kind=%d, got %v", kind, plan.err)
+									}
+									cov.badSeqRejected = true
+								}
+								if kind == actBadSeqMissing {
+									if !errors.Is(plan.err, ErrSessionNotFound) {
+										t.Fatalf("expected ErrSessionNotFound, got %v", plan.err)
+									}
+									cov.missingSession = true
+								}
+								continue
+							}
+
+							defaultClose := plan.exchange.CloseConn
+							if hook != nil {
+								hook(plan.exchange)
+							}
+							wire, _, closeConn, err := cfg.commitPlan(next, plan, defaultClose)
+							if err != nil {
+								t.Fatalf("commitPlan err=%v allowSC=%v tls=%v kind=%d trace=%v",
+									err, allowSC, isTLS, kind, cur.trace)
+							}
+
+							// Universal invariant: no session in map may ever be in phaseDone.
+							for id, s := range next.sessions {
+								if s.phase == phaseDone {
+									t.Fatalf("phaseDone session %d leaked in conn.sessions", id)
+								}
+								if s.phase == phaseAwaitUser {
+									cov.awaitUser = true
+								}
+								if s.phase == phaseAwaitPass {
+									cov.awaitPass = true
+								}
+							}
+							if len(next.sessions) == 2 {
+								cov.multiSession = true
+							}
+
+							switch kind {
+							case actContinueAbort:
+								if len(wire) != 0 {
+									t.Fatalf("abort emitted %d reply bytes", len(wire))
+								}
+								if _, still := next.sessions[sid]; still {
+									t.Fatalf("abort left session %d in map", sid)
+								}
+								wantClose := !(allowSC && (beforeSC || clientSC))
+								if closeConn != wantClose {
+									t.Fatalf("abort closeConn=%v want %v (allowSC=%v beforeSC=%v clientSC=%v)",
+										closeConn, wantClose, allowSC, beforeSC, clientSC)
+								}
+								cov.abortCleaned = true
+
+							case actHookDrop:
+								if len(wire) != 0 {
+									t.Fatalf("Drop emitted %d reply bytes", len(wire))
+								}
+								if closeConn {
+									t.Fatalf("Drop unexpectedly requested closeConn=true")
+								}
+								if canonicalConnKey(next) != beforeKey {
+									t.Fatalf("Drop mutated connState: before=%s after=%s", beforeKey, canonicalConnKey(next))
+								}
+								cov.hookDropKept = true
+
+							case actHookShortCircuitPass:
+								if _, still := next.sessions[sid]; still {
+									t.Fatalf("short-circuit Pass left session %d in map", sid)
+								}
+								wantClose := !(allowSC && (beforeSC || clientSC))
+								if closeConn != wantClose {
+									t.Fatalf("short-circuit Pass closeConn=%v want %v", closeConn, wantClose)
+								}
+								cov.hookPassClosed = true
+
+							case actSeq253WrapGuard:
+								if !closeConn {
+									t.Fatalf("seq=253 did not force closeConn=true")
+								}
+								if _, still := next.sessions[sid]; still {
+									t.Fatalf("seq=253 left session %d in map", sid)
+								}
+								cov.seq253Closed = true
+
+							default:
+								rh, _, derr := DecodePacket(wire, cfg.secret, MaxBodyLength)
+								if derr != nil {
+									t.Fatalf("reply DecodePacket failed: %v (kind=%d tls=%v)", derr, kind, isTLS)
+								}
+								if rh.SeqNo != hdr.SeqNo+1 || rh.SeqNo%2 != 0 || rh.SeqNo == 0 {
+									t.Fatalf("bad reply seq_no=%d for req=%d", rh.SeqNo, hdr.SeqNo)
+								}
+								if rh.Flags&FlagSingleConnect != 0 && !allowSC {
+									t.Fatalf("FlagSingleConnect echoed while allowSingleConnect=false")
+								}
+								if kind == actStartUnencrypted && !isTLS {
+									if rh.Flags&FlagUnencrypted != 0 {
+										t.Fatalf("plain TCP unencrypted request got unencrypted reply")
+									}
+									if !closeConn {
+										t.Fatalf("plain TCP unencrypted request did not close connection")
+									}
+									cov.unencRejected = true
+								}
+								if kind == actTLSMissingUnencrypted {
+									if !errors.Is(plan.err, ErrUnencryptedRequired) {
+										t.Fatalf("TLS missing FlagUnencrypted err=%v, want ErrUnencryptedRequired", plan.err)
+									}
+									if rh.Flags&FlagUnencrypted == 0 {
+										t.Fatalf("TLS missing FlagUnencrypted error reply lacked FlagUnencrypted")
+									}
+									if !closeConn {
+										t.Fatalf("TLS missing FlagUnencrypted did not close connection")
+									}
+									cov.tlsMissingUnencReject = true
+								}
+							}
+
+							// Keep BFS state space bounded to non-wrap normal transitions.
+							if kind != actSeq253WrapGuard && kind != actStartUnencrypted && kind != actTLSMissingUnencrypted {
+								k := canonicalConnKey(next)
+								if !visited[k] {
+									visited[k] = true
+									nextTrace := append(append([]string(nil), cur.trace...), fmt.Sprintf("sid=%d,k=%d,sc=%v", sid, kind, clientSC))
+									queue = append(queue, node{state: next, trace: nextTrace})
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	t.Logf("BFS explored %d states, %d transitions", totalStates, totalTransitions)
+	if !cov.awaitUser || !cov.awaitPass || !cov.multiSession ||
+		!cov.abortCleaned || !cov.hookDropKept || !cov.hookPassClosed ||
+		!cov.unencRejected || !cov.tlsMissingUnencReject || !cov.badSeqRejected || !cov.missingSession || !cov.seq253Closed {
+		t.Fatalf("incomplete formal coverage: %+v", cov)
+	}
+}

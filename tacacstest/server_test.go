@@ -1,0 +1,457 @@
+package tacacstest_test
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"io"
+	"net"
+	"os"
+	"reflect"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/amikai/testkit/tacacstest"
+	"github.com/amikai/testkit/wiretest"
+)
+
+func exchangeFrame(t *testing.T, conn net.Conn, secret string, hdr tacacstest.Header, body []byte) (tacacstest.Header, []byte) {
+	t.Helper()
+	wire, err := tacacstest.EncodePacket(hdr, secret, body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Write(wire); err != nil {
+		t.Fatal(err)
+	}
+	rHdr, _, obfBody, err := tacacstest.ReadPacketFrame(conn, tacacstest.MaxBodyLength)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return rHdr, tacacstest.CryptBody(rHdr, secret, obfBody)
+}
+
+func TestServerTCPASCIIAuthorAcctAndSingleConnect(t *testing.T) {
+	t.Parallel()
+	const secret = "testing123"
+	srv := tacacstest.NewTestServer(t, secret)
+	srv.SetUser("alice", "s3cr3t",
+		tacacstest.WithAuthorArgs("service=shell"),
+		tacacstest.WithPrivLevel(15),
+	)
+
+	conn, err := net.DialTimeout("tcp", srv.Addr, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Session 1: ASCII login with FlagSingleConnect.
+	start, _ := (tacacstest.AuthenStart{
+		Action:  tacacstest.AuthenActionLogin,
+		Type:    tacacstest.AuthenTypeASCII,
+		Service: tacacstest.AuthenServiceLogin,
+	}).Encode()
+	h := tacacstest.Header{
+		Version:   tacacstest.VersionByte(tacacstest.MajorVersion, tacacstest.MinorVersionDefault),
+		Type:      tacacstest.TypeAuthentication,
+		SeqNo:     1,
+		Flags:     tacacstest.FlagSingleConnect,
+		SessionID: 100,
+	}
+	rh, rb := exchangeFrame(t, conn, secret, h, start)
+	if rh.Flags&tacacstest.FlagSingleConnect == 0 {
+		t.Fatalf("expected FlagSingleConnect echoed")
+	}
+	if rep, _ := tacacstest.DecodeAuthenReply(rb); rep.Status != tacacstest.AuthenStatusGetUser {
+		t.Fatalf("want GetUser, got %+v", rep)
+	}
+
+	h.SeqNo = 3
+	c1, _ := (tacacstest.AuthenContinue{UserMsg: "alice"}).Encode()
+	_, rb = exchangeFrame(t, conn, secret, h, c1)
+	if rep, _ := tacacstest.DecodeAuthenReply(rb); rep.Status != tacacstest.AuthenStatusGetPass {
+		t.Fatalf("want GetPass, got %+v", rep)
+	}
+
+	h.SeqNo = 5
+	c2, _ := (tacacstest.AuthenContinue{UserMsg: "s3cr3t"}).Encode()
+	_, rb = exchangeFrame(t, conn, secret, h, c2)
+	if rep, _ := tacacstest.DecodeAuthenReply(rb); rep.Status != tacacstest.AuthenStatusPass {
+		t.Fatalf("want Pass, got %+v", rep)
+	}
+
+	// Session 2 on the SAME connection: Authorization.
+	authReq, _ := (tacacstest.AuthorRequest{User: "alice", Args: []string{"service=shell"}}).Encode()
+	ah := tacacstest.Header{
+		Version:   tacacstest.VersionByte(tacacstest.MajorVersion, tacacstest.MinorVersionDefault),
+		Type:      tacacstest.TypeAuthorization,
+		SeqNo:     1,
+		Flags:     tacacstest.FlagSingleConnect,
+		SessionID: 101,
+	}
+	_, rb = exchangeFrame(t, conn, secret, ah, authReq)
+	authResp, _ := tacacstest.DecodeAuthorResponse(rb)
+	wantArgs := []string{"service=shell", "priv-lvl=15"}
+	if authResp.Status != tacacstest.AuthorStatusPassAdd || !reflect.DeepEqual(authResp.Args, wantArgs) {
+		t.Fatalf("author resp = %+v, want args %v", authResp, wantArgs)
+	}
+
+	// Session 3 on the SAME connection: Accounting Start.
+	acctReq, _ := (tacacstest.AcctRequest{Flags: tacacstest.AcctFlagStart, User: "alice", Args: []string{"task_id=7"}}).Encode()
+	ach := tacacstest.Header{
+		Version:   tacacstest.VersionByte(tacacstest.MajorVersion, tacacstest.MinorVersionDefault),
+		Type:      tacacstest.TypeAccounting,
+		SeqNo:     1,
+		Flags:     tacacstest.FlagSingleConnect,
+		SessionID: 102,
+	}
+	_, rb = exchangeFrame(t, conn, secret, ach, acctReq)
+	if acctResp, _ := tacacstest.DecodeAcctReply(rb); acctResp.Status != tacacstest.AcctStatusSuccess {
+		t.Fatalf("acct resp = %+v", acctResp)
+	}
+
+	// WaitFor finds the accounting record deterministically.
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	rec, err := srv.WaitFor(ctx, func(r tacacstest.Record) bool {
+		return r.Header.Type == tacacstest.TypeAccounting && r.AcctFlags == tacacstest.AcctFlagStart && r.User == "alice"
+	})
+	if err != nil {
+		t.Fatalf("WaitFor failed: %v", err)
+	}
+	if rec.Status != uint8(tacacstest.AcctStatusSuccess) || srv.RequestCount() != 5 {
+		t.Fatalf("rec=%+v reqCount=%d", rec, srv.RequestCount())
+	}
+}
+
+func TestServerTLS13UnencryptedFlag(t *testing.T) {
+	t.Parallel()
+	srv := tacacstest.NewTestTLSServer(t)
+	srv.SetUser("bob", "hunter2")
+
+	conn, err := tls.Dial("tcp", srv.Addr, &tls.Config{
+		RootCAs:    srv.CertPool(),
+		ServerName: "localhost",
+		MinVersion: tls.VersionTLS13,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+
+	if st := conn.ConnectionState(); st.Version != tls.VersionTLS13 {
+		t.Fatalf("TLS version = 0x%x, want TLS 1.3", st.Version)
+	}
+
+	// RFC 9887: FlagUnencrypted permitted over TLS without a shared secret.
+	start, _ := (tacacstest.AuthenStart{
+		Action:  tacacstest.AuthenActionLogin,
+		Type:    tacacstest.AuthenTypePAP,
+		Service: tacacstest.AuthenServiceLogin,
+		User:    "bob",
+		Data:    []byte("hunter2"),
+	}).Encode()
+	h := tacacstest.Header{
+		Version:   tacacstest.VersionByte(tacacstest.MajorVersion, tacacstest.MinorVersionOne),
+		Type:      tacacstest.TypeAuthentication,
+		SeqNo:     1,
+		Flags:     tacacstest.FlagUnencrypted,
+		SessionID: 200,
+	}
+	rh, rb := exchangeFrame(t, conn, "", h, start)
+	if rh.Flags&tacacstest.FlagUnencrypted == 0 {
+		t.Fatalf("expected FlagUnencrypted echoed on TLS")
+	}
+	if rep, _ := tacacstest.DecodeAuthenReply(rb); rep.Status != tacacstest.AuthenStatusPass {
+		t.Fatalf("TLS PAP reply = %+v", rep)
+	}
+
+	// RFC 9887 §4: TLS packet missing FlagUnencrypted receives unencrypted ERROR and closes.
+	conn2, err := tls.Dial("tcp", srv.Addr, &tls.Config{
+		RootCAs:    srv.CertPool(),
+		ServerName: "localhost",
+		MinVersion: tls.VersionTLS13,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn2.Close()
+	if err := conn2.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	h.SessionID = 201
+	h.Flags = 0
+	obfWire, err := tacacstest.EncodePacket(h, "ignored", start)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn2.Write(obfWire); err != nil {
+		t.Fatal(err)
+	}
+	rh, _, obfBody, err := tacacstest.ReadPacketFrame(conn2, tacacstest.MaxBodyLength)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rh.Flags&tacacstest.FlagUnencrypted == 0 {
+		t.Fatalf("expected FlagUnencrypted on TLS error reply, got 0x%02x", rh.Flags)
+	}
+	if rep, err := tacacstest.DecodeAuthenReply(obfBody); err != nil || rep.Status != tacacstest.AuthenStatusError {
+		t.Fatalf("TLS missing-flag reply = (%+v, %v), want AuthenStatusError", rep, err)
+	}
+}
+
+func TestServerTLSMinVersionEnforcesTLS13(t *testing.T) {
+	t.Parallel()
+	defer func() {
+		if r := recover(); r == nil {
+			t.Fatalf("expected panic when Server.TLS.MinVersion < TLS 1.3")
+		}
+	}()
+	srv := tacacstest.NewUnstartedServer()
+	srv.TLS = &tls.Config{MinVersion: tls.VersionTLS12}
+	srv.Start()
+}
+
+func TestServerHooksDropSendRawAndNonSingleConnectClose(t *testing.T) {
+	t.Parallel()
+	const secret = "hooksecret"
+	srv := tacacstest.NewTestServer(t, secret)
+	srv.DisableSingleConnect = true
+
+	// Non-single-connect closes connection after session completes.
+	conn, err := net.DialTimeout("tcp", srv.Addr, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+
+	acctReq, _ := (tacacstest.AcctRequest{Flags: tacacstest.AcctFlagStop, User: "alice"}).Encode()
+	ah := tacacstest.Header{
+		Version:   tacacstest.VersionByte(tacacstest.MajorVersion, tacacstest.MinorVersionDefault),
+		Type:      tacacstest.TypeAccounting,
+		SeqNo:     1,
+		Flags:     tacacstest.FlagSingleConnect, // should be ignored since DisableSingleConnect
+		SessionID: 300,
+	}
+	rh, _ := exchangeFrame(t, conn, secret, ah, acctReq)
+	if rh.Flags&tacacstest.FlagSingleConnect != 0 {
+		t.Fatalf("FlagSingleConnect should not be echoed when disabled")
+	}
+	var one [1]byte
+	if _, err := conn.Read(one[:]); !errors.Is(err, io.EOF) {
+		t.Fatalf("expected EOF after non-single-connect session, got %v", err)
+	}
+
+	// Hook: Drop causes client read deadline timeout.
+	srv.SetOnPacket(func(ex *tacacstest.Exchange) {
+		switch ex.Header.SessionID {
+		case 301:
+			ex.Drop()
+		case 302:
+			ex.SendRaw([]byte("RAW"))
+		case 303:
+			ex.AuthorPassRepl("cmd=ping")
+		case 304:
+			ex.AcctError("disk full")
+		}
+	})
+
+	c2, err := net.DialTimeout("tcp", srv.Addr, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c2.Close()
+	ah.SessionID = 301
+	wire, _ := tacacstest.EncodePacket(ah, secret, acctReq)
+	if _, err := c2.Write(wire); err != nil {
+		t.Fatal(err)
+	}
+	_ = c2.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
+	if _, err := c2.Read(one[:]); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("expected timeout on Drop, got %v", err)
+	}
+
+	// Hook: SendRaw emits verbatim bytes.
+	c3, err := net.DialTimeout("tcp", srv.Addr, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c3.Close()
+	_ = c3.SetDeadline(time.Now().Add(time.Second))
+	ah.SessionID = 302
+	wire, _ = tacacstest.EncodePacket(ah, secret, acctReq)
+	if _, err := c3.Write(wire); err != nil {
+		t.Fatal(err)
+	}
+	rawBuf := make([]byte, 3)
+	if _, err := io.ReadFull(c3, rawBuf); err != nil || string(rawBuf) != "RAW" {
+		t.Fatalf("SendRaw got %q err=%v", rawBuf, err)
+	}
+
+	// Hook: AuthorPassRepl and AcctError.
+	c4, err := net.DialTimeout("tcp", srv.Addr, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c4.Close()
+	_ = c4.SetDeadline(time.Now().Add(time.Second))
+	authReq, _ := (tacacstest.AuthorRequest{User: "alice"}).Encode()
+	_, rb := exchangeFrame(t, c4, secret, tacacstest.Header{
+		Version:   tacacstest.VersionByte(tacacstest.MajorVersion, tacacstest.MinorVersionDefault),
+		Type:      tacacstest.TypeAuthorization,
+		SeqNo:     1,
+		SessionID: 303,
+	}, authReq)
+	if r, _ := tacacstest.DecodeAuthorResponse(rb); r.Status != tacacstest.AuthorStatusPassRepl || !reflect.DeepEqual(r.Args, []string{"cmd=ping"}) {
+		t.Fatalf("AuthorPassRepl got %+v", r)
+	}
+
+	c5, err := net.DialTimeout("tcp", srv.Addr, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c5.Close()
+	_ = c5.SetDeadline(time.Now().Add(time.Second))
+	ah.SessionID = 304
+	_, rb = exchangeFrame(t, c5, secret, ah, acctReq)
+	if r, _ := tacacstest.DecodeAcctReply(rb); r.Status != tacacstest.AcctStatusError || r.ServerMsg != "disk full" {
+		t.Fatalf("AcctError got %+v", r)
+	}
+}
+
+func TestServerStartPanicsWithoutSecretOrTLS(t *testing.T) {
+	t.Parallel()
+	defer func() {
+		if recover() == nil {
+			t.Fatalf("expected panic when Secret empty and TLS nil and AllowUnencrypted false")
+		}
+	}()
+	s := tacacstest.NewUnstartedServer()
+	s.Start()
+}
+
+func TestServerSynctestSegmentedDelayAndDisconnect(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pipe := wiretest.NewPipeListener()
+		wrapped := wiretest.WrapListener(pipe, wiretest.StreamFault{
+			MaxSegment: 3,
+			Delay:      5 * time.Millisecond,
+			Direction:  wiretest.DirInbound,
+		})
+
+		srv := tacacstest.NewUnstartedServer()
+		srv.Listener = wrapped
+		srv.Secret = "synctest-key"
+		srv.SetUser("alice", "pw")
+		srv.SetDelay(200 * time.Millisecond)
+		srv.Start()
+		defer srv.Close()
+
+		conn, err := pipe.DialContext(context.Background(), "tcp", srv.Addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+
+		startTime := time.Now()
+		body, _ := (tacacstest.AuthenStart{
+			Action:  tacacstest.AuthenActionLogin,
+			Type:    tacacstest.AuthenTypePAP,
+			Service: tacacstest.AuthenServiceLogin,
+			User:    "alice",
+			Data:    []byte("pw"),
+		}).Encode()
+		hdr := tacacstest.Header{
+			Version:   tacacstest.VersionByte(tacacstest.MajorVersion, tacacstest.MinorVersionOne),
+			Type:      tacacstest.TypeAuthentication,
+			SeqNo:     1,
+			SessionID: 77,
+		}
+		_, rb := exchangeFrame(t, conn, srv.Secret, hdr, body)
+		rep, err := tacacstest.DecodeAuthenReply(rb)
+		if err != nil || rep.Status != tacacstest.AuthenStatusPass {
+			t.Fatalf("synctest PAP reply=%+v err=%v", rep, err)
+		}
+		if elapsed := time.Since(startTime); elapsed < 200*time.Millisecond {
+			t.Fatalf("expected fake clock to advance >= 200ms, got %v", elapsed)
+		}
+	})
+}
+
+func TestServerSynctestDisconnectAndCloseCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pipe := wiretest.NewPipeListener()
+		wrapped := wiretest.WrapListener(pipe, wiretest.StreamFault{
+			DisconnectAfterBytes: 8,
+			Direction:            wiretest.DirInbound,
+		})
+
+		srv := tacacstest.NewUnstartedServer()
+		srv.Listener = wrapped
+		srv.Secret = "k"
+		srv.SetUser("alice", "pw")
+		srv.SetDelay(10 * time.Second)
+		srv.Start()
+
+		conn, err := pipe.DialContext(context.Background(), "tcp", srv.Addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+
+		body, _ := (tacacstest.AuthenStart{
+			Action:  tacacstest.AuthenActionLogin,
+			Type:    tacacstest.AuthenTypePAP,
+			Service: tacacstest.AuthenServiceLogin,
+			User:    "alice",
+			Data:    []byte("pw"),
+		}).Encode()
+		wire, _ := tacacstest.EncodePacket(tacacstest.Header{
+			Version:   tacacstest.VersionByte(tacacstest.MajorVersion, tacacstest.MinorVersionOne),
+			Type:      tacacstest.TypeAuthentication,
+			SeqNo:     1,
+			SessionID: 78,
+		}, srv.Secret, body)
+		if _, err := conn.Write(wire); err != nil {
+			t.Fatal(err)
+		}
+		var one [1]byte
+		if _, err := conn.Read(one[:]); !errors.Is(err, io.EOF) {
+			t.Fatalf("expected EOF on mid-frame disconnect, got %v", err)
+		}
+
+		// Close cancels even a 10s server delay immediately without hanging.
+		start := time.Now()
+		srv.Close()
+		srv.Close() // idempotent
+		if time.Since(start) > time.Second {
+			t.Fatalf("Close took too long: %v", time.Since(start))
+		}
+	})
+}
+
+func TestServerWaitForCanceledOnClose(t *testing.T) {
+	t.Parallel()
+	srv := tacacstest.NewServer("k")
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := srv.WaitFor(ctx, func(tacacstest.Record) bool { return false })
+		errCh <- err
+	}()
+	srv.Close()
+	if err := <-errCh; !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("WaitFor after Close err = %v, want net.ErrClosed", err)
+	}
+}
