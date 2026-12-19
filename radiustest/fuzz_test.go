@@ -5,6 +5,7 @@ import (
 	"crypto/hmac"
 	"crypto/md5"
 	"errors"
+	"net/netip"
 	"strings"
 	"testing"
 )
@@ -251,6 +252,75 @@ func FuzzVSARoundTrip(f *testing.F) {
 		gotFirst, found := parsed.GetVSA(vendorID, subs[0].Type)
 		if !found || !bytes.Equal(gotFirst, subs[0].Value) {
 			t.Fatalf("GetVSA(%d, %d) = (%x, %v), want (%x, true)", vendorID, subs[0].Type, gotFirst, found, subs[0].Value)
+		}
+	})
+}
+
+func FuzzServerCoreStep(f *testing.F) {
+	const secret = "fuzz-radius-secret"
+	reqAuth := [16]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
+	if enc, err := EncryptUserPassword("pw", reqAuth, secret); err == nil {
+		pkt := Packet{
+			Code:          CodeAccessRequest,
+			Identifier:    1,
+			Authenticator: reqAuth,
+			Attributes: []Attribute{
+				StringAttr(AttrUserName, "alice"),
+				{Type: AttrUserPassword, Value: enc},
+			},
+		}
+		if raw, err := pkt.MarshalBinary(); err == nil {
+			f.Add(raw)
+		}
+		pktMA := pkt
+		pktMA.Attributes = append(cloneAttrs(pkt.Attributes), Attribute{Type: AttrMessageAuthenticator, Value: make([]byte, 16)})
+		if raw, err := pktMA.MarshalBinary(); err == nil {
+			mac := hmac.New(md5.New, []byte(secret))
+			mac.Write(raw)
+			copy(raw[len(raw)-16:], mac.Sum(nil))
+			f.Add(raw)
+		}
+	}
+	acct := Packet{
+		Code:       CodeAccountingRequest,
+		Identifier: 2,
+		Attributes: []Attribute{StringAttr(AttrUserName, "alice")},
+	}
+	if raw, err := acct.MarshalBinary(); err == nil {
+		h := md5.New()
+		h.Write(raw)
+		h.Write([]byte(secret))
+		copy(raw[4:20], h.Sum(nil))
+		f.Add(raw)
+	}
+	f.Add([]byte{})
+	f.Add(make([]byte, HeaderSize))
+
+	peer := netip.MustParseAddrPort("127.0.0.1:49111")
+
+	f.Fuzz(func(t *testing.T, raw []byte) {
+		for _, requireMA := range []bool{false, true} {
+			core := &serverCore{
+				secret:             secret,
+				requireMessageAuth: requireMA,
+			}
+			core.setUser("alice", "pw", []Attribute{StringAttr(AttrReplyMessage, "ok")})
+
+			res := core.step(peer, raw)
+			if res.seq != 1 || core.reqCount != 1 {
+				t.Fatalf("seq=%d reqCount=%d, want 1", res.seq, core.reqCount)
+			}
+			if res.encodeErr != nil {
+				t.Fatalf("serverCore.step encodeErr: %v", res.encodeErr)
+			}
+			if res.send {
+				if len(res.wire) < HeaderSize {
+					t.Fatalf("send=true with short wire len=%d", len(res.wire))
+				}
+				if _, err := ParsePacket(res.wire); err != nil {
+					t.Fatalf("response wire failed ParsePacket: %v", err)
+				}
+			}
 		}
 	})
 }

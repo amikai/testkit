@@ -2,19 +2,15 @@ package radiustest
 
 import (
 	"context"
-	"fmt"
 	"io"
 	"log"
 	"net"
 	"net/netip"
-	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 )
-
-const readBufferSize = 65536
 
 type exchangeAction uint8
 
@@ -27,13 +23,6 @@ const (
 type user struct {
 	Password string
 	Reply    []Attribute
-}
-
-type serverConfig struct {
-	delay              time.Duration
-	requireMessageAuth bool
-	onPacket           func(*Exchange)
-	users              map[string]user
 }
 
 // Exchange describes a received RADIUS request and its mutable reply plan
@@ -164,7 +153,7 @@ type Server struct {
 	cancel    context.CancelFunc
 	closeDone chan struct{}
 	wg        sync.WaitGroup
-	cfg       serverConfig
+	core      serverCore
 
 	reqCount atomic.Int64
 }
@@ -221,33 +210,14 @@ func (s *Server) Start() {
 		panic("radiustest: Server.Conn.LocalAddr returned nil")
 	}
 
-	if ap, ok := addrToAddrPort(localAddr); ok && ap.Addr().IsUnspecified() {
-		host := "::1"
-		if ap.Addr().Is4() {
-			host = "127.0.0.1"
-		}
-		s.Addr = net.JoinHostPort(host, strconv.Itoa(int(ap.Port())))
-	} else {
-		s.Addr = localAddr.String()
-	}
+	s.Addr = dialableAddr(localAddr)
 
 	secret := s.Secret
+	s.core.secret = secret
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 	s.started = true
 	s.wg.Add(1)
 	go s.serve(s.ctx, s.Conn, secret)
-}
-
-func listenLoopbackUDP() net.PacketConn {
-	conn, err := net.ListenPacket("udp4", "127.0.0.1:0")
-	if err == nil {
-		return conn
-	}
-	conn6, err6 := net.ListenPacket("udp6", "[::1]:0")
-	if err6 == nil {
-		return conn6
-	}
-	panic(fmt.Sprintf("radiustest: failed to listen on loopback: %v; %v", err, err6))
 }
 
 // Close cancels active delays, closes Conn, and waits for all goroutines.
@@ -286,29 +256,22 @@ func (s *Server) Close() {
 // strips any leading DOMAIN\ prefix when hashing per RFC 2759 §8.2. Attribute
 // slices are copied defensively.
 func (s *Server) SetUser(username, password string, reply ...Attribute) {
-	u := user{
-		Password: password,
-		Reply:    cloneAttrs(reply),
-	}
 	s.mu.Lock()
-	if s.cfg.users == nil {
-		s.cfg.users = make(map[string]user)
-	}
-	s.cfg.users[username] = u
+	s.core.setUser(username, password, reply)
 	s.mu.Unlock()
 }
 
 // DeleteUser removes username from the server's user table.
 func (s *Server) DeleteUser(username string) {
 	s.mu.Lock()
-	delete(s.cfg.users, username)
+	delete(s.core.users, username)
 	s.mu.Unlock()
 }
 
 // ClearUsers removes all registered users from the server.
 func (s *Server) ClearUsers() {
 	s.mu.Lock()
-	s.cfg.users = nil
+	s.core.users = nil
 	s.mu.Unlock()
 }
 
@@ -316,7 +279,7 @@ func (s *Server) ClearUsers() {
 // Negative durations clamp to 0.
 func (s *Server) SetDelay(d time.Duration) {
 	s.mu.Lock()
-	s.cfg.delay = max(d, 0)
+	s.core.delay = max(d, 0)
 	s.mu.Unlock()
 }
 
@@ -324,7 +287,7 @@ func (s *Server) SetDelay(d time.Duration) {
 // without a valid Message-Authenticator attribute are discarded.
 func (s *Server) SetRequireMessageAuthenticator(require bool) {
 	s.mu.Lock()
-	s.cfg.requireMessageAuth = require
+	s.core.requireMessageAuth = require
 	s.mu.Unlock()
 }
 
@@ -333,7 +296,7 @@ func (s *Server) SetRequireMessageAuthenticator(require bool) {
 // block or call [Server.Close].
 func (s *Server) SetOnPacket(fn func(*Exchange)) {
 	s.mu.Lock()
-	s.cfg.onPacket = fn
+	s.core.onPacket = fn
 	s.mu.Unlock()
 }
 
@@ -361,34 +324,17 @@ func (s *Server) serve(ctx context.Context, conn net.PacketConn, secret string) 
 
 func (s *Server) dispatch(ctx context.Context, conn net.PacketConn, secret string, data []byte, addr net.Addr) {
 	seq := int(s.reqCount.Add(1))
-	req, err := ParsePacket(data)
-	if err != nil {
-		s.logDiscard("seq=%d from=%v: %v (len=%d)", seq, addr, err, len(data))
+	parsed, discard := parseRadiusDatagram(data, secret)
+	if discard != "" {
+		s.logDiscard("seq=%d from=%v: %s", seq, addr, discard)
 		return
 	}
-	if req.Code != CodeAccessRequest && req.Code != CodeAccountingRequest {
-		s.logDiscard("seq=%d from=%v: unsupported RADIUS code %v", seq, addr, req.Code)
-		return
-	}
-	if err := VerifyRequest(data, secret); err != nil {
-		s.logDiscard("seq=%d from=%v: %v", seq, addr, err)
-		return
-	}
-
-	userName, _ := req.GetString(AttrUserName)
-	_, hasMA := req.Get(AttrMessageAuthenticator)
 
 	s.mu.Lock()
-	delay := s.cfg.delay
-	requireMA := s.cfg.requireMessageAuth
-	onPacket := s.cfg.onPacket
-	user, hasUser := s.cfg.users[userName]
-	if hasUser {
-		user.Reply = cloneAttrs(user.Reply)
-	}
+	snap := s.core.snapshotFor(parsed.userName)
 	s.mu.Unlock()
 
-	if requireMA && req.Code == CodeAccessRequest && !hasMA {
+	if snap.requireMessageAuth && parsed.req.Code == CodeAccessRequest && !parsed.hasMA {
 		s.logDiscard("seq=%d from=%v: missing required Message-Authenticator", seq, addr)
 		return
 	}
@@ -398,111 +344,58 @@ func (s *Server) dispatch(ctx context.Context, conn net.PacketConn, secret strin
 
 	remoteAP, _ := addrToAddrPort(addr)
 	in := packetInput{
-		conn:            conn,
-		addr:            addr,
-		remoteAP:        remoteAP,
-		seq:             seq,
-		req:             req,
-		raw:             raw,
-		secret:          secret,
-		userName:        userName,
-		user:            user,
-		hasUser:         hasUser,
-		signMessageAuth: hasMA || (requireMA && req.Code == CodeAccessRequest),
-		delay:           delay,
-		onPacket:        onPacket,
+		conn:     conn,
+		addr:     addr,
+		remoteAP: remoteAP,
+		seq:      seq,
+		parsed:   parsed,
+		raw:      raw,
+		secret:   secret,
+		snap:     snap,
 	}
 	s.wg.Add(1)
 	go s.handlePacket(ctx, in)
 }
 
 type packetInput struct {
-	conn            net.PacketConn
-	addr            net.Addr
-	remoteAP        netip.AddrPort
-	seq             int
-	req             Packet
-	raw             []byte
-	secret          string
-	userName        string
-	user            user
-	hasUser         bool
-	signMessageAuth bool
-	delay           time.Duration
-	onPacket        func(*Exchange)
+	conn     net.PacketConn
+	addr     net.Addr
+	remoteAP netip.AddrPort
+	seq      int
+	parsed   radiusParsedDatagram
+	raw      []byte
+	secret   string
+	snap     radiusSnapshot
 }
 
 func (s *Server) handlePacket(ctx context.Context, in packetInput) {
 	defer s.wg.Done()
 
-	var proxyStates []Attribute
-	for _, a := range in.req.Attributes {
-		if a.Type == AttrProxyState {
-			proxyStates = append(proxyStates, cloneAttr(a))
-		}
+	ex, discard := buildRadiusExchange(in.seq, in.remoteAP, in.parsed, in.raw, in.secret, in.snap)
+	if discard != "" {
+		s.logDiscard("seq=%d from=%v: %s", in.seq, in.addr, discard)
+		return
 	}
 
-	ex := &Exchange{
-		Seq:             in.seq,
-		RemoteAddr:      in.remoteAP,
-		Request:         in.req,
-		RequestRaw:      in.raw,
-		UserName:        in.userName,
-		ResponseSecret:  in.secret,
-		SignMessageAuth: in.signMessageAuth,
-		proxyStates:     proxyStates,
-		Response: Packet{
-			Identifier: in.req.Identifier,
-		},
-	}
-
-	switch in.req.Code {
-	case CodeAccessRequest:
-		res := authenticateRequest(in.req, in.secret, in.userName, in.user, in.hasUser)
-		ex.AuthMethod = res.method
-		ex.Password = res.password
-		ex.Authenticated = res.authenticated
-		if res.authenticated {
-			ex.Response.Code = CodeAccessAccept
-			ex.Response.Attributes = make([]Attribute, 0, len(in.user.Reply)+len(proxyStates)+1)
-			ex.Response.Attributes = append(ex.Response.Attributes, in.user.Reply...)
-			if res.msSuccess != nil {
-				ex.Response.Attributes = append(ex.Response.Attributes, *res.msSuccess)
-			}
-			ex.Response.Attributes = append(ex.Response.Attributes, cloneAttrs(proxyStates)...)
-		} else {
-			ex.Response.Code = CodeAccessReject
-			ex.Response.Attributes = cloneAttrs(proxyStates)
-		}
-	case CodeAccountingRequest:
-		ex.Response.Code = CodeAccountingResponse
-		ex.Response.Attributes = cloneAttrs(proxyStates)
-	}
-
-	if in.onPacket != nil && !s.invokeOnPacket(in.onPacket, ex) {
+	if in.snap.onPacket != nil && !s.invokeOnPacket(in.snap.onPacket, ex) {
 		return
 	}
 	if ex.action == actionDrop {
 		return
 	}
-	if !sleepContext(ctx, ex.ProcessingDelay) {
-		return
-	}
-	if !sleepContext(ctx, in.delay) {
+	if !sleepContext(ctx, radiusResponseDelay(ex, in.snap.delay)) {
 		return
 	}
 
-	var wire []byte
-	if ex.action == actionRaw {
-		wire = ex.rawResp
-	} else {
-		var err error
-		if wire, err = ex.Response.SignResponse(in.req.Authenticator, ex.ResponseSecret, ex.SignMessageAuth); err != nil {
-			if ctx.Err() == nil {
-				s.reportError("radiustest: sign response failed: %v", err)
-			}
-			return
+	wire, send, err := encodeRadiusExchange(in.parsed.req.Authenticator, ex)
+	if err != nil {
+		if ctx.Err() == nil {
+			s.reportError("radiustest: sign response failed: %v", err)
 		}
+		return
+	}
+	if !send {
+		return
 	}
 
 	n, err := in.conn.WriteTo(wire, in.addr)
@@ -546,35 +439,4 @@ func (s *Server) reportError(format string, args ...any) {
 	} else {
 		log.Printf(format, args...)
 	}
-}
-
-func sleepContext(ctx context.Context, d time.Duration) bool {
-	if d <= 0 {
-		return ctx.Err() == nil
-	}
-	timer := time.NewTimer(d)
-	defer timer.Stop()
-	select {
-	case <-timer.C:
-		return true
-	case <-ctx.Done():
-		return false
-	}
-}
-
-func addrToAddrPort(addr net.Addr) (netip.AddrPort, bool) {
-	if addr == nil {
-		return netip.AddrPort{}, false
-	}
-	if udp, ok := addr.(*net.UDPAddr); ok && udp != nil {
-		if ap := udp.AddrPort(); ap.IsValid() {
-			return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()), true
-		}
-		return netip.AddrPort{}, false
-	}
-	ap, err := netip.ParseAddrPort(addr.String())
-	if err != nil {
-		return netip.AddrPort{}, false
-	}
-	return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()), true
 }
