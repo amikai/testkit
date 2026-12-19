@@ -6,6 +6,7 @@ import (
 	"math"
 	"net/netip"
 	"testing"
+	"time"
 )
 
 func FuzzUnmarshalPacket(f *testing.F) {
@@ -403,6 +404,162 @@ func FuzzV3MessageDecode(f *testing.F) {
 		authRes := fuzzUSM.verifyAuthoritativeV3(encoded, parsedEnc, authEngine, boots, engTime, u, true, &stats)
 		if !authRes.ok || !authRes.packet.VarBinds[0].Value.Equal(Bytes(payload)) {
 			t.Fatalf("verifyAuthoritativeV3(%s) failed: ok=%v err=%v", u.Name, authRes.ok, authRes.err)
+		}
+	})
+}
+
+func FuzzAgentCoreStep(f *testing.F) {
+	oidRO := MustParseOID("1.3.6.1.2.1.1.1.0")
+	oidRW := MustParseOID("1.3.6.1.4.1.9999.1.0")
+	user := V3User{
+		Name:         "fuzzv3",
+		AuthProtocol: AuthSHA256,
+		AuthPass:     "fuzz-auth-pass",
+		PrivProtocol: PrivAES128,
+		PrivPass:     "fuzz-priv-pass",
+	}
+	seedUSM := newUSMProcessorWithSeed(1)
+	if raw, err := MarshalPacket(Packet{
+		Version: Version2c, Community: "public", PDUType: PDUGetRequest, RequestID: 1,
+		VarBinds: []VarBind{{OID: oidRO, Value: Null()}},
+	}); err == nil {
+		f.Add(raw)
+	}
+	if raw, err := MarshalPacket(Packet{
+		Version: Version2c, Community: "private", PDUType: PDUSetRequest, RequestID: 2,
+		VarBinds: []VarBind{{OID: oidRW, Value: Integer(42)}},
+	}); err == nil {
+		f.Add(raw)
+	}
+	if raw, err := seedUSM.encodeV3Message(Packet{
+		Version: Version3, PDUType: PDUGetRequest, RequestID: 3,
+		VarBinds: []VarBind{{OID: oidRO, Value: Null()}},
+		V3: &V3Header{
+			MsgID: 3, MaxSize: v3DefaultMaxSize, Flags: v3FlagReportable | v3FlagAuth | v3FlagPriv,
+			SecurityModel: v3SecurityUSM, EngineID: defaultAgentEngineID, EngineBoots: 1, EngineTime: 10,
+			UserName: user.Name, ContextEngineID: defaultAgentEngineID,
+		},
+	}, &user); err == nil {
+		f.Add(raw)
+	}
+	f.Add([]byte{})
+	f.Add([]byte{0x30, 0x03, 0x02, 0x01, 0x03})
+
+	t0 := time.Unix(1700000000, 0).UTC()
+	now := t0.Add(10 * time.Second)
+	peer := netip.MustParseAddrPort("127.0.0.1:49000")
+
+	f.Fuzz(func(t *testing.T, raw []byte) {
+		core := newAgentCore(newUSMProcessorWithSeed(1))
+		core.startTime = t0
+		core.mib.set(oidRO, OctetString("immutable"), true)
+		core.mib.set(oidRW, Integer(1), false)
+		core.setUser(user)
+
+		res := core.step(now, peer, raw)
+		if res.encodeErr != nil {
+			t.Fatalf("agentCore.step encodeErr: %v", res.encodeErr)
+		}
+		if res.recorded != (len(core.requests) == 1) {
+			t.Fatalf("recorded=%v but len(requests)=%d", res.recorded, len(core.requests))
+		}
+		if res.send {
+			if len(res.wire) == 0 {
+				t.Fatalf("send=true with empty wire")
+			}
+			ver, err := peekPacketVersion(res.wire)
+			if err != nil {
+				t.Fatalf("response wire invalid BER: %v", err)
+			}
+			if ver == Version3 {
+				if _, err := parseV3Raw(res.wire); err != nil {
+					t.Fatalf("v3 response wire invalid: %v", err)
+				}
+			} else {
+				if _, err := UnmarshalPacket(res.wire); err != nil {
+					t.Fatalf("v1/v2c response wire invalid: %v", err)
+				}
+			}
+		}
+		roEntry, ok := core.mib.getEntry(oidRO)
+		if !ok || !roEntry.eval().Equal(OctetString("immutable")) {
+			t.Fatalf("read-only OID mutated: ok=%v val=%v", ok, roEntry)
+		}
+	})
+}
+
+func FuzzTrapCoreStep(f *testing.F) {
+	user := V3User{
+		Name:         "fuzztrap",
+		AuthProtocol: AuthSHA256,
+		AuthPass:     "fuzz-trap-auth",
+		PrivProtocol: PrivAES128,
+		PrivPass:     "fuzz-trap-priv",
+	}
+	seedUSM := newUSMProcessorWithSeed(2)
+	vbs := []VarBind{
+		{OID: oidSysUpTime, Value: TimeTicks(123)},
+		{OID: oidSnmpTrap, Value: ObjectID("1.3.6.1.6.3.1.1.5.1")},
+	}
+	if raw, err := MarshalPacket(Packet{
+		Version: Version2c, Community: "public", PDUType: PDUInformRequest, RequestID: 1, VarBinds: vbs,
+	}); err == nil {
+		f.Add(raw)
+	}
+	if raw, err := seedUSM.encodeV3Message(Packet{
+		Version: Version3, PDUType: PDUInformRequest, RequestID: 2, VarBinds: vbs,
+		V3: &V3Header{
+			MsgID: 2, MaxSize: v3DefaultMaxSize, Flags: v3FlagReportable | v3FlagAuth | v3FlagPriv,
+			SecurityModel: v3SecurityUSM, EngineID: defaultTrapEngineID, EngineBoots: 1, EngineTime: 10,
+			UserName: user.Name, ContextEngineID: defaultTrapEngineID,
+		},
+	}, &user); err == nil {
+		f.Add(raw)
+	}
+	f.Add([]byte{})
+	f.Add([]byte{0xff})
+
+	t0 := time.Unix(1700000000, 0).UTC()
+	now := t0.Add(10 * time.Second)
+	peer := netip.MustParseAddrPort("127.0.0.1:49001")
+
+	f.Fuzz(func(t *testing.T, raw []byte) {
+		core := newTrapCore(newUSMProcessorWithSeed(2))
+		core.startTime = t0
+		core.setUser(user)
+
+		res := core.step(now, peer, raw)
+		if res.immediateErr != nil || res.encodeErr != nil {
+			t.Fatalf("trapCore.step encode error: immediate=%v resp=%v", res.immediateErr, res.encodeErr)
+		}
+		if res.recorded != (len(core.traps) == 1) {
+			t.Fatalf("recorded=%v but len(traps)=%d", res.recorded, len(core.traps))
+		}
+		if res.recorded && !res.trap.ReceivedAt.Equal(now.UTC()) {
+			t.Fatalf("trap ReceivedAt=%v, want %v", res.trap.ReceivedAt, now.UTC())
+		}
+		if len(res.immediateWire) > 0 {
+			if _, err := parseV3Raw(res.immediateWire); err != nil {
+				t.Fatalf("immediateWire invalid V3: %v", err)
+			}
+		}
+		if res.send {
+			if len(res.wire) == 0 {
+				t.Fatalf("send=true with empty wire")
+			}
+			ver, err := peekPacketVersion(res.wire)
+			if err != nil {
+				t.Fatalf("trap response wire invalid BER: %v", err)
+			}
+			if ver == Version3 {
+				if _, err := parseV3Raw(res.wire); err != nil {
+					t.Fatalf("v3 trap response invalid: %v", err)
+				}
+			} else {
+				if _, err := UnmarshalPacket(res.wire); err != nil {
+					t.Fatalf("v1/v2c trap response invalid: %v", err)
+				}
+			}
 		}
 	})
 }

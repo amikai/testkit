@@ -125,24 +125,13 @@ type TrapReceiver struct {
 	started   bool
 	closed    bool
 	serveErr  error
-	startTime time.Time
 	ctx       context.Context
 	cancel    context.CancelFunc
 	closeDone chan struct{}
 	notify    chan struct{}
 	wg        sync.WaitGroup
 
-	engineID    []byte
-	engineBoots int32
-	users       map[string][]V3User
-	usm         *usmProcessor
-	stats       usmStats
-
-	onTrap func(*TrapExchange)
-
-	seq   int
-	gen   uint64
-	traps []Trap
+	core trapCore
 }
 
 // NewTrapReceiver starts and returns a [TrapReceiver] bound to a loopback UDP
@@ -171,10 +160,8 @@ func NewTestTrapReceiver(t testing.TB) *TrapReceiver {
 // users, or hooks before calling [TrapReceiver.Start].
 func NewUnstartedTrapReceiver() *TrapReceiver {
 	return &TrapReceiver{
-		engineID:    bytes.Clone(defaultTrapEngineID),
-		engineBoots: 1,
-		usm:         newUSMProcessor(),
-		notify:      make(chan struct{}),
+		core:   newTrapCore(newUSMProcessor()),
+		notify: make(chan struct{}),
 	}
 }
 
@@ -194,12 +181,7 @@ func (r *TrapReceiver) Start() {
 	if r.notify == nil {
 		r.notify = make(chan struct{})
 	}
-	if r.usm == nil {
-		r.usm = newUSMProcessor()
-	}
-	if len(r.engineID) == 0 {
-		r.engineID = bytes.Clone(defaultTrapEngineID)
-	}
+	r.core.ensureDefaults(newUSMProcessor())
 	if r.Conn == nil {
 		r.Conn = listenLoopbackUDP()
 	}
@@ -209,7 +191,7 @@ func (r *TrapReceiver) Start() {
 	}
 
 	r.Addr = dialableAddr(localAddr)
-	r.startTime = time.Now()
+	r.core.startTime = time.Now()
 	r.ctx, r.cancel = context.WithCancel(context.Background())
 	r.started = true
 	r.wg.Add(1)
@@ -268,29 +250,14 @@ func (r *TrapReceiver) SetUser(u V3User) {
 	}
 	cloned := u.Clone()
 	r.mu.Lock()
-	if r.users == nil {
-		r.users = make(map[string][]V3User)
-	}
-	list := r.users[cloned.Name]
-	replaced := false
-	for i := range list {
-		if bytes.Equal(list[i].EngineID, cloned.EngineID) {
-			list[i] = cloned
-			replaced = true
-			break
-		}
-	}
-	if !replaced {
-		list = append(list, cloned)
-	}
-	r.users[cloned.Name] = list
+	r.core.setUser(cloned)
 	r.mu.Unlock()
 }
 
 // DeleteUser removes all SNMPv3 USM user entries with the given name.
 func (r *TrapReceiver) DeleteUser(name string) {
 	r.mu.Lock()
-	delete(r.users, name)
+	delete(r.core.users, name)
 	r.mu.Unlock()
 }
 
@@ -301,7 +268,7 @@ func (r *TrapReceiver) SetEngineID(id []byte) {
 		panic("snmptest: EngineID must not be empty")
 	}
 	r.mu.Lock()
-	r.engineID = bytes.Clone(id)
+	r.core.engineID = bytes.Clone(id)
 	r.mu.Unlock()
 }
 
@@ -309,13 +276,13 @@ func (r *TrapReceiver) SetEngineID(id []byte) {
 func (r *TrapReceiver) EngineID() []byte {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return bytes.Clone(r.engineID)
+	return bytes.Clone(r.core.engineID)
 }
 
 // SetEngineBoots sets the receiver's SNMPv3 snmpEngineBoots value.
 func (r *TrapReceiver) SetEngineBoots(boots int32) {
 	r.mu.Lock()
-	r.engineBoots = boots
+	r.core.engineBoots = boots
 	r.mu.Unlock()
 }
 
@@ -324,14 +291,7 @@ func (r *TrapReceiver) SetEngineBoots(boots int32) {
 func (r *TrapReceiver) Traps() []Trap {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if len(r.traps) == 0 {
-		return nil
-	}
-	out := make([]Trap, len(r.traps))
-	for i, t := range r.traps {
-		out[i] = cloneTrap(t)
-	}
-	return out
+	return r.core.trapsSnapshot()
 }
 
 // Count returns the number of traps and informs recorded since
@@ -339,7 +299,7 @@ func (r *TrapReceiver) Traps() []Trap {
 func (r *TrapReceiver) Count() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return len(r.traps)
+	return len(r.core.traps)
 }
 
 // Reset clears recorded traps and resets [TrapReceiver.Count] to 0. [Trap.Seq]
@@ -347,8 +307,7 @@ func (r *TrapReceiver) Count() int {
 // [TrapReceiver.WaitFor] callers are woken.
 func (r *TrapReceiver) Reset() {
 	r.mu.Lock()
-	r.traps = nil
-	r.gen++
+	r.core.reset()
 	r.broadcastLocked()
 	r.mu.Unlock()
 }
@@ -358,7 +317,7 @@ func (r *TrapReceiver) Reset() {
 // Hooks must not block or call [TrapReceiver.Close].
 func (r *TrapReceiver) SetOnTrap(fn func(*TrapExchange)) {
 	r.mu.Lock()
-	r.onTrap = fn
+	r.core.onTrap = fn
 	r.mu.Unlock()
 }
 
@@ -381,20 +340,20 @@ func (r *TrapReceiver) WaitFor(ctx context.Context, pred func(Trap) bool) (Trap,
 	for {
 		r.mu.Lock()
 		if !haveGen {
-			gen = r.gen
+			gen = r.core.gen
 			haveGen = true
-		} else if r.gen != gen {
-			gen = r.gen
+		} else if r.core.gen != gen {
+			gen = r.core.gen
 			scannedIdx = 0
 		}
 
 		var batch []Trap
-		if scannedIdx < len(r.traps) {
-			batch = make([]Trap, len(r.traps)-scannedIdx)
-			for i, t := range r.traps[scannedIdx:] {
+		if scannedIdx < len(r.core.traps) {
+			batch = make([]Trap, len(r.core.traps)-scannedIdx)
+			for i, t := range r.core.traps[scannedIdx:] {
 				batch[i] = cloneTrap(t)
 			}
-			scannedIdx = len(r.traps)
+			scannedIdx = len(r.core.traps)
 		}
 		closed := r.closed
 		serveErr := r.serveErr
@@ -422,35 +381,6 @@ func (r *TrapReceiver) WaitFor(ctx context.Context, pred func(Trap) bool) (Trap,
 	}
 }
 
-func (r *TrapReceiver) lookupUser(name string, engineID []byte) (V3User, bool) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.lookupUserLocked(name, engineID)
-}
-
-func (r *TrapReceiver) lookupUserLocked(name string, engineID []byte) (V3User, bool) {
-	list := r.users[name]
-	if len(list) == 0 {
-		return V3User{}, false
-	}
-	if len(engineID) > 0 {
-		for _, u := range list {
-			if bytes.Equal(u.EngineID, engineID) {
-				return u.Clone(), true
-			}
-		}
-	}
-	for _, u := range list {
-		if len(u.EngineID) == 0 {
-			return u.Clone(), true
-		}
-	}
-	if len(engineID) == 0 {
-		return list[0].Clone(), true
-	}
-	return V3User{}, false
-}
-
 func (r *TrapReceiver) waitChanLocked() <-chan struct{} {
 	if r.notify == nil {
 		r.notify = make(chan struct{})
@@ -475,17 +405,14 @@ func (r *TrapReceiver) failServe(err error) {
 }
 
 func (r *TrapReceiver) recordTrap(t Trap) (Trap, func(*TrapExchange)) {
-	t.ReceivedAt = time.Now().UTC()
+	now := time.Now()
 	r.mu.Lock()
-	r.seq++
-	t.Seq = r.seq
-	onTrap := r.onTrap
+	recorded, onTrap := r.core.recordTrap(now, !r.closed, t)
 	if !r.closed {
-		r.traps = append(r.traps, cloneTrap(t))
 		r.broadcastLocked()
 	}
 	r.mu.Unlock()
-	return t, onTrap
+	return recorded, onTrap
 }
 
 func (r *TrapReceiver) serve(ctx context.Context, conn net.PacketConn) {
@@ -513,252 +440,48 @@ func (r *TrapReceiver) handleDatagram(ctx context.Context, conn net.PacketConn, 
 	defer r.wg.Done()
 
 	remoteAP, _ := addrToAddrPort(addr)
-	ver, err := peekPacketVersion(raw)
-	if err != nil {
-		t, onTrap := r.recordTrap(Trap{
-			RemoteAddr: remoteAP,
-			Raw:        bytes.Clone(raw),
-			ParseErr:   err,
-		})
-		r.finishTrapExchange(ctx, conn, addr, &TrapExchange{Trap: t, action: actionDrop}, nil, onTrap)
-		return
-	}
+	parsed := parseTrapDatagram(raw)
 
-	switch ver {
-	case Version1, Version2c:
-		r.handleV1V2c(ctx, conn, raw, addr, remoteAP, ver)
-	case Version3:
-		r.handleV3(ctx, conn, raw, addr, remoteAP)
-	default:
-		t, onTrap := r.recordTrap(Trap{
-			RemoteAddr: remoteAP,
-			Version:    ver,
-			Raw:        bytes.Clone(raw),
-			ParseErr:   fmt.Errorf("snmptest: unsupported SNMP version %d", ver),
-		})
-		r.finishTrapExchange(ctx, conn, addr, &TrapExchange{Trap: t, action: actionDrop}, nil, onTrap)
-	}
-}
-
-func (r *TrapReceiver) handleV1V2c(ctx context.Context, conn net.PacketConn, raw []byte, addr net.Addr, remoteAP netip.AddrPort, ver Version) {
-	pkt, err := UnmarshalPacket(raw)
-	if err != nil {
-		t, onTrap := r.recordTrap(Trap{
-			RemoteAddr: remoteAP,
-			Version:    ver,
-			Raw:        bytes.Clone(raw),
-			ParseErr:   err,
-		})
-		r.finishTrapExchange(ctx, conn, addr, &TrapExchange{Trap: t, action: actionDrop}, nil, onTrap)
-		return
-	}
-
-	trap := trapFromPacket(remoteAP, pkt, raw)
-	ex := &TrapExchange{action: actionDrop}
-	if pkt.PDUType == PDUInformRequest {
-		ex.action = actionReply
-		ex.Response = Packet{
-			Version:   pkt.Version,
-			Community: pkt.Community,
-			PDUType:   PDUGetResponse,
-			RequestID: pkt.RequestID,
-			VarBinds:  cloneVarBinds(pkt.VarBinds),
-		}
-	}
-
-	recorded, onTrap := r.recordTrap(trap)
-	ex.Trap = recorded
-	r.finishTrapExchange(ctx, conn, addr, ex, nil, onTrap)
-}
-
-func (r *TrapReceiver) handleV3(ctx context.Context, conn net.PacketConn, raw []byte, addr net.Addr, remoteAP netip.AddrPort) {
-	parsed, err := parseV3Raw(raw)
-	if err != nil {
-		t, onTrap := r.recordTrap(Trap{
-			RemoteAddr: remoteAP,
-			Version:    Version3,
-			Raw:        bytes.Clone(raw),
-			ParseErr:   err,
-		})
-		r.finishTrapExchange(ctx, conn, addr, &TrapExchange{Trap: t, action: actionDrop}, nil, onTrap)
-		return
-	}
-
-	h := parsed.header
-	if h.Flags&v3FlagReportable != 0 {
-		r.handleV3Reportable(ctx, conn, raw, addr, remoteAP, parsed)
-		return
-	}
-
-	pkt, matchedUser, err := r.usm.decodeV3MessageWithUser(raw, r.lookupUser, true)
-	if err != nil {
-		t, onTrap := r.recordTrap(Trap{
-			RemoteAddr:    remoteAP,
-			Version:       Version3,
-			UserName:      h.UserName,
-			SecurityLevel: SecurityLevel(h.Flags & (v3FlagAuth | v3FlagPriv)),
-			EngineID:      bytes.Clone(h.EngineID),
-			Raw:           bytes.Clone(raw),
-			ParseErr:      err,
-		})
-		r.finishTrapExchange(ctx, conn, addr, &TrapExchange{Trap: t, action: actionDrop}, nil, onTrap)
-		return
-	}
-
-	trap := trapFromPacket(remoteAP, pkt, raw)
-	ex := &TrapExchange{action: actionDrop}
-	var respUser *V3User
-	if pkt.PDUType == PDUInformRequest {
-		ex.action = actionReply
-		ctxEngineID := pkt.V3.ContextEngineID
-		if len(ctxEngineID) == 0 {
-			ctxEngineID = pkt.V3.EngineID
-		}
-		ex.Response = Packet{
-			Version:   Version3,
-			PDUType:   PDUGetResponse,
-			RequestID: pkt.RequestID,
-			VarBinds:  cloneVarBinds(pkt.VarBinds),
-			V3: &V3Header{
-				MsgID:           pkt.V3.MsgID,
-				MaxSize:         v3DefaultMaxSize,
-				Flags:           pkt.V3.Flags & (v3FlagAuth | v3FlagPriv),
-				SecurityModel:   v3SecurityUSM,
-				EngineID:        bytes.Clone(pkt.V3.EngineID),
-				EngineBoots:     pkt.V3.EngineBoots,
-				EngineTime:      pkt.V3.EngineTime,
-				UserName:        pkt.V3.UserName,
-				ContextEngineID: bytes.Clone(ctxEngineID),
-				ContextName:     pkt.V3.ContextName,
-			},
-		}
-		if pkt.V3.Flags&(v3FlagAuth|v3FlagPriv) != 0 {
-			respUser = matchedUser
-		}
-	}
-
-	recorded, onTrap := r.recordTrap(trap)
-	ex.Trap = recorded
-	r.finishTrapExchange(ctx, conn, addr, ex, respUser, onTrap)
-}
-
-func (r *TrapReceiver) handleV3Reportable(ctx context.Context, conn net.PacketConn, raw []byte, addr net.Addr, remoteAP netip.AddrPort, parsed parsedV3Raw) {
-	h := parsed.header
-
+	now := time.Now()
 	r.mu.Lock()
-	engineID := bytes.Clone(r.engineID)
-	boots := r.engineBoots
-	engTime := elapsedEngineTime(r.startTime)
-	user, hasUser := r.lookupUserLocked(h.UserName, engineID)
+	snap := r.core.snapshotFor(now, parsed)
 	r.mu.Unlock()
 
-	res := r.usm.verifyAuthoritativeV3(raw, parsed, engineID, boots, engTime, user, hasUser, &r.stats)
-	if !res.ok {
-		if !res.malformed {
-			wire, err := r.usm.encodeV3Message(res.report, res.reportUser)
-			if err != nil {
-				if ctx.Err() == nil {
-					r.reportError("snmptest: TrapReceiver encode Report failed: %v", err)
-				}
-			} else {
-				r.writeWire(ctx, conn, addr, wire)
-			}
+	ev := evalTrapDatagram(&r.core.stats, parsed, snap, remoteAP, raw)
+	if ev.immediateErr != nil {
+		if ctx.Err() == nil {
+			r.reportError("snmptest: TrapReceiver encode Report failed: %v", ev.immediateErr)
 		}
-		if !res.isHandshake() {
-			t, onTrap := r.recordTrap(Trap{
-				RemoteAddr:    remoteAP,
-				Version:       Version3,
-				UserName:      h.UserName,
-				SecurityLevel: SecurityLevel(h.Flags & (v3FlagAuth | v3FlagPriv)),
-				EngineID:      bytes.Clone(h.EngineID),
-				Raw:           bytes.Clone(raw),
-				ParseErr:      res.err,
-			})
-			r.finishTrapExchange(ctx, conn, addr, &TrapExchange{Trap: t, action: actionDrop}, nil, onTrap)
-		}
+	} else if ev.immediateWire != nil {
+		r.writeWire(ctx, conn, addr, ev.immediateWire)
+	}
+	if !ev.record {
 		return
 	}
 
-	pkt := res.packet
-	if pkt.PDUType != PDUInformRequest && pkt.PDUType != PDUTrapV2 {
+	recorded, onTrap := r.recordTrap(ev.trap)
+	ev.ex.Trap = recorded
+	if onTrap != nil && !r.invokeOnTrap(onTrap, ev.ex) {
 		return
 	}
 
-	trap := trapFromPacket(remoteAP, pkt, raw)
-	ex := &TrapExchange{action: actionDrop}
-	var respUser *V3User
-
-	if pkt.PDUType == PDUInformRequest {
-		ctxEngineID := pkt.V3.ContextEngineID
-		if len(ctxEngineID) == 0 {
-			ctxEngineID = engineID
-		}
-		ex.action = actionReply
-		ex.Response = Packet{
-			Version:   Version3,
-			PDUType:   PDUGetResponse,
-			RequestID: pkt.RequestID,
-			VarBinds:  cloneVarBinds(pkt.VarBinds),
-			V3: &V3Header{
-				MsgID:           pkt.V3.MsgID,
-				MaxSize:         v3DefaultMaxSize,
-				Flags:           pkt.V3.Flags & (v3FlagAuth | v3FlagPriv),
-				SecurityModel:   v3SecurityUSM,
-				EngineID:        bytes.Clone(engineID),
-				EngineBoots:     boots,
-				EngineTime:      engTime,
-				UserName:        res.user.Name,
-				ContextEngineID: bytes.Clone(ctxEngineID),
-				ContextName:     pkt.V3.ContextName,
-			},
-		}
-		if pkt.V3.Flags&(v3FlagAuth|v3FlagPriv) != 0 {
-			u := res.user
-			respUser = &u
-		}
-	}
-
-	recorded, onTrap := r.recordTrap(trap)
-	ex.Trap = recorded
-	r.finishTrapExchange(ctx, conn, addr, ex, respUser, onTrap)
-}
-
-func (r *TrapReceiver) finishTrapExchange(
-	ctx context.Context,
-	conn net.PacketConn,
-	addr net.Addr,
-	ex *TrapExchange,
-	respUser *V3User,
-	onTrap func(*TrapExchange),
-) {
-	if onTrap != nil && !r.invokeOnTrap(onTrap, ex) {
+	if ev.ex.action == actionDrop {
 		return
 	}
-	if ex.action == actionDrop {
-		return
-	}
-	if !sleepContext(ctx, max(ex.Delay, 0)) {
+	if !sleepContext(ctx, max(ev.ex.Delay, 0)) {
 		return
 	}
 
-	var wire []byte
-	if ex.action == actionRaw {
-		wire = ex.rawResp
-	} else {
-		var err error
-		if ex.Response.Version == Version3 {
-			wire, err = r.usm.encodeV3Message(ex.Response, respUser)
-		} else {
-			wire, err = MarshalPacket(ex.Response)
+	wire, _, send, err := encodeTrapExchange(snap.usm, ev.ex, ev.respUser)
+	if err != nil {
+		if ctx.Err() == nil {
+			r.reportError("snmptest: TrapReceiver encode response failed: %v", err)
 		}
-		if err != nil {
-			if ctx.Err() == nil {
-				r.reportError("snmptest: TrapReceiver encode response failed: %v", err)
-			}
-			return
-		}
+		return
 	}
-
+	if !send {
+		return
+	}
 	r.writeWire(ctx, conn, addr, wire)
 }
 
@@ -798,45 +521,4 @@ func (r *TrapReceiver) reportError(format string, args ...any) {
 	} else {
 		log.Printf(format, args...)
 	}
-}
-
-func trapFromPacket(remoteAP netip.AddrPort, pkt Packet, raw []byte) Trap {
-	t := Trap{
-		RemoteAddr: remoteAP,
-		Version:    pkt.Version,
-		PDUType:    pkt.PDUType,
-		Community:  pkt.Community,
-		RequestID:  pkt.RequestID,
-		VarBinds:   cloneVarBinds(pkt.VarBinds),
-		Raw:        bytes.Clone(raw),
-	}
-	if pkt.V3 != nil {
-		t.UserName = pkt.V3.UserName
-		t.SecurityLevel = SecurityLevel(pkt.V3.Flags & (v3FlagAuth | v3FlagPriv))
-		t.EngineID = bytes.Clone(pkt.V3.EngineID)
-	}
-
-	if pkt.PDUType == PDUTrapV1 && pkt.TrapV1 != nil {
-		t.Enterprise = pkt.TrapV1.Enterprise.Clone()
-		t.AgentAddr = pkt.TrapV1.AgentAddr
-		t.GenericTrap = pkt.TrapV1.GenericTrap
-		t.SpecificTrap = pkt.TrapV1.SpecificTrap
-		t.SysUpTime = pkt.TrapV1.Timestamp
-		switch {
-		case pkt.TrapV1.GenericTrap >= 0 && pkt.TrapV1.GenericTrap <= 5:
-			t.TrapOID = append(oidSnmpTraps.Clone(), uint32(pkt.TrapV1.GenericTrap+1))
-		case pkt.TrapV1.GenericTrap == 6 && len(pkt.TrapV1.Enterprise) > 0 && pkt.TrapV1.SpecificTrap >= 0:
-			t.TrapOID = append(append(pkt.TrapV1.Enterprise.Clone(), 0), uint32(pkt.TrapV1.SpecificTrap))
-		}
-		return t
-	}
-
-	for _, vb := range pkt.VarBinds {
-		if vb.OID.Equal(oidSysUpTime) && vb.Value.Type() == TypeTimeTicks {
-			t.SysUpTime, _ = vb.Value.Uint32()
-		} else if vb.OID.Equal(oidSnmpTrap) && vb.Value.Type() == TypeObjectIdentifier {
-			t.TrapOID, _ = vb.Value.OID()
-		}
-	}
-	return t
 }

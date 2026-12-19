@@ -188,13 +188,14 @@ func TestEngineHelpersAndTimeWindowBoundaries(t *testing.T) {
 		t.Fatal("inTimeWindow 150s inclusive boundary check failed")
 	}
 
-	if got := elapsedEngineTime(time.Time{}); got != 0 {
+	now := time.Unix(1700000000, 0).UTC()
+	if got := elapsedEngineTime(time.Time{}, now); got != 0 {
 		t.Fatalf("elapsedEngineTime(zero) = %d, want 0", got)
 	}
-	if got := elapsedEngineTime(time.Now().Add(time.Hour)); got != 0 {
+	if got := elapsedEngineTime(now.Add(time.Hour), now); got != 0 {
 		t.Fatalf("elapsedEngineTime(future) = %d, want 0", got)
 	}
-	if got := elapsedEngineTime(time.Now().Add(-time.Duration(math.MaxInt32+100) * time.Second)); got != math.MaxInt32 {
+	if got := elapsedEngineTime(now.Add(-time.Duration(math.MaxInt32+100)*time.Second), now); got != math.MaxInt32 {
 		t.Fatalf("elapsedEngineTime(overflow) = %d, want MaxInt32", got)
 	}
 

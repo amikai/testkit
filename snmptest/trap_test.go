@@ -503,10 +503,15 @@ func TestTrapReceiverEdgeCasesAndTransportErrors(t *testing.T) {
 	authUser.AuthPass = "newpassword1"
 	recv.SetUser(authUser)
 
-	if u, ok := recv.lookupUser("pinned-plain", nil); !ok || u.Name != "pinned-plain" {
+	lookupUser := func(name string, engineID []byte) (V3User, bool) {
+		recv.mu.Lock()
+		defer recv.mu.Unlock()
+		return recv.core.lookupUser(name, engineID)
+	}
+	if u, ok := lookupUser("pinned-plain", nil); !ok || u.Name != "pinned-plain" {
 		t.Fatalf("lookupUser(pinned-only, empty engine) = (%+v, %v)", u, ok)
 	}
-	if _, ok := recv.lookupUser("pinned-plain", []byte{0x80, 0x99}); ok {
+	if _, ok := lookupUser("pinned-plain", []byte{0x80, 0x99}); ok {
 		t.Fatal("lookupUser(pinned-only, wrong engine) should be false")
 	}
 
@@ -595,7 +600,7 @@ func TestTrapReceiverEdgeCasesAndTransportErrors(t *testing.T) {
 	}
 
 	recv.DeleteUser(authUser.Name)
-	if _, ok := recv.lookupUser(authUser.Name, customEngine); ok {
+	if _, ok := lookupUser(authUser.Name, customEngine); ok {
 		t.Fatal("user still found after DeleteUser")
 	}
 

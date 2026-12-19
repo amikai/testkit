@@ -2,24 +2,13 @@ package snmptest
 
 import (
 	"bytes"
-	"context"
 	"crypto/subtle"
 	"errors"
 	"fmt"
 	"math"
-	"net"
-	"net/netip"
-	"strconv"
 	"sync/atomic"
 	"time"
 )
-
-const readBufferSize = 65536
-
-// ErrClosed is returned by [TrapReceiver.WaitFor] and [Agent.WaitForRequest]
-// when the server is closed before a matching packet arrives. The returned
-// error also matches [net.ErrClosed].
-var ErrClosed = errors.New("snmptest: server closed")
 
 var (
 	defaultAgentEngineID = []byte{0x80, 0x00, 0x1f, 0x88, 0x80, 0x74, 0x65, 0x73, 0x74, 0x6b, 0x69, 0x74}
@@ -260,11 +249,11 @@ func inTimeWindow(reqTime, engTime int32) bool {
 	return diff >= -150 && diff <= 150
 }
 
-func elapsedEngineTime(start time.Time) int32 {
+func elapsedEngineTime(start, now time.Time) int32 {
 	if start.IsZero() {
 		return 0
 	}
-	elapsed := time.Since(start)
+	elapsed := now.Sub(start)
 	if elapsed < 0 {
 		return 0
 	}
@@ -273,78 +262,4 @@ func elapsedEngineTime(start time.Time) int32 {
 		return math.MaxInt32
 	}
 	return int32(secs)
-}
-
-func listenLoopbackUDP() net.PacketConn {
-	conn, err := net.ListenPacket("udp4", "127.0.0.1:0")
-	if err == nil {
-		return conn
-	}
-	conn6, err6 := net.ListenPacket("udp6", "[::1]:0")
-	if err6 == nil {
-		return conn6
-	}
-	panic(fmt.Sprintf("snmptest: failed to listen on loopback UDP: %v; %v", err, err6))
-}
-
-func dialableAddr(addr net.Addr) string {
-	if ap, ok := addrToAddrPort(addr); ok && ap.Addr().IsUnspecified() {
-		host := "::1"
-		if ap.Addr().Is4() {
-			host = "127.0.0.1"
-		}
-		return net.JoinHostPort(host, strconv.Itoa(int(ap.Port())))
-	}
-	return addr.String()
-}
-
-func addrToAddrPort(addr net.Addr) (netip.AddrPort, bool) {
-	if addr == nil {
-		return netip.AddrPort{}, false
-	}
-	if udp, ok := addr.(*net.UDPAddr); ok && udp != nil {
-		if ap := udp.AddrPort(); ap.IsValid() {
-			return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()), true
-		}
-		return netip.AddrPort{}, false
-	}
-	ap, err := netip.ParseAddrPort(addr.String())
-	if err != nil {
-		return netip.AddrPort{}, false
-	}
-	return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()), true
-}
-
-func splitHost(addr string) string {
-	host, _, err := net.SplitHostPort(addr)
-	if err != nil {
-		return ""
-	}
-	return host
-}
-
-func splitPort(addr string) uint16 {
-	_, portStr, err := net.SplitHostPort(addr)
-	if err != nil {
-		return 0
-	}
-	p, err := strconv.ParseUint(portStr, 10, 16)
-	if err != nil {
-		return 0
-	}
-	return uint16(p)
-}
-
-func sleepContext(ctx context.Context, d time.Duration) bool {
-	if d <= 0 {
-		return ctx.Err() == nil
-	}
-	timer := time.NewTimer(d)
-	defer timer.Stop()
-	select {
-	case <-timer.C:
-		return true
-	case <-ctx.Done():
-		return false
-	}
 }

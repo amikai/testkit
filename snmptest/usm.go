@@ -7,7 +7,6 @@ import (
 	"crypto/des"
 	"crypto/hmac"
 	"crypto/md5"
-	"crypto/rand"
 	"crypto/sha1"
 	"crypto/sha256"
 	"crypto/sha512"
@@ -237,21 +236,14 @@ type usmProcessor struct {
 	salt     atomic.Uint64
 }
 
-func newUSMProcessor() *usmProcessor {
+func newUSMProcessorWithSeed(seed uint64) *usmProcessor {
 	p := &usmProcessor{
 		kuCache:  make(map[kuCacheKey][]byte),
 		kulCache: make(map[kulCacheKey][]byte),
 	}
-	var seed [8]byte
-	if _, err := rand.Read(seed[:]); err == nil {
-		p.salt.Store(binary.BigEndian.Uint64(seed[:]))
-	} else {
-		p.salt.Store(1)
-	}
+	p.salt.Store(seed)
 	return p
 }
-
-var defaultUSM = newUSMProcessor()
 
 func (p *usmProcessor) localizedKey(proto AuthProtocol, pass string, engineID []byte) ([]byte, error) {
 	kulKey := kulCacheKey{proto: proto, pass: pass, engineID: string(engineID)}

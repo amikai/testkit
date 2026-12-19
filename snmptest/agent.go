@@ -103,28 +103,13 @@ type Agent struct {
 	started   bool
 	closed    bool
 	serveErr  error
-	startTime time.Time
 	ctx       context.Context
 	cancel    context.CancelFunc
 	closeDone chan struct{}
 	notify    chan struct{}
 	wg        sync.WaitGroup
 
-	mib            mibStore
-	readCommunity  string
-	writeCommunity string
-	engineID       []byte
-	engineBoots    int32
-	users          map[string]V3User
-	usm            *usmProcessor
-	stats          usmStats
-
-	delay    time.Duration
-	onPacket func(*Exchange)
-
-	seq      int
-	reqGen   uint64
-	requests []RecordedRequest
+	core agentCore
 }
 
 // NewAgent starts and returns an [Agent] bound to a loopback UDP port.
@@ -154,12 +139,8 @@ func NewTestAgent(t testing.TB) *Agent {
 // users, or hooks before calling [Agent.Start].
 func NewUnstartedAgent() *Agent {
 	return &Agent{
-		readCommunity:  "public",
-		writeCommunity: "private",
-		engineID:       bytes.Clone(defaultAgentEngineID),
-		engineBoots:    1,
-		usm:            newUSMProcessor(),
-		notify:         make(chan struct{}),
+		core:   newAgentCore(newUSMProcessor()),
+		notify: make(chan struct{}),
 	}
 }
 
@@ -178,12 +159,7 @@ func (a *Agent) Start() {
 	if a.notify == nil {
 		a.notify = make(chan struct{})
 	}
-	if a.usm == nil {
-		a.usm = newUSMProcessor()
-	}
-	if len(a.engineID) == 0 {
-		a.engineID = bytes.Clone(defaultAgentEngineID)
-	}
+	a.core.ensureDefaults(newUSMProcessor())
 	if a.Conn == nil {
 		a.Conn = listenLoopbackUDP()
 	}
@@ -193,7 +169,7 @@ func (a *Agent) Start() {
 	}
 
 	a.Addr = dialableAddr(localAddr)
-	a.startTime = time.Now()
+	a.core.startTime = time.Now()
 	a.ctx, a.cancel = context.WithCancel(context.Background())
 	a.started = true
 	a.wg.Add(1)
@@ -254,7 +230,7 @@ func (a *Agent) SetOID(oid OID, v Value) {
 		panic(fmt.Sprintf("snmptest: invalid OID %v: %v", oid, err))
 	}
 	a.mu.Lock()
-	a.mib.set(oid, v, false)
+	a.core.mib.set(oid, v, false)
 	a.mu.Unlock()
 }
 
@@ -264,7 +240,7 @@ func (a *Agent) SetOID(oid OID, v Value) {
 func (a *Agent) SetReadOnly(oid string, v Value) {
 	parsed := MustParseOID(oid)
 	a.mu.Lock()
-	a.mib.set(parsed, v, true)
+	a.core.mib.set(parsed, v, true)
 	a.mu.Unlock()
 }
 
@@ -278,7 +254,7 @@ func (a *Agent) SetFunc(oid string, fn func() Value) {
 		panic("snmptest: SetFunc callback is nil")
 	}
 	a.mu.Lock()
-	a.mib.setFunc(parsed, fn)
+	a.core.mib.setFunc(parsed, fn)
 	a.mu.Unlock()
 }
 
@@ -286,7 +262,7 @@ func (a *Agent) SetFunc(oid string, fn func() Value) {
 func (a *Agent) Delete(oid string) {
 	parsed := MustParseOID(oid)
 	a.mu.Lock()
-	a.mib.delete(parsed)
+	a.core.mib.delete(parsed)
 	a.mu.Unlock()
 }
 
@@ -296,7 +272,7 @@ func (a *Agent) Delete(oid string) {
 func (a *Agent) Get(oid string) (Value, bool) {
 	parsed := MustParseOID(oid)
 	a.mu.Lock()
-	entry, ok := a.mib.getEntry(parsed)
+	entry, ok := a.core.mib.getEntry(parsed)
 	a.mu.Unlock()
 	if !ok {
 		return Value{}, false
@@ -307,8 +283,8 @@ func (a *Agent) Get(oid string) (Value, bool) {
 // SetCommunity sets both the read and write community strings for SNMPv1/v2c.
 func (a *Agent) SetCommunity(community string) {
 	a.mu.Lock()
-	a.readCommunity = community
-	a.writeCommunity = community
+	a.core.readCommunity = community
+	a.core.writeCommunity = community
 	a.mu.Unlock()
 }
 
@@ -316,7 +292,7 @@ func (a *Agent) SetCommunity(community string) {
 // The write community is also accepted for reads.
 func (a *Agent) SetReadCommunity(community string) {
 	a.mu.Lock()
-	a.readCommunity = community
+	a.core.readCommunity = community
 	a.mu.Unlock()
 }
 
@@ -324,7 +300,7 @@ func (a *Agent) SetReadCommunity(community string) {
 // (and read requests).
 func (a *Agent) SetWriteCommunity(community string) {
 	a.mu.Lock()
-	a.writeCommunity = community
+	a.core.writeCommunity = community
 	a.mu.Unlock()
 }
 
@@ -336,17 +312,14 @@ func (a *Agent) SetUser(u V3User) {
 	}
 	cloned := u.Clone()
 	a.mu.Lock()
-	if a.users == nil {
-		a.users = make(map[string]V3User)
-	}
-	a.users[cloned.Name] = cloned
+	a.core.setUser(cloned)
 	a.mu.Unlock()
 }
 
 // DeleteUser removes the SNMPv3 USM user with the given name.
 func (a *Agent) DeleteUser(name string) {
 	a.mu.Lock()
-	delete(a.users, name)
+	delete(a.core.users, name)
 	a.mu.Unlock()
 }
 
@@ -357,7 +330,7 @@ func (a *Agent) SetEngineID(id []byte) {
 		panic("snmptest: EngineID must not be empty")
 	}
 	a.mu.Lock()
-	a.engineID = bytes.Clone(id)
+	a.core.engineID = bytes.Clone(id)
 	a.mu.Unlock()
 }
 
@@ -365,13 +338,13 @@ func (a *Agent) SetEngineID(id []byte) {
 func (a *Agent) EngineID() []byte {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return bytes.Clone(a.engineID)
+	return bytes.Clone(a.core.engineID)
 }
 
 // SetEngineBoots sets the agent's SNMPv3 snmpEngineBoots value.
 func (a *Agent) SetEngineBoots(boots int32) {
 	a.mu.Lock()
-	a.engineBoots = boots
+	a.core.engineBoots = boots
 	a.mu.Unlock()
 }
 
@@ -379,7 +352,7 @@ func (a *Agent) SetEngineBoots(boots int32) {
 // replies. Negative durations clamp to 0.
 func (a *Agent) SetDelay(d time.Duration) {
 	a.mu.Lock()
-	a.delay = max(d, 0)
+	a.core.delay = max(d, 0)
 	a.mu.Unlock()
 }
 
@@ -388,7 +361,7 @@ func (a *Agent) SetDelay(d time.Duration) {
 // Hooks must not block or call [Agent.Close].
 func (a *Agent) SetOnPacket(fn func(*Exchange)) {
 	a.mu.Lock()
-	a.onPacket = fn
+	a.core.onPacket = fn
 	a.mu.Unlock()
 }
 
@@ -397,22 +370,14 @@ func (a *Agent) SetOnPacket(fn func(*Exchange)) {
 func (a *Agent) Requests() []RecordedRequest {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if len(a.requests) == 0 {
-		return nil
-	}
-	out := make([]RecordedRequest, len(a.requests))
-	for i, r := range a.requests {
-		out[i] = cloneRecordedRequest(r)
-	}
-	return out
+	return a.core.requestsSnapshot()
 }
 
 // ResetRequests clears recorded requests while keeping [RecordedRequest.Seq]
 // monotonically increasing. Active [Agent.WaitForRequest] callers are woken.
 func (a *Agent) ResetRequests() {
 	a.mu.Lock()
-	a.requests = nil
-	a.reqGen++
+	a.core.resetRequests()
 	a.broadcastLocked()
 	a.mu.Unlock()
 }
@@ -437,20 +402,20 @@ func (a *Agent) WaitForRequest(ctx context.Context, pred func(RecordedRequest) b
 	for {
 		a.mu.Lock()
 		if !haveGen {
-			gen = a.reqGen
+			gen = a.core.reqGen
 			haveGen = true
-		} else if a.reqGen != gen {
-			gen = a.reqGen
+		} else if a.core.reqGen != gen {
+			gen = a.core.reqGen
 			scannedIdx = 0
 		}
 
 		var batch []RecordedRequest
-		if scannedIdx < len(a.requests) {
-			batch = make([]RecordedRequest, len(a.requests)-scannedIdx)
-			for i, r := range a.requests[scannedIdx:] {
+		if scannedIdx < len(a.core.requests) {
+			batch = make([]RecordedRequest, len(a.core.requests)-scannedIdx)
+			for i, r := range a.core.requests[scannedIdx:] {
 				batch[i] = cloneRecordedRequest(r)
 			}
-			scannedIdx = len(a.requests)
+			scannedIdx = len(a.core.requests)
 		}
 		closed := a.closed
 		serveErr := a.serveErr
@@ -502,20 +467,11 @@ func (a *Agent) failServe(err error) {
 }
 
 func (a *Agent) recordRequest(remoteAP netip.AddrPort, pkt Packet, raw []byte, authenticated, isDiscovery bool) int {
+	now := time.Now()
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	a.seq++
-	seq := a.seq
+	seq := a.core.recordRequest(now, !a.closed, remoteAP, pkt, raw, authenticated, isDiscovery)
 	if !a.closed {
-		a.requests = append(a.requests, RecordedRequest{
-			Seq:           seq,
-			ReceivedAt:    time.Now().UTC(),
-			RemoteAddr:    remoteAP,
-			Packet:        pkt.Clone(),
-			Raw:           bytes.Clone(raw),
-			Authenticated: authenticated,
-			IsDiscovery:   isDiscovery,
-		})
 		a.broadcastLocked()
 	}
 	return seq
@@ -545,260 +501,60 @@ func (a *Agent) serve(ctx context.Context, conn net.PacketConn) {
 func (a *Agent) handleDatagram(ctx context.Context, conn net.PacketConn, raw []byte, addr net.Addr) {
 	defer a.wg.Done()
 
-	ver, err := peekPacketVersion(raw)
-	if err != nil {
-		a.logDiscard("from=%v: %v (len=%d)", addr, err, len(raw))
+	parsed, discard := parseAgentDatagram(raw)
+	if discard != "" {
+		a.logDiscard("from=%v: %s", addr, discard)
+		return
+	}
+
+	now := time.Now()
+	a.mu.Lock()
+	snap := a.core.snapshotFor(now, parsed)
+	a.mu.Unlock()
+
+	ev := evalAgentDatagram(&a.core.stats, parsed, snap, raw)
+	if ev.discardReason != "" {
+		a.logDiscard("from=%v: %s", addr, ev.discardReason)
 		return
 	}
 
 	remoteAP, _ := addrToAddrPort(addr)
-	switch ver {
-	case Version1, Version2c:
-		a.handleV1V2c(ctx, conn, raw, addr, remoteAP)
-	case Version3:
-		a.handleV3(ctx, conn, raw, addr, remoteAP)
-	default:
-		a.logDiscard("from=%v: unsupported SNMP version %d", addr, ver)
+	var seq int
+	if ev.record {
+		seq = a.recordRequest(remoteAP, ev.req, raw, ev.authenticated, ev.isDiscovery)
 	}
-}
-
-func (a *Agent) handleV1V2c(ctx context.Context, conn net.PacketConn, raw []byte, addr net.Addr, remoteAP netip.AddrPort) {
-	req, err := UnmarshalPacket(raw)
-	if err != nil {
-		a.logDiscard("from=%v: %v (len=%d)", addr, err, len(raw))
+	if !ev.hasExchange {
 		return
 	}
 
-	a.mu.Lock()
-	readComm := a.readCommunity
-	writeComm := a.writeCommunity
-	delay := a.delay
-	onPacket := a.onPacket
-	entries := a.mib.snapshot()
-	a.mu.Unlock()
-
-	var authenticated bool
-	switch req.PDUType {
-	case PDUGetRequest, PDUGetNextRequest, PDUGetBulkRequest:
-		authenticated = req.Community == readComm || req.Community == writeComm
-	case PDUSetRequest:
-		authenticated = req.Community == writeComm
-	default:
-		a.logDiscard("from=%v: unsupported request PDU %v", addr, req.PDUType)
-		return
-	}
-
-	if req.Version == Version1 && req.PDUType == PDUGetBulkRequest {
-		a.recordRequest(remoteAP, req, raw, authenticated, false)
-		return
-	}
-
-	resp := Packet{
-		Version:   req.Version,
-		Community: req.Community,
-		PDUType:   PDUGetResponse,
-		RequestID: req.RequestID,
-		VarBinds:  cloneVarBinds(req.VarBinds),
-	}
-
-	action := actionDrop
-	setValid := false
-	if authenticated {
-		action = actionReply
-		switch req.PDUType {
-		case PDUGetRequest:
-			resp.VarBinds, resp.ErrorStatus, resp.ErrorIndex = evalGet(entries, req.Version, req.VarBinds)
-		case PDUGetNextRequest:
-			resp.VarBinds, resp.ErrorStatus, resp.ErrorIndex = evalGetNext(entries, req.Version, req.VarBinds)
-		case PDUGetBulkRequest:
-			resp.VarBinds = evalGetBulk(entries, req.NonRepeaters, req.MaxRepetitions, defaultBulkMaxBytes, req.VarBinds)
-		case PDUSetRequest:
-			resp.ErrorStatus, resp.ErrorIndex = validateSet(entries, req.Version, req.VarBinds)
-			setValid = resp.ErrorStatus == ErrNoError
-		}
-	}
-
-	seq := a.recordRequest(remoteAP, req, raw, authenticated, false)
-	ex := &Exchange{
-		Seq:           seq,
-		RemoteAddr:    remoteAP,
-		Request:       req.Clone(),
-		RequestRaw:    bytes.Clone(raw),
-		Authenticated: authenticated,
-		Response:      resp,
-		action:        action,
-	}
-
-	a.finishExchange(ctx, conn, addr, ex, req, nil, delay, onPacket, setValid)
-}
-
-func (a *Agent) handleV3(ctx context.Context, conn net.PacketConn, raw []byte, addr net.Addr, remoteAP netip.AddrPort) {
-	parsed, err := parseV3Raw(raw)
-	if err != nil {
-		a.logDiscard("from=%v: %v (len=%d)", addr, err, len(raw))
-		return
-	}
-
-	h := parsed.header
-	reportable := h.Flags&v3FlagReportable != 0
-
-	a.mu.Lock()
-	engineID := bytes.Clone(a.engineID)
-	boots := a.engineBoots
-	engTime := elapsedEngineTime(a.startTime)
-	delay := a.delay
-	onPacket := a.onPacket
-	user, hasUser := a.users[h.UserName]
-	if hasUser {
-		user = user.Clone()
-	}
-	entries := a.mib.snapshot()
-	a.mu.Unlock()
-
-	res := a.usm.verifyAuthoritativeV3(raw, parsed, engineID, boots, engTime, user, hasUser, &a.stats)
-	if res.malformed {
-		a.logDiscard("from=%v: %v", addr, res.err)
-		return
-	}
-	if !res.ok {
-		action := actionReply
-		if !reportable {
-			action = actionDrop
-		}
-		seq := a.recordRequest(remoteAP, res.packet, raw, false, res.isDiscovery)
-		ex := &Exchange{
-			Seq:           seq,
-			RemoteAddr:    remoteAP,
-			Request:       res.packet.Clone(),
-			RequestRaw:    bytes.Clone(raw),
-			Authenticated: false,
-			IsDiscovery:   res.isDiscovery,
-			Response:      res.report,
-			action:        action,
-		}
-		a.finishExchange(ctx, conn, addr, ex, res.packet, res.reportUser, delay, onPacket, false)
-		return
-	}
-
-	req := res.packet
-	if req.PDUType != PDUGetRequest && req.PDUType != PDUGetNextRequest && req.PDUType != PDUGetBulkRequest && req.PDUType != PDUSetRequest {
-		a.recordRequest(remoteAP, req, raw, true, false)
-		return
-	}
-
-	ctxEngineID := req.V3.ContextEngineID
-	if len(ctxEngineID) == 0 {
-		ctxEngineID = engineID
-	}
-	resp := Packet{
-		Version:   Version3,
-		PDUType:   PDUGetResponse,
-		RequestID: req.RequestID,
-		VarBinds:  cloneVarBinds(req.VarBinds),
-		V3: &V3Header{
-			MsgID:           req.V3.MsgID,
-			MaxSize:         v3DefaultMaxSize,
-			Flags:           req.V3.Flags & (v3FlagAuth | v3FlagPriv),
-			SecurityModel:   v3SecurityUSM,
-			EngineID:        bytes.Clone(engineID),
-			EngineBoots:     boots,
-			EngineTime:      engTime,
-			UserName:        res.user.Name,
-			ContextEngineID: bytes.Clone(ctxEngineID),
-			ContextName:     req.V3.ContextName,
-		},
-	}
-
-	setValid := false
-	switch req.PDUType {
-	case PDUGetRequest:
-		resp.VarBinds, resp.ErrorStatus, resp.ErrorIndex = evalGet(entries, Version3, req.VarBinds)
-	case PDUGetNextRequest:
-		resp.VarBinds, resp.ErrorStatus, resp.ErrorIndex = evalGetNext(entries, Version3, req.VarBinds)
-	case PDUGetBulkRequest:
-		maxBytes := defaultBulkMaxBytes
-		if req.V3.MaxSize > 256 {
-			maxBytes = min(int(req.V3.MaxSize)-256, defaultBulkMaxBytes)
-		}
-		resp.VarBinds = evalGetBulk(entries, req.NonRepeaters, req.MaxRepetitions, maxBytes, req.VarBinds)
-	case PDUSetRequest:
-		resp.ErrorStatus, resp.ErrorIndex = validateSet(entries, Version3, req.VarBinds)
-		setValid = resp.ErrorStatus == ErrNoError
-	}
-
-	var respUser *V3User
-	if req.V3.Flags&(v3FlagAuth|v3FlagPriv) != 0 {
-		u := res.user
-		respUser = &u
-	}
-
-	seq := a.recordRequest(remoteAP, req, raw, true, false)
-	ex := &Exchange{
-		Seq:           seq,
-		RemoteAddr:    remoteAP,
-		Request:       req.Clone(),
-		RequestRaw:    bytes.Clone(raw),
-		Authenticated: true,
-		Response:      resp,
-		action:        actionReply,
-	}
-
-	a.finishExchange(ctx, conn, addr, ex, req, respUser, delay, onPacket, setValid)
-}
-
-func (a *Agent) finishExchange(
-	ctx context.Context,
-	conn net.PacketConn,
-	addr net.Addr,
-	ex *Exchange,
-	req Packet,
-	respUser *V3User,
-	serverDelay time.Duration,
-	onPacket func(*Exchange),
-	setValid bool,
-) {
-	if onPacket != nil && !a.invokeOnPacket(onPacket, ex) {
+	ex := buildAgentExchange(seq, remoteAP, raw, ev)
+	if snap.onPacket != nil && !a.invokeOnPacket(snap.onPacket, ex) {
 		return
 	}
 	if ex.action == actionDrop {
 		return
 	}
 
-	if req.PDUType == PDUSetRequest && setValid && ex.Authenticated && ex.action == actionReply && ex.Response.ErrorStatus == ErrNoError {
+	if shouldCommitAgentSet(ev, ex) {
 		a.mu.Lock()
-		status, idx := validateSet(a.mib.entries, req.Version, req.VarBinds)
-		if status == ErrNoError {
-			for _, vb := range req.VarBinds {
-				a.mib.set(vb.OID, vb.Value, false)
-			}
-		} else {
-			ex.Response.ErrorStatus = status
-			ex.Response.ErrorIndex = idx
-		}
+		a.core.commitSet(ev.req, ex)
 		a.mu.Unlock()
 	}
 
-	totalDelay := serverDelay + max(ex.Delay, 0)
+	totalDelay := snap.delay + max(ex.Delay, 0)
 	if !sleepContext(ctx, totalDelay) {
 		return
 	}
 
-	var wire []byte
-	if ex.action == actionRaw {
-		wire = ex.rawResp
-	} else {
-		var err error
-		if ex.Response.Version == Version3 {
-			wire, err = a.usm.encodeV3Message(ex.Response, respUser)
-		} else {
-			wire, err = MarshalPacket(ex.Response)
+	wire, _, send, err := encodeAgentExchange(snap.usm, ex, ev.respUser, snap.delay)
+	if err != nil {
+		if ctx.Err() == nil {
+			a.reportError("snmptest: Agent encode response failed: %v", err)
 		}
-		if err != nil {
-			if ctx.Err() == nil {
-				a.reportError("snmptest: Agent encode response failed: %v", err)
-			}
-			return
-		}
+		return
+	}
+	if !send {
+		return
 	}
 
 	n, err := conn.WriteTo(wire, addr)

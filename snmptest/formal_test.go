@@ -2,11 +2,8 @@ package snmptest
 
 import (
 	"bytes"
-	"context"
 	"fmt"
-	"io"
 	"math"
-	"net"
 	"net/netip"
 	"slices"
 	"testing"
@@ -939,26 +936,6 @@ func (st formalMIBPairState) String() string {
 	return fmt.Sprintf("(oidA=%s, oidB=%s)", st.a, st.b)
 }
 
-type formalCapturePacketConn struct {
-	addr    net.Addr
-	written []byte
-}
-
-func (c *formalCapturePacketConn) ReadFrom([]byte) (int, net.Addr, error) {
-	return 0, nil, io.EOF
-}
-
-func (c *formalCapturePacketConn) WriteTo(p []byte, _ net.Addr) (int, error) {
-	c.written = bytes.Clone(p)
-	return len(p), nil
-}
-
-func (c *formalCapturePacketConn) Close() error                     { return nil }
-func (c *formalCapturePacketConn) LocalAddr() net.Addr              { return c.addr }
-func (c *formalCapturePacketConn) SetDeadline(time.Time) error      { return nil }
-func (c *formalCapturePacketConn) SetReadDeadline(time.Time) error  { return nil }
-func (c *formalCapturePacketConn) SetWriteDeadline(time.Time) error { return nil }
-
 func applyFormalSlot(store *mibStore, oid OID, slot formalSlotKind, fn func() Value) {
 	switch slot {
 	case slotAbsent:
@@ -1158,13 +1135,9 @@ func TestFormalMIBSetAtomicityBFS(t *testing.T) {
 		t.Fatalf("seed state count = %d, want 36", seedCount)
 	}
 
-	agent := NewUnstartedAgent()
+	core := newAgentCore(newUSMProcessorWithSeed(1))
 	peerAP := netip.MustParseAddrPort("127.0.0.1:49152")
-	peerAddr := net.UDPAddrFromAddrPort(peerAP)
-	conn := &formalCapturePacketConn{
-		addr: net.UDPAddrFromAddrPort(netip.MustParseAddrPort("127.0.0.1:16100")),
-	}
-	ctx := context.Background()
+	now := time.Unix(1700000000, 0).UTC()
 
 	var (
 		exploredStates      int
@@ -1179,17 +1152,16 @@ func TestFormalMIBSetAtomicityBFS(t *testing.T) {
 
 		for _, pdu := range prepared {
 			exploredTransitions++
-			agent.mib = buildFormalMIBStore(st, oidA, oidB, dynamicFn)
-			agent.requests = nil
-			before := deepCloneMIBEntries(agent.mib.snapshot())
-			conn.written = nil
+			core.mib = buildFormalMIBStore(st, oidA, oidB, dynamicFn)
+			core.requests = nil
+			before := deepCloneMIBEntries(core.mib.snapshot())
 
-			agent.handleV1V2c(ctx, conn, pdu.rawWire, peerAddr, peerAP)
-			if len(conn.written) == 0 {
-				t.Fatalf("state=%s ver=%s vbs=%+v: Agent produced no response", st, pdu.ver, pdu.vbs)
+			step := core.step(now, peerAP, pdu.rawWire)
+			if !step.send || len(step.wire) == 0 {
+				t.Fatalf("state=%s ver=%s vbs=%+v: Agent core produced no response (discard=%q err=%v)", st, pdu.ver, pdu.vbs, step.discardReason, step.encodeErr)
 			}
 
-			resp, err := UnmarshalPacket(conn.written)
+			resp, err := UnmarshalPacket(step.wire)
 			if err != nil {
 				t.Fatalf("state=%s ver=%s: UnmarshalPacket(response): %v", st, pdu.ver, err)
 			}
@@ -1215,7 +1187,7 @@ func TestFormalMIBSetAtomicityBFS(t *testing.T) {
 				}
 			}
 
-			after := agent.mib.snapshot()
+			after := core.mib.snapshot()
 			if wantErr != ErrNoError {
 				if !formalMIBEntriesEqual(before, after) {
 					t.Fatalf("state=%s ver=%s vbs=%+v err=(%s, %d): non-atomic partial write mutated mibStore from %+v to %+v",
@@ -1250,5 +1222,634 @@ func TestFormalMIBSetAtomicityBFS(t *testing.T) {
 	}
 	if indexCounts[0] == 0 || indexCounts[1] == 0 || indexCounts[2] == 0 {
 		t.Fatalf("vacuous ErrorIndex coverage: %+v", indexCounts)
+	}
+}
+
+type formalAgentV3State struct {
+	knowsEngine bool
+	timeSynced  bool
+	latched     bool
+	mibVal      uint8
+}
+
+func TestFormalAgentV3ProtocolBFS(t *testing.T) {
+	t.Parallel()
+
+	t0 := time.Unix(1700000000, 0).UTC()
+	peer := netip.MustParseAddrPort("127.0.0.1:49200")
+	oidTarget := MustParseOID("1.3.6.1.4.1.9999.7.0")
+	user := V3User{
+		Name:         "v3formal",
+		AuthProtocol: AuthSHA256,
+		AuthPass:     "formal-v3-auth-pass",
+		PrivProtocol: PrivAES128,
+		PrivPass:     "formal-v3-priv-pass",
+	}
+	clientUSM := newUSMProcessorWithSeed(101)
+	lookup := func(name string, _ []byte) (V3User, bool) {
+		return user, name == user.Name
+	}
+
+	const (
+		actDiscover uint8 = iota
+		actTimeSync
+		actAuthPrivGet
+		actAuthPrivSet
+		actAdvanceClockStale
+		actHookDropSet
+		actHookSendRawSet
+		actHookSetErrorSet
+		actUnreportableBadEngine
+		formalV3ActionCount
+	)
+
+	var visited [2][2][2][2]bool
+	b2i := func(b bool) int {
+		if b {
+			return 1
+		}
+		return 0
+	}
+	mark := func(s formalAgentV3State) bool {
+		if visited[b2i(s.knowsEngine)][b2i(s.timeSynced)][b2i(s.latched)][s.mibVal] {
+			return false
+		}
+		visited[b2i(s.knowsEngine)][b2i(s.timeSynced)][b2i(s.latched)][s.mibVal] = true
+		return true
+	}
+
+	seeds := []formalAgentV3State{
+		{knowsEngine: false, timeSynced: false, latched: false, mibVal: 0},
+		{knowsEngine: false, timeSynced: false, latched: true, mibVal: 0},
+	}
+	var queue []formalAgentV3State
+	for _, s := range seeds {
+		mark(s)
+		queue = append(queue, s)
+	}
+
+	var (
+		exploredStates      int
+		exploredTransitions int
+		reportOIDCounts     = make(map[string]int)
+		getSuccesses        int
+		setMutations        int
+		hookDrops           int
+		hookRawOverrides    int
+		hookSetErrors       int
+		unreportableDrops   int
+	)
+
+	for head := 0; head < len(queue); head++ {
+		st := queue[head]
+		exploredStates++
+
+		for act := uint8(0); act < formalV3ActionCount; act++ {
+			exploredTransitions++
+
+			core := newAgentCore(newUSMProcessorWithSeed(202))
+			core.startTime = t0
+			if st.latched {
+				core.engineBoots = math.MaxInt32
+			} else {
+				core.engineBoots = 1
+			}
+			core.mib.set(oidTarget, Integer(int32(st.mibVal)), false)
+			core.setUser(user)
+
+			now := t0.Add(500 * time.Second)
+			engTime := int32(500)
+			clientEngID := []byte{0x80, 0x00, 0xde, 0xad}
+			if st.knowsEngine {
+				clientEngID = bytes.Clone(core.engineID)
+			}
+			clientTime := engTime - 200
+			if st.timeSynced {
+				clientTime = engTime
+			}
+			clientBoots := core.engineBoots
+
+			next := st
+			switch act {
+			case actAdvanceClockStale:
+				// Pure clock advance by +200s invalidates a previously synced client clock.
+				if st.timeSynced {
+					next.timeSynced = false
+				}
+				if mark(next) {
+					queue = append(queue, next)
+				}
+				continue
+
+			case actDiscover:
+				raw, err := clientUSM.encodeV3Message(Packet{
+					Version:   Version3,
+					PDUType:   PDUGetRequest,
+					RequestID: 1,
+					V3: &V3Header{
+						MsgID:         1,
+						MaxSize:       v3DefaultMaxSize,
+						Flags:         v3FlagReportable,
+						SecurityModel: v3SecurityUSM,
+					},
+				}, nil)
+				if err != nil {
+					t.Fatalf("encode discovery: %v", err)
+				}
+				res := core.step(now, peer, raw)
+				if !res.recorded || !res.send || res.encodeErr != nil {
+					t.Fatalf("state=%+v discover step=%+v", st, res)
+				}
+				if !core.requests[0].IsDiscovery || core.requests[0].Authenticated {
+					t.Fatalf("state=%+v discover record=%+v", st, core.requests[0])
+				}
+				rep, err := clientUSM.decodeV3Message(res.wire, nil)
+				if err != nil || rep.PDUType != PDUReport || len(rep.VarBinds) != 1 || !rep.VarBinds[0].OID.Equal(oidUsmStatsUnknownEngineIDs) {
+					t.Fatalf("state=%+v discover report=(%+v, %v)", st, rep, err)
+				}
+				if rep.V3.EngineTime != engTime || rep.V3.EngineBoots != core.engineBoots {
+					t.Fatalf("state=%+v discover report timing=(%d,%d)", st, rep.V3.EngineBoots, rep.V3.EngineTime)
+				}
+				reportOIDCounts[rep.VarBinds[0].OID.String()]++
+				next.knowsEngine = true
+
+			case actTimeSync:
+				raw, err := clientUSM.encodeV3Message(Packet{
+					Version:   Version3,
+					PDUType:   PDUGetRequest,
+					RequestID: 2,
+					VarBinds:  []VarBind{{OID: oidTarget, Value: Null()}},
+					V3: &V3Header{
+						MsgID:           2,
+						MaxSize:         v3DefaultMaxSize,
+						Flags:           v3FlagReportable | v3FlagAuth,
+						SecurityModel:   v3SecurityUSM,
+						EngineID:        clientEngID,
+						EngineBoots:     clientBoots,
+						EngineTime:      clientTime,
+						UserName:        user.Name,
+						ContextEngineID: clientEngID,
+					},
+				}, &user)
+				if err != nil {
+					t.Fatalf("encode timeSync: %v", err)
+				}
+				res := core.step(now, peer, raw)
+				if !res.recorded || !res.send || res.encodeErr != nil {
+					t.Fatalf("state=%+v timeSync step=%+v", st, res)
+				}
+				if core.requests[0].Authenticated {
+					t.Fatalf("state=%+v timeSync should not authenticate", st)
+				}
+				reportLookup := v3UserLookup(nil)
+				if st.knowsEngine && (!st.timeSynced || st.latched) {
+					reportLookup = lookup
+				}
+				rep, err := clientUSM.decodeV3Message(res.wire, reportLookup)
+				if err != nil || rep.PDUType != PDUReport || len(rep.VarBinds) != 1 {
+					t.Fatalf("state=%+v timeSync report=(%+v, %v)", st, rep, err)
+				}
+				reportOIDCounts[rep.VarBinds[0].OID.String()]++
+				switch {
+				case !st.knowsEngine:
+					if !rep.VarBinds[0].OID.Equal(oidUsmStatsUnknownEngineIDs) {
+						t.Fatalf("state=%+v want UnknownEngineIDs, got %s", st, rep.VarBinds[0].OID)
+					}
+				case !st.timeSynced || st.latched:
+					if !rep.VarBinds[0].OID.Equal(oidUsmStatsNotInTimeWindows) || rep.V3.Flags&v3FlagAuth == 0 {
+						t.Fatalf("state=%+v want auth NotInTimeWindows, got %+v", st, rep)
+					}
+					if !st.latched {
+						next.timeSynced = true
+					}
+				default:
+					if !rep.VarBinds[0].OID.Equal(oidUsmStatsUnsupportedSecLevels) {
+						t.Fatalf("state=%+v want UnsupportedSecLevels for authNoPriv on priv user, got %s", st, rep.VarBinds[0].OID)
+					}
+				}
+
+			case actAuthPrivGet:
+				raw, err := clientUSM.encodeV3Message(Packet{
+					Version:   Version3,
+					PDUType:   PDUGetRequest,
+					RequestID: 3,
+					VarBinds:  []VarBind{{OID: oidTarget, Value: Null()}},
+					V3: &V3Header{
+						MsgID:           3,
+						MaxSize:         v3DefaultMaxSize,
+						Flags:           v3FlagReportable | v3FlagAuth | v3FlagPriv,
+						SecurityModel:   v3SecurityUSM,
+						EngineID:        clientEngID,
+						EngineBoots:     clientBoots,
+						EngineTime:      clientTime,
+						UserName:        user.Name,
+						ContextEngineID: clientEngID,
+					},
+				}, &user)
+				if err != nil {
+					t.Fatalf("encode authPrivGet: %v", err)
+				}
+				res := core.step(now, peer, raw)
+				if !res.recorded || !res.send || res.encodeErr != nil {
+					t.Fatalf("state=%+v authPrivGet step=%+v", st, res)
+				}
+				respLookup := v3UserLookup(nil)
+				if st.knowsEngine {
+					respLookup = lookup
+				}
+				resp, err := clientUSM.decodeV3Message(res.wire, respLookup)
+				if err != nil {
+					t.Fatalf("state=%+v decode authPrivGet: %v", st, err)
+				}
+				if st.knowsEngine && st.timeSynced && !st.latched {
+					if resp.PDUType != PDUGetResponse || !core.requests[0].Authenticated || !resp.VarBinds[0].Value.Equal(Integer(int32(st.mibVal))) || resp.V3.EngineTime != engTime {
+						t.Fatalf("state=%+v unexpected GET response %+v", st, resp)
+					}
+					getSuccesses++
+				} else {
+					if resp.PDUType != PDUReport || core.requests[0].Authenticated {
+						t.Fatalf("state=%+v expected Report for unauthorized GET, got %+v", st, resp)
+					}
+					reportOIDCounts[resp.VarBinds[0].OID.String()]++
+				}
+
+			case actAuthPrivSet, actHookDropSet, actHookSendRawSet, actHookSetErrorSet:
+				wantNew := 1 - st.mibVal
+				switch act {
+				case actHookDropSet:
+					core.onPacket = func(ex *Exchange) { ex.Drop() }
+				case actHookSendRawSet:
+					core.onPacket = func(ex *Exchange) { ex.SendRaw([]byte("raw-v3")) }
+				case actHookSetErrorSet:
+					core.onPacket = func(ex *Exchange) { ex.SetError(ErrGenErr, 1) }
+				}
+				raw, err := clientUSM.encodeV3Message(Packet{
+					Version:   Version3,
+					PDUType:   PDUSetRequest,
+					RequestID: 4,
+					VarBinds:  []VarBind{{OID: oidTarget, Value: Integer(int32(wantNew))}},
+					V3: &V3Header{
+						MsgID:           4,
+						MaxSize:         v3DefaultMaxSize,
+						Flags:           v3FlagReportable | v3FlagAuth | v3FlagPriv,
+						SecurityModel:   v3SecurityUSM,
+						EngineID:        clientEngID,
+						EngineBoots:     clientBoots,
+						EngineTime:      clientTime,
+						UserName:        user.Name,
+						ContextEngineID: clientEngID,
+					},
+				}, &user)
+				if err != nil {
+					t.Fatalf("encode authPrivSet: %v", err)
+				}
+				res := core.step(now, peer, raw)
+				if !res.recorded || res.encodeErr != nil {
+					t.Fatalf("state=%+v act=%d step=%+v", st, act, res)
+				}
+				entry, ok := core.mib.getEntry(oidTarget)
+				if !ok {
+					t.Fatalf("state=%+v target OID missing", st)
+				}
+				authorized := st.knowsEngine && st.timeSynced && !st.latched
+				switch act {
+				case actAuthPrivSet:
+					if !res.send {
+						t.Fatalf("state=%+v SET produced no reply", st)
+					}
+					if authorized {
+						if !entry.eval().Equal(Integer(int32(wantNew))) {
+							t.Fatalf("state=%+v authorized SET did not mutate MIB", st)
+						}
+						setMutations++
+						next.mibVal = wantNew
+					} else if !entry.eval().Equal(Integer(int32(st.mibVal))) {
+						t.Fatalf("state=%+v unauthorized SET mutated MIB", st)
+					}
+				case actHookDropSet:
+					if res.send || !entry.eval().Equal(Integer(int32(st.mibVal))) {
+						t.Fatalf("state=%+v Drop hook sent=%v or mutated MIB=%v", st, res.send, entry.eval())
+					}
+					hookDrops++
+				case actHookSendRawSet:
+					if !res.send || !bytes.Equal(res.wire, []byte("raw-v3")) || !entry.eval().Equal(Integer(int32(st.mibVal))) {
+						t.Fatalf("state=%+v SendRaw hook failed: res=%+v mib=%v", st, res, entry.eval())
+					}
+					hookRawOverrides++
+				case actHookSetErrorSet:
+					if !res.send || !entry.eval().Equal(Integer(int32(st.mibVal))) {
+						t.Fatalf("state=%+v SetError hook mutated MIB or failed to send", st)
+					}
+					respLookup := v3UserLookup(nil)
+				if st.knowsEngine {
+					respLookup = lookup
+				}
+				resp, err := clientUSM.decodeV3Message(res.wire, respLookup)
+					if err != nil || resp.ErrorStatus != ErrGenErr || resp.ErrorIndex != 1 {
+						t.Fatalf("state=%+v SetError decoded=(%+v, %v)", st, resp, err)
+					}
+					hookSetErrors++
+				}
+
+			case actUnreportableBadEngine:
+				raw, err := clientUSM.encodeV3Message(Packet{
+					Version:   Version3,
+					PDUType:   PDUGetRequest,
+					RequestID: 5,
+					V3: &V3Header{
+						MsgID:         5,
+						MaxSize:       v3DefaultMaxSize,
+						Flags:         0,
+						SecurityModel: v3SecurityUSM,
+						EngineID:      []byte{0x80, 0x99},
+					},
+				}, nil)
+				if err != nil {
+					t.Fatalf("encode unreportable: %v", err)
+				}
+				res := core.step(now, peer, raw)
+				if !res.recorded || res.send || res.encodeErr != nil {
+					t.Fatalf("state=%+v unreportable bad-engine step=%+v", st, res)
+				}
+				unreportableDrops++
+			}
+
+			if mark(next) {
+				queue = append(queue, next)
+			}
+		}
+	}
+
+	if exploredStates != 7 {
+		t.Fatalf("V3 BFS explored %d states, want 7", exploredStates)
+	}
+	if exploredTransitions != 7*int(formalV3ActionCount) {
+		t.Fatalf("V3 BFS explored %d transitions, want %d", exploredTransitions, 7*int(formalV3ActionCount))
+	}
+	for _, oid := range []OID{oidUsmStatsUnknownEngineIDs, oidUsmStatsNotInTimeWindows, oidUsmStatsUnsupportedSecLevels} {
+		if reportOIDCounts[oid.String()] == 0 {
+			t.Fatalf("V3 BFS never exercised report %s", oid)
+		}
+	}
+	if getSuccesses == 0 || setMutations == 0 || hookDrops == 0 || hookRawOverrides == 0 || hookSetErrors == 0 || unreportableDrops == 0 {
+		t.Fatalf("vacuous V3 BFS coverage: get=%d set=%d drop=%d raw=%d setErr=%d unrep=%d",
+			getSuccesses, setMutations, hookDrops, hookRawOverrides, hookSetErrors, unreportableDrops)
+	}
+}
+
+func TestFormalTrapReceiverProtocolMatrix(t *testing.T) {
+	t.Parallel()
+
+	t0 := time.Unix(1700000000, 0).UTC()
+	now := t0.Add(42 * time.Second)
+	peer := netip.MustParseAddrPort("192.0.2.55:5162")
+	user := V3User{
+		Name:         "trapformal",
+		AuthProtocol: AuthSHA256,
+		AuthPass:     "trap-formal-auth",
+		PrivProtocol: PrivAES128,
+		PrivPass:     "trap-formal-priv",
+	}
+	wrongUser := V3User{
+		Name:         "trapformal",
+		AuthProtocol: AuthSHA256,
+		AuthPass:     "wrong-formal-auth",
+		PrivProtocol: PrivAES128,
+		PrivPass:     "trap-formal-priv",
+	}
+	clientUSM := newUSMProcessorWithSeed(303)
+	lookup := func(name string, _ []byte) (V3User, bool) {
+		return user, name == user.Name
+	}
+
+	trapVBs := []VarBind{
+		{OID: oidSysUpTime, Value: TimeTicks(4200)},
+		{OID: oidSnmpTrap, Value: ObjectID("1.3.6.1.6.3.1.1.5.3")},
+	}
+	mustMarshal := func(p Packet) []byte {
+		b, err := MarshalPacket(p)
+		if err != nil {
+			t.Fatalf("MarshalPacket: %v", err)
+		}
+		return b
+	}
+	mustEncodeV3 := func(p Packet, u *V3User) []byte {
+		b, err := clientUSM.encodeV3Message(p, u)
+		if err != nil {
+			t.Fatalf("encodeV3Message: %v", err)
+		}
+		return b
+	}
+
+	type trapCase struct {
+		name              string
+		raw               []byte
+		wantImmediate     bool
+		wantImmediateAuth bool
+		wantImmediateOID  OID
+		wantRecord        bool
+		wantParseErr      bool
+		wantDefaultSend   bool
+		wantAckRequestID  int32
+		wantAckV3         bool
+	}
+
+	cases := []trapCase{
+		{
+			name: "v1_trap",
+			raw: mustMarshal(Packet{
+				Version: Version1, Community: "public", PDUType: PDUTrapV1,
+				TrapV1: &V1TrapPDU{Enterprise: OID{1, 3, 6, 1, 4, 1, 8072}, AgentAddr: netip.MustParseAddr("10.0.0.1"), GenericTrap: 6, SpecificTrap: 7, Timestamp: 100},
+			}),
+			wantRecord: true,
+		},
+		{
+			name: "v2c_trap",
+			raw: mustMarshal(Packet{
+				Version: Version2c, Community: "public", PDUType: PDUTrapV2, RequestID: 10, VarBinds: trapVBs,
+			}),
+			wantRecord: true,
+		},
+		{
+			name: "v2c_inform",
+			raw: mustMarshal(Packet{
+				Version: Version2c, Community: "public", PDUType: PDUInformRequest, RequestID: 11, VarBinds: trapVBs,
+			}),
+			wantRecord: true, wantDefaultSend: true, wantAckRequestID: 11,
+		},
+		{
+			name: "v3_nonreportable_trap_ok",
+			raw: mustEncodeV3(Packet{
+				Version: Version3, PDUType: PDUTrapV2, RequestID: 12, VarBinds: trapVBs,
+				V3: &V3Header{MsgID: 12, MaxSize: v3DefaultMaxSize, Flags: v3FlagAuth | v3FlagPriv, SecurityModel: v3SecurityUSM, EngineID: []byte{0x80, 0x01, 0x02}, EngineBoots: 1, EngineTime: 10, UserName: user.Name},
+			}, &user),
+			wantRecord: true,
+		},
+		{
+			name: "v3_nonreportable_trap_bad_mac",
+			raw: mustEncodeV3(Packet{
+				Version: Version3, PDUType: PDUTrapV2, RequestID: 13, VarBinds: trapVBs,
+				V3: &V3Header{MsgID: 13, MaxSize: v3DefaultMaxSize, Flags: v3FlagAuth | v3FlagPriv, SecurityModel: v3SecurityUSM, EngineID: []byte{0x80, 0x01, 0x02}, EngineBoots: 1, EngineTime: 10, UserName: user.Name},
+			}, &wrongUser),
+			wantRecord: true, wantParseErr: true,
+		},
+		{
+			name: "v3_reportable_discovery",
+			raw: mustEncodeV3(Packet{
+				Version: Version3, PDUType: PDUInformRequest, RequestID: 14,
+				V3: &V3Header{MsgID: 14, MaxSize: v3DefaultMaxSize, Flags: v3FlagReportable, SecurityModel: v3SecurityUSM},
+			}, nil),
+			wantImmediate: true, wantImmediateOID: oidUsmStatsUnknownEngineIDs, wantRecord: false,
+		},
+		{
+			name: "v3_reportable_time_sync",
+			raw: mustEncodeV3(Packet{
+				Version: Version3, PDUType: PDUInformRequest, RequestID: 15, VarBinds: trapVBs,
+				V3: &V3Header{MsgID: 15, MaxSize: v3DefaultMaxSize, Flags: v3FlagReportable | v3FlagAuth, SecurityModel: v3SecurityUSM, EngineID: defaultTrapEngineID, EngineBoots: 1, EngineTime: 500, UserName: user.Name},
+			}, &user),
+			wantImmediate: true, wantImmediateAuth: true, wantImmediateOID: oidUsmStatsNotInTimeWindows, wantRecord: false,
+		},
+		{
+			name: "v3_reportable_bad_mac",
+			raw: mustEncodeV3(Packet{
+				Version: Version3, PDUType: PDUInformRequest, RequestID: 16, VarBinds: trapVBs,
+				V3: &V3Header{MsgID: 16, MaxSize: v3DefaultMaxSize, Flags: v3FlagReportable | v3FlagAuth | v3FlagPriv, SecurityModel: v3SecurityUSM, EngineID: defaultTrapEngineID, EngineBoots: 1, EngineTime: 42, UserName: user.Name},
+			}, &wrongUser),
+			wantImmediate: true, wantImmediateOID: oidUsmStatsWrongDigests, wantRecord: true, wantParseErr: true,
+		},
+		{
+			name: "v3_reportable_inform_ok",
+			raw: mustEncodeV3(Packet{
+				Version: Version3, PDUType: PDUInformRequest, RequestID: 17, VarBinds: trapVBs,
+				V3: &V3Header{MsgID: 17, MaxSize: v3DefaultMaxSize, Flags: v3FlagReportable | v3FlagAuth | v3FlagPriv, SecurityModel: v3SecurityUSM, EngineID: defaultTrapEngineID, EngineBoots: 1, EngineTime: 42, UserName: user.Name, ContextEngineID: defaultTrapEngineID},
+			}, &user),
+			wantRecord: true, wantDefaultSend: true, wantAckRequestID: 17, wantAckV3: true,
+		},
+		{
+			name: "v3_reportable_get_ignored",
+			raw: mustEncodeV3(Packet{
+				Version: Version3, PDUType: PDUGetRequest, RequestID: 18, VarBinds: trapVBs,
+				V3: &V3Header{MsgID: 18, MaxSize: v3DefaultMaxSize, Flags: v3FlagReportable | v3FlagAuth | v3FlagPriv, SecurityModel: v3SecurityUSM, EngineID: defaultTrapEngineID, EngineBoots: 1, EngineTime: 42, UserName: user.Name, ContextEngineID: defaultTrapEngineID},
+			}, &user),
+			wantRecord: false,
+		},
+		{
+			name:         "malformed_ber",
+			raw:          []byte{0xff, 0x01},
+			wantRecord:   true,
+			wantParseErr: true,
+		},
+		{
+			name:         "unsupported_version",
+			raw:          mustMarshal(Packet{Version: Version2c, Community: "public", PDUType: PDUTrapV2, RequestID: 19}),
+			wantRecord:   true,
+			wantParseErr: true,
+		},
+	}
+	// Mutate version integer in the last case to an unsupported value (99).
+	cases[len(cases)-1].raw[4] = 99
+
+	type hookKind uint8
+	const (
+		hookNone hookKind = iota
+		hookDrop
+		hookSendRaw
+		hookCount
+	)
+
+	tested := 0
+	for _, tc := range cases {
+		for hk := hookKind(0); hk < hookCount; hk++ {
+			tested++
+			core := newTrapCore(newUSMProcessorWithSeed(404))
+			core.startTime = t0
+			core.setUser(user)
+
+			hookCalled := false
+			switch hk {
+			case hookDrop:
+				core.onTrap = func(ex *TrapExchange) {
+					hookCalled = true
+					ex.Drop()
+				}
+			case hookSendRaw:
+				core.onTrap = func(ex *TrapExchange) {
+					hookCalled = true
+					ex.Delay = 50 * time.Millisecond
+					ex.SendRaw([]byte("trap-raw"))
+				}
+			}
+
+			res := core.step(now, peer, tc.raw)
+			if res.immediateErr != nil || res.encodeErr != nil {
+				t.Fatalf("%s hook=%d unexpected errors: %+v", tc.name, hk, res)
+			}
+			if (len(res.immediateWire) > 0) != tc.wantImmediate {
+				t.Fatalf("%s hook=%d immediateWire len=%d, wantImmediate=%v", tc.name, hk, len(res.immediateWire), tc.wantImmediate)
+			}
+			if tc.wantImmediate {
+				var repLookup v3UserLookup
+				if tc.wantImmediateAuth {
+					repLookup = lookup
+				}
+				rep, err := clientUSM.decodeV3Message(res.immediateWire, repLookup)
+				if err != nil || rep.PDUType != PDUReport || !rep.VarBinds[0].OID.Equal(tc.wantImmediateOID) || rep.V3.EngineTime != 42 {
+					t.Fatalf("%s hook=%d unexpected immediate report: (%+v, %v)", tc.name, hk, rep, err)
+				}
+				if (rep.V3.Flags&v3FlagAuth != 0) != tc.wantImmediateAuth {
+					t.Fatalf("%s hook=%d report auth flag=%v, want %v", tc.name, hk, rep.V3.Flags&v3FlagAuth != 0, tc.wantImmediateAuth)
+				}
+			}
+			if res.recorded != tc.wantRecord {
+				t.Fatalf("%s hook=%d recorded=%v, want %v", tc.name, hk, res.recorded, tc.wantRecord)
+			}
+			if !tc.wantRecord {
+				if hookCalled || len(core.traps) != 0 || res.send {
+					t.Fatalf("%s hook=%d unrecorded case had side effects: hook=%v traps=%d send=%v", tc.name, hk, hookCalled, len(core.traps), res.send)
+				}
+				continue
+			}
+
+			if len(core.traps) != 1 || res.trap.Seq != 1 || !res.trap.ReceivedAt.Equal(now.UTC()) {
+				t.Fatalf("%s hook=%d bad trap record: %+v", tc.name, hk, res.trap)
+			}
+			if (res.trap.ParseErr != nil) != tc.wantParseErr {
+				t.Fatalf("%s hook=%d ParseErr=%v, wantParseErr=%v", tc.name, hk, res.trap.ParseErr, tc.wantParseErr)
+			}
+			if hk != hookNone && !hookCalled {
+				t.Fatalf("%s hook=%d expected onTrap hook invocation", tc.name, hk)
+			}
+
+			switch hk {
+			case hookNone:
+				if res.send != tc.wantDefaultSend {
+					t.Fatalf("%s default send=%v, want %v", tc.name, res.send, tc.wantDefaultSend)
+				}
+				if tc.wantDefaultSend {
+					var ack Packet
+					var err error
+					if tc.wantAckV3 {
+						ack, err = clientUSM.decodeV3Message(res.wire, lookup)
+					} else {
+						ack, err = UnmarshalPacket(res.wire)
+					}
+					if err != nil || ack.PDUType != PDUGetResponse || ack.RequestID != tc.wantAckRequestID {
+						t.Fatalf("%s bad Inform ACK: (%+v, %v)", tc.name, ack, err)
+					}
+				}
+			case hookDrop:
+				if res.send {
+					t.Fatalf("%s hookDrop still sent response", tc.name)
+				}
+			case hookSendRaw:
+				if !res.send || !bytes.Equal(res.wire, []byte("trap-raw")) || res.delay != 50*time.Millisecond {
+					t.Fatalf("%s hookSendRaw got %+v", tc.name, res)
+				}
+			}
+		}
+	}
+
+	if tested != len(cases)*int(hookCount) {
+		t.Fatalf("tested %d matrix entries, want %d", tested, len(cases)*int(hookCount))
 	}
 }

@@ -384,3 +384,78 @@ func TestSynctestWireFaultRetryAndMTU(t *testing.T) {
 		}
 	})
 }
+
+func TestSynctestCloseCancelsDelayedUnencodableReply(t *testing.T) {
+	t.Run("agent", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			srvConn, cliConn := wiretest.NewPacketPair(16111, 16112)
+			defer cliConn.Close()
+
+			agent := NewUnstartedAgent()
+			agent.t = t
+			agent.Conn = srvConn
+			hookRan := make(chan struct{})
+			agent.SetOnPacket(func(ex *Exchange) {
+				ex.Delay = 10 * time.Second
+				ex.Response.Version = Version(99)
+				close(hookRan)
+			})
+			agent.Start()
+
+			reqWire, err := MarshalPacket(Packet{
+				Version:   Version2c,
+				Community: "public",
+				PDUType:   PDUGetRequest,
+				RequestID: 11,
+				VarBinds:  []VarBind{{OID: MustParseOID("1.3.6.1.2.1.1.1.0"), Value: Null()}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := cliConn.Write(reqWire); err != nil {
+				t.Fatal(err)
+			}
+			<-hookRan
+			synctest.Wait()
+			agent.Close()
+		})
+	})
+
+	t.Run("trap_receiver", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			srvConn, cliConn := wiretest.NewPacketPair(16211, 16212)
+			defer cliConn.Close()
+
+			recv := NewUnstartedTrapReceiver()
+			recv.t = t
+			recv.Conn = srvConn
+			hookRan := make(chan struct{})
+			recv.SetOnTrap(func(ex *TrapExchange) {
+				ex.Delay = 10 * time.Second
+				ex.Response.Version = Version(99)
+				close(hookRan)
+			})
+			recv.Start()
+
+			informWire, err := MarshalPacket(Packet{
+				Version:   Version2c,
+				Community: "public",
+				PDUType:   PDUInformRequest,
+				RequestID: 12,
+				VarBinds: []VarBind{
+					{OID: oidSysUpTime, Value: TimeTicks(1)},
+					{OID: oidSnmpTrap, Value: ObjectID("1.3.6.1.6.3.1.1.5.1")},
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := cliConn.Write(informWire); err != nil {
+				t.Fatal(err)
+			}
+			<-hookRan
+			synctest.Wait()
+			recv.Close()
+		})
+	})
+}
