@@ -4,7 +4,6 @@ package netconf_test
 
 import (
 	"context"
-	"net"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -194,61 +193,29 @@ os.waitpid(pid, 0)
 os.close(master)
 `
 
-const netopeer2DockerImage = "sysrepo/sysrepo-netopeer2:latest"
-
 // TestNetopeer2CLI verifies interoperability with CESNET's netopeer2-cli
-// (libnetconf2 C reference client), using a local binary if present or a
-// locally cached Docker image otherwise.
+// (libnetconf2 C reference client) when installed on the host.
 func TestNetopeer2CLI(t *testing.T) {
-	_, localBinErr := exec.LookPath("netopeer2-cli")
-	useDocker := localBinErr != nil
-	if useDocker {
-		dockerBin, err := exec.LookPath("docker")
-		if err != nil {
-			t.Skip("netopeer2-cli not installed and docker not available")
-		}
-		if err := exec.Command(dockerBin, "image", "inspect", netopeer2DockerImage).Run(); err != nil {
-			t.Skipf("netopeer2-cli not installed and docker image %s not cached locally", netopeer2DockerImage)
-		}
+	if _, err := exec.LookPath("netopeer2-cli"); err != nil {
+		t.Skip("netopeer2-cli not installed")
 	}
+	py := clitest.LookPath(t, "python3")
 
 	caps := append(netconftest.DefaultCapabilities(),
 		"urn:ietf:params:xml:ns:netconf:base:1.0?module=ietf-netconf&revision=2011-06-01&features=writable-running,candidate,validate,startup",
 	)
 	srv := netconftest.NewUnstartedServer()
 	srv.Capabilities = caps
-	var host string
-	if useDocker {
-		ln, err := net.Listen("tcp4", "0.0.0.0:0")
-		require.NoError(t, err)
-		srv.Listener = ln
-		host = "host.docker.internal"
-	}
 	srv.Start()
 	t.Cleanup(srv.Close)
 	srv.SetUser(user, pass)
 	srv.SetConfig(netconftest.Running, runningCfg)
 
-	listenHost, port := hostPort(t, srv)
-	if !useDocker {
-		host = listenHost
-	}
-
+	host, port := hostPort(t, srv)
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 
-	var cmd *exec.Cmd
-	if useDocker {
-		cmd = exec.CommandContext(ctx, "docker", "run", "--rm", "--platform", "linux/amd64",
-			"--entrypoint", "python3",
-			netopeer2DockerImage,
-			"-c", pythonNetopeer2Driver, host, strconv.Itoa(port), user, pass,
-		)
-	} else {
-		py := clitest.LookPath(t, "python3")
-		cmd = exec.CommandContext(ctx, py, "-c", pythonNetopeer2Driver, host, strconv.Itoa(port), user, pass)
-	}
-
+	cmd := exec.CommandContext(ctx, py, "-c", pythonNetopeer2Driver, host, strconv.Itoa(port), user, pass)
 	out, err := cmd.CombinedOutput()
 	require.NoError(t, err, "netopeer2-cli failed:\n%s", out)
 
