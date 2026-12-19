@@ -10,15 +10,27 @@ Go test doubles for network protocols, in the style of `net/http/httptest`, depe
 
 | Package | Protocol | Highlights |
 | --- | --- | --- |
+| [`dnstest`](./dnstest) | DNS (UDP/TCP/DoT) | Dual UDP+TCP on one port for `TC=1` fallback, A/AAAA/CNAME/PTR/NS/TXT/MX/SRV/SOA/EDNS0, `Resolver()`, fault hooks, `WaitForQuery` |
 | [`netconftest`](./netconftest) | NETCONF over SSH | base:1.0 & 1.1 framing, running/candidate/startup datastores, locks, notifications, RPC handler & fault hooks, `WaitRPC` |
 | [`ntptest`](./ntptest) | NTP v1–v4 (UDP) | Clock offset / time jump, propagation delay, Kiss-o'-Death, packet fault hooks |
 | [`radiustest`](./radiustest) | RADIUS (UDP) | PAP, CHAP, MS-CHAPv2, Accounting, `Message-Authenticator`, challenge & fault hooks |
+| [`restconftest`](./restconftest) | RESTCONF (HTTP/HTTPS) | RFC 8040 & RFC 8527 NMDA datastores, CRUD/JSON patch, ETag/`If-Match`/`If-None-Match`, JSON/XML negotiation, Basic/Bearer auth, RPC operations, `WaitForRequest` |
 | [`smtptest`](./smtptest) | SMTP / ESMTP | Plaintext, STARTTLS, implicit TLS, PLAIN/LOGIN/CRAM-MD5 AUTH, failure transcripts, `WaitFor` |
 | [`snmptest`](./snmptest) | SNMP v1/v2c/v3 (UDP) | Agent (`Get`/`GetNext`/`GetBulk`/`Set`) & trap/inform receiver, USM auth/priv, fault hooks |
 | [`syslogtest`](./syslogtest) | Syslog (UDP/TCP/TLS) | RFC 5424 & RFC 3164 collector, auto-framing, `WaitFor`, preserves `ParseErr` on malformed frames |
 | [`wiretest`](./wiretest) | Virtual net (UDP/TCP) | In-memory `PacketConn` & `PipeListener`, deterministic delay, jitter, drop, truncation, and disconnect faults for `testing/synctest` |
 
 ## Quick start
+
+### dnstest
+
+```go
+srv := dnstest.NewTestServer(t) // UDP + TCP on the same port; or NewTestTLSServer for DoT
+srv.AddRecord(dnstest.RecordA("api.example.com", "192.0.2.10", 60))
+srv.AddRecord(dnstest.RecordTXT("api.example.com", 60, "v=test1"))
+
+addrs, err := srv.Resolver().LookupHost(ctx, "api.example.com")
+```
 
 ### netconftest
 
@@ -49,6 +61,20 @@ srv.SetUser("alice", "s3cr3t",
 	radiustest.StringAttr(radiustest.AttrFilterID, "admins"),
 )
 // Point your RADIUS client at srv.Addr with shared secret "testing123".
+```
+
+### restconftest
+
+```go
+srv := restconftest.NewTestTLSServer(t) // or NewTestServer for plaintext HTTP
+srv.SetToken("secret-token")
+srv.SetResource("ietf-interfaces:interfaces/interface=eth0", []byte(`{"name":"eth0","enabled":true}`))
+
+client := srv.Client() // trusts the generated loopback certificate
+// Send requests to srv.URL + "/restconf/data/...", then:
+req, err := srv.WaitForRequest(ctx, func(r restconftest.RecordedRequest) bool {
+	return r.Method == "PATCH"
+})
 ```
 
 ### smtptest
@@ -120,5 +146,5 @@ synctest.Test(t, func(t *testing.T) {
 
 - **Minimal dependencies**: the root module uses only the Go standard library and `golang.org/x` (`x/crypto/ssh` for `netconftest`).
 - **Automatic cleanup**: `NewTest*` constructors bind loopback ports and register `t.Cleanup`.
-- **Fault injection**: use `SetOnPacket` / `SetOnExchange` / `SetRPCHandler` to drop packets, add latency, override replies, or send raw bytes.
+- **Fault injection**: use `SetOnPacket` / `SetOnQuery` / `SetOnRequest` / `SetOnExchange` / `SetRPCHandler` to drop packets, add latency, override replies, or send raw bytes.
 - **`testing/synctest` ready**: use `NewUnstarted*` with `wiretest.NewPacketPair` or `wiretest.NewPipeListener` for virtual-clock tests, and wrap them with `wiretest.WrapPacketConn` or `wiretest.WrapListener` for deterministic network faults.
