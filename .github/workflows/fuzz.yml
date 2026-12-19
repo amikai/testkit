@@ -22,10 +22,10 @@ jobs:
       FUZZ_SECONDS: ${{ inputs.fuzz_seconds || '15' }}
     steps:
       - name: Check out code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install golang
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
           cache-dependency-path: test/go.sum
@@ -38,13 +38,19 @@ jobs:
             exit 1
           fi
           discovered=0
+          failed_count=0
+          failed_list=""
           for pkg in $(go list ./...); do
             list_out="$(go test -list '^Fuzz' "$pkg")"
             while IFS= read -r fn; do
               if [[ "$fn" =~ ^Fuzz[A-Za-z0-9_]*$ ]]; then
                 discovered=$((discovered + 1))
                 echo "=== Fuzzing ${pkg} ${fn} (${FUZZ_SECONDS}s) ==="
-                go test -run='^$' -fuzz="^${fn}$" -fuzztime="${FUZZ_SECONDS}s" "$pkg"
+                if ! go test -run='^$' -fuzz="^${fn}$" -fuzztime="${FUZZ_SECONDS}s" "$pkg"; then
+                  echo "::error::Fuzz target failed: ${pkg} ${fn}"
+                  failed_count=$((failed_count + 1))
+                  failed_list="${failed_list}  - ${pkg} ${fn}"$'\n'
+                fi
               fi
             done <<< "$list_out"
           done
@@ -52,9 +58,14 @@ jobs:
             echo "no Fuzz* targets discovered in root module" >&2
             exit 1
           fi
-          echo "Fuzzed ${discovered} targets in root module."
+          echo "Fuzzed ${discovered} targets in root module (${failed_count} failed)."
+          if [[ "${failed_count}" -gt 0 ]]; then
+            printf 'Failed root fuzz targets:\n%s' "${failed_list}" >&2
+            exit 1
+          fi
 
       - name: Fuzz interop test module
+        if: ${{ !cancelled() }}
         working-directory: test
         run: |
           set -euo pipefail
@@ -63,13 +74,19 @@ jobs:
             exit 1
           fi
           discovered=0
+          failed_count=0
+          failed_list=""
           for pkg in $(go list ./...); do
             list_out="$(go test -list '^Fuzz' "$pkg")"
             while IFS= read -r fn; do
               if [[ "$fn" =~ ^Fuzz[A-Za-z0-9_]*$ ]]; then
                 discovered=$((discovered + 1))
                 echo "=== Fuzzing ${pkg} ${fn} (${FUZZ_SECONDS}s) ==="
-                go test -run='^$' -fuzz="^${fn}$" -fuzztime="${FUZZ_SECONDS}s" "$pkg"
+                if ! go test -run='^$' -fuzz="^${fn}$" -fuzztime="${FUZZ_SECONDS}s" "$pkg"; then
+                  echo "::error::Fuzz target failed: ${pkg} ${fn}"
+                  failed_count=$((failed_count + 1))
+                  failed_list="${failed_list}  - ${pkg} ${fn}"$'\n'
+                fi
               fi
             done <<< "$list_out"
           done
@@ -77,4 +94,18 @@ jobs:
             echo "no Fuzz* targets discovered in test module" >&2
             exit 1
           fi
-          echo "Fuzzed ${discovered} targets in test module."
+          echo "Fuzzed ${discovered} targets in test module (${failed_count} failed)."
+          if [[ "${failed_count}" -gt 0 ]]; then
+            printf 'Failed test module fuzz targets:\n%s' "${failed_list}" >&2
+            exit 1
+          fi
+
+      - name: Upload fuzz crash reproducers
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fuzz-crash-testdata-${{ github.run_id }}
+          path: |
+            **/testdata/fuzz/**
+          if-no-files-found: warn
+          retention-days: 30
