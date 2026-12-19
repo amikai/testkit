@@ -1,6 +1,7 @@
 package ntptest
 
 import (
+	"bytes"
 	"net/netip"
 	"testing"
 	"time"
@@ -74,5 +75,58 @@ func TestNTPYear2036EraRollover(t *testing.T) {
 				t.Fatalf("t1=%v off=%v rollover rtt=%v, want %v (diff=%v)", t1, off, measuredRTT, wantRTT, diff)
 			}
 		}
+	}
+}
+
+func TestNTPCoreBlackBoxHookPrecedenceAndKissBoundaries(t *testing.T) {
+	t.Parallel()
+
+	t1 := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	peer := netip.MustParseAddrPort("192.0.2.92:12345")
+	reqPkt := Packet{Version: 4, Mode: ModeClient, Poll: 6, TransmitTime: TimestampFromTime(t1)}
+	raw, err := reqPkt.MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Last call wins: Drop -> Kiss -> SendRaw, plus post-return slice mutation.
+	core := &serverCore{}
+	buf := []byte("ntp-raw-copy")
+	core.onPacket = func(ex *Exchange) {
+		ex.Drop()
+		ex.Kiss("DENY")
+		ex.SendRaw(buf)
+		buf[0] = 'X'
+	}
+	res := core.step(t1, peer, raw)
+	if !res.send || !bytes.Equal(res.wire, []byte("ntp-raw-copy")) {
+		t.Fatalf("SendRaw last-call-wins/copy isolation failed: got %q", res.wire)
+	}
+
+	// 2. Valid 1-byte and 4-byte printable ASCII kiss codes (0x21..0x7e).
+	for _, code := range []string{"!", "~", "RATE", "!~AZ"} {
+		c := &serverCore{onPacket: func(ex *Exchange) { ex.Kiss(code) }}
+		r := c.step(t1, peer, raw)
+		if !r.send || r.encodeErr != nil {
+			t.Fatalf("Kiss(%q) failed: %+v", code, r)
+		}
+		pkt, err := ParsePacket(r.wire)
+		if err != nil || pkt.Stratum != 0 || pkt.Leap != LeapAlarm || pkt.ReferenceID != kissCode(code) ||
+			pkt.OriginTime != reqPkt.TransmitTime || pkt.ReceiveTime != reqPkt.TransmitTime || pkt.TransmitTime != reqPkt.TransmitTime {
+			t.Fatalf("Kiss(%q) invalid packet: (%+v, %v)", code, pkt, err)
+		}
+	}
+
+	// 3. Invalid kiss codes must panic (empty, 5 bytes, space 0x20, control 0x1f, DEL 0x7f, non-ASCII 0x80).
+	for _, bad := range []string{"", "ABCDE", "A B", "\x1f", "\x7f", "\x80"} {
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Errorf("Kiss(%q) did not panic", bad)
+				}
+			}()
+			var ex Exchange
+			ex.Kiss(bad)
+		}()
 	}
 }

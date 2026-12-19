@@ -171,3 +171,57 @@ func FuzzRadiusCoreAuthenticatedStructured(f *testing.F) {
 		}
 	})
 }
+
+func TestRadiusCoreBlackBoxHookPrecedenceAndCopyIsolation(t *testing.T) {
+	t.Parallel()
+
+	const secret = "bb-radius-secret"
+	peer := netip.MustParseAddrPort("192.0.2.91:18120")
+	reqAuth := [16]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
+	enc, err := EncryptUserPassword("pw", reqAuth, secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := makeSignedAccessRequest(t, Packet{
+		Code: CodeAccessRequest, Identifier: 33, Authenticator: reqAuth,
+		Attributes: []Attribute{
+			StringAttr(AttrUserName, "alice"),
+			{Type: AttrUserPassword, Value: enc},
+			{Type: AttrProxyState, Value: []byte("ps-bb")},
+		},
+	}, secret, true)
+
+	// 1. Last call wins: Drop -> Reject -> Challenge -> Accept -> SendRaw, plus post-return slice mutation.
+	core := &serverCore{secret: secret}
+	core.setUser("alice", "pw", nil)
+	buf := []byte("raw-copy-check")
+	core.onPacket = func(ex *Exchange) {
+		ex.Drop()
+		ex.Reject()
+		ex.Challenge([]byte("s"))
+		ex.Accept(StringAttr(AttrReplyMessage, "ok"))
+		ex.SendRaw(buf)
+		buf[0] = 'Z'
+	}
+	res := core.step(peer, raw)
+	if !res.send || !bytes.Equal(res.wire, []byte("raw-copy-check")) {
+		t.Fatalf("SendRaw last-call-wins/copy isolation failed: got %q", res.wire)
+	}
+
+	// 2. ResponseSecret override (wrong secret & empty secret) only affects response signing, not Authenticated.
+	for _, respSecret := range []string{"wrong-reply-secret", ""} {
+		c := &serverCore{secret: secret}
+		c.setUser("alice", "pw", nil)
+		c.onPacket = func(ex *Exchange) {
+			ex.ResponseSecret = respSecret
+		}
+		r := c.step(peer, raw)
+		if !r.send || r.encodeErr != nil || !r.exchange.Authenticated {
+			t.Fatalf("ResponseSecret=%q step failed: %+v", respSecret, r)
+		}
+		resp := verifySignedResponse(t, r.wire, reqAuth, respSecret, true)
+		if resp.Code != CodeAccessAccept {
+			t.Fatalf("ResponseSecret=%q code=%v, want Accept", respSecret, resp.Code)
+		}
+	}
+}

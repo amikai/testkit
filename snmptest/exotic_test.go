@@ -277,3 +277,111 @@ func FuzzAgentCoreV3AuthenticatedStructured(f *testing.F) {
 		}
 	})
 }
+
+func TestAgentCoreBlackBoxHookPrecedenceAndCopyIsolation(t *testing.T) {
+	t.Parallel()
+
+	t0 := time.Unix(1700000000, 0).UTC()
+	peer := netip.MustParseAddrPort("192.0.2.90:50161")
+	oidRW := MustParseOID("1.3.6.1.4.1.9999.1.0")
+	oidRO := MustParseOID("1.3.6.1.4.1.9999.2.0")
+
+	setWire, err := MarshalPacket(Packet{
+		Version: Version2c, Community: "private", PDUType: PDUSetRequest, RequestID: 700,
+		VarBinds: []VarBind{{OID: oidRW, Value: Integer(55)}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Drop -> SetError(ErrNoError, 0): last call wins, restores reply and commits SET.
+	core := newAgentCore(newUSMProcessorWithSeed(1))
+	core.startTime = t0
+	core.mib.set(oidRW, Integer(1), false)
+	core.onPacket = func(ex *Exchange) {
+		ex.Drop()
+		ex.SetError(ErrNoError, 0)
+	}
+	res := core.step(t0, peer, setWire)
+	if !res.send || res.encodeErr != nil {
+		t.Fatalf("Drop->SetError(ErrNoError) step=%+v", res)
+	}
+	if e, ok := core.mib.getEntry(oidRW); !ok || !e.eval().Equal(Integer(55)) {
+		t.Fatalf("Drop->SetError(ErrNoError) did not commit SET: (%v, %v)", e, ok)
+	}
+
+	// 2. SendRaw defensive copy: mutating caller buffer after SendRaw must not alter wire.
+	core2 := newAgentCore(newUSMProcessorWithSeed(2))
+	core2.startTime = t0
+	core2.mib.set(oidRW, Integer(1), false)
+	buf := []byte("immutable-raw")
+	core2.onPacket = func(ex *Exchange) {
+		ex.SendRaw(buf)
+		buf[0] = 'X'
+	}
+	res2 := core2.step(t0, peer, setWire)
+	if !res2.send || !bytes.Equal(res2.wire, []byte("immutable-raw")) {
+		t.Fatalf("SendRaw aliased caller slice: got %q", res2.wire)
+	}
+	if e, _ := core2.mib.getEntry(oidRW); !e.eval().Equal(Integer(1)) {
+		t.Fatalf("SendRaw mutated MIB: got %v", e.eval())
+	}
+
+	// 3. SetError(ErrNoError, 0) on invalid read-only SET must never mutate read-only OID.
+	roSetWire, _ := MarshalPacket(Packet{
+		Version: Version2c, Community: "private", PDUType: PDUSetRequest, RequestID: 701,
+		VarBinds: []VarBind{{OID: oidRO, Value: Integer(99)}},
+	})
+	core3 := newAgentCore(newUSMProcessorWithSeed(3))
+	core3.startTime = t0
+	core3.mib.set(oidRO, Integer(7), true)
+	core3.onPacket = func(ex *Exchange) { ex.SetError(ErrNoError, 0) }
+	_ = core3.step(t0, peer, roSetWire)
+	if e, _ := core3.mib.getEntry(oidRO); !e.eval().Equal(Integer(7)) {
+		t.Fatalf("SetError(ErrNoError) bypassed read-only guard: got %v", e.eval())
+	}
+
+	// 4. Snapshot deep-copy isolation: mutating Requests() snapshot must not corrupt stored requests.
+	snap1 := core.requestsSnapshot()
+	snap1[0].Raw[0] ^= 0xff
+	snap1[0].Packet.VarBinds[0].OID[0] = 999
+	snap2 := core.requestsSnapshot()
+	if snap2[0].Raw[0] != setWire[0] || snap2[0].Packet.VarBinds[0].OID[0] != 1 {
+		t.Fatalf("mutating Requests snapshot corrupted internal state")
+	}
+
+	// 5. Community string boundaries (empty, NUL byte, non-ASCII).
+	for _, comm := range []string{"", "pub\x00lic", "社群-read"} {
+		c := newAgentCore(newUSMProcessorWithSeed(4))
+		c.readCommunity = comm
+		c.writeCommunity = "wr-" + comm
+		c.mib.set(oidRW, Integer(10), false)
+
+		getW, _ := MarshalPacket(Packet{
+			Version: Version2c, Community: comm, PDUType: PDUGetRequest, RequestID: 1,
+			VarBinds: []VarBind{{OID: oidRW, Value: Null()}},
+		})
+		if r := c.step(t0, peer, getW); !r.send {
+			t.Fatalf("GET with readCommunity %q was dropped", comm)
+		}
+		// Write community is also accepted for reads.
+		getWithWrite, _ := MarshalPacket(Packet{
+			Version: Version2c, Community: "wr-" + comm, PDUType: PDUGetRequest, RequestID: 2,
+			VarBinds: []VarBind{{OID: oidRW, Value: Null()}},
+		})
+		if r := c.step(t0, peer, getWithWrite); !r.send {
+			t.Fatalf("GET with writeCommunity %q was dropped", "wr-"+comm)
+		}
+		// Read community must NOT be accepted for SET.
+		setWithRead, _ := MarshalPacket(Packet{
+			Version: Version2c, Community: comm, PDUType: PDUSetRequest, RequestID: 3,
+			VarBinds: []VarBind{{OID: oidRW, Value: Integer(99)}},
+		})
+		if r := c.step(t0, peer, setWithRead); r.send {
+			t.Fatalf("SET with readCommunity %q should be dropped", comm)
+		}
+		if e, _ := c.mib.getEntry(oidRW); !e.eval().Equal(Integer(10)) {
+			t.Fatalf("unauthorized SET with %q mutated MIB", comm)
+		}
+	}
+}
