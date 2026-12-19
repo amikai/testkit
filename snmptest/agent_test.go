@@ -1266,34 +1266,38 @@ func TestAgentWaitResetAndTransportFailures(t *testing.T) {
 		}
 	})
 
-	spy := &spyTB{TB: t}
-	srvConn, cliConn := wiretest.NewPacketPair(16321, 16322)
-	defer cliConn.Close()
-	sc := &scriptedPacketConn{PacketConn: srvConn, shortWrite: true}
-	agent := NewUnstartedAgent()
-	agent.t = spy
-	agent.Conn = sc
-	agent.Set("1.3.6.1.2.1.1.1.0", OctetString("short"))
-	agent.Start()
+	synctest.Test(t, func(t *testing.T) {
+		spy := &spyTB{TB: t}
+		srvConn, cliConn := wiretest.NewPacketPair(16321, 16322)
+		defer cliConn.Close()
+		sc := &scriptedPacketConn{PacketConn: srvConn, shortWrite: true}
+		agent := NewUnstartedAgent()
+		agent.t = spy
+		agent.Conn = sc
+		agent.Set("1.3.6.1.2.1.1.1.0", OctetString("short"))
+		agent.Start()
 
-	reqWire, _ := MarshalPacket(Packet{
-		Version: Version2c, Community: "public", PDUType: PDUGetRequest, RequestID: 1,
-		VarBinds: []VarBind{{OID: MustParseOID("1.3.6.1.2.1.1.1.0"), Value: Null()}},
+		reqWire, _ := MarshalPacket(Packet{
+			Version: Version2c, Community: "public", PDUType: PDUGetRequest, RequestID: 1,
+			VarBinds: []VarBind{{OID: MustParseOID("1.3.6.1.2.1.1.1.0"), Value: Null()}},
+		})
+		_, _ = cliConn.Write(reqWire)
+		if _, err := agent.WaitForRequest(t.Context(), func(r RecordedRequest) bool { return r.Seq == 1 }); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		agent.Close()
+
+		spy.mu.Lock()
+		sawShort := len(spy.errors) == 1 && strings.Contains(spy.errors[0], io.ErrShortWrite.Error())
+		spy.mu.Unlock()
+		if !sawShort {
+			t.Fatalf("expected ErrShortWrite reported, got %v", spy.errors)
+		}
 	})
-	_, _ = cliConn.Write(reqWire)
+
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
-	if _, err := agent.WaitForRequest(ctx, func(r RecordedRequest) bool { return r.Seq == 1 }); err != nil {
-		t.Fatal(err)
-	}
-	agent.Close()
-
-	spy.mu.Lock()
-	sawShort := len(spy.errors) == 1 && strings.Contains(spy.errors[0], io.ErrShortWrite.Error())
-	spy.mu.Unlock()
-	if !sawShort {
-		t.Fatalf("expected ErrShortWrite reported, got %v", spy.errors)
-	}
 
 	prevOut := log.Writer()
 	log.SetOutput(io.Discard)
