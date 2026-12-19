@@ -1,0 +1,365 @@
+package dnstest
+
+import (
+	"bytes"
+	"encoding/binary"
+	"math"
+	"slices"
+	"time"
+)
+
+const (
+	defaultServerTTL     uint32 = 60
+	defaultServerUDPSize uint16 = 4096
+	maxCNAMEHops                = 8
+)
+
+// RecordedQuery captures one DNS query received by a [Server].
+type RecordedQuery struct {
+	Seq           int
+	ReceivedAt    time.Time
+	RemoteAddr    string
+	Network       string // "udp", "tcp", or "tls"
+	Message       Message
+	ResponseRCode RCode
+	Truncated     bool
+}
+
+func cloneRecordedQuery(q RecordedQuery) RecordedQuery {
+	q.Message = cloneMessage(q.Message)
+	return q
+}
+
+// Exchange describes a received DNS query and its mutable response plan passed
+// to the hook set by [Server.SetOnQuery].
+type Exchange struct {
+	Seq        int
+	RemoteAddr string
+	Network    string
+	Query      Message
+	Question   Question
+
+	Response Message
+	Delay    time.Duration
+
+	dropConn bool
+	rawSet   bool
+	rawWire  []byte
+}
+
+// Drop suppresses the response and skips any configured delay. On TCP/DoT
+// connections, the connection is closed.
+func (e *Exchange) Drop() {
+	e.dropConn = true
+	e.rawSet = false
+	e.rawWire = nil
+}
+
+// SendRaw replaces the encoded DNS response with a defensive copy of wire.
+func (e *Exchange) SendRaw(wire []byte) {
+	e.dropConn = false
+	e.rawSet = true
+	e.rawWire = bytes.Clone(wire)
+}
+
+// SetRCode replaces the response RCode and clears any answer records.
+func (e *Exchange) SetRCode(rc RCode) {
+	e.Response.Header.RCode = rc
+	e.Response.Answers = nil
+}
+
+type coreQuery struct {
+	Wire       []byte
+	RemoteAddr string
+	Network    string // "udp", "tcp", "tls"
+}
+
+type coreReply struct {
+	Wire      []byte
+	Delay     time.Duration
+	Drop      bool
+	Truncated bool
+	RCode     RCode
+}
+
+type serverCore struct {
+	records  map[string][]Record
+	delay    time.Duration
+	udpLimit int
+	onQuery  func(*Exchange)
+
+	seq     int
+	reqGen  uint64
+	queries []RecordedQuery
+}
+
+func newServerCore() serverCore {
+	return serverCore{}
+}
+
+func (c *serverCore) addRecord(r Record) {
+	if c.records == nil {
+		c.records = make(map[string][]Record)
+	}
+	r = cloneRecord(r)
+	r.Name = NormalizeName(r.Name)
+	if r.Class == 0 {
+		r.Class = ClassIN
+	}
+	if r.TTL == 0 {
+		r.TTL = defaultServerTTL
+	}
+	c.records[r.Name] = append(c.records[r.Name], r)
+}
+
+func (c *serverCore) setRecords(name string, recs []Record) {
+	if c.records == nil {
+		c.records = make(map[string][]Record)
+	}
+	key := NormalizeName(name)
+	if len(recs) == 0 {
+		delete(c.records, key)
+		return
+	}
+	stored := make([]Record, len(recs))
+	for i, r := range recs {
+		r = cloneRecord(r)
+		r.Name = key
+		if r.Class == 0 {
+			r.Class = ClassIN
+		}
+		if r.TTL == 0 {
+			r.TTL = defaultServerTTL
+		}
+		stored[i] = r
+	}
+	c.records[key] = stored
+}
+
+func (c *serverCore) deleteRecords(name string) {
+	delete(c.records, NormalizeName(name))
+}
+
+func (c *serverCore) queriesSnapshot() []RecordedQuery {
+	if len(c.queries) == 0 {
+		return nil
+	}
+	out := make([]RecordedQuery, len(c.queries))
+	for i, q := range c.queries {
+		out[i] = cloneRecordedQuery(q)
+	}
+	return out
+}
+
+func (c *serverCore) resetQueries() {
+	c.queries = nil
+	c.reqGen++
+}
+
+type preparedDNS struct {
+	ex          *Exchange
+	serverDelay time.Duration
+	udpLimit    int
+	onQuery     func(*Exchange)
+	malformed   bool
+}
+
+func (c *serverCore) prepare(req coreQuery) preparedDNS {
+	c.seq++
+	ex := &Exchange{
+		Seq:        c.seq,
+		RemoteAddr: req.RemoteAddr,
+		Network:    req.Network,
+	}
+	prep := preparedDNS{
+		ex:          ex,
+		serverDelay: c.delay,
+		udpLimit:    c.udpLimit,
+		onQuery:     c.onQuery,
+	}
+
+	msg, err := ParseMessage(req.Wire)
+	if err != nil {
+		prep.malformed = true
+		if len(req.Wire) < dnsHeaderSize {
+			ex.dropConn = true
+			return prep
+		}
+		ex.Response = Message{
+			Header: Header{
+				ID:       binary.BigEndian.Uint16(req.Wire[0:2]),
+				Response: true,
+				RCode:    RCodeFormErr,
+			},
+		}
+		return prep
+	}
+
+	ex.Query = msg
+	resp := Message{
+		Header: Header{
+			ID:                 msg.Header.ID,
+			Response:           true,
+			Opcode:             msg.Header.Opcode,
+			Authoritative:      true,
+			RecursionDesired:   msg.Header.RecursionDesired,
+			RecursionAvailable: true,
+			RCode:              RCodeNoError,
+		},
+		Questions: slices.Clone(msg.Questions),
+	}
+	if msg.EDNS {
+		resp.EDNS = true
+		resp.UDPSize = defaultServerUDPSize
+		resp.Additionals = []Record{makeOPTRecord(defaultServerUDPSize)}
+	}
+
+	if msg.Header.Opcode != OpcodeQuery {
+		resp.Header.RCode = RCodeNotImp
+		ex.Response = resp
+		return prep
+	}
+	if len(msg.Questions) == 0 {
+		resp.Header.RCode = RCodeFormErr
+		ex.Response = resp
+		return prep
+	}
+
+	q := msg.Questions[0]
+	ex.Question = q
+	answers, rcode := c.lookup(q)
+	resp.Answers = answers
+	resp.Header.RCode = rcode
+	ex.Response = resp
+	return prep
+}
+
+func (c *serverCore) lookup(q Question) ([]Record, RCode) {
+	curName := NormalizeName(q.Name)
+	var answers []Record
+	seen := make(map[string]struct{}, 4)
+
+	for hop := 0; hop < maxCNAMEHops; hop++ {
+		if _, dup := seen[curName]; dup {
+			break
+		}
+		seen[curName] = struct{}{}
+
+		recs, exists := c.records[curName]
+		if !exists {
+			if len(answers) > 0 {
+				return answers, RCodeNoError
+			}
+			return nil, RCodeNXDomain
+		}
+
+		var matched []Record
+		var cname *Record
+		for i := range recs {
+			r := &recs[i]
+			if q.Class != ClassANY && r.Class != q.Class {
+				continue
+			}
+			if q.Type == TypeANY || r.Type == q.Type {
+				matched = append(matched, cloneRecord(*r))
+			} else if r.Type == TypeCNAME && cname == nil {
+				cp := cloneRecord(*r)
+				cname = &cp
+			}
+		}
+
+		if len(matched) > 0 {
+			answers = append(answers, matched...)
+			return answers, RCodeNoError
+		}
+		if cname == nil || q.Type == TypeCNAME {
+			// Name exists, no matching record type -> NODATA (RFC 1034).
+			return answers, RCodeNoError
+		}
+		answers = append(answers, *cname)
+		target, _, err := decodeName(cname.Data, 0)
+		if err != nil {
+			return answers, RCodeNoError
+		}
+		curName = NormalizeName(target)
+	}
+	return answers, RCodeNoError
+}
+
+func encodeDNSReply(prep preparedDNS) coreReply {
+	ex := prep.ex
+	if ex.dropConn {
+		return coreReply{Drop: true}
+	}
+	delay := responseDelay(prep.serverDelay, ex.Delay)
+	if ex.rawSet {
+		rc := ex.Response.Header.RCode
+		trunc := ex.Response.Header.Truncated
+		if parsed, err := ParseMessage(ex.rawWire); err == nil {
+			rc = parsed.Header.RCode
+			trunc = parsed.Header.Truncated
+		}
+		return coreReply{
+			Wire:      bytes.Clone(ex.rawWire),
+			Delay:     delay,
+			Truncated: trunc,
+			RCode:     rc,
+		}
+	}
+
+	maxBytes := 0
+	if ex.Network == "udp" {
+		if prep.udpLimit > 0 {
+			maxBytes = prep.udpLimit
+		} else if ex.Query.EDNS && ex.Query.UDPSize > defaultUDPSize {
+			maxBytes = int(ex.Query.UDPSize)
+		} else {
+			maxBytes = defaultUDPSize
+		}
+	}
+
+	wire, truncated, err := marshalWithLimit(ex.Response, maxBytes)
+	if err != nil {
+		return coreReply{Drop: true}
+	}
+	return coreReply{
+		Wire:      wire,
+		Delay:     delay,
+		Truncated: truncated,
+		RCode:     ex.Response.Header.RCode,
+	}
+}
+
+func (c *serverCore) recordQuery(now time.Time, store bool, ex *Exchange, reply coreReply) {
+	if !store {
+		return
+	}
+	c.queries = append(c.queries, RecordedQuery{
+		Seq:           ex.Seq,
+		ReceivedAt:    now.UTC(),
+		RemoteAddr:    ex.RemoteAddr,
+		Network:       ex.Network,
+		Message:       cloneMessage(ex.Query),
+		ResponseRCode: reply.RCode,
+		Truncated:     reply.Truncated,
+	})
+}
+
+func (c *serverCore) step(now time.Time, req coreQuery) coreReply {
+	prep := c.prepare(req)
+	if prep.onQuery != nil && !prep.malformed {
+		prep.onQuery(prep.ex)
+	}
+	reply := encodeDNSReply(prep)
+	c.recordQuery(now, true, prep.ex, reply)
+	return reply
+}
+
+func responseDelay(serverDelay, exDelay time.Duration) time.Duration {
+	a := max(serverDelay, 0)
+	b := max(exDelay, 0)
+	if a > time.Duration(math.MaxInt64)-b {
+		return time.Duration(math.MaxInt64)
+	}
+	return a + b
+}

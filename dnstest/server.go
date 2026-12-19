@@ -1,0 +1,622 @@
+package dnstest
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"sync"
+	"testing"
+	"time"
+)
+
+type transportMode uint8
+
+const (
+	modeDual transportMode = iota
+	modeUDP
+	modeTCP
+	modeTLS
+)
+
+// Server is an in-process DNS server supporting UDP, TCP, and DNS-over-TLS
+// (DoT, RFC 7858).
+//
+// [NewServer], [NewTestServer], [NewUDPServer], [NewTestUDPServer],
+// [NewTCPServer], [NewTestTCPServer], [NewTLSServer], [NewTestTLSServer], and
+// [Server.Start] with nil [Server.PacketConn] and [Server.Listener] bind real
+// OS sockets and must not be used inside a [testing/synctest] bubble.
+type Server struct {
+	// Addr is the dialable host:port populated by [Server.Start].
+	Addr string
+
+	// PacketConn is an optional UDP endpoint configured before [Server.Start].
+	PacketConn net.PacketConn
+
+	// Listener is an optional TCP/DoT stream endpoint configured before
+	// [Server.Start].
+	Listener net.Listener
+
+	// TLS enables DNS-over-TLS on [Server.Listener] when non-nil. If
+	// Certificates, GetCertificate, and GetConfigForClient are all empty,
+	// [Server.Start] generates an ephemeral self-signed loopback certificate
+	// without mutating TLS.
+	TLS *tls.Config
+
+	mode transportMode
+	t    testing.TB
+
+	mu        sync.Mutex
+	started   bool
+	closed    bool
+	serveErr  error
+	ctx       context.Context
+	cancel    context.CancelFunc
+	closeDone chan struct{}
+	notify    chan struct{}
+	wg        sync.WaitGroup
+
+	streamLn net.Listener
+	conns    map[net.Conn]struct{}
+	certDER  []byte
+
+	core serverCore
+}
+
+// NewServer starts and returns a dual UDP+TCP DNS [Server] on the same loopback
+// port.
+func NewServer() *Server {
+	s := NewUnstartedServer()
+	s.Start()
+	return s
+}
+
+// NewTestServer starts a dual UDP+TCP DNS [Server] bound to t and registers
+// [Server.Close] with t.Cleanup.
+func NewTestServer(t testing.TB) *Server {
+	t.Helper()
+	s := NewUnstartedServer()
+	s.t = t
+	s.Start()
+	t.Cleanup(s.Close)
+	return s
+}
+
+// NewUDPServer starts and returns a UDP-only DNS [Server].
+func NewUDPServer() *Server {
+	s := NewUnstartedServer()
+	s.mode = modeUDP
+	s.Start()
+	return s
+}
+
+// NewTestUDPServer starts a UDP-only DNS [Server] bound to t.
+func NewTestUDPServer(t testing.TB) *Server {
+	t.Helper()
+	s := NewUnstartedServer()
+	s.mode = modeUDP
+	s.t = t
+	s.Start()
+	t.Cleanup(s.Close)
+	return s
+}
+
+// NewTCPServer starts and returns a TCP-only DNS [Server].
+func NewTCPServer() *Server {
+	s := NewUnstartedServer()
+	s.mode = modeTCP
+	s.Start()
+	return s
+}
+
+// NewTestTCPServer starts a TCP-only DNS [Server] bound to t.
+func NewTestTCPServer(t testing.TB) *Server {
+	t.Helper()
+	s := NewUnstartedServer()
+	s.mode = modeTCP
+	s.t = t
+	s.Start()
+	t.Cleanup(s.Close)
+	return s
+}
+
+// NewTLSServer starts and returns a DNS-over-TLS (DoT) [Server] with an
+// ephemeral self-signed loopback certificate.
+func NewTLSServer() *Server {
+	s := NewUnstartedServer()
+	s.mode = modeTLS
+	s.TLS = &tls.Config{}
+	s.Start()
+	return s
+}
+
+// NewTestTLSServer starts a DNS-over-TLS (DoT) [Server] bound to t.
+func NewTestTLSServer(t testing.TB) *Server {
+	t.Helper()
+	s := NewUnstartedServer()
+	s.mode = modeTLS
+	s.t = t
+	s.TLS = &tls.Config{}
+	s.Start()
+	t.Cleanup(s.Close)
+	return s
+}
+
+// NewUnstartedServer returns an unstarted [Server].
+func NewUnstartedServer() *Server {
+	return &Server{
+		mode:   modeDual,
+		notify: make(chan struct{}),
+		conns:  make(map[net.Conn]struct{}),
+		core:   newServerCore(),
+	}
+}
+
+// Start binds any unconfigured loopback listener(s) and begins serving DNS
+// queries.
+func (s *Server) Start() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.started {
+		panic("dnstest: Server already started")
+	}
+	if s.closed {
+		panic("dnstest: Server already closed")
+	}
+	if s.notify == nil {
+		s.notify = make(chan struct{})
+	}
+	if s.conns == nil {
+		s.conns = make(map[net.Conn]struct{})
+	}
+
+	if s.PacketConn == nil && s.Listener == nil {
+		switch s.mode {
+		case modeUDP:
+			s.PacketConn = listenLoopbackUDP()
+		case modeTCP, modeTLS:
+			s.Listener = listenLoopbackTCP()
+		default:
+			if s.TLS != nil {
+				s.Listener = listenLoopbackTCP()
+			} else {
+				s.PacketConn, s.Listener = listenLoopbackDual()
+			}
+		}
+	}
+
+	var addr net.Addr
+	if s.Listener != nil {
+		addr = s.Listener.Addr()
+	} else if s.PacketConn != nil {
+		addr = s.PacketConn.LocalAddr()
+	}
+	if addr == nil {
+		panic("dnstest: configured transport returned nil address")
+	}
+	s.Addr = dialableAddr(addr)
+
+	streamNet := "tcp"
+	if s.Listener != nil {
+		ln := s.Listener
+		if s.TLS != nil {
+			streamNet = "tls"
+			cfg := s.TLS.Clone()
+			if len(cfg.Certificates) == 0 && cfg.GetCertificate == nil && cfg.GetConfigForClient == nil {
+				tlsCert, leaf, err := generateLoopbackCert()
+				if err != nil {
+					panic(err)
+				}
+				cfg.Certificates = []tls.Certificate{tlsCert}
+				s.certDER = bytes.Clone(leaf.Raw)
+			}
+			ln = tls.NewListener(s.Listener, cfg)
+		}
+		s.streamLn = ln
+	}
+
+	s.ctx, s.cancel = context.WithCancel(context.Background())
+	s.started = true
+
+	if s.PacketConn != nil {
+		s.wg.Add(1)
+		go s.serveUDP(s.ctx, s.PacketConn)
+	}
+	if s.streamLn != nil {
+		s.wg.Add(1)
+		go s.serveStream(s.ctx, s.streamLn, streamNet)
+	}
+}
+
+// Close cancels active delays, closes listeners and active connections, wakes
+// blocked [Server.WaitForQuery] callers, and waits for all goroutines.
+func (s *Server) Close() {
+	s.mu.Lock()
+	if s.closed {
+		done := s.closeDone
+		s.mu.Unlock()
+		if done != nil {
+			<-done
+		}
+		return
+	}
+	wasStarted := s.started
+	s.closed = true
+	done := make(chan struct{})
+	s.closeDone = done
+	cancel := s.cancel
+	pc := s.PacketConn
+	ln := s.streamLn
+	if ln == nil {
+		ln = s.Listener
+	}
+	activeConns := make([]net.Conn, 0, len(s.conns))
+	for c := range s.conns {
+		activeConns = append(activeConns, c)
+	}
+	s.broadcastLocked()
+	s.mu.Unlock()
+
+	defer close(done)
+	if cancel != nil {
+		cancel()
+	}
+	if pc != nil {
+		_ = pc.Close()
+	}
+	if ln != nil {
+		_ = ln.Close()
+	}
+	for _, c := range activeConns {
+		_ = c.Close()
+	}
+	if wasStarted {
+		s.wg.Wait()
+	}
+}
+
+// Certificate returns a fresh copy of the generated self-signed certificate, or
+// nil if TLS is disabled or caller-supplied certificates are used.
+func (s *Server) Certificate() *x509.Certificate {
+	s.mu.Lock()
+	der := bytes.Clone(s.certDER)
+	s.mu.Unlock()
+	if len(der) == 0 {
+		return nil
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		return nil
+	}
+	return cert
+}
+
+// ClientTLSConfig returns a fresh [tls.Config] trusting the generated loopback
+// certificate, or nil if [Server.Certificate] returns nil.
+func (s *Server) ClientTLSConfig() *tls.Config {
+	cert := s.Certificate()
+	if cert == nil {
+		return nil
+	}
+	pool := x509.NewCertPool()
+	pool.AddCert(cert)
+	return &tls.Config{
+		RootCAs:    pool,
+		ServerName: "localhost",
+	}
+}
+
+// Resolver returns a [*net.Resolver] configured to send all DNS queries to this
+// server's address.
+func (s *Server) Resolver() *net.Resolver {
+	addr := s.Addr
+	return &net.Resolver{
+		PreferGo: true,
+		Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, network, addr)
+		},
+	}
+}
+
+// AddRecord appends a resource record to the server's zone table.
+func (s *Server) AddRecord(r Record) {
+	s.mu.Lock()
+	s.core.addRecord(r)
+	s.mu.Unlock()
+}
+
+// SetRecords replaces all resource records for name (empty slice deletes name).
+func (s *Server) SetRecords(name string, recs ...Record) {
+	s.mu.Lock()
+	s.core.setRecords(name, recs)
+	s.mu.Unlock()
+}
+
+// DeleteRecords removes all records for name.
+func (s *Server) DeleteRecords(name string) {
+	s.mu.Lock()
+	s.core.deleteRecords(name)
+	s.mu.Unlock()
+}
+
+// SetDelay configures a fixed close-aware response delay.
+func (s *Server) SetDelay(d time.Duration) {
+	s.mu.Lock()
+	s.core.delay = max(d, 0)
+	s.mu.Unlock()
+}
+
+// SetUDPSizeLimit overrides the UDP response truncation threshold in bytes
+// (<= 0 restores automatic 512 / EDNS0 sizing). Setting a small limit makes it
+// easy to test TC=1 UDP-to-TCP fallback.
+func (s *Server) SetUDPSizeLimit(n int) {
+	s.mu.Lock()
+	s.core.udpLimit = max(n, 0)
+	s.mu.Unlock()
+}
+
+// SetOnQuery sets a per-query hook invoked before encoding and sending the DNS
+// response. The hook runs without holding the server lock so it may safely call
+// other [Server] methods; concurrent queries are not serialized across the hook.
+func (s *Server) SetOnQuery(fn func(*Exchange)) {
+	s.mu.Lock()
+	s.core.onQuery = fn
+	s.mu.Unlock()
+}
+
+// Queries returns a deep-copied snapshot of all recorded DNS queries.
+func (s *Server) Queries() []RecordedQuery {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.core.queriesSnapshot()
+}
+
+// ResetQueries clears recorded queries while keeping [RecordedQuery.Seq]
+// monotonic. Active [Server.WaitForQuery] callers are woken.
+func (s *Server) ResetQueries() {
+	s.mu.Lock()
+	s.core.resetQueries()
+	s.broadcastLocked()
+	s.mu.Unlock()
+}
+
+// WaitForQuery blocks until a recorded query satisfies pred, or until ctx is
+// canceled, the server is closed, or the server fails.
+func (s *Server) WaitForQuery(ctx context.Context, pred func(RecordedQuery) bool) (RecordedQuery, error) {
+	if pred == nil {
+		panic("dnstest: WaitForQuery predicate is nil")
+	}
+	scannedIdx := 0
+	var gen uint64
+	haveGen := false
+
+	for {
+		s.mu.Lock()
+		if !haveGen {
+			gen = s.core.reqGen
+			haveGen = true
+		} else if s.core.reqGen != gen {
+			gen = s.core.reqGen
+			scannedIdx = 0
+		}
+		var batch []RecordedQuery
+		if scannedIdx < len(s.core.queries) {
+			batch = make([]RecordedQuery, len(s.core.queries)-scannedIdx)
+			for i, q := range s.core.queries[scannedIdx:] {
+				batch[i] = cloneRecordedQuery(q)
+			}
+			scannedIdx = len(s.core.queries)
+		}
+		closed := s.closed
+		serveErr := s.serveErr
+		ch := s.waitChanLocked()
+		s.mu.Unlock()
+
+		for _, q := range batch {
+			if pred(q) {
+				return q, nil
+			}
+		}
+		if closed {
+			return RecordedQuery{}, fmt.Errorf("dnstest: WaitForQuery aborted: %w", net.ErrClosed)
+		}
+		if serveErr != nil {
+			return RecordedQuery{}, fmt.Errorf("dnstest: WaitForQuery aborted: %w", serveErr)
+		}
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return RecordedQuery{}, fmt.Errorf("dnstest: WaitForQuery failed: %w", ctx.Err())
+		}
+	}
+}
+
+func (s *Server) waitChanLocked() <-chan struct{} {
+	if s.notify == nil {
+		s.notify = make(chan struct{})
+	}
+	return s.notify
+}
+
+func (s *Server) broadcastLocked() {
+	if s.notify != nil {
+		close(s.notify)
+		s.notify = make(chan struct{})
+	}
+}
+
+func (s *Server) failServe(err error) {
+	s.mu.Lock()
+	if !s.closed && s.serveErr == nil {
+		s.serveErr = err
+		s.broadcastLocked()
+	}
+	s.mu.Unlock()
+}
+
+func (s *Server) serveUDP(ctx context.Context, pc net.PacketConn) {
+	defer s.wg.Done()
+	buf := make([]byte, udpReadBufferSize)
+	for {
+		n, peer, err := pc.ReadFrom(buf)
+		if err != nil {
+			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
+				return
+			}
+			s.failServe(err)
+			s.reportError("dnstest: UDP read failed: %v", err)
+			return
+		}
+		pkt := bytes.Clone(buf[:n])
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			s.handleUDPDatagram(ctx, pc, peer, pkt)
+		}()
+	}
+}
+
+func (s *Server) handleUDPDatagram(ctx context.Context, pc net.PacketConn, peer net.Addr, wire []byte) {
+	remote := ""
+	if peer != nil {
+		remote = peer.String()
+	}
+	reply, ok := s.processQuery(ctx, coreQuery{
+		Wire:       wire,
+		RemoteAddr: remote,
+		Network:    "udp",
+	})
+	if !ok || reply.Drop || len(reply.Wire) == 0 {
+		return
+	}
+	if !sleepContext(ctx, reply.Delay) {
+		return
+	}
+	n, err := pc.WriteTo(reply.Wire, peer)
+	if err == nil && n != len(reply.Wire) {
+		err = io.ErrShortWrite
+	}
+	if err != nil && ctx.Err() == nil && !errors.Is(err, net.ErrClosed) {
+		s.reportError("dnstest: UDP write to %v failed: %v", peer, err)
+	}
+}
+
+func (s *Server) serveStream(ctx context.Context, ln net.Listener, network string) {
+	defer s.wg.Done()
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
+				return
+			}
+			s.failServe(err)
+			s.reportError("dnstest: %s accept failed: %v", network, err)
+			return
+		}
+		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			_ = conn.Close()
+			return
+		}
+		s.conns[conn] = struct{}{}
+		s.wg.Add(1)
+		s.mu.Unlock()
+		go func() {
+			defer s.wg.Done()
+			defer func() {
+				_ = conn.Close()
+				s.mu.Lock()
+				delete(s.conns, conn)
+				s.mu.Unlock()
+			}()
+			s.handleStreamConn(ctx, conn, network)
+		}()
+	}
+}
+
+func (s *Server) handleStreamConn(ctx context.Context, conn net.Conn, network string) {
+	remote := ""
+	if conn.RemoteAddr() != nil {
+		remote = conn.RemoteAddr().String()
+	}
+	for {
+		wire, err := readTCPFrame(conn)
+		if err != nil {
+			return
+		}
+		reply, ok := s.processQuery(ctx, coreQuery{
+			Wire:       wire,
+			RemoteAddr: remote,
+			Network:    network,
+		})
+		if !ok || reply.Drop || len(reply.Wire) == 0 {
+			return
+		}
+		if !sleepContext(ctx, reply.Delay) {
+			return
+		}
+		if err := writeTCPFrame(conn, reply.Wire); err != nil {
+			return
+		}
+	}
+}
+
+func (s *Server) processQuery(ctx context.Context, req coreQuery) (coreReply, bool) {
+	now := time.Now()
+	s.mu.Lock()
+	prep := s.core.prepare(req)
+	s.mu.Unlock()
+
+	if prep.onQuery != nil && !prep.malformed {
+		if !s.invokeOnQuery(prep.onQuery, prep.ex) {
+			return coreReply{Drop: true}, false
+		}
+	}
+
+	reply := encodeDNSReply(prep)
+
+	s.mu.Lock()
+	s.core.recordQuery(now, !s.closed, prep.ex, reply)
+	if !s.closed {
+		s.broadcastLocked()
+	}
+	s.mu.Unlock()
+
+	return reply, ctx.Err() == nil
+}
+
+func (s *Server) invokeOnQuery(fn func(*Exchange), ex *Exchange) (ok bool) {
+	if s.t == nil {
+		fn(ex)
+		return true
+	}
+	normalReturn := false
+	defer func() {
+		if rec := recover(); rec != nil {
+			s.t.Errorf("dnstest: panic in OnQuery: %v", rec)
+			ok = false
+		} else if !normalReturn {
+			s.t.Errorf("dnstest: OnQuery exited via runtime.Goexit")
+			ok = false
+		}
+	}()
+	fn(ex)
+	normalReturn = true
+	return true
+}
+
+func (s *Server) reportError(format string, args ...any) {
+	if s.t != nil {
+		s.t.Errorf(format, args...)
+	} else {
+		log.Printf(format, args...)
+	}
+}

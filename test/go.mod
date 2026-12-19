@@ -13,6 +13,7 @@ require (
 	github.com/emersion/go-sasl v0.0.0-20241020182733-b788ff22d5a6
 	github.com/emersion/go-smtp v0.26.0
 	github.com/gosnmp/gosnmp v1.47.0
+	github.com/miekg/dns v1.1.74
 	github.com/scrapli/scrapligo v1.4.5
 	github.com/stretchr/testify v1.12.1
 	github.com/wneessen/go-mail v0.8.2
