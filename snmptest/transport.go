@@ -19,8 +19,6 @@ const readBufferSize = 65536
 // error also matches [net.ErrClosed].
 var ErrClosed = errors.New("snmptest: server closed")
 
-var defaultUSM = newUSMProcessor()
-
 func newUSMProcessor() *usmProcessor {
 	var seed [8]byte
 	if _, err := rand.Read(seed[:]); err == nil {

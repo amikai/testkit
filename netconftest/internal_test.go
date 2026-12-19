@@ -32,7 +32,7 @@ func TestFailedNotificationWriteEndsSession(t *testing.T) {
 	ch := &failingChannel{}
 	se := &session{
 		srv: &Server{}, ch: ch, fr: newFramer(ch, ch), ctx: ctx, cancel: cancel,
-		subscribed: true, notifWake: make(chan struct{}, 1),
+		wmu: make(chanMutex, 1), subscribed: true, notifWake: make(chan struct{}, 1),
 	}
 	if !se.queueNotificationLocked([]byte(`<event/>`)) {
 		t.Fatal("notification not queued")

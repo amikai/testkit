@@ -576,3 +576,13 @@ func TestUSMConcurrentKeyCache(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+var defaultUSM = newUSMProcessor()
+
+func decodeV3Message(raw []byte, lookup v3UserLookup) (Packet, error) {
+	return defaultUSM.decodeV3Message(raw, lookup)
+}
+
+func encodeV3Message(pkt Packet, user *V3User) ([]byte, error) {
+	return defaultUSM.encodeV3Message(pkt, user)
+}

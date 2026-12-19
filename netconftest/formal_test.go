@@ -499,9 +499,10 @@ func openFormalSession(srv *Server, sess *[2]*session, slot int) error {
 	mc := &memConn{srv: srv, ch: ch}
 	ctx, cancel := context.WithCancel(srv.ctx)
 	se := &session{
-		srv: srv, id: id, user: "admin", remote: "mem",
+		srv: srv, id: id,
 		conn: mc, ch: ch, fr: &framer{w: ch},
 		ctx: ctx, cancel: cancel,
+		wmu:       make(chanMutex, 1),
 		notifWake: make(chan struct{}, 1),
 	}
 	mc.se = se
@@ -571,9 +572,10 @@ func hydrateFormalState(caps []string, st netconfModelState) (*Server, [2]*sessi
 		mc := &memConn{srv: srv, ch: ch}
 		ctx, cancel := context.WithCancel(srv.ctx)
 		se := &session{
-			srv: srv, id: id, user: "admin", remote: "mem",
+			srv: srv, id: id,
 			conn: mc, ch: ch, fr: &framer{w: ch, chunked: chunked},
 			ctx: ctx, cancel: cancel,
+			wmu:        make(chanMutex, 1),
 			subscribed: sn.subscribed,
 			notifWake:  make(chan struct{}, 1),
 		}

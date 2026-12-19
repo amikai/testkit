@@ -8,7 +8,6 @@ import (
 	"net"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -77,13 +76,11 @@ func subsystemName(payload []byte) string {
 }
 
 type session struct {
-	srv    *Server
-	id     uint32
-	user   string
-	remote string
-	conn   io.Closer
-	ch     ssh.Channel
-	fr     *framer
+	srv  *Server
+	id   uint32
+	conn io.Closer
+	ch   ssh.Channel
+	fr   *framer
 
 	// ctx is cancelled by kill-session, Server.Close, or the channel
 	// closing. It aborts delays and keeps a dead session from changing state.
@@ -100,18 +97,14 @@ type session struct {
 	notifWake  chan struct{}
 }
 
-type chanMutex struct {
-	once sync.Once
-	ch   chan struct{}
+type chanMutex chan struct{}
+
+func (m chanMutex) Lock() {
+	m <- struct{}{}
 }
 
-func (m *chanMutex) Lock() {
-	m.once.Do(func() { m.ch = make(chan struct{}, 1) })
-	m.ch <- struct{}{}
-}
-
-func (m *chanMutex) Unlock() {
-	<-m.ch
+func (m chanMutex) Unlock() {
+	<-m
 }
 
 func (se *session) write(msg []byte) error {
@@ -141,8 +134,9 @@ func (s *Server) runSession(ctx context.Context, cancel context.CancelFunc, conn
 	}
 	s.sessionSeq++
 	se := &session{
-		srv: s, id: s.sessionSeq, user: user, remote: remote,
+		srv: s, id: s.sessionSeq,
 		conn: conn, ch: ch, fr: newFramer(ch, ch), ctx: ctx, cancel: cancel,
+		wmu:       make(chanMutex, 1),
 		notifWake: make(chan struct{}, 1),
 	}
 	s.live[se.id] = se
