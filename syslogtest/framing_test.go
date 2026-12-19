@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"runtime"
 	"strings"
 	"testing"
 	"testing/iotest"
@@ -129,6 +130,22 @@ func TestReadFrameEdgeCasesAndErrors(t *testing.T) {
 		}
 	})
 
+	t.Run("MultiWindowOctetCountFullAndTruncated", func(t *testing.T) {
+		full := strings.Repeat("0123456789", 1000)
+		br := bufio.NewReader(strings.NewReader(fmt.Sprintf("%d %s", len(full), full)))
+		got, framing, err := readFrame(br, defaultMaxFrameSize)
+		if err != nil || framing != FramingOctetCounting || string(got) != full {
+			t.Fatalf("full multi-window: len=%d framing=%v err=%v", len(got), framing, err)
+		}
+
+		half := full[:5000]
+		brTrunc := bufio.NewReader(strings.NewReader(fmt.Sprintf("%d %s", len(full), half)))
+		partial, framing, err := readFrame(brTrunc, defaultMaxFrameSize)
+		if !errors.Is(err, io.ErrUnexpectedEOF) || framing != FramingOctetCounting || string(partial) != half {
+			t.Fatalf("truncated multi-window: len=%d framing=%v err=%v", len(partial), framing, err)
+		}
+	})
+
 	t.Run("EOFInsideOctetCountPrefix", func(t *testing.T) {
 		br := bufio.NewReader(strings.NewReader("12"))
 		partial, _, err := readFrame(br, 64)
@@ -186,6 +203,49 @@ func TestReadFrameEdgeCasesAndErrors(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestReadOctetCountedFrameTruncatedAllocationBounded(t *testing.T) {
+	cases := []struct {
+		name        string
+		in          string
+		maxSize     int
+		wantPartial string
+	}{
+		{"1MiB empty body", "1048576 ", defaultMaxFrameSize, ""},
+		{"1MiB partial body", "1048576 abc", defaultMaxFrameSize, "abc"},
+		{"32MiB empty body", "33554432 ", 32 << 20, ""},
+	}
+	const runs = 10
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var sr strings.Reader
+			br := bufio.NewReader(&sr)
+			runtime.GC()
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			for range runs {
+				sr.Reset(tc.in)
+				br.Reset(&sr)
+				got, framing, err := readFrame(br, tc.maxSize)
+				if !errors.Is(err, io.ErrUnexpectedEOF) {
+					t.Fatalf("err = %v, want %v", err, io.ErrUnexpectedEOF)
+				}
+				if framing != FramingOctetCounting {
+					t.Fatalf("framing = %v, want %v", framing, FramingOctetCounting)
+				}
+				if string(got) != tc.wantPartial {
+					t.Fatalf("partial = %q, want %q", got, tc.wantPartial)
+				}
+			}
+			runtime.ReadMemStats(&after)
+			bytesPerCall := (after.TotalAlloc - before.TotalAlloc) / runs
+			t.Logf("allocated %d bytes/call", bytesPerCall)
+			if bytesPerCall > 16<<10 {
+				t.Fatalf("allocated %d bytes/call for %d-byte truncated input, want <= %d", bytesPerCall, len(tc.in), 16<<10)
+			}
+		})
+	}
 }
 
 func FuzzReadFrame(f *testing.F) {

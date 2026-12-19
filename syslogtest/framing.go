@@ -7,7 +7,10 @@ import (
 	"io"
 )
 
-const defaultMaxFrameSize = 1 << 20
+const (
+	defaultMaxFrameSize = 1 << 20
+	octetReadWindow     = 4096
+)
 
 var (
 	errInvalidFraming = errors.New("syslogtest: invalid stream framing")
@@ -67,13 +70,20 @@ func readOctetCountedFrame(r *bufio.Reader, maxSize int) ([]byte, Framing, error
 		size = size*10 + digit
 	}
 
-	buf := make([]byte, size)
-	n, err := io.ReadFull(r, buf)
-	if err != nil {
-		if errors.Is(err, io.EOF) {
-			err = io.ErrUnexpectedEOF
+	var buf []byte
+	for rem := size; rem > 0; {
+		step := min(rem, octetReadWindow)
+		start := len(buf)
+		buf = append(buf, make([]byte, step)...)
+		n, err := io.ReadFull(r, buf[start:])
+		buf = buf[:start+n]
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				err = io.ErrUnexpectedEOF
+			}
+			return buf, FramingOctetCounting, err
 		}
-		return buf[:n], FramingOctetCounting, err
+		rem -= n
 	}
 	return buf, FramingOctetCounting, nil
 }

@@ -14,8 +14,9 @@ import (
 const maxMessageSize = 64 << 20
 
 const (
-	eom          = "]]>]]>"
-	maxChunkSize = 4294967295 // RFC 6242 §4.2
+	eom             = "]]>]]>"
+	maxChunkSize    = 4294967295 // RFC 6242 §4.2
+	chunkReadWindow = 4096
 )
 
 var (
@@ -107,10 +108,14 @@ func readChunked(r *bufio.Reader) ([]byte, error) {
 		if uint64(len(msg))+size > maxMessageSize {
 			return nil, errMessageTooLarge
 		}
-		start := len(msg)
-		msg = append(msg, make([]byte, int(size))...)
-		if _, err := io.ReadFull(r, msg[start:]); err != nil {
-			return nil, unexpectedEOF(err)
+		for rem := int(size); rem > 0; {
+			step := min(rem, chunkReadWindow)
+			start := len(msg)
+			msg = append(msg, make([]byte, step)...)
+			if _, err := io.ReadFull(r, msg[start:]); err != nil {
+				return nil, unexpectedEOF(err)
+			}
+			rem -= step
 		}
 	}
 }

@@ -5,17 +5,21 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"runtime"
 	"strings"
 	"testing"
 )
 
 func TestReadChunked(t *testing.T) {
+	largeChunk := strings.Repeat("0123456789", 1000)
 	cases := []struct {
 		name, in string
 		want     string
 		err      error
 	}{
 		{"one chunk", "\n#5\nhello\n##\n", "hello", nil},
+		{"multi-window chunk", "\n#10000\n" + largeChunk + "\n##\n", largeChunk, nil},
+		{"EOF in multi-window chunk", "\n#10000\n" + largeChunk[:5000], "", io.ErrUnexpectedEOF},
 		{"split chunks", "\n#4\n<rpc\n#17\n message-id=\"1\"/>\n##\n", `<rpc message-id="1"/>`, nil},
 		{"chunk holds LF", "\n#3\na\nb\n##\n", "a\nb", nil},
 		{"clean EOF", "", "", io.EOF},
@@ -125,5 +129,43 @@ func TestCheckFragment(t *testing.T) {
 		if checkFragment(bad) == nil {
 			t.Errorf("checkFragment(%q) accepted malformed XML", bad)
 		}
+	}
+}
+
+func TestReadChunkedTruncatedAllocationBounded(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+	}{
+		{"empty body", "\n#67108864\n"},
+		{"short body", "\n#67108864\nhello"},
+		{"second chunk short body", "\n#4\n<rpc\n#67108860\nhello"},
+	}
+	const runs = 10
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var sr strings.Reader
+			br := bufio.NewReader(&sr)
+			runtime.GC()
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			for range runs {
+				sr.Reset(tc.in)
+				br.Reset(&sr)
+				got, err := readChunked(br)
+				if !errors.Is(err, io.ErrUnexpectedEOF) {
+					t.Fatalf("err = %v, want %v", err, io.ErrUnexpectedEOF)
+				}
+				if got != nil {
+					t.Fatalf("got = %q, want nil", got)
+				}
+			}
+			runtime.ReadMemStats(&after)
+			bytesPerCall := (after.TotalAlloc - before.TotalAlloc) / runs
+			t.Logf("allocated %d bytes/call", bytesPerCall)
+			if bytesPerCall > 16<<10 {
+				t.Fatalf("allocated %d bytes/call for %d-byte truncated input, want <= %d", bytesPerCall, len(tc.in), 16<<10)
+			}
+		})
 	}
 }
