@@ -546,14 +546,11 @@ func (a *Agent) handleDatagram(ctx context.Context, conn net.PacketConn, raw []b
 		return
 	}
 
-	wire, _, send, err := encodeAgentExchange(snap.usm, ex, ev.respUser, snap.delay)
+	wire, err := encodeAgentExchange(snap.usm, ex, ev.respUser)
 	if err != nil {
 		if ctx.Err() == nil {
 			a.reportError("snmptest: Agent encode response failed: %v", err)
 		}
-		return
-	}
-	if !send {
 		return
 	}
 

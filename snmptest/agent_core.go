@@ -349,23 +349,14 @@ func shouldCommitAgentSet(ev agentEvalResult, ex *Exchange) bool {
 		ex.Response.ErrorStatus == ErrNoError
 }
 
-func encodeAgentExchange(usm *usmProcessor, ex *Exchange, respUser *V3User, serverDelay time.Duration) (wire []byte, delay time.Duration, send bool, err error) {
-	if ex.action == actionDrop {
-		return nil, 0, false, nil
-	}
-	delay = serverDelay + max(ex.Delay, 0)
+func encodeAgentExchange(usm *usmProcessor, ex *Exchange, respUser *V3User) ([]byte, error) {
 	if ex.action == actionRaw {
-		return ex.rawResp, delay, true, nil
+		return ex.rawResp, nil
 	}
 	if ex.Response.Version == Version3 {
-		wire, err = usm.encodeV3Message(ex.Response, respUser)
-	} else {
-		wire, err = MarshalPacket(ex.Response)
+		return usm.encodeV3Message(ex.Response, respUser)
 	}
-	if err != nil {
-		return nil, delay, false, err
-	}
-	return wire, delay, true, nil
+	return MarshalPacket(ex.Response)
 }
 
 type agentStepResult struct {
@@ -404,12 +395,13 @@ func (c *agentCore) step(now time.Time, remoteAP netip.AddrPort, raw []byte) age
 	if shouldCommitAgentSet(ev, ex) {
 		c.commitSet(ev.req, ex)
 	}
-	wire, delay, send, err := encodeAgentExchange(snap.usm, ex, ev.respUser, snap.delay)
+	delay := snap.delay + max(ex.Delay, 0)
+	wire, err := encodeAgentExchange(snap.usm, ex, ev.respUser)
 	return agentStepResult{
 		recorded:  ev.record,
 		wire:      wire,
 		delay:     delay,
-		send:      send,
+		send:      err == nil,
 		encodeErr: err,
 	}
 }

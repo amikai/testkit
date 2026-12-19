@@ -387,14 +387,11 @@ func (s *Server) handlePacket(ctx context.Context, in packetInput) {
 		return
 	}
 
-	wire, send, err := encodeRadiusExchange(in.parsed.req.Authenticator, ex)
+	wire, err := encodeRadiusExchange(in.parsed.req.Authenticator, ex)
 	if err != nil {
 		if ctx.Err() == nil {
 			s.reportError("radiustest: sign response failed: %v", err)
 		}
-		return
-	}
-	if !send {
 		return
 	}
 

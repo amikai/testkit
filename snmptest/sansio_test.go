@@ -267,6 +267,39 @@ func TestAgentCoreSansIODeterministicStep(t *testing.T) {
 			t.Fatalf("expected dropped but recorded, got %+v", res)
 		}
 	})
+
+	t.Run("commitset_revalidates_after_mib_becomes_readonly", func(t *testing.T) {
+		core := newCore()
+		// Simulate a concurrent MIB change to read-only between snapshot and commitSet.
+		core.onPacket = func(_ *Exchange) {
+			core.mib.set(oidCount, Integer(7), true)
+		}
+		setWire, err := MarshalPacket(Packet{
+			Version:   Version2c,
+			Community: "private",
+			PDUType:   PDUSetRequest,
+			RequestID: 104,
+			VarBinds:  []VarBind{{OID: oidCount, Value: Integer(88)}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res := core.step(t0, peer, setWire)
+		if !res.send || res.encodeErr != nil {
+			t.Fatalf("unexpected step result: %+v", res)
+		}
+		resp, err := UnmarshalPacket(res.wire)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resp.ErrorStatus != ErrNotWritable || resp.ErrorIndex != 1 {
+			t.Fatalf("re-validated SET status/index = (%v, %d), want (NotWritable, 1)", resp.ErrorStatus, resp.ErrorIndex)
+		}
+		entry, ok := core.mib.getEntry(oidCount)
+		if !ok || !entry.eval().Equal(Integer(7)) {
+			t.Fatalf("MIB was mutated despite becoming read-only: (%v, %v)", entry, ok)
+		}
+	})
 }
 
 func TestTrapCoreSansIODeterministicStep(t *testing.T) {

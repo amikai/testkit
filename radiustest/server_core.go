@@ -135,18 +135,11 @@ func radiusResponseDelay(ex *Exchange, serverDelay time.Duration) time.Duration 
 	return proc + srv
 }
 
-func encodeRadiusExchange(reqAuth [16]byte, ex *Exchange) (wire []byte, send bool, err error) {
-	if ex.action == actionDrop {
-		return nil, false, nil
-	}
+func encodeRadiusExchange(reqAuth [16]byte, ex *Exchange) ([]byte, error) {
 	if ex.action == actionRaw {
-		return ex.rawResp, true, nil
+		return ex.rawResp, nil
 	}
-	wire, err = ex.Response.SignResponse(reqAuth, ex.ResponseSecret, ex.SignMessageAuth)
-	if err != nil {
-		return nil, false, err
-	}
-	return wire, true, nil
+	return ex.Response.SignResponse(reqAuth, ex.ResponseSecret, ex.SignMessageAuth)
 }
 
 type radiusStepResult struct {
@@ -185,13 +178,13 @@ func (c *serverCore) step(remoteAP netip.AddrPort, raw []byte) radiusStepResult 
 	}
 
 	delay := radiusResponseDelay(ex, snap.delay)
-	wire, send, err := encodeRadiusExchange(parsed.req.Authenticator, ex)
+	wire, err := encodeRadiusExchange(parsed.req.Authenticator, ex)
 	return radiusStepResult{
 		seq:       seq,
 		exchange:  ex,
 		wire:      wire,
 		delay:     delay,
-		send:      send,
+		send:      err == nil,
 		encodeErr: err,
 	}
 }
