@@ -1,0 +1,818 @@
+package restconftest
+
+import (
+	"bytes"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/json"
+	"encoding/xml"
+	"fmt"
+	"maps"
+	"math"
+	"net/url"
+	"slices"
+	"strings"
+	"time"
+)
+
+// Datastore identifies an RFC 8527 NMDA datastore.
+type Datastore string
+
+const (
+	DatastoreRunning     Datastore = "ietf-datastores:running"
+	DatastoreCandidate   Datastore = "ietf-datastores:candidate"
+	DatastoreIntended    Datastore = "ietf-datastores:intended"
+	DatastoreOperational Datastore = "ietf-datastores:operational"
+	DatastoreStartup     Datastore = "ietf-datastores:startup"
+)
+
+func (d Datastore) valid() bool {
+	switch d {
+	case DatastoreRunning, DatastoreCandidate, DatastoreIntended, DatastoreOperational, DatastoreStartup:
+		return true
+	default:
+		return false
+	}
+}
+
+func (d Datastore) readOnly() bool {
+	return d == DatastoreOperational || d == DatastoreIntended
+}
+
+// OperationFunc handles a POST {root}/operations/{name} RPC request.
+// It receives the raw request body and returns the response payload (nil for
+// 204 No Content), or a non-nil *Error with an HTTP status code.
+type OperationFunc func(body []byte) (output []byte, status int, rpcErr *Error)
+
+// RecordedRequest captures one HTTP request received by a [Server].
+type RecordedRequest struct {
+	Seq           int
+	ReceivedAt    time.Time
+	RemoteAddr    string
+	Method        string
+	Path          string
+	RawQuery      string
+	Headers       map[string][]string
+	Body          []byte
+	Authenticated bool
+	StatusCode    int
+}
+
+func cloneHeaders(h map[string][]string) map[string][]string {
+	if len(h) == 0 {
+		return nil
+	}
+	out := make(map[string][]string, len(h))
+	for k, vals := range h {
+		out[k] = slices.Clone(vals)
+	}
+	return out
+}
+
+func cloneRecordedRequest(r RecordedRequest) RecordedRequest {
+	out := r
+	out.Headers = cloneHeaders(r.Headers)
+	out.Body = bytes.Clone(r.Body)
+	return out
+}
+
+// Exchange describes a received RESTCONF HTTP request and its mutable response
+// plan passed to the hook set by [Server.SetOnRequest].
+type Exchange struct {
+	Seq           int
+	RemoteAddr    string
+	Method        string
+	Path          string
+	RawQuery      string
+	Headers       map[string][]string
+	Body          []byte
+	Authenticated bool
+
+	StatusCode      int
+	ResponseHeaders map[string][]string
+	ResponseBody    []byte
+	Delay           time.Duration
+
+	format     wireFormat
+	dropConn   bool
+	skipMutate bool
+}
+
+// Drop aborts the client connection without writing an HTTP response and skips
+// any datastore mutation and response delay.
+func (e *Exchange) Drop() {
+	e.dropConn = true
+	e.skipMutate = true
+}
+
+// SendRaw replaces the HTTP response with status, contentType, and a defensive
+// copy of body, skipping any datastore mutation.
+func (e *Exchange) SendRaw(status int, contentType string, body []byte) {
+	e.dropConn = false
+	e.skipMutate = true
+	e.StatusCode = status
+	if e.ResponseHeaders == nil {
+		e.ResponseHeaders = make(map[string][]string)
+	}
+	if contentType != "" {
+		e.ResponseHeaders["Content-Type"] = []string{contentType}
+	}
+	e.ResponseBody = bytes.Clone(body)
+}
+
+// RespondError replaces the HTTP response with an RFC 8040 error envelope and
+// skips any datastore mutation.
+func (e *Exchange) RespondError(status int, err Error) {
+	e.dropConn = false
+	e.skipMutate = true
+	e.StatusCode = status
+	if e.ResponseHeaders == nil {
+		e.ResponseHeaders = make(map[string][]string)
+	}
+	e.ResponseHeaders["Content-Type"] = []string{e.format.mediaType()}
+	e.ResponseBody = marshalErrors(e.format, err)
+}
+
+type storedResource struct {
+	data    []byte
+	format  wireFormat
+	etag    string
+	modTime time.Time
+}
+
+type coreRequest struct {
+	Method     string
+	Path       string
+	RawQuery   string
+	RemoteAddr string
+	Headers    map[string][]string
+	Body       []byte
+}
+
+type coreResponse struct {
+	StatusCode int
+	Headers    map[string][]string
+	Body       []byte
+	Delay      time.Duration
+	Drop       bool
+}
+
+type serverCore struct {
+	rootPath string
+	delay    time.Duration
+	etagSeq  uint64
+
+	// datastores[ds][normalizedPath] -> storedResource
+	datastores map[Datastore]map[string]storedResource
+	operations map[string]OperationFunc
+	users      map[string]string
+	tokens     map[string]struct{}
+
+	onRequest func(*Exchange)
+
+	seq      int
+	reqGen   uint64
+	requests []RecordedRequest
+}
+
+func newServerCore(rootPath string) serverCore {
+	return serverCore{
+		rootPath: normalizeRootPath(rootPath),
+	}
+}
+
+func normalizeRootPath(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return "/restconf"
+	}
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+	trimmed := strings.TrimRight(p, "/")
+	if trimmed == "" {
+		return "/"
+	}
+	return trimmed
+}
+
+func normalizeResourcePath(p string) string {
+	p = strings.Trim(p, "/")
+	return p
+}
+
+func (c *serverCore) ensureRoot() {
+	if c.rootPath == "" {
+		c.rootPath = "/restconf"
+	}
+}
+
+func (c *serverCore) nextETag() string {
+	c.etagSeq++
+	return fmt.Sprintf(`"%d"`, c.etagSeq)
+}
+
+func (c *serverCore) setResource(ds Datastore, path string, data []byte, format wireFormat, now time.Time) string {
+	if c.datastores == nil {
+		c.datastores = make(map[Datastore]map[string]storedResource)
+	}
+	if c.datastores[ds] == nil {
+		c.datastores[ds] = make(map[string]storedResource)
+	}
+	key := normalizeResourcePath(path)
+	etag := c.nextETag()
+	c.datastores[ds][key] = storedResource{
+		data:    bytes.Clone(data),
+		format:  format,
+		etag:    etag,
+		modTime: now.UTC().Truncate(time.Second),
+	}
+	return etag
+}
+
+func (c *serverCore) getResource(ds Datastore, path string) (storedResource, bool) {
+	if c.datastores == nil {
+		return storedResource{}, false
+	}
+	r, ok := c.datastores[ds][normalizeResourcePath(path)]
+	if !ok {
+		return storedResource{}, false
+	}
+	r.data = bytes.Clone(r.data)
+	return r, true
+}
+
+func (c *serverCore) deleteResource(ds Datastore, path string) bool {
+	if c.datastores == nil {
+		return false
+	}
+	key := normalizeResourcePath(path)
+	if _, ok := c.datastores[ds][key]; !ok {
+		return false
+	}
+	delete(c.datastores[ds], key)
+	return true
+}
+
+func (c *serverCore) setUser(username, password string) {
+	if c.users == nil {
+		c.users = make(map[string]string)
+	}
+	c.users[username] = password
+}
+
+func (c *serverCore) setToken(token string) {
+	if c.tokens == nil {
+		c.tokens = make(map[string]struct{})
+	}
+	c.tokens[token] = struct{}{}
+}
+
+func (c *serverCore) setOperation(name string, fn OperationFunc) {
+	if c.operations == nil {
+		c.operations = make(map[string]OperationFunc)
+	}
+	c.operations[strings.Trim(name, "/")] = fn
+}
+
+func (c *serverCore) requestsSnapshot() []RecordedRequest {
+	if len(c.requests) == 0 {
+		return nil
+	}
+	out := make([]RecordedRequest, len(c.requests))
+	for i, r := range c.requests {
+		out[i] = cloneRecordedRequest(r)
+	}
+	return out
+}
+
+func (c *serverCore) resetRequests() {
+	c.requests = nil
+	c.reqGen++
+}
+
+func (c *serverCore) authRequired() bool {
+	return len(c.users) > 0 || len(c.tokens) > 0
+}
+
+func (c *serverCore) checkAuth(headers map[string][]string) bool {
+	if !c.authRequired() {
+		return true
+	}
+	authVal := firstHeader(headers, "Authorization")
+	if authVal == "" {
+		return false
+	}
+	scheme, param, ok := strings.Cut(strings.TrimSpace(authVal), " ")
+	if !ok {
+		return false
+	}
+	param = strings.TrimSpace(param)
+	if strings.EqualFold(scheme, "Basic") {
+		decoded, err := base64.StdEncoding.DecodeString(param)
+		if err != nil {
+			return false
+		}
+		user, pass, ok := strings.Cut(string(decoded), ":")
+		if !ok {
+			return false
+		}
+		wantPass, exists := c.users[user]
+		return exists && subtle.ConstantTimeCompare([]byte(pass), []byte(wantPass)) == 1
+	}
+	if strings.EqualFold(scheme, "Bearer") {
+		for want := range c.tokens {
+			if subtle.ConstantTimeCompare([]byte(param), []byte(want)) == 1 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func firstHeader(headers map[string][]string, name string) string {
+	for k, vals := range headers {
+		if strings.EqualFold(k, name) && len(vals) > 0 {
+			return vals[0]
+		}
+	}
+	return ""
+}
+
+func etagMatchesStrong(headerVal, currentETag string) bool {
+	headerVal = strings.TrimSpace(headerVal)
+	if headerVal == "" || currentETag == "" {
+		return false
+	}
+	if headerVal == "*" {
+		return true
+	}
+	if strings.HasPrefix(currentETag, "W/") {
+		return false
+	}
+	for part := range strings.SplitSeq(headerVal, ",") {
+		part = strings.TrimSpace(part)
+		if strings.HasPrefix(part, "W/") {
+			continue
+		}
+		if part == currentETag {
+			return true
+		}
+	}
+	return false
+}
+
+func etagMatchesWeak(headerVal, currentETag string) bool {
+	headerVal = strings.TrimSpace(headerVal)
+	if headerVal == "" || currentETag == "" {
+		return false
+	}
+	if headerVal == "*" {
+		return true
+	}
+	cur := strings.TrimPrefix(currentETag, "W/")
+	for part := range strings.SplitSeq(headerVal, ",") {
+		part = strings.TrimPrefix(strings.TrimSpace(part), "W/")
+		if part == cur {
+			return true
+		}
+	}
+	return false
+}
+
+type pendingMutation struct {
+	kind   string // "put", "delete"
+	ds     Datastore
+	path   string
+	data   []byte
+	format wireFormat
+}
+
+type preparedRestconf struct {
+	ex          *Exchange
+	mutation    *pendingMutation
+	serverDelay time.Duration
+	onRequest   func(*Exchange)
+	opFn        OperationFunc
+	opBody      []byte
+}
+
+func (c *serverCore) prepare(now time.Time, req coreRequest) preparedRestconf {
+	c.ensureRoot()
+	c.seq++
+	seq := c.seq
+
+	accept := firstHeader(req.Headers, "Accept")
+	format, acceptOK := negotiateAccept(accept)
+	authed := c.checkAuth(req.Headers)
+
+	ex := &Exchange{
+		Seq:             seq,
+		RemoteAddr:      req.RemoteAddr,
+		Method:          req.Method,
+		Path:            req.Path,
+		RawQuery:        req.RawQuery,
+		Headers:         cloneHeaders(req.Headers),
+		Body:            bytes.Clone(req.Body),
+		Authenticated:   authed,
+		ResponseHeaders: map[string][]string{"Cache-Control": {"no-cache"}},
+		format:          format,
+	}
+
+	prep := preparedRestconf{
+		ex:          ex,
+		serverDelay: c.delay,
+		onRequest:   c.onRequest,
+	}
+
+	// RFC 8040 §3.1 host-meta discovery is always accessible.
+	if req.Path == "/.well-known/host-meta" {
+		if req.Method != "GET" && req.Method != "HEAD" {
+			setErrorResp(ex, 405, format, protocolError("operation-not-supported", "method not allowed"))
+			ex.ResponseHeaders["Allow"] = []string{"GET, HEAD"}
+			return prep
+		}
+		body := []byte(fmt.Sprintf(`<XRD xmlns="http://docs.oasis-open.org/ns/xri/xrd-1.0"><Link rel="restconf" href="%s"/></XRD>`, c.rootPath))
+		ex.StatusCode = 200
+		ex.ResponseHeaders["Content-Type"] = []string{MediaTypeHostMeta}
+		if req.Method == "GET" {
+			ex.ResponseBody = body
+		}
+		return prep
+	}
+
+	if !authed {
+		setErrorResp(ex, 401, format, protocolError("access-denied", "authentication required"))
+		if len(c.tokens) > 0 && len(c.users) == 0 {
+			ex.ResponseHeaders["WWW-Authenticate"] = []string{`Bearer realm="restconf"`}
+		} else {
+			ex.ResponseHeaders["WWW-Authenticate"] = []string{`Basic realm="restconf"`}
+		}
+		return prep
+	}
+
+	if !acceptOK {
+		setErrorResp(ex, 406, formatJSON, protocolError("operation-not-supported", "unsupported Accept media type"))
+		return prep
+	}
+
+	var sub string
+	if c.rootPath == "/" {
+		if !strings.HasPrefix(req.Path, "/") {
+			setErrorResp(ex, 404, format, protocolError("invalid-value", "unknown RESTCONF root path"))
+			return prep
+		}
+		sub = req.Path
+	} else {
+		if req.Path != c.rootPath && !strings.HasPrefix(req.Path, c.rootPath+"/") {
+			setErrorResp(ex, 404, format, protocolError("invalid-value", "unknown RESTCONF root path"))
+			return prep
+		}
+		sub = strings.TrimPrefix(req.Path, c.rootPath)
+	}
+
+	// GET {root}/yang-library-version (RFC 8040 §3.3.3)
+	if sub == "/yang-library-version" {
+		if req.Method != "GET" && req.Method != "HEAD" {
+			setErrorResp(ex, 405, format, protocolError("operation-not-supported", "method not allowed"))
+			ex.ResponseHeaders["Allow"] = []string{"GET, HEAD"}
+			return prep
+		}
+		ex.StatusCode = 200
+		ex.ResponseHeaders["Content-Type"] = []string{format.mediaType()}
+		if req.Method == "GET" {
+			if format == formatXML {
+				ex.ResponseBody = []byte(`<yang-library-version xmlns="urn:ietf:params:xml:ns:yang:ietf-restconf">2019-01-04</yang-library-version>`)
+			} else {
+				ex.ResponseBody = []byte(`{"ietf-restconf:yang-library-version":"2019-01-04"}`)
+			}
+		}
+		return prep
+	}
+
+	// POST {root}/operations/{name} (RFC 8040 §3.6)
+	if strings.HasPrefix(sub, "/operations/") {
+		opName := strings.Trim(strings.TrimPrefix(sub, "/operations/"), "/")
+		if req.Method != "POST" {
+			setErrorResp(ex, 405, format, protocolError("operation-not-supported", "operations require POST"))
+			ex.ResponseHeaders["Allow"] = []string{"POST"}
+			return prep
+		}
+		fn, ok := c.operations[opName]
+		if !ok {
+			setErrorResp(ex, 501, format, protocolError("operation-not-supported", "unknown operation "+opName))
+			return prep
+		}
+		prep.opFn = fn
+		prep.opBody = bytes.Clone(req.Body)
+		ex.StatusCode = 200
+		return prep
+	}
+
+	// Datastore routing: /data[/{path}] or /ds/{datastore}[/{path}]
+	var ds Datastore
+	var resPath string
+	switch {
+	case sub == "/data" || strings.HasPrefix(sub, "/data/"):
+		ds = DatastoreRunning
+		resPath = normalizeResourcePath(strings.TrimPrefix(sub, "/data"))
+	case strings.HasPrefix(sub, "/ds/"):
+		rest := strings.TrimPrefix(sub, "/ds/")
+		dsName, tail, _ := strings.Cut(rest, "/")
+		ds = Datastore(dsName)
+		if !ds.valid() {
+			setErrorResp(ex, 404, format, protocolError("invalid-value", "unknown datastore "+dsName))
+			return prep
+		}
+		resPath = normalizeResourcePath(tail)
+	default:
+		setErrorResp(ex, 404, format, protocolError("invalid-value", "unknown RESTCONF resource"))
+		return prep
+	}
+
+	// Validate query parameters (RFC 8040 §4.8 content=config|nonconfig|all).
+	if req.RawQuery != "" {
+		q, err := url.ParseQuery(req.RawQuery)
+		if err != nil {
+			setErrorResp(ex, 400, format, protocolError("invalid-value", "malformed query string"))
+			return prep
+		}
+		if contentVals, ok := q["content"]; ok {
+			for _, cv := range contentVals {
+				if cv != "config" && cv != "nonconfig" && cv != "all" {
+					setErrorResp(ex, 400, format, protocolError("invalid-value", "invalid content query parameter "+cv))
+					return prep
+				}
+			}
+		}
+	}
+
+	c.prepareDatastoreOp(now, req, ds, resPath, format, &prep)
+	return prep
+}
+
+func (c *serverCore) prepareDatastoreOp(now time.Time, req coreRequest, ds Datastore, resPath string, format wireFormat, prep *preparedRestconf) {
+	ex := prep.ex
+	existing, exists := c.getResource(ds, resPath)
+	ifMatch := firstHeader(req.Headers, "If-Match")
+	ifNoneMatch := firstHeader(req.Headers, "If-None-Match")
+
+	switch req.Method {
+	case "OPTIONS":
+		ex.StatusCode = 200
+		if ds.readOnly() {
+			ex.ResponseHeaders["Allow"] = []string{"GET, HEAD, OPTIONS"}
+		} else {
+			ex.ResponseHeaders["Allow"] = []string{"GET, HEAD, OPTIONS, POST, PUT, PATCH, DELETE"}
+		}
+		return
+
+	case "GET", "HEAD":
+		if !exists {
+			if resPath == "" {
+				// Empty root datastore returns an empty JSON/XML container.
+				ex.StatusCode = 200
+				ex.ResponseHeaders["Content-Type"] = []string{format.mediaType()}
+				if req.Method == "GET" {
+					if format == formatXML {
+						ex.ResponseBody = []byte(`<data xmlns="urn:ietf:params:xml:ns:yang:ietf-restconf"/>`)
+					} else {
+						ex.ResponseBody = []byte(`{}`)
+					}
+				}
+				return
+			}
+			setErrorResp(ex, 404, format, protocolError("data-missing", "resource not found"))
+			return
+		}
+		if ifMatch != "" && !etagMatchesStrong(ifMatch, existing.etag) {
+			setErrorResp(ex, 412, format, protocolError("operation-failed", "If-Match precondition failed"))
+			return
+		}
+		if ifNoneMatch != "" && etagMatchesWeak(ifNoneMatch, existing.etag) {
+			ex.StatusCode = 304
+			ex.ResponseHeaders["ETag"] = []string{existing.etag}
+			return
+		}
+		ex.StatusCode = 200
+		ex.ResponseHeaders["Content-Type"] = []string{existing.format.mediaType()}
+		ex.ResponseHeaders["ETag"] = []string{existing.etag}
+		if !existing.modTime.IsZero() {
+			ex.ResponseHeaders["Last-Modified"] = []string{existing.modTime.UTC().Format("Mon, 02 Jan 2006 15:04:05 GMT")}
+		}
+		if req.Method == "GET" {
+			ex.ResponseBody = bytes.Clone(existing.data)
+		}
+		return
+
+	case "POST", "PUT", "PATCH", "DELETE":
+		if ds.readOnly() {
+			setErrorResp(ex, 405, format, protocolError("operation-not-supported", "datastore is read-only"))
+			ex.ResponseHeaders["Allow"] = []string{"GET, HEAD, OPTIONS"}
+			return
+		}
+	default:
+		setErrorResp(ex, 405, format, protocolError("operation-not-supported", "unsupported HTTP method"))
+		return
+	}
+
+	// Write methods on writable datastore (RFC 9110 §13.1.1 & §13.1.2).
+	if ifMatch != "" && (!exists || !etagMatchesStrong(ifMatch, existing.etag)) {
+		setErrorResp(ex, 412, format, protocolError("operation-failed", "If-Match precondition failed"))
+		return
+	}
+	if ifNoneMatch != "" && exists && etagMatchesWeak(ifNoneMatch, existing.etag) {
+		setErrorResp(ex, 412, format, protocolError("operation-failed", "If-None-Match precondition failed"))
+		return
+	}
+
+	switch req.Method {
+	case "DELETE":
+		if !exists {
+			setErrorResp(ex, 404, format, protocolError("data-missing", "resource not found"))
+			return
+		}
+		ex.StatusCode = 204
+		prep.mutation = &pendingMutation{kind: "delete", ds: ds, path: resPath}
+
+	case "POST":
+		if exists {
+			setErrorResp(ex, 409, format, protocolError("data-exists", "resource already exists"))
+			return
+		}
+		bodyFmt, ok := validateWritePayload(req.Headers, req.Body)
+		if !ok {
+			setErrorResp(ex, 400, format, protocolError("malformed-message", "invalid request payload"))
+			return
+		}
+		ex.StatusCode = 201
+		ex.ResponseHeaders["Location"] = []string{req.Path}
+		prep.mutation = &pendingMutation{kind: "put", ds: ds, path: resPath, data: bytes.Clone(req.Body), format: bodyFmt}
+
+	case "PUT":
+		bodyFmt, ok := validateWritePayload(req.Headers, req.Body)
+		if !ok {
+			setErrorResp(ex, 400, format, protocolError("malformed-message", "invalid request payload"))
+			return
+		}
+		if exists {
+			ex.StatusCode = 204
+		} else {
+			ex.StatusCode = 201
+		}
+		prep.mutation = &pendingMutation{kind: "put", ds: ds, path: resPath, data: bytes.Clone(req.Body), format: bodyFmt}
+
+	case "PATCH":
+		if !exists {
+			setErrorResp(ex, 404, format, protocolError("data-missing", "resource not found"))
+			return
+		}
+		merged, ok := mergeJSONPatch(existing.data, req.Body)
+		if !ok {
+			setErrorResp(ex, 400, format, protocolError("malformed-message", "PATCH requires valid JSON objects"))
+			return
+		}
+		ex.StatusCode = 204
+		prep.mutation = &pendingMutation{kind: "put", ds: ds, path: resPath, data: merged, format: formatJSON}
+	}
+}
+
+func validateWritePayload(headers map[string][]string, body []byte) (wireFormat, bool) {
+	if len(bytes.TrimSpace(body)) == 0 {
+		return formatJSON, false
+	}
+	ct := parseContentMediaType(firstHeader(headers, "Content-Type"))
+	if ct == MediaTypeXML || ct == "application/xml" || ct == "text/xml" {
+		var probe struct{}
+		if err := xml.Unmarshal(body, &probe); err != nil {
+			return formatXML, false
+		}
+		return formatXML, true
+	}
+	if !json.Valid(body) {
+		return formatJSON, false
+	}
+	return formatJSON, true
+}
+
+func mergeJSONPatch(base, patch []byte) ([]byte, bool) {
+	var baseMap map[string]any
+	var patchMap map[string]any
+	if err := json.Unmarshal(base, &baseMap); err != nil || baseMap == nil {
+		return nil, false
+	}
+	if err := json.Unmarshal(patch, &patchMap); err != nil || patchMap == nil {
+		return nil, false
+	}
+	maps.Copy(baseMap, patchMap)
+	out, err := json.Marshal(baseMap)
+	if err != nil {
+		return nil, false
+	}
+	return out, true
+}
+
+func setErrorResp(ex *Exchange, status int, format wireFormat, err Error) {
+	ex.StatusCode = status
+	ex.ResponseHeaders["Content-Type"] = []string{format.mediaType()}
+	if ex.Method == "HEAD" {
+		ex.ResponseBody = nil
+		return
+	}
+	ex.ResponseBody = marshalErrors(format, err)
+}
+
+func applyOperationResult(ex *Exchange, output []byte, status int, rpcErr *Error) {
+	if rpcErr != nil {
+		if status == 0 {
+			status = 500
+		}
+		setErrorResp(ex, status, ex.format, *rpcErr)
+		return
+	}
+	if len(output) == 0 {
+		if status == 0 {
+			status = 204
+		}
+		ex.StatusCode = status
+		ex.ResponseBody = nil
+		return
+	}
+	if status == 0 {
+		status = 200
+	}
+	ex.StatusCode = status
+	ex.ResponseHeaders["Content-Type"] = []string{ex.format.mediaType()}
+	ex.ResponseBody = bytes.Clone(output)
+}
+
+func (c *serverCore) commitMutation(now time.Time, m *pendingMutation, ex *Exchange) {
+	if m == nil || ex.skipMutate || ex.dropConn {
+		return
+	}
+	switch m.kind {
+	case "put":
+		etag := c.setResource(m.ds, m.path, m.data, m.format, now)
+		ex.ResponseHeaders["ETag"] = []string{etag}
+		ex.ResponseHeaders["Last-Modified"] = []string{now.UTC().Truncate(time.Second).Format("Mon, 02 Jan 2006 15:04:05 GMT")}
+	case "delete":
+		c.deleteResource(m.ds, m.path)
+	}
+}
+
+func (c *serverCore) recordRequest(now time.Time, store bool, ex *Exchange) {
+	if !store {
+		return
+	}
+	c.requests = append(c.requests, RecordedRequest{
+		Seq:           ex.Seq,
+		ReceivedAt:    now.UTC(),
+		RemoteAddr:    ex.RemoteAddr,
+		Method:        ex.Method,
+		Path:          ex.Path,
+		RawQuery:      ex.RawQuery,
+		Headers:       cloneHeaders(ex.Headers),
+		Body:          bytes.Clone(ex.Body),
+		Authenticated: ex.Authenticated,
+		StatusCode:    ex.StatusCode,
+	})
+}
+
+func (c *serverCore) step(now time.Time, req coreRequest) coreResponse {
+	prep := c.prepare(now, req)
+	if prep.opFn != nil {
+		out, status, rpcErr := prep.opFn(prep.opBody)
+		applyOperationResult(prep.ex, out, status, rpcErr)
+	}
+	if prep.onRequest != nil {
+		prep.onRequest(prep.ex)
+	}
+	if !prep.ex.dropConn {
+		c.commitMutation(now, prep.mutation, prep.ex)
+	}
+	c.recordRequest(now, true, prep.ex)
+
+	delay := responseDelay(prep.serverDelay, prep.ex.Delay)
+	if prep.ex.dropConn {
+		return coreResponse{Drop: true}
+	}
+	body := bytes.Clone(prep.ex.ResponseBody)
+	if req.Method == "HEAD" {
+		body = nil
+	}
+	return coreResponse{
+		StatusCode: prep.ex.StatusCode,
+		Headers:    cloneHeaders(prep.ex.ResponseHeaders),
+		Body:       body,
+		Delay:      delay,
+	}
+}
+
+func responseDelay(serverDelay, exDelay time.Duration) time.Duration {
+	a := max(serverDelay, 0)
+	b := max(exDelay, 0)
+	if a > time.Duration(math.MaxInt64)-b {
+		return time.Duration(math.MaxInt64)
+	}
+	return a + b
+}
