@@ -7,17 +7,13 @@ import (
 	"log"
 	"net"
 	"net/netip"
-	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 )
 
-const (
-	readBufferSize   = 65536
-	defaultPrecision = int8(-20)
-)
+const defaultPrecision = int8(-20)
 
 type exchangeAction uint8
 
@@ -27,13 +23,6 @@ const (
 	actionDrop
 	actionRaw
 )
-
-type serverConfig struct {
-	offset        time.Duration
-	toServerDelay time.Duration
-	toClientDelay time.Duration
-	onPacket      func(*Exchange)
-}
 
 // Exchange describes a received NTP client request and its mutable reply plan
 // passed to the hook set by [Server.SetOnPacket].
@@ -130,7 +119,7 @@ type Server struct {
 	cancel    context.CancelFunc
 	closeDone chan struct{}
 	wg        sync.WaitGroup
-	cfg       serverConfig
+	core      serverCore
 
 	reqCount atomic.Int64
 }
@@ -180,32 +169,12 @@ func (s *Server) Start() {
 		panic("ntptest: Server.Conn.LocalAddr returned nil")
 	}
 
-	if ap, ok := addrToAddrPort(localAddr); ok && ap.Addr().IsUnspecified() {
-		host := "::1"
-		if ap.Addr().Is4() {
-			host = "127.0.0.1"
-		}
-		s.Addr = net.JoinHostPort(host, strconv.Itoa(int(ap.Port())))
-	} else {
-		s.Addr = localAddr.String()
-	}
+	s.Addr = dialableAddr(localAddr)
 
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 	s.started = true
 	s.wg.Add(1)
 	go s.serve(s.ctx, s.Conn)
-}
-
-func listenLoopbackUDP() net.PacketConn {
-	conn, err := net.ListenPacket("udp4", "127.0.0.1:0")
-	if err == nil {
-		return conn
-	}
-	conn6, err6 := net.ListenPacket("udp6", "[::1]:0")
-	if err6 == nil {
-		return conn6
-	}
-	panic(fmt.Sprintf("ntptest: failed to listen on loopback: %v; %v", err, err6))
 }
 
 // Close cancels active delays, closes Conn, and waits for all goroutines.
@@ -243,7 +212,7 @@ func (s *Server) Close() {
 // any previous SetOffset or [Server.SetTime] value.
 func (s *Server) SetOffset(d time.Duration) {
 	s.mu.Lock()
-	s.cfg.offset = d
+	s.core.offset = d
 	s.mu.Unlock()
 }
 
@@ -252,7 +221,7 @@ func (s *Server) SetOffset(d time.Duration) {
 func (s *Server) SetTime(t time.Time) {
 	d := t.Sub(time.Now())
 	s.mu.Lock()
-	s.cfg.offset = d
+	s.core.offset = d
 	s.mu.Unlock()
 }
 
@@ -261,8 +230,8 @@ func (s *Server) SetTime(t time.Time) {
 // measures offset +(toServer-toClient)/2 and RTT toServer+toClient.
 func (s *Server) SetNetworkDelay(toServer, toClient time.Duration) {
 	s.mu.Lock()
-	s.cfg.toServerDelay = max(toServer, 0)
-	s.cfg.toClientDelay = max(toClient, 0)
+	s.core.toServerDelay = max(toServer, 0)
+	s.core.toClientDelay = max(toClient, 0)
 	s.mu.Unlock()
 }
 
@@ -271,7 +240,7 @@ func (s *Server) SetNetworkDelay(toServer, toClient time.Duration) {
 // not block or call [Server.Close].
 func (s *Server) SetOnPacket(fn func(*Exchange)) {
 	s.mu.Lock()
-	s.cfg.onPacket = fn
+	s.core.onPacket = fn
 	s.mu.Unlock()
 }
 
@@ -299,17 +268,9 @@ func (s *Server) serve(ctx context.Context, conn net.PacketConn) {
 
 func (s *Server) dispatch(ctx context.Context, conn net.PacketConn, data []byte, addr net.Addr) {
 	seq := int(s.reqCount.Add(1))
-	req, err := ParsePacket(data)
-	if err != nil {
-		s.logDiscard("seq=%d from=%v: %v (len=%d)", seq, addr, err, len(data))
-		return
-	}
-	if req.Version < 1 || req.Version > 4 {
-		s.logDiscard("seq=%d from=%v: unsupported NTP version %d", seq, addr, req.Version)
-		return
-	}
-	if req.Mode != ModeClient {
-		s.logDiscard("seq=%d from=%v: unsupported NTP mode %d", seq, addr, req.Mode)
+	req, discard := parseNTPDatagram(data)
+	if discard != "" {
+		s.logDiscard("seq=%d from=%v: %s", seq, addr, discard)
 		return
 	}
 
@@ -317,46 +278,23 @@ func (s *Server) dispatch(ctx context.Context, conn net.PacketConn, data []byte,
 	copy(raw, data)
 
 	s.mu.Lock()
-	cfg := s.cfg
+	snap := s.core.snapshot()
 	s.mu.Unlock()
 
 	remoteAP, _ := addrToAddrPort(addr)
 	s.wg.Add(1)
-	go s.handlePacket(ctx, conn, addr, remoteAP, seq, req, raw, cfg)
+	go s.handlePacket(ctx, conn, addr, remoteAP, seq, req, raw, snap)
 }
 
-func (s *Server) handlePacket(ctx context.Context, conn net.PacketConn, addr net.Addr, remoteAP netip.AddrPort, seq int, req Packet, raw []byte, cfg serverConfig) {
+func (s *Server) handlePacket(ctx context.Context, conn net.PacketConn, addr net.Addr, remoteAP netip.AddrPort, seq int, req Packet, raw []byte, snap ntpSnapshot) {
 	defer s.wg.Done()
 
-	if !sleepContext(ctx, cfg.toServerDelay) {
+	if !sleepContext(ctx, snap.toServerDelay) {
 		return
 	}
 
-	t2 := time.Now().UTC().Add(cfg.offset)
-	defaultT3 := nonZeroWireTimestamp(t2)
-	ex := &Exchange{
-		Seq:        seq,
-		RemoteAddr: remoteAP,
-		Request:    req,
-		RequestRaw: raw,
-		origReq:    req,
-		Response: Packet{
-			Leap:           LeapNoWarning,
-			Version:        req.Version,
-			Mode:           ModeServer,
-			Stratum:        1,
-			Poll:           req.Poll,
-			Precision:      defaultPrecision,
-			RootDispersion: ShortFormatFromDuration(time.Millisecond),
-			ReferenceID:    defaultRefID,
-			ReferenceTime:  nonZeroWireTimestamp(t2.Add(-64 * time.Second)),
-			OriginTime:     req.TransmitTime,
-			ReceiveTime:    defaultT3,
-			TransmitTime:   defaultT3,
-		},
-	}
-
-	if cfg.onPacket != nil && !s.invokeOnPacket(cfg.onPacket, ex) {
+	ex, t2, defaultT3 := buildNTPExchange(seq, remoteAP, req, raw, time.Now(), snap.offset)
+	if snap.onPacket != nil && !s.invokeOnPacket(snap.onPacket, ex) {
 		return
 	}
 	if ex.action == actionDrop {
@@ -366,25 +304,21 @@ func (s *Server) handlePacket(ctx context.Context, conn net.PacketConn, addr net
 		if !sleepContext(ctx, ex.ProcessingDelay) {
 			return
 		}
-		if ex.action == actionReply && ex.Response.TransmitTime == defaultT3 {
-			ex.Response.TransmitTime = nonZeroWireTimestamp(t2.Add(ex.ProcessingDelay))
-		}
+		applyNTPProcessingDelay(ex, t2, defaultT3)
 	}
-	if !sleepContext(ctx, cfg.toClientDelay) {
+	if !sleepContext(ctx, snap.toClientDelay) {
 		return
 	}
 
-	var wire []byte
-	if ex.action == actionRaw {
-		wire = ex.rawResp
-	} else {
-		var err error
-		if wire, err = ex.Response.MarshalBinary(); err != nil {
-			if ctx.Err() == nil {
-				s.reportError("ntptest: marshal response failed: %v", err)
-			}
-			return
+	wire, send, err := encodeNTPExchange(ex)
+	if err != nil {
+		if ctx.Err() == nil {
+			s.reportError("ntptest: marshal response failed: %v", err)
 		}
+		return
+	}
+	if !send {
+		return
 	}
 
 	n, err := conn.WriteTo(wire, addr)
@@ -428,42 +362,4 @@ func (s *Server) reportError(format string, args ...any) {
 	} else {
 		log.Printf(format, args...)
 	}
-}
-
-func sleepContext(ctx context.Context, d time.Duration) bool {
-	if d <= 0 {
-		return ctx.Err() == nil
-	}
-	timer := time.NewTimer(d)
-	defer timer.Stop()
-	select {
-	case <-timer.C:
-		return true
-	case <-ctx.Done():
-		return false
-	}
-}
-
-func nonZeroWireTimestamp(t time.Time) Timestamp {
-	if ts := TimestampFromTime(t); ts != 0 || t.IsZero() {
-		return ts
-	}
-	return 1
-}
-
-func addrToAddrPort(addr net.Addr) (netip.AddrPort, bool) {
-	if addr == nil {
-		return netip.AddrPort{}, false
-	}
-	if udp, ok := addr.(*net.UDPAddr); ok && udp != nil {
-		if ap := udp.AddrPort(); ap.IsValid() {
-			return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()), true
-		}
-		return netip.AddrPort{}, false
-	}
-	ap, err := netip.ParseAddrPort(addr.String())
-	if err != nil {
-		return netip.AddrPort{}, false
-	}
-	return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()), true
 }

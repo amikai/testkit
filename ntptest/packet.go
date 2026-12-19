@@ -64,16 +64,9 @@ func TimestampFromTime(t time.Time) Timestamp {
 	return Timestamp(uint64(uint32(sec))<<32 | frac)
 }
 
-// Time converts ts to a UTC [time.Time] by unwrapping the 32-bit NTP era into
-// [-2^31, +2^31) seconds of pivot (or [time.Now] if pivot is zero) using the
-// full 64-bit 32.32 fixed-point difference. A zero [Timestamp] converts to the
-// zero [time.Time].
-func (ts Timestamp) Time(pivot time.Time) time.Time {
+func (ts Timestamp) timeAt(pivot time.Time) time.Time {
 	if ts == 0 {
 		return time.Time{}
-	}
-	if pivot.IsZero() {
-		pivot = time.Now()
 	}
 	pivotNTP := pivot.Unix() + ntpEpochOffset
 	pivotFrac := ((uint64(pivot.Nanosecond()) << 32) + 5e8) / 1e9
