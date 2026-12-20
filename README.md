@@ -165,3 +165,7 @@ synctest.Test(t, func(t *testing.T) {
 - **Automatic cleanup**: `NewTest*` constructors bind loopback ports and register `t.Cleanup`.
 - **Fault injection**: use `SetOnPacket` / `SetOnQuery` / `SetOnRequest` / `SetOnExchange` / `SetRPCHandler` to drop packets, add latency, override replies, or send raw bytes.
 - **`testing/synctest` ready**: use `NewUnstarted*` with `wiretest.NewPacketPair` or `wiretest.NewPipeListener` for virtual-clock tests, and wrap them with `wiretest.WrapPacketConn` or `wiretest.WrapListener` for deterministic network faults.
+
+## License
+
+[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)
