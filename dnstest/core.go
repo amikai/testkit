@@ -164,6 +164,10 @@ type preparedDNS struct {
 	malformed   bool
 }
 
+func shouldIgnoreWire(wire []byte) bool {
+	return len(wire) < dnsHeaderSize || wire[2]&0x80 != 0
+}
+
 func (c *serverCore) prepare(req coreQuery) preparedDNS {
 	c.seq++
 	ex := &Exchange{
@@ -181,10 +185,6 @@ func (c *serverCore) prepare(req coreQuery) preparedDNS {
 	msg, err := ParseMessage(req.Wire)
 	if err != nil {
 		prep.malformed = true
-		if len(req.Wire) < dnsHeaderSize {
-			ex.dropConn = true
-			return prep
-		}
 		ex.Response = Message{
 			Header: Header{
 				ID:       binary.BigEndian.Uint16(req.Wire[0:2]),
@@ -196,6 +196,17 @@ func (c *serverCore) prepare(req coreQuery) preparedDNS {
 	}
 
 	ex.Query = msg
+	optCount := 0
+	badOPT := false
+	for _, r := range msg.Additionals {
+		if r.Type == TypeOPT {
+			optCount++
+			if r.Name != "." {
+				badOPT = true
+			}
+		}
+	}
+
 	resp := Message{
 		Header: Header{
 			ID:                 msg.Header.ID,
@@ -207,6 +218,11 @@ func (c *serverCore) prepare(req coreQuery) preparedDNS {
 			RCode:              RCodeNoError,
 		},
 		Questions: slices.Clone(msg.Questions),
+	}
+	if optCount > 1 || badOPT {
+		resp.Header.RCode = RCodeFormErr
+		ex.Response = resp
+		return prep
 	}
 	if msg.EDNS {
 		resp.EDNS = true
@@ -346,6 +362,9 @@ func (c *serverCore) recordQuery(now time.Time, store bool, ex *Exchange, reply 
 }
 
 func (c *serverCore) step(now time.Time, req coreQuery) coreReply {
+	if shouldIgnoreWire(req.Wire) {
+		return coreReply{Drop: true}
+	}
 	prep := c.prepare(req)
 	if prep.onQuery != nil && !prep.malformed {
 		prep.onQuery(prep.ex)

@@ -3,7 +3,12 @@ package dnstest
 import (
 	"context"
 	"crypto/tls"
+	"errors"
+	"fmt"
 	"net"
+	"runtime"
+	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -24,37 +29,31 @@ func TestServerDualUDPAndTCPWithStdlibResolver(t *testing.T) {
 	r := srv.Resolver()
 	ctx := t.Context()
 
-	// 1. LookupHost (A + AAAA)
 	addrs, err := r.LookupHost(ctx, "web.example.com")
 	if err != nil || len(addrs) != 2 {
 		t.Fatalf("LookupHost = (%v, %v), want 2 addrs", addrs, err)
 	}
 
-	// 2. LookupTXT
 	txts, err := r.LookupTXT(ctx, "txt.example.com")
 	if err != nil || len(txts) != 1 || txts[0] != "hello-dnstest" {
 		t.Fatalf("LookupTXT = (%v, %v)", txts, err)
 	}
 
-	// 3. LookupSRV
 	_, srvs, err := r.LookupSRV(ctx, "api", "tcp", "example.com")
 	if err != nil || len(srvs) != 1 || srvs[0].Port != 8443 || srvs[0].Target != "web.example.com." {
 		t.Fatalf("LookupSRV = (%+v, %v)", srvs, err)
 	}
 
-	// 4. LookupMX
 	mxs, err := r.LookupMX(ctx, "example.com")
 	if err != nil || len(mxs) != 1 || mxs[0].Host != "mail.example.com." || mxs[0].Pref != 10 {
 		t.Fatalf("LookupMX = (%+v, %v)", mxs, err)
 	}
 
-	// 5. LookupAddr (PTR)
 	names, err := r.LookupAddr(ctx, "192.0.2.10")
 	if err != nil || len(names) != 1 || names[0] != "web.example.com." {
 		t.Fatalf("LookupAddr = (%v, %v)", names, err)
 	}
 
-	// 6. UDP truncation (TC=1) triggers automatic TCP fallback on same srv.Addr!
 	srv.ResetQueries()
 	srv.SetUDPSizeLimit(32)
 	txts, err = r.LookupTXT(ctx, "txt.example.com")
@@ -137,7 +136,6 @@ func TestSynctestVirtualDelayAndCloseCancellation(t *testing.T) {
 			Questions: []Question{{Name: "clock.example.com.", Type: TypeA, Class: ClassIN}},
 		})
 
-		// 1. Virtual-time 5s delay completes instantly in synctest.
 		start := time.Now()
 		if err := writeTCPFrame(conn, qWire); err != nil {
 			t.Fatal(err)
@@ -150,7 +148,6 @@ func TestSynctestVirtualDelayAndCloseCancellation(t *testing.T) {
 			t.Fatalf("elapsed=%v, want 5s", time.Since(start))
 		}
 
-		// 2. Close cancels an in-flight 10s delayed query immediately (0 virtual time advance).
 		entered := make(chan struct{})
 		srv.SetOnQuery(func(ex *Exchange) {
 			ex.Delay = 10 * time.Second
@@ -176,7 +173,232 @@ func TestSynctestVirtualDelayAndCloseCancellation(t *testing.T) {
 		if err := <-errCh; err == nil {
 			t.Fatalf("expected error from canceled in-flight query")
 		}
-		// Verify net.Resolver works over PipeListener too (compile check).
 		var _ net.Listener = ln
+	})
+}
+
+func TestConstructorsZoneMutationsAndWaitForQuery(t *testing.T) {
+	sDual := NewServer()
+	if sDual.Addr == "" || sDual.Certificate() != nil || sDual.ClientTLSConfig() != nil {
+		sDual.Close()
+		t.Fatalf("NewServer plaintext TLS accessors should be nil: addr=%q", sDual.Addr)
+	}
+	sDual.Close()
+	sDual.Close()
+
+	sUDP := NewUDPServer()
+	sUDP.Close()
+	_ = NewTestUDPServer(t)
+
+	sTCP := NewTCPServer()
+	sTCP.Close()
+	tcpTestSrv := NewTestTCPServer(t)
+	tcpTestSrv.SetRecords("api.example.com", RecordA("api.example.com", "192.0.2.1", 60))
+	tcpTestSrv.SetRecords("api.example.com", RecordA("api.example.com", "192.0.2.2", 60))
+	tcpTestSrv.DeleteRecords("api.example.com")
+	tcpTestSrv.SetRecords("api.example.com")
+
+	sTLS := NewTLSServer()
+	if sTLS.Certificate() == nil || sTLS.ClientTLSConfig() == nil {
+		sTLS.Close()
+		t.Fatal("NewTLSServer missing Certificate or ClientTLSConfig")
+	}
+	sTLS.Close()
+
+	synctest.Test(t, func(t *testing.T) {
+		srvUDP, cliUDP := wiretest.NewPacketPair(53020, 53021)
+		defer cliUDP.Close()
+
+		srv := NewUnstartedServer()
+		srv.t = t
+		srv.PacketConn = srvUDP
+		srv.AddRecord(RecordA("api.example.com", "192.0.2.10", 60))
+		srv.Start()
+		defer srv.Close()
+
+		// 1. WaitForQuery deadline timeout advances virtual time deterministically.
+		t0 := time.Now()
+		ctx, cancel := context.WithTimeout(t.Context(), 250*time.Millisecond)
+		defer cancel()
+		_, err := srv.WaitForQuery(ctx, func(RecordedQuery) bool { return true })
+		if !errors.Is(err, context.DeadlineExceeded) || time.Since(t0) != 250*time.Millisecond {
+			t.Fatalf("WaitForQuery timeout = (%v, %v), want (DeadlineExceeded, 250ms)", err, time.Since(t0))
+		}
+
+		// 2. Concurrent ResetQueries wakes blocked WaitForQuery and still catches index 0 of new generation.
+		q1, _ := MarshalMessage(Message{
+			Header:    Header{ID: 1, Opcode: OpcodeQuery},
+			Questions: []Question{{Name: "www.example.com.", Type: TypeA, Class: ClassIN}},
+		})
+		if _, err := cliUDP.WriteTo(q1, srvUDP.LocalAddr()); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+
+		gotCh := make(chan RecordedQuery, 1)
+		go func() {
+			q, werr := srv.WaitForQuery(t.Context(), func(q RecordedQuery) bool {
+				return q.Message.Header.ID == 0x2222
+			})
+			if werr == nil {
+				gotCh <- q
+			}
+		}()
+		synctest.Wait()
+
+		srv.ResetQueries()
+		synctest.Wait()
+
+		q2, _ := MarshalMessage(Message{
+			Header:    Header{ID: 0x2222, Opcode: OpcodeQuery},
+			Questions: []Question{{Name: "api.example.com.", Type: TypeA, Class: ClassIN}},
+		})
+		if _, err := cliUDP.WriteTo(q2, srvUDP.LocalAddr()); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+
+		select {
+		case got := <-gotCh:
+			if got.Seq != 2 || got.ResponseRCode != RCodeNoError {
+				t.Fatalf("post-reset WaitForQuery got %+v", got)
+			}
+		default:
+			t.Fatal("WaitForQuery missed query at index 0 after ResetQueries")
+		}
+
+		// 3. Close wakes blocked WaitForQuery with net.ErrClosed.
+		closeErrCh := make(chan error, 1)
+		go func() {
+			_, werr := srv.WaitForQuery(t.Context(), func(RecordedQuery) bool { return false })
+			closeErrCh <- werr
+		}()
+		synctest.Wait()
+		srv.Close()
+		if werr := <-closeErrCh; !errors.Is(werr, net.ErrClosed) {
+			t.Fatalf("WaitForQuery on Close = %v, want net.ErrClosed", werr)
+		}
+	})
+}
+
+type recordingDNSTB struct {
+	testing.TB
+	mu     sync.Mutex
+	errors []string
+}
+
+func (r *recordingDNSTB) Helper() {}
+func (r *recordingDNSTB) Errorf(format string, args ...any) {
+	r.mu.Lock()
+	r.errors = append(r.errors, fmt.Sprintf(format, args...))
+	r.mu.Unlock()
+}
+
+type nilAddrDNSConn struct{ net.PacketConn }
+
+func (nilAddrDNSConn) LocalAddr() net.Addr { return nil }
+func (nilAddrDNSConn) Close() error        { return nil }
+
+func TestOnQueryPanicGoexitAndLifecycleGuards(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		rec := &recordingDNSTB{TB: t}
+		srvUDP, cliUDP := wiretest.NewPacketPair(53030, 53031)
+		defer cliUDP.Close()
+
+		srv := NewUnstartedServer()
+		srv.t = rec
+		srv.PacketConn = srvUDP
+		srv.AddRecord(RecordA("svc.example.com", "192.0.2.55", 60))
+		srv.SetOnQuery(func(ex *Exchange) {
+			switch ex.Seq {
+			case 1:
+				panic("boom-onquery")
+			case 2:
+				runtime.Goexit()
+			}
+		})
+		srv.Start()
+
+		qWire, _ := MarshalMessage(Message{
+			Header:    Header{ID: 0x33, Opcode: OpcodeQuery},
+			Questions: []Question{{Name: "svc.example.com.", Type: TypeA, Class: ClassIN}},
+		})
+		for range 3 {
+			if _, err := cliUDP.WriteTo(qWire, srvUDP.LocalAddr()); err != nil {
+				t.Fatal(err)
+			}
+			synctest.Wait()
+		}
+
+		buf := make([]byte, 512)
+		n, _, err := cliUDP.ReadFrom(buf)
+		if err != nil {
+			t.Fatalf("ReadFrom seq 3: %v", err)
+		}
+		resp, err := ParseMessage(buf[:n])
+		if err != nil || resp.Header.RCode != RCodeNoError || len(resp.Answers) != 1 {
+			t.Fatalf("seq 3 reply after panic/Goexit = (%+v, %v)", resp, err)
+		}
+
+		srv.Close()
+		rec.mu.Lock()
+		joined := strings.Join(rec.errors, "\n")
+		cnt := len(rec.errors)
+		rec.mu.Unlock()
+		if cnt != 2 || !strings.Contains(joined, "boom-onquery") || !strings.Contains(joined, "runtime.Goexit") {
+			t.Fatalf("recorded errors (%d) = %q", cnt, joined)
+		}
+	})
+
+	for _, tc := range []struct {
+		local *net.UDPAddr
+		want  string
+	}{
+		{&net.UDPAddr{IP: net.IPv4zero, Port: 5353}, "127.0.0.1:5353"},
+		{&net.UDPAddr{IP: net.IPv6unspecified, Port: 5354}, "[::1]:5354"},
+	} {
+		sc, cc := wiretest.NewPacketPairWithAddrs(tc.local, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1).To4(), Port: 5355})
+		s := NewUnstartedServer()
+		s.PacketConn = sc
+		s.Start()
+		got := s.Addr
+		s.Close()
+		_ = cc.Close()
+		if got != tc.want {
+			t.Fatalf("Addr for %v = %q, want %q", tc.local, got, tc.want)
+		}
+	}
+
+	assertPanics := func(name string, fn func()) {
+		t.Helper()
+		defer func() {
+			if recover() == nil {
+				t.Fatalf("%s did not panic", name)
+			}
+		}()
+		fn()
+	}
+	assertPanics("double_start", func() {
+		sc, cc := wiretest.NewPacketPair(53040, 53041)
+		defer cc.Close()
+		s := NewUnstartedServer()
+		s.PacketConn = sc
+		s.Start()
+		defer s.Close()
+		s.Start()
+	})
+	assertPanics("start_after_close", func() {
+		s := NewUnstartedServer()
+		s.Close()
+		s.Start()
+	})
+	assertPanics("nil_addr_transport", func() {
+		s := NewUnstartedServer()
+		s.PacketConn = nilAddrDNSConn{}
+		s.Start()
+	})
+	assertPanics("wait_nil_predicate", func() {
+		s := NewUnstartedServer()
+		_, _ = s.WaitForQuery(t.Context(), nil)
 	})
 }

@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"net/netip"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // Type is a DNS resource record type (RFC 1035 §3.2.2).
@@ -115,14 +117,64 @@ type Message struct {
 	UDPSize uint16
 }
 
+func hasUnescapedTrailingDot(s string) bool {
+	if len(s) == 0 || s[len(s)-1] != '.' {
+		return false
+	}
+	backslashes := 0
+	for i := len(s) - 2; i >= 0 && s[i] == '\\'; i-- {
+		backslashes++
+	}
+	return backslashes%2 == 0
+}
+
+func trimUnescapedSpace(s string) string {
+	s = strings.TrimLeftFunc(s, unicode.IsSpace)
+	for len(s) > 0 {
+		r, size := utf8.DecodeLastRuneInString(s)
+		if !unicode.IsSpace(r) {
+			break
+		}
+		bs := 0
+		for i := len(s) - size - 1; i >= 0 && s[i] == '\\'; i-- {
+			bs++
+		}
+		if bs%2 == 1 {
+			break
+		}
+		s = s[:len(s)-size]
+	}
+	return s
+}
+
+func lowerASCII(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			if b.Len() == 0 {
+				b.Grow(len(s))
+				b.WriteString(s[:i])
+			}
+			b.WriteByte(c + ('a' - 'A'))
+		} else if b.Len() > 0 {
+			b.WriteByte(c)
+		}
+	}
+	if b.Len() == 0 {
+		return s
+	}
+	return b.String()
+}
+
 // NormalizeName returns the canonical lowercase FQDN with a trailing dot
 // (e.g. "Example.COM" -> "example.com.", "" or "." -> ".").
 func NormalizeName(name string) string {
-	name = strings.TrimSpace(strings.ToLower(name))
+	name = lowerASCII(trimUnescapedSpace(name))
 	if name == "" || name == "." {
 		return "."
 	}
-	if !strings.HasSuffix(name, ".") {
+	if !hasUnescapedTrailingDot(name) {
 		name += "."
 	}
 	return name
@@ -293,23 +345,104 @@ func mustEncodeName(name string) []byte {
 	return b
 }
 
+func needsLabelEscape(raw []byte) bool {
+	for _, c := range raw {
+		if c == '.' || c == '\\' || c <= ' ' || c >= 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func escapeLabel(raw []byte) string {
+	if !needsLabelEscape(raw) {
+		return string(raw)
+	}
+	var b strings.Builder
+	b.Grow(len(raw) + 4)
+	for _, c := range raw {
+		switch {
+		case c == '.' || c == '\\':
+			b.WriteByte('\\')
+			b.WriteByte(c)
+		case c <= ' ' || c >= 0x7f:
+			b.WriteByte('\\')
+			b.WriteByte('0' + c/100)
+			b.WriteByte('0' + (c/10)%10)
+			b.WriteByte('0' + c%10)
+		default:
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
+}
+
 func encodeName(name string) ([]byte, error) {
-	name = strings.TrimSpace(name)
+	name = trimUnescapedSpace(name)
 	if name == "" || name == "." {
 		return []byte{0}, nil
 	}
-	name = strings.TrimSuffix(name, ".")
-	if strings.HasPrefix(name, ".") {
+	if hasUnescapedTrailingDot(name) {
+		name = name[:len(name)-1]
+	}
+	if len(name) == 0 {
 		return nil, ErrInvalidName
 	}
 	var out []byte
-	for label := range strings.SplitSeq(name, ".") {
-		if len(label) == 0 || len(label) > maxLabelLen {
+	var label [maxLabelLen]byte
+	labelLen := 0
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if c == '.' {
+			if labelLen == 0 {
+				return nil, ErrInvalidName
+			}
+			out = append(out, byte(labelLen))
+			out = append(out, label[:labelLen]...)
+			labelLen = 0
+			if i == len(name)-1 {
+				return nil, ErrInvalidName
+			}
+			continue
+		}
+		var decoded byte
+		if c == '\\' {
+			if i+1 >= len(name) {
+				return nil, ErrInvalidName
+			}
+			next := name[i+1]
+			if next >= '0' && next <= '9' {
+				if i+3 >= len(name) {
+					return nil, ErrInvalidName
+				}
+				d1, d2, d3 := name[i+1], name[i+2], name[i+3]
+				if d2 < '0' || d2 > '9' || d3 < '0' || d3 > '9' {
+					return nil, ErrInvalidName
+				}
+				val := int(d1-'0')*100 + int(d2-'0')*10 + int(d3-'0')
+				if val > 255 {
+					return nil, ErrInvalidName
+				}
+				decoded = byte(val)
+				i += 3
+			} else {
+				decoded = next
+				i++
+			}
+		} else {
+			decoded = c
+		}
+		if labelLen >= maxLabelLen {
 			return nil, ErrInvalidName
 		}
-		out = append(out, byte(len(label)))
-		out = append(out, label...)
+		label[labelLen] = decoded
+		labelLen++
 	}
+	if labelLen == 0 {
+		return nil, ErrInvalidName
+	}
+	out = append(out, byte(labelLen))
+	out = append(out, label[:labelLen]...)
 	out = append(out, 0)
 	if len(out) > maxNameWireLen {
 		return nil, ErrInvalidName
@@ -318,17 +451,25 @@ func encodeName(name string) ([]byte, error) {
 }
 
 func decodeName(wire []byte, off int) (string, int, error) {
-	if off < 0 || off >= len(wire) {
+	return decodeNameBounded(wire, off, len(wire))
+}
+
+func decodeNameBounded(wire []byte, off, bound int) (string, int, error) {
+	if bound > len(wire) {
+		bound = len(wire)
+	}
+	if off < 0 || off >= bound {
 		return "", 0, ErrTruncatedPacket
 	}
 	var labels []string
 	cur := off
+	limit := bound
 	endOff := -1
 	jumps := 0
 	totalWire := 0
 
 	for {
-		if cur >= len(wire) {
+		if cur >= limit {
 			return "", 0, ErrTruncatedPacket
 		}
 		b := wire[cur]
@@ -348,18 +489,18 @@ func decodeName(wire []byte, off int) (string, int, error) {
 				return strings.Join(labels, ".") + ".", endOff, nil
 			}
 			l := int(b)
-			if cur+1+l > len(wire) {
+			if cur+1+l > limit {
 				return "", 0, ErrTruncatedPacket
 			}
 			totalWire += 1 + l
 			if totalWire > maxNameWireLen {
 				return "", 0, ErrInvalidName
 			}
-			labels = append(labels, string(wire[cur+1:cur+1+l]))
+			labels = append(labels, escapeLabel(wire[cur+1:cur+1+l]))
 			cur += 1 + l
 
 		case 0xC0:
-			if cur+1 >= len(wire) {
+			if cur+1 >= limit {
 				return "", 0, ErrTruncatedPacket
 			}
 			ptr := int(binary.BigEndian.Uint16(wire[cur:cur+2]) & 0x3FFF)
@@ -374,6 +515,7 @@ func decodeName(wire []byte, off int) (string, int, error) {
 				return "", 0, ErrPointerLoop
 			}
 			cur = ptr
+			limit = len(wire)
 
 		default:
 			// Reserved label type bits (01 or 10).
@@ -455,6 +597,72 @@ func ParseMessage(wire []byte) (Message, error) {
 	return msg, nil
 }
 
+func expandRData(wire []byte, rrType Type, dataStart, dataEnd int) ([]byte, error) {
+	switch rrType {
+	case TypeNS, TypeCNAME, TypePTR:
+		target, nextOff, err := decodeNameBounded(wire, dataStart, dataEnd)
+		if err != nil {
+			return nil, err
+		}
+		if nextOff != dataEnd {
+			return nil, ErrInvalidName
+		}
+		return encodeName(target)
+
+	case TypeMX:
+		if dataEnd-dataStart < 3 {
+			return nil, ErrTruncatedPacket
+		}
+		exchange, nextOff, err := decodeNameBounded(wire, dataStart+2, dataEnd)
+		if err != nil {
+			return nil, err
+		}
+		if nextOff != dataEnd {
+			return nil, ErrInvalidName
+		}
+		enc, err := encodeName(exchange)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]byte, 2+len(enc))
+		copy(out[0:2], wire[dataStart:dataStart+2])
+		copy(out[2:], enc)
+		return out, nil
+
+	case TypeSOA:
+		mname, off1, err := decodeNameBounded(wire, dataStart, dataEnd)
+		if err != nil {
+			return nil, err
+		}
+		rname, off2, err := decodeNameBounded(wire, off1, dataEnd)
+		if err != nil {
+			return nil, err
+		}
+		if off2+20 > dataEnd {
+			return nil, ErrTruncatedPacket
+		}
+		if off2+20 != dataEnd {
+			return nil, ErrInvalidName
+		}
+		encM, err := encodeName(mname)
+		if err != nil {
+			return nil, err
+		}
+		encR, err := encodeName(rname)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]byte, len(encM)+len(encR)+20)
+		pos := copy(out, encM)
+		pos += copy(out[pos:], encR)
+		copy(out[pos:], wire[off2:dataEnd])
+		return out, nil
+
+	default:
+		return bytes.Clone(wire[dataStart:dataEnd]), nil
+	}
+}
+
 func parseRecords(wire []byte, off, count int) ([]Record, int, error) {
 	if count == 0 {
 		return nil, off, nil
@@ -477,17 +685,22 @@ func parseRecords(wire []byte, off, count int) ([]Record, int, error) {
 		ttl := binary.BigEndian.Uint32(wire[nextOff+4 : nextOff+8])
 		rdLen := int(binary.BigEndian.Uint16(wire[nextOff+8 : nextOff+10]))
 		dataStart := nextOff + 10
-		if dataStart+rdLen > len(wire) {
+		dataEnd := dataStart + rdLen
+		if dataEnd > len(wire) {
 			return nil, 0, ErrTruncatedPacket
+		}
+		rdata, err := expandRData(wire, rrType, dataStart, dataEnd)
+		if err != nil {
+			return nil, 0, err
 		}
 		out = append(out, Record{
 			Name:  name,
 			Type:  rrType,
 			Class: rrClass,
 			TTL:   ttl,
-			Data:  bytes.Clone(wire[dataStart : dataStart+rdLen]),
+			Data:  rdata,
 		})
-		off = dataStart + rdLen
+		off = dataEnd
 	}
 	return out, off, nil
 }

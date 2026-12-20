@@ -3,6 +3,7 @@ package dnstest
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -11,7 +12,10 @@ import (
 	"time"
 )
 
-const udpReadBufferSize = 65535
+const (
+	udpReadBufferSize = 65535
+	tcpReadWindow     = 4096
+)
 
 func listenLoopbackUDP() net.PacketConn {
 	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
@@ -120,9 +124,28 @@ func readTCPFrame(r io.Reader) ([]byte, error) {
 	if n == 0 {
 		return nil, ErrTruncatedPacket
 	}
-	msg := make([]byte, n)
-	if _, err := io.ReadFull(r, msg); err != nil {
-		return nil, err
+	if n <= tcpReadWindow {
+		msg := make([]byte, n)
+		if _, err := io.ReadFull(r, msg); err != nil {
+			if errors.Is(err, io.EOF) {
+				return nil, io.ErrUnexpectedEOF
+			}
+			return nil, err
+		}
+		return msg, nil
+	}
+	var msg []byte
+	chunk := make([]byte, tcpReadWindow)
+	for rem := n; rem > 0; {
+		step := min(rem, tcpReadWindow)
+		if _, err := io.ReadFull(r, chunk[:step]); err != nil {
+			if errors.Is(err, io.EOF) {
+				return nil, io.ErrUnexpectedEOF
+			}
+			return nil, err
+		}
+		msg = append(msg, chunk[:step]...)
+		rem -= step
 	}
 	return msg, nil
 }

@@ -388,7 +388,11 @@ func (s *Server) ResetQueries() {
 }
 
 // WaitForQuery blocks until a recorded query satisfies pred, or until ctx is
-// canceled, the server is closed, or the server fails.
+// canceled, the server is closed, or the server fails. Already-recorded queries
+// are checked first in arrival order. Calling [Server.ResetQueries]
+// concurrently with WaitForQuery may still return a query snapshotted before
+// the reset; call [Server.ResetQueries] before starting the next WaitForQuery
+// to separate test phases.
 func (s *Server) WaitForQuery(ctx context.Context, pred func(RecordedQuery) bool) (RecordedQuery, error) {
 	if pred == nil {
 		panic("dnstest: WaitForQuery predicate is nil")
@@ -473,6 +477,9 @@ func (s *Server) serveUDP(ctx context.Context, pc net.PacketConn) {
 			s.failServe(err)
 			s.reportError("dnstest: UDP read failed: %v", err)
 			return
+		}
+		if shouldIgnoreWire(buf[:n]) {
+			continue
 		}
 		pkt := bytes.Clone(buf[:n])
 		s.wg.Add(1)
@@ -570,6 +577,9 @@ func (s *Server) handleStreamConn(ctx context.Context, conn net.Conn, network st
 }
 
 func (s *Server) processQuery(ctx context.Context, req coreQuery) (coreReply, bool) {
+	if shouldIgnoreWire(req.Wire) {
+		return coreReply{Drop: true}, ctx.Err() == nil
+	}
 	now := time.Now()
 	s.mu.Lock()
 	prep := s.core.prepare(req)
