@@ -63,8 +63,6 @@ type Server struct {
 
 	core   serverCore
 	notify chan struct{}
-
-	hookMu sync.Mutex
 }
 
 // NewUDPServer starts and returns a [Server] bound to a loopback UDP port.
@@ -344,10 +342,11 @@ func (s *Server) Reset() {
 }
 
 // SetOnMessage configures a callback invoked for future captures after each
-// message is recorded. Pass nil to clear the callback. Callbacks run
-// serialized one at a time (not strictly ordered by Seq across concurrent
-// TCP/TLS connections) and must return promptly without calling [Server.Close]
-// or t.Fatal.
+// message is recorded, without holding the server lock, on a detached [Message]
+// copy. Pass nil to clear the callback. Callbacks run sequentially on datagram
+// transports and concurrently across stream connections (callers sharing state
+// across connections must synchronize it themselves), and must return promptly
+// without calling [Server.Close] or t.Fatal.
 func (s *Server) SetOnMessage(fn func(Message)) {
 	s.mu.Lock()
 	s.core.onMessage = fn
@@ -603,9 +602,6 @@ func (s *Server) record(raw []byte, remote string, framing Framing, tlsState *tl
 }
 
 func (s *Server) invokeOnMessage(fn func(Message), msg Message) {
-	s.hookMu.Lock()
-	defer s.hookMu.Unlock()
-
 	if s.t == nil {
 		fn(msg)
 		return

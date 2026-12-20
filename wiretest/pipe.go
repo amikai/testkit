@@ -157,7 +157,6 @@ func newPipePair(bufSize int) (srv, cli *PipeConn) {
 // blocking under [testing/synctest].
 type PipeConn struct {
 	r, w *pipeHalf
-	dlMu sync.Mutex
 }
 
 // Read reads from the connection's inbound half, draining any buffered bytes
@@ -218,18 +217,23 @@ func (c *PipeConn) Close() error {
 	return nil
 }
 
+func (c *PipeConn) lockHalves() (first, second *pipeHalf) {
+	first, second = c.r, c.w
+	if first.order > second.order {
+		first, second = second, first
+	}
+	first.mu.Lock()
+	second.mu.Lock()
+	return first, second
+}
+
 // Reset aborts the connection like a TCP RST: it atomically closes both halves
 // locally (waking local callers with [net.ErrClosed]), discards buffered unread
 // bytes in both directions, and wakes peer [PipeConn.Read] and [PipeConn.Write]
 // calls with [syscall.ECONNRESET] instead of [io.EOF] or [io.ErrClosedPipe].
 // Reset is idempotent and always returns nil.
 func (c *PipeConn) Reset() error {
-	first, second := c.r, c.w
-	if first.order > second.order {
-		first, second = second, first
-	}
-	first.mu.Lock()
-	second.mu.Lock()
+	first, second := c.lockHalves()
 	c.r.resetReadLocked()
 	c.w.resetWriteLocked()
 	second.mu.Unlock()
@@ -244,18 +248,17 @@ func (c *PipeConn) RemoteAddr() net.Addr { return pipeAddr{} }
 // to concurrent deadline setters on this connection. It returns nil even after
 // [PipeConn.Close].
 func (c *PipeConn) SetDeadline(t time.Time) error {
-	c.dlMu.Lock()
-	defer c.dlMu.Unlock()
-	c.r.setReadDeadline(t)
-	c.w.setWriteDeadline(t)
+	first, second := c.lockHalves()
+	c.r.setReadDeadlineLocked(t)
+	c.w.setWriteDeadlineLocked(t)
+	second.mu.Unlock()
+	first.mu.Unlock()
 	return nil
 }
 
 // SetReadDeadline sets the deadline for future and pending [PipeConn.Read]
 // calls. It returns nil even after [PipeConn.Close].
 func (c *PipeConn) SetReadDeadline(t time.Time) error {
-	c.dlMu.Lock()
-	defer c.dlMu.Unlock()
 	c.r.setReadDeadline(t)
 	return nil
 }
@@ -263,8 +266,6 @@ func (c *PipeConn) SetReadDeadline(t time.Time) error {
 // SetWriteDeadline sets the deadline for future and pending [PipeConn.Write]
 // calls. It returns nil even after [PipeConn.Close].
 func (c *PipeConn) SetWriteDeadline(t time.Time) error {
-	c.dlMu.Lock()
-	defer c.dlMu.Unlock()
 	c.w.setWriteDeadline(t)
 	return nil
 }
@@ -475,17 +476,25 @@ func (h *pipeHalf) setBufferSize(size int) {
 	h.mu.Unlock()
 }
 
-func (h *pipeHalf) setReadDeadline(t time.Time) {
-	h.mu.Lock()
+func (h *pipeHalf) setReadDeadlineLocked(t time.Time) {
 	h.readDeadline = t
 	notifyChan(&h.readWake)
+}
+
+func (h *pipeHalf) setWriteDeadlineLocked(t time.Time) {
+	h.writeDeadline = t
+	notifyChan(&h.writeWake)
+}
+
+func (h *pipeHalf) setReadDeadline(t time.Time) {
+	h.mu.Lock()
+	h.setReadDeadlineLocked(t)
 	h.mu.Unlock()
 }
 
 func (h *pipeHalf) setWriteDeadline(t time.Time) {
 	h.mu.Lock()
-	h.writeDeadline = t
-	notifyChan(&h.writeWake)
+	h.setWriteDeadlineLocked(t)
 	h.mu.Unlock()
 }
 

@@ -298,21 +298,43 @@ func TestServerEmptyUDPDatagramIgnored(t *testing.T) {
 	}
 }
 
-func TestOnMessageSerializedAcrossConcurrentTCPConns(t *testing.T) {
+func TestOnMessageConcurrentAcrossTCPConns(t *testing.T) {
 	srv := NewTestTCPServer(t)
 
-	var active atomic.Int32
-	var maxActive atomic.Int32
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	entered := [2]chan struct{}{make(chan struct{}), make(chan struct{})}
+	var enterOnce [2]sync.Once
+
 	var hookCount atomic.Int32
-	srv.SetOnMessage(func(Message) {
-		cur := active.Add(1)
-		if cur > maxActive.Load() {
-			maxActive.Store(cur)
-		}
+	var seenMu sync.Mutex
+	seenIDs := make(map[string]struct{}, 10)
+	srv.SetOnMessage(func(m Message) {
 		_ = srv.Count()
-		time.Sleep(2 * time.Millisecond)
+		if len(m.Raw) > 0 {
+			m.Raw[0] ^= 0xff
+		}
+		switch m.MsgID {
+		case "C0_0":
+			enterOnce[0].Do(func() { close(entered[0]) })
+			select {
+			case <-entered[1]:
+			case <-ctx.Done():
+				t.Errorf("C0_0 callback blocked waiting for C1_0 (callbacks serialized?)")
+			}
+		case "C1_0":
+			enterOnce[1].Do(func() { close(entered[1]) })
+			select {
+			case <-entered[0]:
+			case <-ctx.Done():
+				t.Errorf("C1_0 callback blocked waiting for C0_0 (callbacks serialized?)")
+			}
+		}
+		seenMu.Lock()
+		seenIDs[m.MsgID] = struct{}{}
+		seenMu.Unlock()
 		hookCount.Add(1)
-		active.Add(-1)
 	})
 
 	var sendWG sync.WaitGroup
@@ -333,18 +355,19 @@ func TestOnMessageSerializedAcrossConcurrentTCPConns(t *testing.T) {
 	}
 	sendWG.Wait()
 
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	if _, err := srv.Wait(ctx, 10); err != nil {
+	msgs, err := srv.Wait(ctx, 10)
+	if err != nil {
 		t.Fatal(err)
 	}
 	srv.Close()
 
-	if maxActive.Load() > 1 {
-		t.Fatalf("OnMessage ran concurrently across TCP conns: maxActive=%d", maxActive.Load())
+	if hookCount.Load() != 10 || len(seenIDs) != 10 {
+		t.Fatalf("hookCount=%d len(seenIDs)=%d, want 10", hookCount.Load(), len(seenIDs))
 	}
-	if hookCount.Load() != 10 {
-		t.Fatalf("hookCount = %d, want 10", hookCount.Load())
+	for _, m := range msgs {
+		if m.ParseErr != nil || len(m.Raw) == 0 || m.Raw[0] != '<' {
+			t.Fatalf("stored message corrupted or unparsed: %+v", m)
+		}
 	}
 }
 

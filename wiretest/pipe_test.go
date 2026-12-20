@@ -2141,3 +2141,43 @@ func TestPipeConnConcurrentBidirectionalReset(t *testing.T) {
 		}
 	}
 }
+
+func TestPipeConnConcurrentBidirectionalDeadlineAndReset(t *testing.T) {
+	now := time.Now()
+	for range 128 {
+		srv, cli := wiretest.NewPipePair()
+		var wg sync.WaitGroup
+		wg.Add(4)
+		go func() {
+			defer wg.Done()
+			_ = srv.SetDeadline(now.Add(time.Second))
+			_ = srv.SetReadDeadline(time.Time{})
+		}()
+		go func() {
+			defer wg.Done()
+			_ = cli.SetDeadline(now.Add(2 * time.Second))
+			_ = cli.SetWriteDeadline(time.Time{})
+		}()
+		go func() {
+			defer wg.Done()
+			_ = srv.Reset()
+		}()
+		go func() {
+			defer wg.Done()
+			_ = cli.Close()
+		}()
+		wg.Wait()
+		if _, err := srv.Read(make([]byte, 4)); !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("srv.Read after bilateral deadline+Reset = %v, want net.ErrClosed", err)
+		}
+		if _, err := cli.Read(make([]byte, 4)); !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("cli.Read after bilateral deadline+Close = %v, want net.ErrClosed", err)
+		}
+		if _, err := srv.Write([]byte("x")); !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("srv.Write after bilateral deadline+Reset = %v, want net.ErrClosed", err)
+		}
+		if _, err := cli.Write([]byte("x")); !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("cli.Write after bilateral deadline+Close = %v, want net.ErrClosed", err)
+		}
+	}
+}
