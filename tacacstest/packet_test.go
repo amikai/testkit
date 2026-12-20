@@ -377,6 +377,26 @@ func TestReadPacketFrameLimitsAndErrors(t *testing.T) {
 	if _, _, err := DecodePacket(wire, "k", 2); !errors.Is(err, ErrBodyTooLarge) {
 		t.Fatalf("DecodePacket maxBody err = %v", err)
 	}
+
+	// Multi-window (> 4 KiB) body ReadPacketFrame roundtrip and mid-window truncation.
+	largeBody := bytes.Repeat([]byte("tacacs-window-"), 700) // 9800 bytes (> 2 * 4096)
+	largeWire, err := EncodePacket(hdr, "k", largeBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lHdr, lRaw, lObf, err := ReadPacketFrame(bytes.NewReader(largeWire), MaxBodyLength)
+	if err != nil {
+		t.Fatalf("ReadPacketFrame large: %v", err)
+	}
+	if int(lHdr.Length) != len(largeBody) || !bytes.Equal(lRaw, largeWire) {
+		t.Fatalf("large ReadPacketFrame wire mismatch: len=%d want=%d", lHdr.Length, len(largeBody))
+	}
+	if dec := CryptBody(lHdr, "k", lObf); !bytes.Equal(dec, largeBody) {
+		t.Fatalf("large ReadPacketFrame decrypted body mismatch")
+	}
+	if _, _, _, err := ReadPacketFrame(bytes.NewReader(largeWire[:6000]), MaxBodyLength); !errors.Is(err, ErrTruncatedPacket) {
+		t.Fatalf("mid-window truncated ReadPacketFrame err = %v, want ErrTruncatedPacket", err)
+	}
 }
 
 func FuzzDecodePacket(f *testing.F) {
@@ -395,39 +415,98 @@ func FuzzDecodePacket(f *testing.F) {
 	}).Encode()
 	wire, _ := EncodePacket(hdr, "secret", body)
 	f.Add(wire)
+
+	repHdr := Header{
+		Version:   VersionByte(MajorVersion, MinorVersionDefault),
+		Type:      TypeAuthentication,
+		SeqNo:     2,
+		SessionID: 42,
+	}
+	repBody, _ := (AuthenReply{Status: AuthenStatusGetPass, Flags: AuthenReplyFlagNoEcho, ServerMsg: "Password: "}).Encode()
+	repWire, _ := EncodePacket(repHdr, "secret", repBody)
+	f.Add(repWire)
+
+	authHdr := Header{Version: VersionByte(MajorVersion, MinorVersionDefault), Type: TypeAuthorization, SeqNo: 1, SessionID: 7}
+	authBody, _ := (AuthorRequest{User: "bob", Args: []string{"service=shell", "cmd=show"}}).Encode()
+	authWire, _ := EncodePacket(authHdr, "secret", authBody)
+	f.Add(authWire)
+
+	acctHdr := Header{Version: VersionByte(MajorVersion, MinorVersionDefault), Type: TypeAccounting, SeqNo: 1, SessionID: 9}
+	acctBody, _ := (AcctRequest{Flags: AcctFlagStart, User: "carol", Args: []string{"task_id=1"}}).Encode()
+	acctWire, _ := EncodePacket(acctHdr, "secret", acctBody)
+	f.Add(acctWire)
+
 	f.Add(hdr.Encode())
 	f.Add([]byte{})
 
 	f.Fuzz(func(t *testing.T, data []byte) {
-		h, b, err := DecodePacket(data, "secret", 4096)
+		h, b, err := DecodePacket(data, "secret", 16384)
 		if err != nil {
 			return
 		}
+		// CryptBody involution and exact frame re-encoding.
+		if inv := CryptBody(h, "secret", CryptBody(h, "secret", b)); !bytes.Equal(inv, b) {
+			t.Fatalf("CryptBody involution failed")
+		}
+		reWire, err := EncodePacket(h, "secret", b)
+		if err != nil {
+			t.Fatalf("EncodePacket failed after DecodePacket: %v", err)
+		}
+		if !bytes.Equal(reWire, data[:HeaderLength+int(h.Length)]) {
+			t.Fatalf("EncodePacket wire mismatch")
+		}
+
+		checkBodyIdempotent := func(name string, reEnc []byte, encErr error) {
+			if encErr != nil {
+				t.Fatalf("%s re-encode failed: %v", name, encErr)
+			}
+			if !bytes.Equal(reEnc, b) {
+				t.Fatalf("%s canonical byte mismatch:\ngot  %x\nwant %x", name, reEnc, b)
+			}
+		}
+
 		switch h.Type {
 		case TypeAuthentication:
-			if h.SeqNo == 1 {
-				if s, err := DecodeAuthenStart(b); err == nil {
-					if _, err := s.Encode(); err != nil {
-						t.Fatalf("AuthenStart re-encode failed: %v", err)
+			if h.SeqNo%2 == 1 {
+				if h.SeqNo == 1 {
+					if s, err := DecodeAuthenStart(b); err == nil {
+						enc, eerr := s.Encode()
+						checkBodyIdempotent("AuthenStart", enc, eerr)
+					}
+				} else {
+					if c, err := DecodeAuthenContinue(b); err == nil {
+						enc, eerr := c.Encode()
+						checkBodyIdempotent("AuthenContinue", enc, eerr)
 					}
 				}
 			} else {
-				if c, err := DecodeAuthenContinue(b); err == nil {
-					if _, err := c.Encode(); err != nil {
-						t.Fatalf("AuthenContinue re-encode failed: %v", err)
-					}
+				if r, err := DecodeAuthenReply(b); err == nil {
+					enc, eerr := r.Encode()
+					checkBodyIdempotent("AuthenReply", enc, eerr)
 				}
 			}
 		case TypeAuthorization:
-			if r, err := DecodeAuthorRequest(b); err == nil {
-				if _, err := r.Encode(); err != nil {
-					t.Fatalf("AuthorRequest re-encode failed: %v", err)
+			if h.SeqNo%2 == 1 {
+				if r, err := DecodeAuthorRequest(b); err == nil {
+					enc, eerr := r.Encode()
+					checkBodyIdempotent("AuthorRequest", enc, eerr)
+				}
+			} else {
+				if r, err := DecodeAuthorResponse(b); err == nil {
+					enc, eerr := r.Encode()
+					checkBodyIdempotent("AuthorResponse", enc, eerr)
 				}
 			}
 		case TypeAccounting:
-			if r, err := DecodeAcctRequest(b); err == nil {
-				if _, err := r.Encode(); err != nil {
-					t.Fatalf("AcctRequest re-encode failed: %v", err)
+			if h.SeqNo%2 == 1 {
+				if r, err := DecodeAcctRequest(b); err == nil {
+					enc, eerr := r.Encode()
+					checkBodyIdempotent("AcctRequest", enc, eerr)
+				}
+			} else {
+				if r, err := DecodeAcctReply(b); err == nil {
+					enc, eerr := r.Encode()
+					checkBodyIdempotent("AcctReply", enc, eerr)
 				}
 			}
 		}

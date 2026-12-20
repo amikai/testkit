@@ -1318,10 +1318,13 @@ func deterministicLoopbackTLS() (tls.Certificate, *x509.CertPool) {
 }
 
 type pcgReader struct {
+	mu  sync.Mutex
 	rng *rand.Rand
 }
 
 func (r *pcgReader) Read(p []byte) (int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	for i := 0; i < len(p); i += 8 {
 		v := r.rng.Uint64()
 		var b [8]byte

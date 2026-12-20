@@ -192,6 +192,7 @@ func (s *Server) Start() {
 				panic(err)
 			}
 			cfg.Certificates = []tls.Certificate{tlsCert}
+			cfg.SessionTicketsDisabled = true
 			s.certDER = bytes.Clone(leaf.Raw)
 		}
 		ln = tls.NewListener(s.Listener, cfg)
@@ -508,7 +509,7 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn, isTLS bool, maxB
 		s.recordPacket(rec)
 
 		if plan.exchange.action != actionDrop && plan.exchange.action != actionAbort {
-			delay := cfg.delay + plan.exchange.ProcessingDelay
+			delay := responseDelay(cfg.delay, plan.exchange.ProcessingDelay)
 			if !sleepContext(ctx, delay) {
 				return
 			}

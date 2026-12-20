@@ -1,6 +1,7 @@
 package tacacstest
 
 import (
+	"bytes"
 	"crypto/md5"
 	"errors"
 	"fmt"
@@ -456,4 +457,190 @@ func TestFormalBFSStateMachine(t *testing.T) {
 		!cov.unencRejected || !cov.tlsMissingUnencReject || !cov.badSeqRejected || !cov.missingSession || !cov.seq253Closed {
 		t.Fatalf("incomplete formal coverage: %+v", cov)
 	}
+}
+
+func TestFormalTACACSProtocolDecisionTable(t *testing.T) {
+	t.Parallel()
+
+	papBody, _ := (AuthenStart{
+		Action:  AuthenActionLogin,
+		Type:    AuthenTypePAP,
+		Service: AuthenServiceLogin,
+		User:    "alice",
+		Data:    []byte("pw"),
+	}).Encode()
+	authorBody, _ := (AuthorRequest{User: "alice", Args: []string{"service=shell"}}).Encode()
+	acctBody, _ := (AcctRequest{Flags: AcctFlagStart, User: "alice", Args: []string{"task_id=1"}}).Encode()
+
+	for _, isTLS := range []bool{false, true} {
+		for _, allowUnenc := range []bool{false, true} {
+			for _, allowSC := range []bool{false, true} {
+				cfg := &coreConfig{
+					secret:             "matrix-secret",
+					allowUnencrypted:   allowUnenc,
+					allowSingleConnect: allowSC,
+					users: map[string]userRecord{
+						"alice": {Password: "pw", AuthorArgs: []string{"service=shell"}, PrivLevel: 15, HasPrivLevel: true},
+					},
+				}
+
+				// 1. Header major version & packet type guards.
+				badVerHdr := Header{Version: VersionByte(0x0b, 0), Type: TypeAuthentication, SeqNo: 1, SessionID: 1}
+				if p := cfg.processPacket(1, netip.AddrPort{}, newConnState(), badVerHdr, nil, papBody, isTLS); p.exchange != nil || !errors.Is(p.err, ErrBadVersion) {
+					t.Fatalf("bad major version: ex=%v err=%v", p.exchange, p.err)
+				}
+				badTypeHdr := Header{Version: VersionByte(MajorVersion, 0), Type: PacketType(0x09), SeqNo: 1, SessionID: 1}
+				if p := cfg.processPacket(1, netip.AddrPort{}, newConnState(), badTypeHdr, nil, papBody, isTLS); p.exchange != nil || !errors.Is(p.err, ErrBadPacketType) {
+					t.Fatalf("bad type: ex=%v err=%v", p.exchange, p.err)
+				}
+
+				// 2. Sequence number boundaries: 0, even (2, 254), and 255 must fail with ErrBadSequence.
+				for _, badSeq := range []uint8{0, 2, 4, 254, 255} {
+					var flags uint8
+					if isTLS {
+						flags |= FlagUnencrypted
+					}
+					h := Header{Version: VersionByte(MajorVersion, MinorVersionOne), Type: TypeAuthentication, SeqNo: badSeq, Flags: flags, SessionID: 2}
+					if p := cfg.processPacket(1, netip.AddrPort{}, newConnState(), h, nil, papBody, isTLS); p.exchange != nil || !errors.Is(p.err, ErrBadSequence) {
+						t.Fatalf("seq=%d tls=%v: ex=%v err=%v, want ErrBadSequence", badSeq, isTLS, p.exchange, p.err)
+					}
+				}
+
+				// 3. Transport encryption flag matrix across all 3 packet types.
+				for _, pktCase := range []struct {
+					typ  PacketType
+					body []byte
+				}{
+					{TypeAuthentication, papBody},
+					{TypeAuthorization, authorBody},
+					{TypeAccounting, acctBody},
+				} {
+					for _, reqUnenc := range []bool{false, true} {
+						for _, reqSC := range []bool{false, true} {
+							var flags uint8
+							if reqUnenc {
+								flags |= FlagUnencrypted
+							}
+							if reqSC {
+								flags |= FlagSingleConnect
+							}
+							h := Header{
+								Version:   VersionByte(MajorVersion, MinorVersionOne),
+								Type:      pktCase.typ,
+								SeqNo:     1,
+								Flags:     flags,
+								SessionID: 99,
+							}
+							conn := newConnState()
+							plan := cfg.processPacket(1, netip.AddrPort{}, conn, h, nil, pktCase.body, isTLS)
+							if plan.exchange == nil {
+								t.Fatalf("unexpected nil exchange for %+v (tls=%v allowUnenc=%v): %v", h, isTLS, allowUnenc, plan.err)
+							}
+							wire, _, closeConn, err := cfg.commitPlan(conn, plan, plan.exchange.CloseConn)
+							if err != nil {
+								t.Fatalf("commitPlan failed: %v", err)
+							}
+							rh, _, derr := DecodePacket(wire, cfg.secret, MaxBodyLength)
+							if derr != nil {
+								t.Fatalf("DecodePacket reply failed: %v", derr)
+							}
+
+							switch {
+							case isTLS && !reqUnenc:
+								if !errors.Is(plan.err, ErrUnencryptedRequired) || !closeConn || rh.Flags&FlagUnencrypted == 0 {
+									t.Fatalf("RFC 9887 missing unenc violation: err=%v close=%v flags=0x%x", plan.err, closeConn, rh.Flags)
+								}
+							case !isTLS && reqUnenc && !allowUnenc:
+								if !errors.Is(plan.err, ErrUnencryptedDisallowed) || !closeConn || rh.Flags&FlagUnencrypted != 0 {
+									t.Fatalf("RFC 8907 unenc disallowed violation: err=%v close=%v flags=0x%x", plan.err, closeConn, rh.Flags)
+								}
+							default:
+								if plan.err != nil {
+									t.Fatalf("expected valid AAA packet, got err=%v", plan.err)
+								}
+								wantSC := allowSC && reqSC
+								if (rh.Flags&FlagSingleConnect != 0) != wantSC {
+									t.Fatalf("SingleConnect echo = %v, want %v", rh.Flags&FlagSingleConnect != 0, wantSC)
+								}
+								if closeConn != !wantSC {
+									t.Fatalf("terminal closeConn = %v, want %v", closeConn, !wantSC)
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+func FuzzServerCoreStep(f *testing.F) {
+	const secret = "fuzz-secret"
+	ver := VersionByte(MajorVersion, MinorVersionDefault)
+	startBody, _ := (AuthenStart{Action: AuthenActionLogin, Type: AuthenTypeASCII, Service: AuthenServiceLogin}).Encode()
+	f1, _ := EncodePacket(Header{Version: ver, Type: TypeAuthentication, SeqNo: 1, Flags: FlagSingleConnect, SessionID: 1}, secret, startBody)
+	cont1, _ := (AuthenContinue{UserMsg: "alice"}).Encode()
+	f2, _ := EncodePacket(Header{Version: ver, Type: TypeAuthentication, SeqNo: 3, Flags: FlagSingleConnect, SessionID: 1}, secret, cont1)
+	cont2, _ := (AuthenContinue{UserMsg: "pw"}).Encode()
+	f3, _ := EncodePacket(Header{Version: ver, Type: TypeAuthentication, SeqNo: 5, Flags: FlagSingleConnect, SessionID: 1}, secret, cont2)
+
+	f.Add(append(append(bytes.Clone(f1), f2...), f3...), false, false, true)
+	f.Add(f1, true, true, false)
+	f.Add([]byte{}, false, false, false)
+
+	f.Fuzz(func(t *testing.T, stream []byte, isTLS, allowUnenc, allowSC bool) {
+		cfg := &coreConfig{
+			secret:             secret,
+			allowUnencrypted:   allowUnenc,
+			allowSingleConnect: allowSC,
+			enablePassword:     "enpw",
+			hasEnablePassword:  true,
+			users: map[string]userRecord{
+				"alice": {Password: "pw", AuthorArgs: []string{"service=shell"}, PrivLevel: 15, HasPrivLevel: true},
+			},
+		}
+		state := newConnState()
+		r := bytes.NewReader(stream)
+		for step := 1; step <= 16; step++ {
+			hdr, wireRaw, obfBody, err := ReadPacketFrame(r, 4096)
+			if err != nil {
+				return
+			}
+			bodyRaw := obfBody
+			if !isTLS {
+				bodyRaw = CryptBody(hdr, cfg.secret, obfBody)
+			}
+			plan := cfg.processPacket(step, netip.AddrPort{}, state, hdr, wireRaw, bodyRaw, isTLS)
+			if plan.exchange == nil {
+				if plan.err == nil {
+					t.Fatal("nil exchange with nil error")
+				}
+				return
+			}
+			replyWire, rec, closeConn, err := cfg.commitPlan(state, plan, plan.exchange.CloseConn)
+			if err != nil {
+				t.Fatalf("commitPlan unexpected error: %v", err)
+			}
+			if rec.Seq != step {
+				t.Fatalf("rec.Seq = %d, want %d", rec.Seq, step)
+			}
+			for id, sess := range state.sessions {
+				if sess.phase == phaseDone {
+					t.Fatalf("session %d remained in state.sessions with phaseDone", id)
+				}
+			}
+			if len(replyWire) > 0 {
+				rh, _, derr := DecodePacket(replyWire, cfg.secret, MaxBodyLength)
+				if derr != nil {
+					t.Fatalf("reply DecodePacket failed: %v", derr)
+				}
+				if rh.SeqNo != hdr.SeqNo+1 || rh.SeqNo%2 != 0 || rh.SessionID != hdr.SessionID {
+					t.Fatalf("invalid reply header %+v for req %+v", rh, hdr)
+				}
+			}
+			if closeConn {
+				return
+			}
+		}
+	})
 }

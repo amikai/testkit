@@ -349,6 +349,12 @@ func (c *coreConfig) processPacket(
 		return packetPlan{record: rec, err: fmt.Errorf("%w: %s", ErrBadPacketType, hdr.Type)}
 	}
 
+	// Client sequence numbers must be odd (1, 3, 5, ...). Reject >= 254 so
+	// reply seq_no = req.SeqNo + 1 never wraps uint8.
+	if hdr.SeqNo == 0 || hdr.SeqNo%2 == 0 || hdr.SeqNo >= 254 {
+		return packetPlan{record: rec, err: fmt.Errorf("%w: %d", ErrBadSequence, hdr.SeqNo)}
+	}
+
 	allowUnenc := isTLS || c.allowUnencrypted
 	var replyFlags uint8
 	if c.allowSingleConnect && hdr.Flags&FlagSingleConnect != 0 {
@@ -403,12 +409,6 @@ func (c *coreConfig) processPacket(
 		}
 		setProtocolError(ex, hdr.Type, ErrUnencryptedDisallowed.Error())
 		return packetPlan{exchange: ex, record: rec, err: ErrUnencryptedDisallowed}
-	}
-
-	// Client sequence numbers must be odd (1, 3, 5, ...). Reject >= 254 so
-	// reply seq_no = req.SeqNo + 1 never wraps uint8.
-	if hdr.SeqNo == 0 || hdr.SeqNo%2 == 0 || hdr.SeqNo >= 254 {
-		return packetPlan{record: rec, err: fmt.Errorf("%w: %d", ErrBadSequence, hdr.SeqNo)}
 	}
 
 	sess, exists := conn.sessions[hdr.SessionID]

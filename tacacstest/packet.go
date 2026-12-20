@@ -7,7 +7,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"io"
 )
 
 const (
@@ -746,39 +745,4 @@ func DecodeAcctReply(b []byte) (AcctReply, error) {
 		Data:      bytes.Clone(b[5+msgLen : want]),
 		Status:    AcctStatus(b[4]),
 	}, nil
-}
-
-// ReadPacketFrame reads a single TACACS+ header and body from r, enforcing
-// maxBody before allocating the body buffer. It returns the parsed header, the
-// complete raw wire frame, and the obfuscated body bytes.
-func ReadPacketFrame(r io.Reader, maxBody uint32) (Header, []byte, []byte, error) {
-	if maxBody == 0 {
-		maxBody = MaxBodyLength
-	}
-	var hdrBuf [HeaderLength]byte
-	if _, err := io.ReadFull(r, hdrBuf[:]); err != nil {
-		if errors.Is(err, io.ErrUnexpectedEOF) {
-			return Header{}, nil, nil, ErrTruncatedPacket
-		}
-		return Header{}, nil, nil, err
-	}
-	hdr, err := decodeHeaderRaw(hdrBuf[:])
-	if err != nil {
-		return Header{}, nil, nil, err
-	}
-	if hdr.Length > maxBody {
-		return Header{}, nil, nil, fmt.Errorf("%w: %d > %d", ErrBodyTooLarge, hdr.Length, maxBody)
-	}
-	wire := make([]byte, HeaderLength+int(hdr.Length))
-	copy(wire[:HeaderLength], hdrBuf[:])
-	body := wire[HeaderLength:]
-	if hdr.Length > 0 {
-		if _, err := io.ReadFull(r, body); err != nil {
-			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-				return Header{}, nil, nil, ErrTruncatedPacket
-			}
-			return Header{}, nil, nil, err
-		}
-	}
-	return hdr, wire, bytes.Clone(body), nil
 }

@@ -1,13 +1,19 @@
 package tacacstest_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
 	"reflect"
+	"runtime"
+	"strings"
+	"sync"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -454,4 +460,220 @@ func TestServerWaitForCanceledOnClose(t *testing.T) {
 	if err := <-errCh; !errors.Is(err, net.ErrClosed) {
 		t.Fatalf("WaitFor after Close err = %v, want net.ErrClosed", err)
 	}
+}
+
+type tacacsFakeTB struct {
+	testing.TB
+	mu     sync.Mutex
+	errors []string
+	logs   []string
+}
+
+func (f *tacacsFakeTB) Helper() {}
+func (f *tacacsFakeTB) Cleanup(fn func()) {
+	f.TB.Cleanup(fn)
+}
+func (f *tacacsFakeTB) Errorf(format string, args ...any) {
+	f.mu.Lock()
+	f.errors = append(f.errors, fmt.Sprintf(format, args...))
+	f.mu.Unlock()
+}
+func (f *tacacsFakeTB) Logf(format string, args ...any) {
+	f.mu.Lock()
+	f.logs = append(f.logs, fmt.Sprintf(format, args...))
+	f.mu.Unlock()
+}
+func (f *tacacsFakeTB) hasError(sub string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, e := range f.errors {
+		if strings.Contains(e, sub) {
+			return true
+		}
+	}
+	return false
+}
+
+type customAddrPipeListener struct {
+	*wiretest.PipeListener
+	addr net.Addr
+}
+
+func (l *customAddrPipeListener) Addr() net.Addr { return l.addr }
+
+func TestOnPacketPanicGoexitAndLifecycleGuards(t *testing.T) {
+	t.Parallel()
+
+	// 1. OnPacket panic and runtime.Goexit() recovery without killing accept loop.
+	ft := &tacacsFakeTB{TB: t}
+	srv := tacacstest.NewTestServer(ft, "guard-secret")
+	srv.SetUser("alice", "pw")
+	srv.SetOnPacket(func(ex *tacacstest.Exchange) {
+		switch ex.Header.SessionID {
+		case 901:
+			panic("boom-in-hook")
+		case 902:
+			runtime.Goexit()
+		}
+	})
+
+	papBody, _ := (tacacstest.AuthenStart{
+		Action:  tacacstest.AuthenActionLogin,
+		Type:    tacacstest.AuthenTypePAP,
+		Service: tacacstest.AuthenServiceLogin,
+		User:    "alice",
+		Data:    []byte("pw"),
+	}).Encode()
+
+	for _, sid := range []uint32{901, 902} {
+		c, err := net.DialTimeout("tcp", srv.Addr, time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = c.SetDeadline(time.Now().Add(time.Second))
+		w, _ := tacacstest.EncodePacket(tacacstest.Header{
+			Version:   tacacstest.VersionByte(tacacstest.MajorVersion, tacacstest.MinorVersionOne),
+			Type:      tacacstest.TypeAuthentication,
+			SeqNo:     1,
+			SessionID: sid,
+		}, "guard-secret", papBody)
+		_, _ = c.Write(w)
+		var one [1]byte
+		_, _ = c.Read(one[:])
+		_ = c.Close()
+	}
+
+	// Subsequent healthy connection still succeeds after panic and Goexit.
+	cOK, err := net.DialTimeout("tcp", srv.Addr, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cOK.Close()
+	_ = cOK.SetDeadline(time.Now().Add(time.Second))
+	_, rb := exchangeFrame(t, cOK, "guard-secret", tacacstest.Header{
+		Version:   tacacstest.VersionByte(tacacstest.MajorVersion, tacacstest.MinorVersionOne),
+		Type:      tacacstest.TypeAuthentication,
+		SeqNo:     1,
+		SessionID: 903,
+	}, papBody)
+	if rep, err := tacacstest.DecodeAuthenReply(rb); err != nil || rep.Status != tacacstest.AuthenStatusPass {
+		t.Fatalf("post-panic reply = (%+v, %v), want Pass", rep, err)
+	}
+	srv.Close()
+
+	if !ft.hasError("panic in OnPacket: boom-in-hook") {
+		t.Fatalf("expected panic reported via Errorf, got %v", ft.errors)
+	}
+	if !ft.hasError("OnPacket exited via runtime.Goexit") {
+		t.Fatalf("expected Goexit reported via Errorf, got %v", ft.errors)
+	}
+
+	// 2. Non-TB constructors (NewServer, NewTLSServer), Certificate() isolation,
+	// DeleteUser, AllowUnencrypted plain TCP, and MaxBodyLength enforcement.
+	tlsSrv := tacacstest.NewTLSServer()
+	cert1 := tlsSrv.Certificate()
+	if cert1 == nil || tlsSrv.CertPool() == nil {
+		tlsSrv.Close()
+		t.Fatal("expected non-nil Certificate and CertPool on NewTLSServer")
+	}
+	cert1.Raw[0] ^= 0xff // mutating copy must not affect stored DER
+	if bytes.Equal(cert1.Raw, tlsSrv.Certificate().Raw) {
+		tlsSrv.Close()
+		t.Fatal("Certificate() returned aliased Raw slice")
+	}
+	tlsSrv.Close()
+
+	plainUnenc := tacacstest.NewUnstartedServer()
+	plainUnenc.AllowUnencrypted = true
+	plainUnenc.MaxBodyLength = 32
+	plainUnenc.SetUser("temp", "pw")
+	plainUnenc.DeleteUser("temp")
+	plainUnenc.Start()
+	defer plainUnenc.Close()
+	if plainUnenc.Certificate() != nil || plainUnenc.CertPool() != nil {
+		t.Fatal("expected nil Certificate/CertPool on plain TCP server")
+	}
+
+	cu, err := net.DialTimeout("tcp", plainUnenc.Addr, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cu.Close()
+	_ = cu.SetDeadline(time.Now().Add(time.Second))
+	_, rb = exchangeFrame(t, cu, "", tacacstest.Header{
+		Version:   tacacstest.VersionByte(tacacstest.MajorVersion, tacacstest.MinorVersionOne),
+		Type:      tacacstest.TypeAuthentication,
+		SeqNo:     1,
+		Flags:     tacacstest.FlagUnencrypted | tacacstest.FlagSingleConnect,
+		SessionID: 910,
+	}, papBody)
+	if rep, _ := tacacstest.DecodeAuthenReply(rb); rep.Status != tacacstest.AuthenStatusFail {
+		t.Fatalf("deleted user expected Fail, got %+v", rep)
+	}
+
+	// Oversized packet exceeding MaxBodyLength=32 closes the stream.
+	bigBody, _ := (tacacstest.AuthenStart{
+		Action:  tacacstest.AuthenActionLogin,
+		Type:    tacacstest.AuthenTypePAP,
+		Service: tacacstest.AuthenServiceLogin,
+		User:    "alice-with-a-very-long-username-exceeding-32-bytes",
+		Data:    []byte("pw"),
+	}).Encode()
+	bigWire, _ := tacacstest.EncodePacket(tacacstest.Header{
+		Version:   tacacstest.VersionByte(tacacstest.MajorVersion, tacacstest.MinorVersionOne),
+		Type:      tacacstest.TypeAuthentication,
+		SeqNo:     1,
+		Flags:     tacacstest.FlagUnencrypted,
+		SessionID: 911,
+	}, "", bigBody)
+	_, _ = cu.Write(bigWire)
+	var drain [1]byte
+	if _, err := cu.Read(drain[:]); !errors.Is(err, io.EOF) && !errors.Is(err, syscall.ECONNRESET) {
+		t.Fatalf("expected EOF or ECONNRESET on MaxBodyLength violation, got %v", err)
+	}
+
+	// 3. Unspecified IPv4 (0.0.0.0) and IPv6 ([::]) listener Addr normalization
+	// and lifecycle panic guards (double Start, Start after Close, nil WaitFor).
+	for _, tc := range []struct {
+		addr net.Addr
+		want string
+	}{
+		{&net.TCPAddr{IP: net.IPv4zero, Port: 4900}, "127.0.0.1:4900"},
+		{&net.TCPAddr{IP: net.IPv6unspecified, Port: 4901}, "[::1]:4901"},
+	} {
+		s := tacacstest.NewUnstartedServer()
+		s.Secret = "k"
+		s.Listener = &customAddrPipeListener{PipeListener: wiretest.NewPipeListener(), addr: tc.addr}
+		s.Start()
+		if s.Addr != tc.want {
+			s.Close()
+			t.Fatalf("Addr for %v = %q, want %q", tc.addr, s.Addr, tc.want)
+		}
+		s.Close()
+	}
+
+	assertPanics := func(name string, fn func()) {
+		t.Helper()
+		defer func() {
+			if recover() == nil {
+				t.Fatalf("%s: expected panic", name)
+			}
+		}()
+		fn()
+	}
+	assertPanics("double_start", func() {
+		s := tacacstest.NewServer("k")
+		defer s.Close()
+		s.Start()
+	})
+	assertPanics("start_after_close", func() {
+		s := tacacstest.NewUnstartedServer()
+		s.Secret = "k"
+		s.Close()
+		s.Start()
+	})
+	assertPanics("waitfor_nil", func() {
+		s := tacacstest.NewUnstartedServer()
+		_, _ = s.WaitFor(context.Background(), nil)
+	})
 }
