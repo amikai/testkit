@@ -53,8 +53,10 @@ type Server struct {
 	notify    chan struct{}
 	wg        sync.WaitGroup
 
-	httpSrv *http.Server
-	certDER []byte
+	httpSrv    *http.Server
+	conns      map[net.Conn]struct{}
+	transports []*http.Transport
+	certDER    []byte
 
 	core serverCore
 }
@@ -103,6 +105,7 @@ func NewUnstartedServer() *Server {
 	return &Server{
 		RootPath: "/restconf",
 		notify:   make(chan struct{}),
+		conns:    make(map[net.Conn]struct{}),
 		core:     newServerCore("/restconf"),
 	}
 }
@@ -121,6 +124,9 @@ func (s *Server) Start() {
 	}
 	if s.notify == nil {
 		s.notify = make(chan struct{})
+	}
+	if s.conns == nil {
+		s.conns = make(map[net.Conn]struct{})
 	}
 	s.core.rootPath = normalizeRootPath(s.RootPath)
 	s.RootPath = s.core.rootPath
@@ -144,6 +150,7 @@ func (s *Server) Start() {
 				panic(err)
 			}
 			cfg.Certificates = []tls.Certificate{tlsCert}
+			cfg.SessionTicketsDisabled = true
 			s.certDER = bytes.Clone(leaf.Raw)
 		}
 		ln = tls.NewListener(s.Listener, cfg)
@@ -156,6 +163,7 @@ func (s *Server) Start() {
 	s.httpSrv = &http.Server{
 		Handler:     http.HandlerFunc(s.serveHTTP),
 		BaseContext: func(net.Listener) context.Context { return s.ctx },
+		ConnState:   s.onConnState,
 		ErrorLog:    log.New(io.Discard, "", 0),
 	}
 	s.started = true
@@ -187,6 +195,15 @@ func (s *Server) Close() {
 	done := make(chan struct{})
 	s.closeDone = done
 	cancel, httpSrv, ln := s.cancel, s.httpSrv, s.Listener
+	transports := s.transports
+	s.transports = nil
+	var conns []net.Conn
+	if len(s.conns) > 0 {
+		conns = make([]net.Conn, 0, len(s.conns))
+		for c := range s.conns {
+			conns = append(conns, c)
+		}
+	}
 	s.broadcastLocked()
 	s.mu.Unlock()
 
@@ -198,6 +215,12 @@ func (s *Server) Close() {
 		_ = httpSrv.Close()
 	} else if ln != nil {
 		_ = ln.Close()
+	}
+	for _, c := range conns {
+		_ = c.Close()
+	}
+	for _, tr := range transports {
+		tr.CloseIdleConnections()
 	}
 	if wasStarted {
 		s.wg.Wait()
@@ -244,12 +267,56 @@ func (s *Server) Client() *http.Client {
 		if tlsCfg != nil {
 			tr.TLSClientConfig = tlsCfg
 		}
+		s.registerTransport(tr)
 		return &http.Client{Transport: tr}
 	}
 	if tlsCfg == nil {
 		return &http.Client{Transport: http.DefaultTransport}
 	}
-	return &http.Client{Transport: &http.Transport{TLSClientConfig: tlsCfg}}
+	tr := &http.Transport{TLSClientConfig: tlsCfg}
+	s.registerTransport(tr)
+	return &http.Client{Transport: tr}
+}
+
+func (s *Server) registerTransport(tr *http.Transport) {
+	s.mu.Lock()
+	closed := s.closed
+	if !closed {
+		s.transports = append(s.transports, tr)
+	}
+	s.mu.Unlock()
+	if closed {
+		tr.CloseIdleConnections()
+	}
+}
+
+func (s *Server) onConnState(c net.Conn, state http.ConnState) {
+	if c == nil {
+		return
+	}
+	switch state {
+	case http.StateNew:
+		s.mu.Lock()
+		if s.conns == nil {
+			s.conns = make(map[net.Conn]struct{})
+		}
+		if _, ok := s.conns[c]; !ok {
+			s.conns[c] = struct{}{}
+			s.wg.Add(1)
+		}
+		closed := s.closed
+		s.mu.Unlock()
+		if closed {
+			_ = c.Close()
+		}
+	case http.StateHijacked, http.StateClosed:
+		s.mu.Lock()
+		if _, ok := s.conns[c]; ok {
+			delete(s.conns, c)
+			s.wg.Done()
+		}
+		s.mu.Unlock()
+	}
 }
 
 // SetResource stores JSON data at path in the default running datastore and
@@ -436,14 +503,26 @@ func (s *Server) failServe(err error) {
 }
 
 func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
+	s.wg.Add(1)
+	defer s.wg.Done()
+
 	body, err := io.ReadAll(io.LimitReader(r.Body, maxRequestBodyBytes+1))
 	if err != nil {
+		abortHTTPConn(w)
 		return
 	}
 	if len(body) > maxRequestBodyBytes {
-		w.Header().Set("Content-Type", MediaTypeJSON)
+		errFmt, ok := negotiateAccept(firstHeader(r.Header, "Accept"))
+		if !ok {
+			errFmt = formatJSON
+		}
+		w.Header().Set("Content-Type", errFmt.mediaType())
+		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("Connection", "close")
 		w.WriteHeader(http.StatusRequestEntityTooLarge)
-		_, _ = w.Write(marshalErrors(formatJSON, protocolError("malformed-message", "request body too large")))
+		if r.Method != "HEAD" {
+			_, _ = w.Write(marshalErrors(errFmt, protocolError("malformed-message", "request body too large")))
+		}
 		return
 	}
 
@@ -462,10 +541,15 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	s.mu.Unlock()
 
 	if prep.opFn != nil {
-		out, status, rpcErr := prep.opFn(prep.opBody)
+		out, status, rpcErr, ok := s.invokeOperation(prep.opFn, prep.opBody)
+		if !ok {
+			abortHTTPConn(w)
+			return
+		}
 		applyOperationResult(prep.ex, out, status, rpcErr)
 	}
 	if prep.onRequest != nil && !s.invokeOnRequest(prep.onRequest, prep.ex) {
+		abortHTTPConn(w)
 		return
 	}
 
@@ -480,16 +564,12 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	s.mu.Unlock()
 
 	if prep.ex.dropConn {
-		if hj, ok := w.(http.Hijacker); ok {
-			if conn, _, herr := hj.Hijack(); herr == nil {
-				_ = conn.Close()
-				return
-			}
-		}
+		abortHTTPConn(w)
 		return
 	}
 
 	if !sleepContext(r.Context(), responseDelay(prep.serverDelay, prep.ex.Delay)) {
+		abortHTTPConn(w)
 		return
 	}
 
@@ -504,18 +584,42 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *Server) invokeOnRequest(fn func(*Exchange), ex *Exchange) (ok bool) {
-	if s.t == nil {
-		fn(ex)
-		return true
+func abortHTTPConn(w http.ResponseWriter) {
+	if hj, ok := w.(http.Hijacker); ok {
+		if conn, _, err := hj.Hijack(); err == nil {
+			if conn != nil {
+				_ = conn.Close()
+			}
+			return
+		}
 	}
+	panic(http.ErrAbortHandler)
+}
+
+func (s *Server) invokeOperation(fn OperationFunc, body []byte) (output []byte, status int, rpcErr *Error, ok bool) {
 	normalReturn := false
 	defer func() {
 		if rec := recover(); rec != nil {
-			s.t.Errorf("restconftest: panic in OnRequest: %v", rec)
+			s.reportError("restconftest: panic in Operation: %v", rec)
 			ok = false
 		} else if !normalReturn {
-			s.t.Errorf("restconftest: OnRequest exited via runtime.Goexit")
+			s.reportError("restconftest: Operation exited via runtime.Goexit")
+			ok = false
+		}
+	}()
+	output, status, rpcErr = fn(body)
+	normalReturn = true
+	return output, status, rpcErr, true
+}
+
+func (s *Server) invokeOnRequest(fn func(*Exchange), ex *Exchange) (ok bool) {
+	normalReturn := false
+	defer func() {
+		if rec := recover(); rec != nil {
+			s.reportError("restconftest: panic in OnRequest: %v", rec)
+			ok = false
+		} else if !normalReturn {
+			s.reportError("restconftest: OnRequest exited via runtime.Goexit")
 			ok = false
 		}
 	}()

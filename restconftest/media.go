@@ -32,6 +32,7 @@ func negotiateAccept(accept string) (wireFormat, bool) {
 	}
 	bestFmt := formatJSON
 	bestQ := -1.0
+	bestSpec := -1
 	for part := range strings.SplitSeq(accept, ",") {
 		part = strings.TrimSpace(part)
 		if part == "" {
@@ -56,16 +57,26 @@ func negotiateAccept(accept string) (wireFormat, bool) {
 			continue
 		}
 		var cand wireFormat
+		var spec int
 		var matched bool
 		switch strings.ToLower(media) {
-		case MediaTypeJSON, "application/json", "*/*", "application/*":
-			cand, matched = formatJSON, true
-		case MediaTypeXML, "application/xml", "text/xml":
-			cand, matched = formatXML, true
+		case MediaTypeJSON:
+			cand, spec, matched = formatJSON, 3, true
+		case MediaTypeXML:
+			cand, spec, matched = formatXML, 3, true
+		case "application/json":
+			cand, spec, matched = formatJSON, 2, true
+		case "application/xml", "text/xml":
+			cand, spec, matched = formatXML, 2, true
+		case "application/*":
+			cand, spec, matched = formatJSON, 1, true
+		case "*/*":
+			cand, spec, matched = formatJSON, 0, true
 		}
-		if matched && q > bestQ {
-			bestQ = q
+		if matched && (q > bestQ || (q == bestQ && spec > bestSpec)) {
 			bestFmt = cand
+			bestQ = q
+			bestSpec = spec
 		}
 	}
 	if bestQ < 0 {
