@@ -140,12 +140,68 @@ func NewPipePair() (srv, cli *PipeConn) {
 }
 
 func newPipePair(bufSize int) (srv, cli *PipeConn) {
+	return newAddressedPipePair(bufSize, nil, nil, nil)
+}
+
+func newAddressedPipePair(bufSize int, srvAddr, cliAddr *net.TCPAddr, onBothClosed func()) (srv, cli *PipeConn) {
 	size := normalizeBufferSize(bufSize)
-	hSrvToCli := newPipeHalf(size, 0)
-	hCliToSrv := newPipeHalf(size, 1)
-	srv = &PipeConn{r: hCliToSrv, w: hSrvToCli}
-	cli = &PipeConn{r: hSrvToCli, w: hCliToSrv}
+	tracker := newPairCloseTracker(onBothClosed)
+	hSrvToCli := newPipeHalf(size, 0, tracker)
+	hCliToSrv := newPipeHalf(size, 1, tracker)
+	var netName string
+	if srvAddr != nil || cliAddr != nil {
+		netName = "tcp"
+	}
+	srv = &PipeConn{
+		r:          hCliToSrv,
+		w:          hSrvToCli,
+		netName:    netName,
+		localAddr:  cloneTCPAddr(srvAddr),
+		remoteAddr: cloneTCPAddr(cliAddr),
+	}
+	cli = &PipeConn{
+		r:          hSrvToCli,
+		w:          hCliToSrv,
+		netName:    netName,
+		localAddr:  cloneTCPAddr(cliAddr),
+		remoteAddr: cloneTCPAddr(srvAddr),
+	}
 	return srv, cli
+}
+
+func cloneTCPAddr(addr *net.TCPAddr) *net.TCPAddr {
+	if addr == nil {
+		return nil
+	}
+	return &net.TCPAddr{
+		IP:   append(net.IP(nil), addr.IP...),
+		Port: addr.Port,
+		Zone: addr.Zone,
+	}
+}
+
+type pairCloseTracker struct {
+	rem atomic.Int32
+	fn  func()
+}
+
+func newPairCloseTracker(fn func()) *pairCloseTracker {
+	if fn == nil {
+		return nil
+	}
+	t := &pairCloseTracker{fn: fn}
+	t.rem.Store(4)
+	return t
+}
+
+func (t *pairCloseTracker) dec() bool {
+	return t != nil && t.rem.Add(-1) == 0
+}
+
+func (t *pairCloseTracker) fire() {
+	if t != nil {
+		t.fn()
+	}
 }
 
 // PipeConn is a buffered, full-duplex in-memory [net.Conn] supporting TCP
@@ -156,7 +212,31 @@ func newPipePair(bufSize int) (srv, cli *PipeConn) {
 // blocking waits use bubble-local channels and timers so they remain durably
 // blocking under [testing/synctest].
 type PipeConn struct {
-	r, w *pipeHalf
+	r, w       *pipeHalf
+	netName    string
+	localAddr  *net.TCPAddr
+	remoteAddr *net.TCPAddr
+}
+
+func (c *PipeConn) networkName() string {
+	if c.netName != "" {
+		return c.netName
+	}
+	return "pipe"
+}
+
+func (c *PipeConn) sourceAddr() net.Addr {
+	if c.localAddr != nil {
+		return cloneTCPAddr(c.localAddr)
+	}
+	return pipeAddr{}
+}
+
+func (c *PipeConn) destAddr() net.Addr {
+	if c.remoteAddr != nil {
+		return cloneTCPAddr(c.remoteAddr)
+	}
+	return pipeAddr{}
 }
 
 // Read reads from the connection's inbound half, draining any buffered bytes
@@ -170,7 +250,7 @@ type PipeConn struct {
 func (c *PipeConn) Read(b []byte) (int, error) {
 	n, err := c.r.read(b)
 	if err != nil && err != io.EOF {
-		return n, &net.OpError{Op: "read", Net: "pipe", Source: pipeAddr{}, Addr: pipeAddr{}, Err: err}
+		return n, &net.OpError{Op: "read", Net: c.networkName(), Source: c.sourceAddr(), Addr: c.destAddr(), Err: err}
 	}
 	return n, err
 }
@@ -186,7 +266,7 @@ func (c *PipeConn) Read(b []byte) (int, error) {
 func (c *PipeConn) Write(p []byte) (int, error) {
 	n, err := c.w.write(p)
 	if err != nil {
-		return n, &net.OpError{Op: "write", Net: "pipe", Source: pipeAddr{}, Addr: pipeAddr{}, Err: err}
+		return n, &net.OpError{Op: "write", Net: c.networkName(), Source: c.sourceAddr(), Addr: c.destAddr(), Err: err}
 	}
 	return n, nil
 }
@@ -234,15 +314,18 @@ func (c *PipeConn) lockHalves() (first, second *pipeHalf) {
 // Reset is idempotent and always returns nil.
 func (c *PipeConn) Reset() error {
 	first, second := c.lockHalves()
-	c.r.resetReadLocked()
-	c.w.resetWriteLocked()
+	f1 := c.r.resetReadLocked()
+	f2 := c.w.resetWriteLocked()
 	second.mu.Unlock()
 	first.mu.Unlock()
+	if f1 || f2 {
+		c.r.tracker.fire()
+	}
 	return nil
 }
 
-func (c *PipeConn) LocalAddr() net.Addr  { return pipeAddr{} }
-func (c *PipeConn) RemoteAddr() net.Addr { return pipeAddr{} }
+func (c *PipeConn) LocalAddr() net.Addr  { return c.sourceAddr() }
+func (c *PipeConn) RemoteAddr() net.Addr { return c.destAddr() }
 
 // SetDeadline sets both the read and write deadlines atomically with respect
 // to concurrent deadline setters on this connection. It returns nil even after
@@ -282,9 +365,12 @@ func (c *PipeConn) SetReadBufferSize(size int) error {
 
 type pipeHalf struct {
 	order         uint8
+	tracker       *pairCloseTracker
 	mu            sync.Mutex
 	buf           bytes.Buffer
 	bufMax        int
+	deadBytes     int
+	blocked       bool
 	readClosed    bool
 	writeClosed   bool
 	readReset     bool
@@ -301,9 +387,10 @@ type pipeHalf struct {
 	writeFree     chan struct{}
 }
 
-func newPipeHalf(bufMax int, order uint8) *pipeHalf {
+func newPipeHalf(bufMax int, order uint8, tracker *pairCloseTracker) *pipeHalf {
 	return &pipeHalf{
 		order:         order,
+		tracker:       tracker,
 		bufMax:        bufMax,
 		readClosedCh:  make(chan struct{}),
 		writeClosedCh: make(chan struct{}),
@@ -313,6 +400,17 @@ func newPipeHalf(bufMax int, order uint8) *pipeHalf {
 		writeWake:     make(chan struct{}),
 		writeFree:     make(chan struct{}),
 	}
+}
+
+func (h *pipeHalf) setBlocked(v bool) {
+	h.mu.Lock()
+	h.blocked = v
+	if !v {
+		h.deadBytes = 0
+		notifyChan(&h.readWake)
+		notifyChan(&h.writeWake)
+	}
+	h.mu.Unlock()
 }
 
 func (h *pipeHalf) localReadErrLocked() error {
@@ -329,7 +427,7 @@ func (h *pipeHalf) writeErrLocked() error {
 	if h.writeClosed {
 		return net.ErrClosed
 	}
-	if h.readClosed {
+	if !h.blocked && h.readClosed {
 		if h.readReset {
 			return syscall.ECONNRESET
 		}
@@ -354,8 +452,12 @@ func (h *pipeHalf) acquireWrite() error {
 			return nil
 		}
 		dl, free, wake := h.writeDeadline, h.writeFree, h.writeWake
+		readClosedCh := h.readClosedCh
+		if h.blocked {
+			readClosedCh = nil
+		}
 		h.mu.Unlock()
-		waitDeadline(dl, h.writeClosedCh, h.readClosedCh, free, wake)
+		waitDeadline(dl, h.writeClosedCh, readClosedCh, free, wake)
 	}
 }
 
@@ -373,26 +475,34 @@ func (h *pipeHalf) read(b []byte) (int, error) {
 			h.mu.Unlock()
 			return 0, err
 		}
-		if h.writeReset {
-			h.mu.Unlock()
-			return 0, syscall.ECONNRESET
-		}
-		if h.buf.Len() > 0 {
-			n, _ := h.buf.Read(b)
-			if n > 0 && h.buf.Len() < h.bufMax {
-				notifyChan(&h.writable)
+		blocked := h.blocked
+		if !blocked {
+			if h.writeReset {
+				h.mu.Unlock()
+				return 0, syscall.ECONNRESET
 			}
-			h.mu.Unlock()
-			return n, nil
-		}
-		if h.writeClosed {
-			h.mu.Unlock()
-			return 0, io.EOF
+			if h.buf.Len() > 0 {
+				n, _ := h.buf.Read(b)
+				if n > 0 && h.buf.Len() < h.bufMax {
+					notifyChan(&h.writable)
+				}
+				h.mu.Unlock()
+				return n, nil
+			}
+			if h.writeClosed {
+				h.mu.Unlock()
+				return 0, io.EOF
+			}
 		}
 		dl, readable, wake := h.readDeadline, h.readable, h.readWake
+		writeClosedCh := h.writeClosedCh
+		if blocked {
+			writeClosedCh = nil
+			readable = nil
+		}
 		h.mu.Unlock()
 
-		waitDeadline(dl, h.readClosedCh, h.writeClosedCh, readable, wake)
+		waitDeadline(dl, h.readClosedCh, writeClosedCh, readable, wake)
 	}
 }
 
@@ -413,64 +523,94 @@ func (h *pipeHalf) write(p []byte) (int, error) {
 			h.mu.Unlock()
 			return total, nil
 		}
-		if avail := h.bufMax - h.buf.Len(); avail > 0 {
+		used := h.buf.Len() + h.deadBytes
+		if avail := h.bufMax - used; avail > 0 {
 			chunk := min(avail, len(p)-total)
-			n, _ := h.buf.Write(p[total : total+chunk])
-			total += n
-			notifyChan(&h.readable)
+			if h.readClosed {
+				h.deadBytes += chunk
+				total += chunk
+			} else {
+				n, _ := h.buf.Write(p[total : total+chunk])
+				total += n
+				notifyChan(&h.readable)
+			}
 			if total == len(p) {
 				h.mu.Unlock()
 				return total, nil
 			}
 		}
 		dl, writable, wake := h.writeDeadline, h.writable, h.writeWake
+		readClosedCh := h.readClosedCh
+		if h.blocked {
+			readClosedCh = nil
+		}
 		h.mu.Unlock()
 
-		waitDeadline(dl, h.writeClosedCh, h.readClosedCh, writable, wake)
+		waitDeadline(dl, h.writeClosedCh, readClosedCh, writable, wake)
 	}
 }
 
 func (h *pipeHalf) closeRead() {
+	fire := false
 	h.mu.Lock()
 	if !h.readClosed {
 		h.readClosed = true
+		if h.blocked {
+			h.deadBytes += h.buf.Len()
+		}
 		h.buf = bytes.Buffer{}
 		close(h.readClosedCh)
+		fire = h.tracker.dec()
 	}
 	h.mu.Unlock()
+	if fire {
+		h.tracker.fire()
+	}
 }
 
 func (h *pipeHalf) closeWrite() {
+	fire := false
 	h.mu.Lock()
 	if !h.writeClosed {
 		h.writeClosed = true
 		close(h.writeClosedCh)
+		fire = h.tracker.dec()
 	}
 	h.mu.Unlock()
+	if fire {
+		h.tracker.fire()
+	}
 }
 
-func (h *pipeHalf) resetReadLocked() {
+func (h *pipeHalf) resetReadLocked() bool {
 	h.readReset = true
+	if h.blocked {
+		h.deadBytes += h.buf.Len()
+	}
 	h.buf = bytes.Buffer{}
 	if !h.readClosed {
 		h.readClosed = true
 		close(h.readClosedCh)
+		return h.tracker.dec()
 	}
+	return false
 }
 
-func (h *pipeHalf) resetWriteLocked() {
+func (h *pipeHalf) resetWriteLocked() bool {
 	h.writeReset = true
 	h.buf = bytes.Buffer{}
 	if !h.writeClosed {
 		h.writeClosed = true
 		close(h.writeClosedCh)
+		return h.tracker.dec()
 	}
+	return false
 }
 
 func (h *pipeHalf) setBufferSize(size int) {
 	h.mu.Lock()
 	h.bufMax = size
-	if h.buf.Len() < h.bufMax {
+	if h.buf.Len()+h.deadBytes < h.bufMax {
 		notifyChan(&h.writable)
 	}
 	h.mu.Unlock()

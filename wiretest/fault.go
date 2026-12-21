@@ -122,6 +122,10 @@ type StreamFault struct {
 	Seed uint64
 }
 
+func (f StreamFault) active() bool {
+	return f.Delay > 0 || f.Jitter > 0 || f.MaxSegment > 0 || f.DisconnectAfterBytes > 0
+}
+
 func validatePacketFault(f PacketFault) {
 	if f.Delay < 0 {
 		panic("wiretest: negative Delay")
@@ -190,7 +194,6 @@ const (
 )
 
 type faultGate struct {
-	dlMu          sync.Mutex
 	mu            sync.Mutex
 	state         gateState
 	closedCh      chan struct{}
@@ -372,8 +375,6 @@ func (g *faultGate) releaseDir(isRead bool) {
 }
 
 func (g *faultGate) setDeadline(t time.Time, fn func(time.Time) error) error {
-	g.dlMu.Lock()
-	defer g.dlMu.Unlock()
 	if err := fn(t); err != nil {
 		return err
 	}
@@ -386,8 +387,6 @@ func (g *faultGate) setDeadline(t time.Time, fn func(time.Time) error) error {
 }
 
 func (g *faultGate) setReadDeadline(t time.Time, fn func(time.Time) error) error {
-	g.dlMu.Lock()
-	defer g.dlMu.Unlock()
 	if err := fn(t); err != nil {
 		return err
 	}
@@ -399,8 +398,6 @@ func (g *faultGate) setReadDeadline(t time.Time, fn func(time.Time) error) error
 }
 
 func (g *faultGate) setWriteDeadline(t time.Time, fn func(time.Time) error) error {
-	g.dlMu.Lock()
-	defer g.dlMu.Unlock()
 	if err := fn(t); err != nil {
 		return err
 	}
@@ -712,14 +709,23 @@ func (f *FaultPacketConn) Close() error {
 
 func (f *FaultPacketConn) LocalAddr() net.Addr { return f.pc.LocalAddr() }
 
+// SetDeadline forwards t to the underlying [net.PacketConn] and, on success,
+// updates the wrapper's read and write deadlines. Concurrent deadline updates
+// are not serialized across the underlying connection and the wrapper.
 func (f *FaultPacketConn) SetDeadline(t time.Time) error {
 	return f.setDeadline(t, f.pc.SetDeadline)
 }
 
+// SetReadDeadline forwards t to the underlying [net.PacketConn] and, on
+// success, updates the wrapper's read deadline. Concurrent deadline updates are
+// not serialized across the underlying connection and the wrapper.
 func (f *FaultPacketConn) SetReadDeadline(t time.Time) error {
 	return f.setReadDeadline(t, f.pc.SetReadDeadline)
 }
 
+// SetWriteDeadline forwards t to the underlying [net.PacketConn] and, on
+// success, updates the wrapper's write deadline. Concurrent deadline updates
+// are not serialized across the underlying connection and the wrapper.
 func (f *FaultPacketConn) SetWriteDeadline(t time.Time) error {
 	return f.setWriteDeadline(t, f.pc.SetWriteDeadline)
 }
@@ -1092,14 +1098,23 @@ func (f *FaultConn) SetReadBufferSize(size int) error {
 func (f *FaultConn) LocalAddr() net.Addr  { return f.c.LocalAddr() }
 func (f *FaultConn) RemoteAddr() net.Addr { return f.c.RemoteAddr() }
 
+// SetDeadline forwards t to the underlying [net.Conn] and, on success, updates
+// the wrapper's read and write deadlines. Concurrent deadline updates are not
+// serialized across the underlying connection and the wrapper.
 func (f *FaultConn) SetDeadline(t time.Time) error {
 	return f.setDeadline(t, f.c.SetDeadline)
 }
 
+// SetReadDeadline forwards t to the underlying [net.Conn] and, on success,
+// updates the wrapper's read deadline. Concurrent deadline updates are not
+// serialized across the underlying connection and the wrapper.
 func (f *FaultConn) SetReadDeadline(t time.Time) error {
 	return f.setReadDeadline(t, f.c.SetReadDeadline)
 }
 
+// SetWriteDeadline forwards t to the underlying [net.Conn] and, on success,
+// updates the wrapper's write deadline. Concurrent deadline updates are not
+// serialized across the underlying connection and the wrapper.
 func (f *FaultConn) SetWriteDeadline(t time.Time) error {
 	return f.setWriteDeadline(t, f.c.SetWriteDeadline)
 }

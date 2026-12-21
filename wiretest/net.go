@@ -1,0 +1,1838 @@
+package wiretest
+
+import (
+	"container/heap"
+	"context"
+	"encoding/binary"
+	"fmt"
+	"math"
+	"math/rand/v2"
+	"net"
+	"net/netip"
+	"os"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+// DefaultPacketQueueCap is the per-endpoint UDP receive queue capacity in
+// datagrams when [PacketConfig.QueueCap] is zero.
+const DefaultPacketQueueCap = 128
+
+const (
+	firstEphemeralPort = 40000
+	lastEphemeralPort  = 65535
+)
+
+var (
+	ipv4Loopback = netip.AddrFrom4([4]byte{127, 0, 0, 1})
+	ipv6Loopback = netip.AddrFrom16([16]byte{15: 1})
+
+	_ net.PacketConn = (*PacketEndpoint)(nil)
+	_ net.Conn       = (*PacketEndpoint)(nil)
+	_ net.Listener   = (*StreamListener)(nil)
+)
+
+// PacketConfig configures deterministic packet delay, reordering, loss,
+// duplication, truncation, corruption, and receive-queue capacity on a [Net].
+type PacketConfig struct {
+	MinDelay     time.Duration
+	MaxDelay     time.Duration
+	DropRate     float64
+	DupRate      float64
+	TruncateRate float64
+	CorruptRate  float64
+	MaxTruncate  int
+	QueueCap     int
+}
+
+func validatePacketConfig(cfg PacketConfig) {
+	if cfg.MinDelay < 0 {
+		panic("wiretest: negative MinDelay")
+	}
+	if cfg.MaxDelay < 0 {
+		panic("wiretest: negative MaxDelay")
+	}
+	if cfg.MaxDelay > 0 && cfg.MaxDelay < cfg.MinDelay {
+		panic("wiretest: MaxDelay < MinDelay")
+	}
+	checkFaultRate("DropRate", cfg.DropRate)
+	checkFaultRate("DupRate", cfg.DupRate)
+	checkFaultRate("TruncateRate", cfg.TruncateRate)
+	checkFaultRate("CorruptRate", cfg.CorruptRate)
+	if cfg.MaxTruncate < 0 {
+		panic("wiretest: negative MaxTruncate")
+	}
+	if cfg.QueueCap < 0 {
+		panic("wiretest: negative QueueCap")
+	}
+}
+
+func checkFaultRate(name string, r float64) {
+	if math.IsNaN(r) || r < 0 || r > 1 {
+		panic(fmt.Sprintf("wiretest: %s must be in [0, 1]", name))
+	}
+}
+
+// PacketStats records UDP routing and fault counters observed on a [Net].
+type PacketStats struct {
+	Sent         uint64
+	Delivered    uint64
+	Partitioned  uint64
+	Dropped      uint64
+	QueueDropped uint64
+	Duplicated   uint64
+	Reordered    uint64
+	Truncated    uint64
+	Corrupted    uint64
+}
+
+// StreamConfig configures ranges and probabilities used by [StreamListener] to
+// draw deterministic per-connection [StreamFault] values.
+type StreamConfig struct {
+	MinDelay          time.Duration
+	MaxDelay          time.Duration
+	MaxJitter         time.Duration
+	MinSegment        int
+	MaxSegment        int
+	DisconnectRate    float64
+	MinDisconnectByte int64
+	MaxDisconnectByte int64
+	ResetRate         float64
+	Direction         Direction
+	ReadBufferSize    int
+}
+
+func validateStreamConfig(cfg StreamConfig) {
+	if cfg.MinDelay < 0 || cfg.MaxDelay < 0 {
+		panic("wiretest: negative stream Delay")
+	}
+	if cfg.MaxDelay > 0 && cfg.MaxDelay < cfg.MinDelay {
+		panic("wiretest: stream MaxDelay < MinDelay")
+	}
+	if cfg.MaxJitter < 0 {
+		panic("wiretest: negative stream MaxJitter")
+	}
+	if cfg.MinSegment < 0 || cfg.MaxSegment < 0 {
+		panic("wiretest: negative stream Segment")
+	}
+	if cfg.MaxSegment > 0 && cfg.MinSegment > cfg.MaxSegment {
+		panic("wiretest: stream MinSegment > MaxSegment")
+	}
+	checkFaultRate("DisconnectRate", cfg.DisconnectRate)
+	checkFaultRate("ResetRate", cfg.ResetRate)
+	if cfg.MinDisconnectByte < 0 || cfg.MaxDisconnectByte < 0 {
+		panic("wiretest: negative stream DisconnectByte")
+	}
+	if cfg.MaxDisconnectByte > 0 && cfg.MinDisconnectByte > cfg.MaxDisconnectByte {
+		panic("wiretest: stream MinDisconnectByte > MaxDisconnectByte")
+	}
+	if !cfg.Direction.valid() {
+		panic("wiretest: invalid stream Direction")
+	}
+}
+
+// StreamStats records TCP connection and fault counters on a [Net] or
+// [StreamListener].
+type StreamStats struct {
+	Accepted       uint64
+	Dialed         uint64
+	Partitioned    uint64
+	SegmentedConns uint64
+	DelayedConns   uint64
+	Disconnects    uint64
+	Resets         uint64
+}
+
+type linkKey struct {
+	from netip.AddrPort
+	to   netip.AddrPort
+}
+
+type inFlightPacket struct {
+	deliverAt time.Time
+	seq       uint64
+	link      linkKey
+	linkSeq   uint64
+	isDup     bool
+	fromAP    netip.AddrPort
+	from      *net.UDPAddr
+	to        netip.AddrPort
+	data      []byte
+}
+
+type packetHeap []inFlightPacket
+
+func (h packetHeap) Len() int { return len(h) }
+
+func (h packetHeap) Less(i, j int) bool {
+	if !h[i].deliverAt.Equal(h[j].deliverAt) {
+		return h[i].deliverAt.Before(h[j].deliverAt)
+	}
+	return h[i].seq < h[j].seq
+}
+
+func (h packetHeap) Swap(i, j int) { h[i], h[j] = h[j], h[i] }
+
+func (h *packetHeap) Push(x any) {
+	*h = append(*h, x.(inFlightPacket))
+}
+
+func (h *packetHeap) Pop() any {
+	old := *h
+	n := len(old)
+	item := old[n-1]
+	old[n-1] = inFlightPacket{}
+	*h = old[:n-1]
+	return item
+}
+
+type activeStream struct {
+	cliAP      netip.AddrPort
+	srvAP      netip.AddrPort
+	cliToSrv   *pipeHalf
+	srvToCli   *pipeHalf
+	srvConn    *PipeConn
+	cliConn    *PipeConn
+	srvWrapped net.Conn
+}
+
+// Net is a deterministic in-memory virtual IPv4 and IPv6 switch for TCP and UDP
+// endpoints, backed by bubble-local channels and timers for [testing/synctest].
+// When used inside a [testing/synctest] bubble, create Net inside that bubble
+// and call [Net.Close] before the bubble exits.
+type Net struct {
+	mu           sync.Mutex
+	seed         uint64
+	pktCfg       PacketConfig
+	streamCfg    StreamConfig
+	closed       bool
+	closedCh     chan struct{}
+	schedWake    chan struct{}
+	partWake     chan struct{}
+	schedStarted bool
+	wg           sync.WaitGroup
+
+	nextTCPPort int
+	nextUDPPort int
+
+	tcpListeners   map[netip.AddrPort]*StreamListener
+	tcpClientPorts map[netip.AddrPort]bool
+	udpEndpoints   map[netip.AddrPort]*PacketEndpoint
+
+	streams map[*PipeConn]*activeStream
+
+	partitions map[linkKey]bool
+	isolated   map[netip.AddrPort]bool
+
+	linkRNGs   map[linkKey]*rand.Rand
+	linkSeq    map[linkKey]uint64
+	maxDeliv   map[linkKey]uint64
+	enqueueSeq uint64
+	inflight   packetHeap
+
+	pktStats    PacketStats
+	streamStats StreamStats
+}
+
+// NewNet returns an open [Net] seeded with seed and zero-fault default packet
+// and stream configurations.
+func NewNet(seed uint64) *Net {
+	return &Net{
+		seed:           seed,
+		closedCh:       make(chan struct{}),
+		schedWake:      make(chan struct{}),
+		partWake:       make(chan struct{}),
+		nextTCPPort:    firstEphemeralPort,
+		nextUDPPort:    firstEphemeralPort,
+		tcpListeners:   make(map[netip.AddrPort]*StreamListener),
+		tcpClientPorts: make(map[netip.AddrPort]bool),
+		udpEndpoints:   make(map[netip.AddrPort]*PacketEndpoint),
+		streams:        make(map[*PipeConn]*activeStream),
+		partitions:     make(map[linkKey]bool),
+		isolated:       make(map[netip.AddrPort]bool),
+		linkRNGs:       make(map[linkKey]*rand.Rand),
+		linkSeq:        make(map[linkKey]uint64),
+		maxDeliv:       make(map[linkKey]uint64),
+	}
+}
+
+// SetPacketConfig updates the UDP packet fault configuration applied to future
+// packet sends. It panics if cfg is invalid.
+func (n *Net) SetPacketConfig(cfg PacketConfig) {
+	validatePacketConfig(cfg)
+	n.mu.Lock()
+	n.pktCfg = cfg
+	n.mu.Unlock()
+}
+
+// PacketConfig returns the active [PacketConfig].
+func (n *Net) PacketConfig() PacketConfig {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.pktCfg
+}
+
+// SetStreamConfig updates the default [StreamConfig] for future listeners and
+// propagates cfg to all currently bound [StreamListener] endpoints on n. It
+// panics if cfg is invalid.
+func (n *Net) SetStreamConfig(cfg StreamConfig) {
+	validateStreamConfig(cfg)
+	n.mu.Lock()
+	n.streamCfg = cfg
+	for _, ln := range n.tcpListeners {
+		ln.setConfigValidated(cfg)
+	}
+	n.mu.Unlock()
+}
+
+// StreamConfig returns the active default [StreamConfig].
+func (n *Net) StreamConfig() StreamConfig {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.streamCfg
+}
+
+// Listen binds a TCP [StreamListener] at address on n. Supported network values
+// are "tcp", "tcp4", and "tcp6". Passing port 0 or an empty port allocates a
+// deterministic ephemeral port. An empty or unspecified host normalizes to
+// 127.0.0.1, or ::1 for "tcp6". If address is already in use by an open TCP
+// listener or active TCP client, Listen returns a [*net.OpError] that wraps
+// [syscall.EADDRINUSE].
+func (n *Net) Listen(network, address string) (*StreamListener, error) {
+	fam, ok := parseNetFamily(network, "tcp")
+	if !ok {
+		return nil, &net.OpError{Op: "listen", Net: network, Err: net.UnknownNetworkError(network)}
+	}
+	ip, port, err := parseVirtualHostPort(address, fam, true, false)
+	if err != nil {
+		return nil, &net.OpError{Op: "listen", Net: "tcp", Err: err}
+	}
+
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.closed {
+		return nil, &net.OpError{Op: "listen", Net: "tcp", Err: net.ErrClosed}
+	}
+	if port == 0 {
+		p, ok := n.allocTCPPortLocked(ip)
+		if !ok {
+			return nil, &net.OpError{Op: "listen", Net: "tcp", Err: syscall.EADDRINUSE}
+		}
+		port = p
+	}
+	ap := netip.AddrPortFrom(ip, uint16(port))
+	tcpAddr := tcpAddrFromAddrPort(ap)
+	if n.tcpPortInUseLocked(ap) {
+		return nil, &net.OpError{Op: "listen", Net: "tcp", Addr: cloneTCPAddr(tcpAddr), Err: syscall.EADDRINUSE}
+	}
+
+	subSeed := hashAddrPort(n.seed^0x5443505f4c495354, ap)
+	ln := newStreamListener(subSeed, n.streamCfg, n, ap, tcpAddr)
+	n.tcpListeners[ap] = ln
+	return ln, nil
+}
+
+// MustListen calls [Net.Listen] and panics if binding fails.
+func (n *Net) MustListen(network, address string) *StreamListener {
+	ln, err := n.Listen(network, address)
+	if err != nil {
+		panic("wiretest: " + err.Error())
+	}
+	return ln
+}
+
+// ListenPacket binds an unconnected UDP [PacketEndpoint] at address on n.
+// Supported network values are "udp", "udp4", and "udp6". Passing port 0 or an
+// empty port allocates a deterministic ephemeral port. An empty or unspecified
+// host normalizes to 127.0.0.1, or ::1 for "udp6". If address is already in use
+// by an open UDP endpoint, ListenPacket returns a [*net.OpError] that wraps
+// [syscall.EADDRINUSE].
+func (n *Net) ListenPacket(network, address string) (*PacketEndpoint, error) {
+	fam, ok := parseNetFamily(network, "udp")
+	if !ok {
+		return nil, &net.OpError{Op: "listen", Net: network, Err: net.UnknownNetworkError(network)}
+	}
+	ip, port, err := parseVirtualHostPort(address, fam, true, false)
+	if err != nil {
+		return nil, &net.OpError{Op: "listen", Net: "udp", Err: err}
+	}
+
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.closed {
+		return nil, &net.OpError{Op: "listen", Net: "udp", Err: net.ErrClosed}
+	}
+	return n.bindUDPLocked("listen", ip, port, netip.AddrPort{}, false)
+}
+
+// MustListenPacket calls [Net.ListenPacket] and panics if binding fails.
+func (n *Net) MustListenPacket(network, address string) *PacketEndpoint {
+	ep, err := n.ListenPacket(network, address)
+	if err != nil {
+		panic("wiretest: " + err.Error())
+	}
+	return ep
+}
+
+// Dial connects to address on network with [context.Background].
+func (n *Net) Dial(network, address string) (net.Conn, error) {
+	return n.DialFromContext(context.Background(), network, "", address)
+}
+
+// DialContext connects to address on network with ctx and a loopback local
+// address that matches the remote address family.
+func (n *Net) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	return n.DialFromContext(ctx, network, "", address)
+}
+
+// DialFromContext connects from localAddr to remoteAddr on network. Supported
+// network values are "tcp", "tcp4", "tcp6", "udp", "udp4", and "udp6". When
+// localAddr is empty, it defaults to 127.0.0.1:0 for IPv4 destinations and
+// [::1]:0 for IPv6 destinations.
+func (n *Net) DialFromContext(ctx context.Context, network, localAddr, remoteAddr string) (net.Conn, error) {
+	if ctx == nil {
+		panic("wiretest: nil Context")
+	}
+	if fam, ok := parseNetFamily(network, "tcp"); ok {
+		return n.dialTCP(ctx, fam, localAddr, remoteAddr)
+	}
+	if fam, ok := parseNetFamily(network, "udp"); ok {
+		return n.dialUDP(ctx, fam, localAddr, remoteAddr)
+	}
+	return nil, &net.OpError{Op: "dial", Net: network, Err: net.UnknownNetworkError(network)}
+}
+
+func (n *Net) dialUDP(ctx context.Context, fam addrFamily, localAddr, remoteAddr string) (net.Conn, error) {
+	remIP, remPort, err := parseVirtualHostPort(remoteAddr, fam, false, false)
+	if err != nil {
+		return nil, &net.OpError{Op: "dial", Net: "udp", Err: err}
+	}
+	remoteAP := netip.AddrPortFrom(remIP, uint16(remPort))
+	remoteUDP := udpAddrFromAddrPort(remoteAP)
+
+	var locIP netip.Addr
+	var locPort int
+	if localAddr == "" {
+		locIP = defaultLoopbackFor(remIP)
+	} else {
+		locIP, locPort, err = parseVirtualHostPort(localAddr, fam, true, remIP.Is6())
+		if err != nil {
+			return nil, &net.OpError{Op: "dial", Net: "udp", Addr: cloneUDPAddr(remoteUDP), Err: err}
+		}
+		if locIP.Is6() != remIP.Is6() {
+			return nil, &net.OpError{
+				Op:   "dial",
+				Net:  "udp",
+				Addr: cloneUDPAddr(remoteUDP),
+				Err:  net.InvalidAddrError("mismatched local and remote address families"),
+			}
+		}
+	}
+
+	if err := ctx.Err(); err != nil {
+		return nil, &net.OpError{Op: "dial", Net: "udp", Addr: cloneUDPAddr(remoteUDP), Err: err}
+	}
+
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.closed {
+		return nil, &net.OpError{Op: "dial", Net: "udp", Addr: cloneUDPAddr(remoteUDP), Err: net.ErrClosed}
+	}
+	return n.bindUDPLocked("dial", locIP, locPort, remoteAP, true)
+}
+
+func (n *Net) dialTCP(ctx context.Context, fam addrFamily, localAddr, remoteAddr string) (net.Conn, error) {
+	remIP, remPort, err := parseVirtualHostPort(remoteAddr, fam, false, false)
+	if err != nil {
+		return nil, &net.OpError{Op: "dial", Net: "tcp", Err: err}
+	}
+	remoteAP := netip.AddrPortFrom(remIP, uint16(remPort))
+	remoteTCP := tcpAddrFromAddrPort(remoteAP)
+
+	var locIP netip.Addr
+	var locPort int
+	if localAddr == "" {
+		locIP = defaultLoopbackFor(remIP)
+	} else {
+		locIP, locPort, err = parseVirtualHostPort(localAddr, fam, true, remIP.Is6())
+		if err != nil {
+			return nil, &net.OpError{Op: "dial", Net: "tcp", Addr: cloneTCPAddr(remoteTCP), Err: err}
+		}
+		if locIP.Is6() != remIP.Is6() {
+			return nil, &net.OpError{
+				Op:   "dial",
+				Net:  "tcp",
+				Addr: cloneTCPAddr(remoteTCP),
+				Err:  net.InvalidAddrError("mismatched local and remote address families"),
+			}
+		}
+	}
+
+	n.mu.Lock()
+	if n.closed {
+		n.mu.Unlock()
+		return nil, &net.OpError{Op: "dial", Net: "tcp", Addr: cloneTCPAddr(remoteTCP), Err: net.ErrClosed}
+	}
+	if err := ctx.Err(); err != nil {
+		n.mu.Unlock()
+		return nil, &net.OpError{Op: "dial", Net: "tcp", Addr: cloneTCPAddr(remoteTCP), Err: err}
+	}
+
+	if locPort == 0 {
+		p, ok := n.allocTCPPortLocked(locIP)
+		if !ok {
+			n.mu.Unlock()
+			return nil, &net.OpError{Op: "dial", Net: "tcp", Addr: cloneTCPAddr(remoteTCP), Err: syscall.EADDRINUSE}
+		}
+		locPort = p
+	}
+	localAP := netip.AddrPortFrom(locIP, uint16(locPort))
+	localTCP := tcpAddrFromAddrPort(localAP)
+	if n.tcpPortInUseLocked(localAP) {
+		n.mu.Unlock()
+		return nil, &net.OpError{
+			Op:     "dial",
+			Net:    "tcp",
+			Source: cloneTCPAddr(localTCP),
+			Addr:   cloneTCPAddr(remoteTCP),
+			Err:    syscall.EADDRINUSE,
+		}
+	}
+	n.tcpClientPorts[localAP] = true
+
+	for n.isBlockedLocked(localAP, remoteAP) || n.isBlockedLocked(remoteAP, localAP) {
+		if err := ctx.Err(); err != nil {
+			delete(n.tcpClientPorts, localAP)
+			n.recordTCPPartitionedLocked(remoteAP)
+			n.mu.Unlock()
+			return nil, &net.OpError{
+				Op:     "dial",
+				Net:    "tcp",
+				Source: cloneTCPAddr(localTCP),
+				Addr:   cloneTCPAddr(remoteTCP),
+				Err:    err,
+			}
+		}
+		wake := n.partWake
+		closedCh := n.closedCh
+		n.mu.Unlock()
+
+		select {
+		case <-wake:
+		case <-closedCh:
+			n.releaseTCPClientPort(localAP)
+			return nil, &net.OpError{
+				Op:     "dial",
+				Net:    "tcp",
+				Source: cloneTCPAddr(localTCP),
+				Addr:   cloneTCPAddr(remoteTCP),
+				Err:    net.ErrClosed,
+			}
+		case <-ctx.Done():
+			n.mu.Lock()
+			delete(n.tcpClientPorts, localAP)
+			n.recordTCPPartitionedLocked(remoteAP)
+			n.mu.Unlock()
+			return nil, &net.OpError{
+				Op:     "dial",
+				Net:    "tcp",
+				Source: cloneTCPAddr(localTCP),
+				Addr:   cloneTCPAddr(remoteTCP),
+				Err:    ctx.Err(),
+			}
+		}
+
+		n.mu.Lock()
+		if n.closed {
+			delete(n.tcpClientPorts, localAP)
+			n.mu.Unlock()
+			return nil, &net.OpError{
+				Op:     "dial",
+				Net:    "tcp",
+				Source: cloneTCPAddr(localTCP),
+				Addr:   cloneTCPAddr(remoteTCP),
+				Err:    net.ErrClosed,
+			}
+		}
+	}
+
+	if err := ctx.Err(); err != nil {
+		delete(n.tcpClientPorts, localAP)
+		n.mu.Unlock()
+		return nil, &net.OpError{
+			Op:     "dial",
+			Net:    "tcp",
+			Source: cloneTCPAddr(localTCP),
+			Addr:   cloneTCPAddr(remoteTCP),
+			Err:    err,
+		}
+	}
+
+	ln := n.tcpListeners[remoteAP]
+	if ln == nil || ln.isClosed() {
+		delete(n.tcpClientPorts, localAP)
+		n.mu.Unlock()
+		return nil, &net.OpError{
+			Op:     "dial",
+			Net:    "tcp",
+			Source: cloneTCPAddr(localTCP),
+			Addr:   cloneTCPAddr(remoteTCP),
+			Err:    syscall.ECONNREFUSED,
+		}
+	}
+
+	bufSize := int(ln.pipe.bufSize.Load())
+	var srvConn, cliConn *PipeConn
+	srvConn, cliConn = newAddressedPipePair(bufSize, remoteTCP, localTCP, func() {
+		n.removeStream(srvConn, localAP)
+	})
+	st := &activeStream{
+		cliAP:    localAP,
+		srvAP:    remoteAP,
+		cliToSrv: cliConn.w,
+		srvToCli: srvConn.w,
+		srvConn:  srvConn,
+		cliConn:  cliConn,
+	}
+	n.streams[srvConn] = st
+	st.cliToSrv.setBlocked(n.isBlockedLocked(localAP, remoteAP))
+	st.srvToCli.setBlocked(n.isBlockedLocked(remoteAP, localAP))
+
+	acceptCh := ln.pipe.accept
+	lnClosed := ln.pipe.closed
+	netClosed := n.closedCh
+	n.mu.Unlock()
+
+	var dialErr error
+	select {
+	case acceptCh <- srvConn:
+		n.recordTCPDialed(ln)
+		return cliConn, nil
+	case <-lnClosed:
+		dialErr = syscall.ECONNREFUSED
+	case <-netClosed:
+		dialErr = net.ErrClosed
+	case <-ctx.Done():
+		dialErr = ctx.Err()
+	}
+	_ = srvConn.Close()
+	_ = cliConn.Close()
+	return nil, &net.OpError{
+		Op:     "dial",
+		Net:    "tcp",
+		Source: cloneTCPAddr(localTCP),
+		Addr:   cloneTCPAddr(remoteTCP),
+		Err:    dialErr,
+	}
+}
+
+func (n *Net) tcpPortInUseLocked(ap netip.AddrPort) bool {
+	if ln, ok := n.tcpListeners[ap]; ok && !ln.isClosed() {
+		return true
+	}
+	return n.tcpClientPorts[ap]
+}
+
+func (n *Net) allocTCPPortLocked(ip netip.Addr) (int, bool) {
+	for range lastEphemeralPort - firstEphemeralPort + 1 {
+		p := n.nextTCPPort
+		n.nextTCPPort++
+		if n.nextTCPPort > lastEphemeralPort {
+			n.nextTCPPort = firstEphemeralPort
+		}
+		ap := netip.AddrPortFrom(ip, uint16(p))
+		if !n.tcpPortInUseLocked(ap) {
+			return p, true
+		}
+	}
+	return 0, false
+}
+
+func (n *Net) allocUDPPortLocked(ip netip.Addr) (int, bool) {
+	for range lastEphemeralPort - firstEphemeralPort + 1 {
+		p := n.nextUDPPort
+		n.nextUDPPort++
+		if n.nextUDPPort > lastEphemeralPort {
+			n.nextUDPPort = firstEphemeralPort
+		}
+		ap := netip.AddrPortFrom(ip, uint16(p))
+		if ep, ok := n.udpEndpoints[ap]; !ok || ep.closed {
+			return p, true
+		}
+	}
+	return 0, false
+}
+
+func (n *Net) bindUDPLocked(op string, ip netip.Addr, port int, remoteAP netip.AddrPort, connected bool) (*PacketEndpoint, error) {
+	var remoteAddr *net.UDPAddr
+	if connected {
+		remoteAddr = udpAddrFromAddrPort(remoteAP)
+	}
+	if port == 0 {
+		p, ok := n.allocUDPPortLocked(ip)
+		if !ok {
+			return nil, &net.OpError{Op: op, Net: "udp", Addr: cloneUDPAddrIfNonNil(remoteAddr), Err: syscall.EADDRINUSE}
+		}
+		port = p
+	}
+	ap := netip.AddrPortFrom(ip, uint16(port))
+	localAddr := udpAddrFromAddrPort(ap)
+	if existing, ok := n.udpEndpoints[ap]; ok && !existing.closed {
+		if connected {
+			return nil, &net.OpError{Op: op, Net: "udp", Source: cloneUDPAddr(localAddr), Addr: cloneUDPAddr(remoteAddr), Err: syscall.EADDRINUSE}
+		}
+		return nil, &net.OpError{Op: op, Net: "udp", Addr: cloneUDPAddr(localAddr), Err: syscall.EADDRINUSE}
+	}
+	ep := &PacketEndpoint{
+		net:        n,
+		ap:         ap,
+		localAddr:  localAddr,
+		remoteAP:   remoteAP,
+		remoteAddr: remoteAddr,
+		connected:  connected,
+		closedCh:   make(chan struct{}),
+		readable:   make(chan struct{}),
+		readWake:   make(chan struct{}),
+	}
+	n.udpEndpoints[ap] = ep
+	return ep, nil
+}
+
+func (n *Net) releaseTCPClientPort(ap netip.AddrPort) {
+	n.mu.Lock()
+	delete(n.tcpClientPorts, ap)
+	n.mu.Unlock()
+}
+
+func (n *Net) removeStream(srvConn *PipeConn, localAP netip.AddrPort) {
+	n.mu.Lock()
+	delete(n.streams, srvConn)
+	delete(n.tcpClientPorts, localAP)
+	n.mu.Unlock()
+}
+
+func (n *Net) recordTCPPartitionedLocked(remoteAP netip.AddrPort) {
+	n.streamStats.Partitioned++
+	if ln := n.tcpListeners[remoteAP]; ln != nil {
+		ln.mu.Lock()
+		ln.stats.Partitioned++
+		ln.mu.Unlock()
+	}
+}
+
+func (n *Net) recordTCPDialed(ln *StreamListener) {
+	n.mu.Lock()
+	n.streamStats.Dialed++
+	ln.mu.Lock()
+	ln.stats.Dialed++
+	ln.mu.Unlock()
+	n.mu.Unlock()
+}
+
+func (n *Net) registerAcceptedStream(raw net.Conn, wrapped *FaultConn, fault StreamFault) bool {
+	n.mu.Lock()
+	if n.closed {
+		n.mu.Unlock()
+		return false
+	}
+	n.streamStats.Accepted++
+	if fault.MaxSegment > 0 {
+		n.streamStats.SegmentedConns++
+	}
+	if fault.Delay > 0 || fault.Jitter > 0 {
+		n.streamStats.DelayedConns++
+	}
+	if fault.DisconnectAfterBytes > 0 {
+		n.streamStats.Disconnects++
+		if fault.ResetOnDisconnect {
+			n.streamStats.Resets++
+		}
+	}
+	if wrapped != nil {
+		if pc, ok := raw.(*PipeConn); ok {
+			if st := n.streams[pc]; st != nil {
+				st.srvWrapped = wrapped
+			}
+		}
+	}
+	n.mu.Unlock()
+	return true
+}
+
+func (n *Net) unregisterListener(ln *StreamListener) {
+	n.mu.Lock()
+	if n.tcpListeners[ln.ap] == ln {
+		delete(n.tcpListeners, ln.ap)
+	}
+	n.mu.Unlock()
+}
+
+// SetPartition blocks or unblocks directed UDP and TCP traffic from one
+// endpoint or host to another without changing the reverse direction. Pass a
+// [*net.UDPAddr], [*net.TCPAddr], or host:port [net.Addr] to match one ip:port.
+// Pass port 0 or a [*net.IPAddr] to match all ports on that virtual IP.
+// SetPartition panics if from or to is nil or invalid.
+func (n *Net) SetPartition(from, to net.Addr, blocked bool) {
+	fromSel, ok1 := parsePartitionSelector(from)
+	toSel, ok2 := parsePartitionSelector(to)
+	if !ok1 || !ok2 {
+		panic(fmt.Sprintf("wiretest: SetPartition requires valid addresses, got (%v, %v)", from, to))
+	}
+	lk := linkKey{from: fromSel, to: toSel}
+	n.mu.Lock()
+	if blocked {
+		n.partitions[lk] = true
+	} else {
+		delete(n.partitions, lk)
+	}
+	n.syncActiveStreamsLocked()
+	if !blocked {
+		notifyChan(&n.partWake)
+	}
+	n.mu.Unlock()
+}
+
+// Isolate blocks or unblocks all inbound and outbound UDP and TCP traffic
+// involving addr. Passing port 0 or [*net.IPAddr] isolates the entire virtual
+// host IP. Isolate panics if addr is nil or invalid.
+func (n *Net) Isolate(addr net.Addr, blocked bool) {
+	sel, ok := parsePartitionSelector(addr)
+	if !ok {
+		panic(fmt.Sprintf("wiretest: Isolate requires valid address, got %v", addr))
+	}
+	n.mu.Lock()
+	if blocked {
+		n.isolated[sel] = true
+	} else {
+		delete(n.isolated, sel)
+	}
+	n.syncActiveStreamsLocked()
+	if !blocked {
+		notifyChan(&n.partWake)
+	}
+	n.mu.Unlock()
+}
+
+// HealAll clears all directional [Net.SetPartition] and bidirectional
+// [Net.Isolate] rules, unblocks all active TCP streams, and wakes blocked TCP
+// dials.
+func (n *Net) HealAll() {
+	n.mu.Lock()
+	clear(n.partitions)
+	clear(n.isolated)
+	for _, st := range n.streams {
+		st.cliToSrv.setBlocked(false)
+		st.srvToCli.setBlocked(false)
+	}
+	notifyChan(&n.partWake)
+	n.mu.Unlock()
+}
+
+func (n *Net) syncActiveStreamsLocked() {
+	for _, st := range n.streams {
+		st.cliToSrv.setBlocked(n.isBlockedLocked(st.cliAP, st.srvAP))
+		st.srvToCli.setBlocked(n.isBlockedLocked(st.srvAP, st.cliAP))
+	}
+}
+
+func (n *Net) isBlockedLocked(from, to netip.AddrPort) bool {
+	if len(n.isolated) > 0 {
+		fromHost := netip.AddrPortFrom(from.Addr(), 0)
+		toHost := netip.AddrPortFrom(to.Addr(), 0)
+		if n.isolated[from] || n.isolated[fromHost] || n.isolated[to] || n.isolated[toHost] {
+			return true
+		}
+	}
+	if len(n.partitions) > 0 {
+		fromHost := netip.AddrPortFrom(from.Addr(), 0)
+		toHost := netip.AddrPortFrom(to.Addr(), 0)
+		if n.partitions[linkKey{from: from, to: to}] ||
+			n.partitions[linkKey{from: fromHost, to: to}] ||
+			n.partitions[linkKey{from: from, to: toHost}] ||
+			n.partitions[linkKey{from: fromHost, to: toHost}] {
+			return true
+		}
+	}
+	return false
+}
+
+// PacketStats returns a snapshot of UDP routing and fault counters on n.
+func (n *Net) PacketStats() PacketStats {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if !n.closed {
+		n.flushDueLocked(time.Now())
+	}
+	return n.pktStats
+}
+
+// StreamStats returns a snapshot of TCP connection and fault counters on n.
+func (n *Net) StreamStats() StreamStats {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.streamStats
+}
+
+// InFlightPackets returns the number of scheduled UDP datagrams currently in
+// flight on n.
+func (n *Net) InFlightPackets() int {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if !n.closed {
+		n.flushDueLocked(time.Now())
+	}
+	return len(n.inflight)
+}
+
+// Close shuts down n, discards in-flight UDP packets, closes all bound UDP
+// endpoints, TCP listeners, and active TCP connections, wakes blocked dials and
+// reads, and waits for the packet scheduler goroutine to exit. Close is
+// idempotent.
+func (n *Net) Close() error {
+	var lns []*StreamListener
+	var streams []*activeStream
+
+	n.mu.Lock()
+	if !n.closed {
+		n.closed = true
+		n.inflight = nil
+		close(n.closedCh)
+		eps := make([]*PacketEndpoint, 0, len(n.udpEndpoints))
+		for _, ep := range n.udpEndpoints {
+			eps = append(eps, ep)
+		}
+		for _, ep := range eps {
+			ep.closeLocked()
+		}
+		lns = make([]*StreamListener, 0, len(n.tcpListeners))
+		for _, ln := range n.tcpListeners {
+			lns = append(lns, ln)
+		}
+		clear(n.tcpListeners)
+		streams = make([]*activeStream, 0, len(n.streams))
+		for _, st := range n.streams {
+			streams = append(streams, st)
+		}
+		clear(n.streams)
+		clear(n.tcpClientPorts)
+	}
+	n.mu.Unlock()
+
+	for _, ln := range lns {
+		_ = ln.pipe.Close()
+	}
+	for _, st := range streams {
+		if st.srvWrapped != nil {
+			_ = st.srvWrapped.Close()
+		}
+		_ = st.srvConn.Close()
+		_ = st.cliConn.Close()
+	}
+	n.wg.Wait()
+	return nil
+}
+
+func (n *Net) runScheduler() {
+	defer n.wg.Done()
+	for {
+		n.mu.Lock()
+		if n.closed {
+			n.mu.Unlock()
+			return
+		}
+		now := time.Now()
+		n.flushDueLocked(now)
+		if len(n.inflight) == 0 {
+			wake := n.schedWake
+			closedCh := n.closedCh
+			n.mu.Unlock()
+			select {
+			case <-wake:
+				continue
+			case <-closedCh:
+				return
+			}
+		}
+		wait := n.inflight[0].deliverAt.Sub(now)
+		wake := n.schedWake
+		closedCh := n.closedCh
+		n.mu.Unlock()
+
+		timer := time.NewTimer(wait)
+		select {
+		case <-timer.C:
+		case <-wake:
+			timer.Stop()
+		case <-closedCh:
+			timer.Stop()
+			return
+		}
+	}
+}
+
+func (n *Net) flushDueLocked(now time.Time) {
+	for len(n.inflight) > 0 && !n.inflight[0].deliverAt.After(now) {
+		pkt := heap.Pop(&n.inflight).(inFlightPacket)
+		n.deliverLocked(pkt)
+	}
+}
+
+func (n *Net) deliverLocked(pkt inFlightPacket) {
+	dst, ok := n.udpEndpoints[pkt.to]
+	if !ok || dst.closed {
+		return
+	}
+	if dst.connected && dst.remoteAP != pkt.fromAP {
+		return
+	}
+	qCap := n.pktCfg.QueueCap
+	if qCap <= 0 {
+		qCap = DefaultPacketQueueCap
+	}
+	if len(dst.queue) >= qCap {
+		n.pktStats.QueueDropped++
+		n.pktStats.Dropped++
+		return
+	}
+	if !pkt.isDup {
+		if prevMax := n.maxDeliv[pkt.link]; pkt.linkSeq < prevMax {
+			n.pktStats.Reordered++
+		} else if pkt.linkSeq > prevMax {
+			n.maxDeliv[pkt.link] = pkt.linkSeq
+		}
+	}
+	dst.queue = append(dst.queue, datagram{
+		data: pkt.data,
+		from: pkt.from,
+	})
+	n.pktStats.Delivered++
+	notifyChan(&dst.readable)
+}
+
+func (n *Net) rngForLinkLocked(lk linkKey) *rand.Rand {
+	if rng, ok := n.linkRNGs[lk]; ok {
+		return rng
+	}
+	hFrom := hashAddrPort(n.seed^0x5544505f46524f4d, lk.from)
+	hTo := hashAddrPort(n.seed^0x5544505f44455354, lk.to)
+	s1 := splitMix64(hFrom ^ (hTo << 1))
+	s2 := splitMix64(hTo ^ (hFrom << 1) ^ 0x9e3779b97f4a7c15)
+	rng := rand.New(rand.NewPCG(s1, s2))
+	n.linkRNGs[lk] = rng
+	return rng
+}
+
+func hashAddrPort(seed uint64, ap netip.AddrPort) uint64 {
+	a16 := ap.Addr().As16()
+	lo := binary.LittleEndian.Uint64(a16[:8])
+	hi := binary.LittleEndian.Uint64(a16[8:])
+	h := splitMix64(seed ^ lo)
+	h = splitMix64(h ^ hi)
+	h = splitMix64(h ^ uint64(ap.Port()))
+	return h
+}
+
+func splitMix64(z uint64) uint64 {
+	z += 0x9e3779b97f4a7c15
+	z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+	z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+	return z ^ (z >> 31)
+}
+
+// PacketEndpoint is an in-memory UDP endpoint bound on a [Net] that implements
+// [net.PacketConn] and [net.Conn].
+type PacketEndpoint struct {
+	net           *Net
+	ap            netip.AddrPort
+	localAddr     *net.UDPAddr
+	remoteAP      netip.AddrPort
+	remoteAddr    *net.UDPAddr
+	connected     bool
+	closed        bool
+	closedCh      chan struct{}
+	queue         []datagram
+	readable      chan struct{}
+	readWake      chan struct{}
+	readDeadline  time.Time
+	writeDeadline time.Time
+}
+
+// LocalAddr returns a cloned [*net.UDPAddr] for the bound endpoint.
+func (e *PacketEndpoint) LocalAddr() net.Addr {
+	return cloneUDPAddr(e.localAddr)
+}
+
+// RemoteAddr returns a cloned [*net.UDPAddr] when connected via [Net.Dial], or
+// nil when bound via [Net.ListenPacket].
+func (e *PacketEndpoint) RemoteAddr() net.Addr {
+	if !e.connected {
+		return nil
+	}
+	return cloneUDPAddr(e.remoteAddr)
+}
+
+// Read receives the next delivered datagram into b.
+func (e *PacketEndpoint) Read(b []byte) (int, error) {
+	n, _, err := e.ReadFrom(b)
+	return n, err
+}
+
+// Write sends b to the connected remote UDP address. If e is unconnected, Write
+// returns a [*net.OpError] that wraps [syscall.EDESTADDRREQ].
+func (e *PacketEndpoint) Write(b []byte) (int, error) {
+	if !e.connected {
+		return 0, &net.OpError{
+			Op:     "write",
+			Net:    "udp",
+			Source: cloneUDPAddr(e.localAddr),
+			Err:    syscall.EDESTADDRREQ,
+		}
+	}
+	return e.WriteTo(b, e.remoteAddr)
+}
+
+// TryReadFrom pops one delivered datagram from e's receive queue without
+// blocking or consulting deadlines. It returns ok=false when the queue is empty
+// or e is closed.
+func (e *PacketEndpoint) TryReadFrom(p []byte) (n int, addr net.Addr, ok bool) {
+	vn := e.net
+	vn.mu.Lock()
+	if !e.closed && !vn.closed {
+		vn.flushDueLocked(time.Now())
+	}
+	if e.closed || vn.closed || len(e.queue) == 0 {
+		vn.mu.Unlock()
+		return 0, nil, false
+	}
+	msg := e.queue[0]
+	e.queue[0] = datagram{}
+	e.queue = e.queue[1:]
+	if len(e.queue) == 0 {
+		e.queue = nil
+	}
+	vn.mu.Unlock()
+	return copy(p, msg.data), cloneUDPAddr(msg.from), true
+}
+
+// ReadFrom waits for and copies the next delivered datagram into p.
+func (e *PacketEndpoint) ReadFrom(p []byte) (int, net.Addr, error) {
+	vn := e.net
+	for {
+		vn.mu.Lock()
+		if e.closed || vn.closed {
+			vn.mu.Unlock()
+			return 0, nil, &net.OpError{
+				Op:     "read",
+				Net:    "udp",
+				Source: cloneUDPAddr(e.localAddr),
+				Addr:   cloneUDPAddrIfNonNil(e.remoteAddr),
+				Err:    net.ErrClosed,
+			}
+		}
+		now := time.Now()
+		if !e.readDeadline.IsZero() && !now.Before(e.readDeadline) {
+			vn.mu.Unlock()
+			return 0, nil, &net.OpError{
+				Op:     "read",
+				Net:    "udp",
+				Source: cloneUDPAddr(e.localAddr),
+				Addr:   cloneUDPAddrIfNonNil(e.remoteAddr),
+				Err:    os.ErrDeadlineExceeded,
+			}
+		}
+		vn.flushDueLocked(now)
+		if len(e.queue) > 0 {
+			msg := e.queue[0]
+			e.queue[0] = datagram{}
+			e.queue = e.queue[1:]
+			if len(e.queue) == 0 {
+				e.queue = nil
+			}
+			vn.mu.Unlock()
+			return copy(p, msg.data), cloneUDPAddr(msg.from), nil
+		}
+		dl := e.readDeadline
+		readable := e.readable
+		wake := e.readWake
+		closedCh := e.closedCh
+		netClosed := vn.closedCh
+		vn.mu.Unlock()
+
+		waitDeadline(dl, closedCh, netClosed, readable, wake)
+	}
+}
+
+// WriteTo schedules p for delivery to addr across the [Net] without blocking
+// for link flight delay.
+func (e *PacketEndpoint) WriteTo(p []byte, addr net.Addr) (int, error) {
+	vn := e.net
+	vn.mu.Lock()
+	if e.closed || vn.closed {
+		vn.mu.Unlock()
+		return 0, &net.OpError{
+			Op:     "write",
+			Net:    "udp",
+			Source: cloneUDPAddr(e.localAddr),
+			Err:    net.ErrClosed,
+		}
+	}
+	now := time.Now()
+	if !e.writeDeadline.IsZero() && !now.Before(e.writeDeadline) {
+		vn.mu.Unlock()
+		return 0, &net.OpError{
+			Op:     "write",
+			Net:    "udp",
+			Source: cloneUDPAddr(e.localAddr),
+			Err:    os.ErrDeadlineExceeded,
+		}
+	}
+	dstAP, ok := resolvePacketDestAddrPort(addr, e.ap.Addr().Is6())
+	if !ok {
+		vn.mu.Unlock()
+		return 0, &net.OpError{
+			Op:     "write",
+			Net:    "udp",
+			Source: cloneUDPAddr(e.localAddr),
+			Err:    net.InvalidAddrError("invalid UDP destination address"),
+		}
+	}
+
+	vn.pktStats.Sent++
+	if vn.isBlockedLocked(e.ap, dstAP) {
+		vn.pktStats.Partitioned++
+		vn.mu.Unlock()
+		return len(p), nil
+	}
+
+	lk := linkKey{from: e.ap, to: dstAP}
+	cfg := vn.pktCfg
+	rng := vn.rngForLinkLocked(lk)
+
+	if cfg.DropRate > 0 && rng.Float64() < cfg.DropRate {
+		vn.pktStats.Dropped++
+		vn.mu.Unlock()
+		return len(p), nil
+	}
+
+	payload := make([]byte, len(p))
+	copy(payload, p)
+
+	if cfg.TruncateRate > 0 && len(payload) > 0 && rng.Float64() < cfg.TruncateRate {
+		if len(payload) == 1 {
+			payload = payload[:0]
+		} else {
+			maxKeep := len(payload) - 1
+			if cfg.MaxTruncate > 0 && cfg.MaxTruncate < maxKeep {
+				maxKeep = cfg.MaxTruncate
+			}
+			keep := 1 + rng.IntN(maxKeep)
+			payload = payload[:keep]
+		}
+		vn.pktStats.Truncated++
+	}
+
+	if cfg.CorruptRate > 0 && len(payload) > 0 && rng.Float64() < cfg.CorruptRate {
+		byteIdx := rng.IntN(len(payload))
+		bitIdx := uint(rng.IntN(8))
+		payload[byteIdx] ^= byte(1 << bitIdx)
+		vn.pktStats.Corrupted++
+	}
+
+	minD := cfg.MinDelay
+	maxD := max(cfg.MaxDelay, minD)
+	delay := minD
+	if span := maxD - minD; span > 0 {
+		delay += time.Duration(rng.Int64N(int64(span) + 1))
+	}
+
+	vn.linkSeq[lk]++
+	lseq := vn.linkSeq[lk]
+
+	prevHead := time.Time{}
+	hadHead := len(vn.inflight) > 0
+	if hadHead {
+		prevHead = vn.inflight[0].deliverAt
+	}
+
+	vn.enqueueSeq++
+	heap.Push(&vn.inflight, inFlightPacket{
+		deliverAt: now.Add(delay),
+		seq:       vn.enqueueSeq,
+		link:      lk,
+		linkSeq:   lseq,
+		isDup:     false,
+		fromAP:    e.ap,
+		from:      cloneUDPAddr(e.localAddr),
+		to:        dstAP,
+		data:      payload,
+	})
+
+	if cfg.DupRate > 0 && rng.Float64() < cfg.DupRate {
+		var extra time.Duration
+		if maxD > 0 {
+			extra = time.Duration(rng.Int64N(int64(maxD)) + 1)
+		}
+		dupDelay := delay
+		if extra > 0 && dupDelay <= math.MaxInt64-extra {
+			dupDelay += extra
+		}
+		dupCopy := make([]byte, len(payload))
+		copy(dupCopy, payload)
+		vn.pktStats.Duplicated++
+		vn.enqueueSeq++
+		heap.Push(&vn.inflight, inFlightPacket{
+			deliverAt: now.Add(dupDelay),
+			seq:       vn.enqueueSeq,
+			link:      lk,
+			linkSeq:   lseq,
+			isDup:     true,
+			fromAP:    e.ap,
+			from:      cloneUDPAddr(e.localAddr),
+			to:        dstAP,
+			data:      dupCopy,
+		})
+	}
+
+	vn.flushDueLocked(now)
+	if len(vn.inflight) > 0 {
+		if !vn.schedStarted {
+			vn.schedStarted = true
+			vn.wg.Add(1)
+			go vn.runScheduler()
+		} else if !hadHead || vn.inflight[0].deliverAt.Before(prevHead) {
+			notifyChan(&vn.schedWake)
+		}
+	}
+	vn.mu.Unlock()
+	return len(p), nil
+}
+
+// Close closes e, unregisters its UDP port on [Net], discards unread queued
+// datagrams, and wakes pending reads with [net.ErrClosed]. Close is idempotent.
+func (e *PacketEndpoint) Close() error {
+	vn := e.net
+	vn.mu.Lock()
+	e.closeLocked()
+	vn.mu.Unlock()
+	return nil
+}
+
+func (e *PacketEndpoint) closeLocked() {
+	if !e.closed {
+		e.closed = true
+		e.queue = nil
+		close(e.closedCh)
+		if e.net.udpEndpoints[e.ap] == e {
+			delete(e.net.udpEndpoints, e.ap)
+		}
+	}
+}
+
+// SetDeadline sets both the read and write deadlines on e.
+func (e *PacketEndpoint) SetDeadline(t time.Time) error {
+	vn := e.net
+	vn.mu.Lock()
+	e.readDeadline = t
+	e.writeDeadline = t
+	notifyChan(&e.readWake)
+	vn.mu.Unlock()
+	return nil
+}
+
+// SetReadDeadline sets the deadline for pending and future reads on e.
+func (e *PacketEndpoint) SetReadDeadline(t time.Time) error {
+	vn := e.net
+	vn.mu.Lock()
+	e.readDeadline = t
+	notifyChan(&e.readWake)
+	vn.mu.Unlock()
+	return nil
+}
+
+// SetWriteDeadline sets the deadline for future writes on e.
+func (e *PacketEndpoint) SetWriteDeadline(t time.Time) error {
+	vn := e.net
+	vn.mu.Lock()
+	e.writeDeadline = t
+	vn.mu.Unlock()
+	return nil
+}
+
+// StreamListener is an in-memory [net.Listener] that draws a deterministic
+// [StreamFault] per accepted connection. It wraps the server connection in a
+// [FaultConn] when any fault is active.
+type StreamListener struct {
+	pipe    *PipeListener
+	net     *Net
+	ap      netip.AddrPort
+	tcpAddr *net.TCPAddr
+	seed    uint64
+
+	mu      sync.Mutex
+	cfg     StreamConfig
+	connSeq uint64
+	faults  []StreamFault
+	stats   StreamStats
+}
+
+// NewStreamListener returns a standalone [StreamListener] not attached to a
+// [Net]. Pair connections using [StreamListener.DialContext] and
+// [StreamListener.Accept].
+func NewStreamListener(seed uint64, cfg StreamConfig) *StreamListener {
+	validateStreamConfig(cfg)
+	return newStreamListener(seed, cfg, nil, netip.AddrPort{}, nil)
+}
+
+func newStreamListener(seed uint64, cfg StreamConfig, vn *Net, ap netip.AddrPort, tcpAddr *net.TCPAddr) *StreamListener {
+	pipe := NewPipeListener()
+	applyStreamBufferSize(pipe, cfg.ReadBufferSize)
+	return &StreamListener{
+		pipe:    pipe,
+		net:     vn,
+		ap:      ap,
+		tcpAddr: cloneTCPAddr(tcpAddr),
+		seed:    seed,
+		cfg:     cfg,
+	}
+}
+
+func applyStreamBufferSize(pipe *PipeListener, readBufSize int) {
+	if readBufSize == 0 {
+		pipe.SetReadBufferSize(DefaultPipeBufferSize)
+		return
+	}
+	pipe.SetReadBufferSize(readBufSize)
+}
+
+func (l *StreamListener) isClosed() bool {
+	select {
+	case <-l.pipe.closed:
+		return true
+	default:
+		return false
+	}
+}
+
+// SetConfig updates the [StreamConfig] applied to future accepted connections.
+// It panics if cfg is invalid.
+func (l *StreamListener) SetConfig(cfg StreamConfig) {
+	validateStreamConfig(cfg)
+	l.setConfigValidated(cfg)
+}
+
+func (l *StreamListener) setConfigValidated(cfg StreamConfig) {
+	l.mu.Lock()
+	l.cfg = cfg
+	applyStreamBufferSize(l.pipe, cfg.ReadBufferSize)
+	l.mu.Unlock()
+}
+
+// Config returns the listener's active [StreamConfig].
+func (l *StreamListener) Config() StreamConfig {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.cfg
+}
+
+// Stats returns a snapshot of connection and fault counters on l.
+func (l *StreamListener) Stats() StreamStats {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.stats
+}
+
+// Faults returns a copy of the [StreamFault] values drawn for accepted
+// connections in accept order.
+func (l *StreamListener) Faults() []StreamFault {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	out := make([]StreamFault, len(l.faults))
+	copy(out, l.faults)
+	return out
+}
+
+// DialContext connects to l. When l is bound on a [Net], DialContext routes
+// through [Net.DialContext] so virtual addresses and partition rules apply.
+// When l is standalone, DialContext pairs directly over the underlying
+// [PipeListener].
+func (l *StreamListener) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	if l.net != nil {
+		return l.net.DialContext(ctx, "tcp", l.tcpAddr.String())
+	}
+	c, err := l.pipe.DialContext(ctx, network, address)
+	if err != nil {
+		return nil, err
+	}
+	l.mu.Lock()
+	l.stats.Dialed++
+	l.mu.Unlock()
+	return c, nil
+}
+
+// Accept waits for an inbound connection and draws a deterministic
+// [StreamFault] from the listener seed and connection sequence number. If any
+// fault is active, Accept wraps the server connection with [WrapConn].
+// Otherwise Accept returns the underlying [*PipeConn] directly.
+func (l *StreamListener) Accept() (net.Conn, error) {
+	c, err := l.pipe.Accept()
+	if err != nil {
+		return nil, err
+	}
+	l.mu.Lock()
+	seq := l.connSeq
+	l.connSeq++
+	cfg := l.cfg
+	fault := drawStreamFault(l.seed, seq, cfg)
+	l.faults = append(l.faults, fault)
+	l.stats.Accepted++
+	if fault.MaxSegment > 0 {
+		l.stats.SegmentedConns++
+	}
+	if fault.Delay > 0 || fault.Jitter > 0 {
+		l.stats.DelayedConns++
+	}
+	if fault.DisconnectAfterBytes > 0 {
+		l.stats.Disconnects++
+		if fault.ResetOnDisconnect {
+			l.stats.Resets++
+		}
+	}
+	l.mu.Unlock()
+
+	if !fault.active() {
+		if l.net != nil && !l.net.registerAcceptedStream(c, nil, fault) {
+			_ = c.Close()
+			return nil, net.ErrClosed
+		}
+		return c, nil
+	}
+
+	fc := WrapConn(c, fault)
+	if l.net != nil && !l.net.registerAcceptedStream(c, fc, fault) {
+		_ = fc.Close()
+		return nil, net.ErrClosed
+	}
+	return fc, nil
+}
+
+// Close closes l and, when bound on a [Net], unregisters its TCP address so the
+// port can be rebound. Close is idempotent.
+func (l *StreamListener) Close() error {
+	err := l.pipe.Close()
+	if l.net != nil {
+		l.net.unregisterListener(l)
+	}
+	return err
+}
+
+// Addr returns a cloned [*net.TCPAddr] when bound on a [Net], or the underlying
+// pipe address for a standalone listener.
+func (l *StreamListener) Addr() net.Addr {
+	if l.tcpAddr != nil {
+		return cloneTCPAddr(l.tcpAddr)
+	}
+	return l.pipe.Addr()
+}
+
+func drawStreamFault(seed, connSeq uint64, cfg StreamConfig) StreamFault {
+	rng := rand.New(rand.NewPCG(seed, connSeq))
+
+	minD := cfg.MinDelay
+	maxD := max(cfg.MaxDelay, minD)
+	delay := minD
+	if span := maxD - minD; span > 0 {
+		delay += time.Duration(rng.Int64N(int64(span) + 1))
+	}
+
+	var jitter time.Duration
+	if cfg.MaxJitter > 0 {
+		jitter = time.Duration(rng.Int64N(int64(cfg.MaxJitter) + 1))
+		if jitter > 0 && delay > math.MaxInt64-(jitter-1) {
+			jitter = 0
+		}
+	}
+
+	var maxSeg int
+	if cfg.MaxSegment > 0 {
+		minSeg := max(cfg.MinSegment, 1)
+		if cfg.MaxSegment > minSeg {
+			maxSeg = minSeg + rng.IntN(cfg.MaxSegment-minSeg+1)
+		} else {
+			maxSeg = minSeg
+		}
+	} else if cfg.MinSegment > 0 {
+		maxSeg = cfg.MinSegment
+	}
+
+	var discBytes int64
+	var resetOnDisc bool
+	if cfg.DisconnectRate > 0 && rng.Float64() < cfg.DisconnectRate {
+		minB := max(cfg.MinDisconnectByte, 1)
+		maxB := max(cfg.MaxDisconnectByte, minB)
+		if span := maxB - minB; span > 0 {
+			discBytes = minB + rng.Int64N(span+1)
+		} else {
+			discBytes = minB
+		}
+		if cfg.ResetRate > 0 && rng.Float64() < cfg.ResetRate {
+			resetOnDisc = true
+		}
+	}
+
+	return StreamFault{
+		Delay:                delay,
+		Jitter:               jitter,
+		MaxSegment:           maxSeg,
+		DisconnectAfterBytes: discBytes,
+		ResetOnDisconnect:    resetOnDisc,
+		Direction:            cfg.Direction,
+		Seed:                 rng.Uint64(),
+	}
+}
+
+type addrFamily uint8
+
+const (
+	famAny addrFamily = iota
+	fam4
+	fam6
+)
+
+func parseNetFamily(network, prefix string) (addrFamily, bool) {
+	switch network {
+	case prefix:
+		return famAny, true
+	case prefix + "4":
+		return fam4, true
+	case prefix + "6":
+		return fam6, true
+	default:
+		return 0, false
+	}
+}
+
+func defaultLoopbackFor(remIP netip.Addr) netip.Addr {
+	if remIP.Is6() {
+		return ipv6Loopback
+	}
+	return ipv4Loopback
+}
+
+func parseVirtualHostPort(address string, fam addrFamily, allowZeroPort, preferV6Default bool) (netip.Addr, int, error) {
+	if address == "" {
+		if !allowZeroPort {
+			return netip.Addr{}, 0, net.InvalidAddrError("missing address")
+		}
+		address = ":0"
+	}
+	host, portStr, err := net.SplitHostPort(address)
+	if err != nil {
+		return netip.Addr{}, 0, err
+	}
+	var port int
+	if portStr == "" {
+		if !allowZeroPort {
+			return netip.Addr{}, 0, net.InvalidAddrError("missing port")
+		}
+		port = 0
+	} else {
+		port, err = strconv.Atoi(portStr)
+		if err != nil || port < 0 || port > 65535 || (!allowZeroPort && port == 0) {
+			return netip.Addr{}, 0, net.InvalidAddrError("invalid port")
+		}
+	}
+
+	useV6Default := fam == fam6 || (fam == famAny && preferV6Default)
+	if host == "" || strings.EqualFold(host, "localhost") {
+		if useV6Default {
+			return ipv6Loopback, port, nil
+		}
+		return ipv4Loopback, port, nil
+	}
+
+	ip, err := netip.ParseAddr(host)
+	if err != nil {
+		return netip.Addr{}, 0, err
+	}
+	ip = ip.WithZone("").Unmap()
+	if fam == fam4 && ip.Is6() {
+		return netip.Addr{}, 0, net.InvalidAddrError("non-IPv4 address")
+	}
+	if fam == fam6 && ip.Is4() {
+		return netip.Addr{}, 0, net.InvalidAddrError("non-IPv6 address")
+	}
+	if ip.IsUnspecified() {
+		if useV6Default {
+			return ipv6Loopback, port, nil
+		}
+		return ipv4Loopback, port, nil
+	}
+	return ip, port, nil
+}
+
+func resolvePacketDestAddrPort(addr net.Addr, senderIs6 bool) (netip.AddrPort, bool) {
+	if addr == nil {
+		return netip.AddrPort{}, false
+	}
+	fam := fam4
+	if senderIs6 {
+		fam = fam6
+	}
+	if u, ok := addr.(*net.UDPAddr); ok {
+		if u == nil || u.Port <= 0 || u.Port > 65535 {
+			return netip.AddrPort{}, false
+		}
+		if len(u.IP) == 0 {
+			if senderIs6 {
+				return netip.AddrPortFrom(ipv6Loopback, uint16(u.Port)), true
+			}
+			return netip.AddrPortFrom(ipv4Loopback, uint16(u.Port)), true
+		}
+		ip, ok := netip.AddrFromSlice(u.IP)
+		if !ok {
+			return netip.AddrPort{}, false
+		}
+		ip = ip.WithZone("").Unmap()
+		if ip.IsUnspecified() {
+			if ip.Is6() != senderIs6 {
+				return netip.AddrPort{}, false
+			}
+			if senderIs6 {
+				return netip.AddrPortFrom(ipv6Loopback, uint16(u.Port)), true
+			}
+			return netip.AddrPortFrom(ipv4Loopback, uint16(u.Port)), true
+		}
+		if ip.Is6() != senderIs6 {
+			return netip.AddrPort{}, false
+		}
+		return netip.AddrPortFrom(ip, uint16(u.Port)), true
+	}
+	ip, port, err := parseVirtualHostPort(addr.String(), fam, false, senderIs6)
+	if err != nil {
+		return netip.AddrPort{}, false
+	}
+	return netip.AddrPortFrom(ip, uint16(port)), true
+}
+
+func parsePartitionSelector(addr net.Addr) (netip.AddrPort, bool) {
+	if addr == nil {
+		return netip.AddrPort{}, false
+	}
+	switch a := addr.(type) {
+	case *net.UDPAddr:
+		if a == nil {
+			return netip.AddrPort{}, false
+		}
+		return selectorFromIPPort(a.IP, a.Port)
+	case *net.TCPAddr:
+		if a == nil {
+			return netip.AddrPort{}, false
+		}
+		return selectorFromIPPort(a.IP, a.Port)
+	case *net.IPAddr:
+		if a == nil {
+			return netip.AddrPort{}, false
+		}
+		return selectorFromIPPort(a.IP, 0)
+	case pipeAddr:
+		return netip.AddrPort{}, false
+	default:
+		s := addr.String()
+		if host, portStr, err := net.SplitHostPort(s); err == nil {
+			port, err := strconv.Atoi(portStr)
+			if err != nil || port < 0 || port > 65535 {
+				return netip.AddrPort{}, false
+			}
+			if host == "" {
+				if port == 0 {
+					return netip.AddrPort{}, false
+				}
+				return netip.AddrPortFrom(ipv4Loopback, uint16(port)), true
+			}
+			if strings.EqualFold(host, "localhost") {
+				return netip.AddrPortFrom(ipv4Loopback, uint16(port)), true
+			}
+			ip, err := netip.ParseAddr(host)
+			if err != nil {
+				return netip.AddrPort{}, false
+			}
+			ip = ip.WithZone("").Unmap()
+			if ip.IsUnspecified() {
+				if port == 0 {
+					return netip.AddrPort{}, false
+				}
+				return netip.AddrPortFrom(ipv4Loopback, uint16(port)), true
+			}
+			return netip.AddrPortFrom(ip, uint16(port)), true
+		}
+		if strings.EqualFold(s, "localhost") {
+			return netip.AddrPortFrom(ipv4Loopback, 0), true
+		}
+		ip, err := netip.ParseAddr(s)
+		if err != nil {
+			return netip.AddrPort{}, false
+		}
+		ip = ip.WithZone("").Unmap()
+		if ip.IsUnspecified() {
+			return netip.AddrPort{}, false
+		}
+		return netip.AddrPortFrom(ip, 0), true
+	}
+}
+
+func selectorFromIPPort(rawIP net.IP, port int) (netip.AddrPort, bool) {
+	if port < 0 || port > 65535 {
+		return netip.AddrPort{}, false
+	}
+	if len(rawIP) == 0 {
+		if port == 0 {
+			return netip.AddrPort{}, false
+		}
+		return netip.AddrPortFrom(ipv4Loopback, uint16(port)), true
+	}
+	ip, ok := netip.AddrFromSlice(rawIP)
+	if !ok {
+		return netip.AddrPort{}, false
+	}
+	ip = ip.WithZone("").Unmap()
+	if ip.IsUnspecified() {
+		if port == 0 {
+			return netip.AddrPort{}, false
+		}
+		return netip.AddrPortFrom(ipv4Loopback, uint16(port)), true
+	}
+	return netip.AddrPortFrom(ip, uint16(port)), true
+}
+
+func tcpAddrFromAddrPort(ap netip.AddrPort) *net.TCPAddr {
+	return &net.TCPAddr{
+		IP:   netIPFromAddr(ap.Addr()),
+		Port: int(ap.Port()),
+	}
+}
+
+func udpAddrFromAddrPort(ap netip.AddrPort) *net.UDPAddr {
+	return &net.UDPAddr{
+		IP:   netIPFromAddr(ap.Addr()),
+		Port: int(ap.Port()),
+	}
+}
+
+func netIPFromAddr(addr netip.Addr) net.IP {
+	if addr.Is4() {
+		a4 := addr.As4()
+		return net.IPv4(a4[0], a4[1], a4[2], a4[3]).To4()
+	}
+	a16 := addr.As16()
+	return append(net.IP(nil), a16[:]...)
+}
+
+func cloneUDPAddrIfNonNil(addr *net.UDPAddr) net.Addr {
+	if addr == nil {
+		return nil
+	}
+	return cloneUDPAddr(addr)
+}

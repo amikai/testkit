@@ -369,3 +369,59 @@ func ExamplePipeConn_Reset() {
 	// Output:
 	// read bytes: 0 conn reset: true
 }
+
+func ExampleNet() {
+	vnet := wiretest.NewNet(42)
+	defer vnet.Close()
+
+	ln := vnet.MustListen("tcp", "127.0.0.1:8080")
+	udpSrv := vnet.MustListenPacket("udp", "127.0.0.1:8080")
+
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			_, _ = io.WriteString(conn, "tcp-ok")
+			_ = conn.Close()
+		}
+	}()
+
+	vnet.Isolate(ln.Addr(), true)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Millisecond)
+	_, blockedErr := vnet.DialContext(ctx, "tcp", "127.0.0.1:8080")
+	cancel()
+
+	vnet.HealAll()
+
+	tcpCli, err := vnet.Dial("tcp", "127.0.0.1:8080")
+	if err != nil {
+		panic(err)
+	}
+	tcpBody, err := io.ReadAll(tcpCli)
+	if err != nil {
+		panic(err)
+	}
+	_ = tcpCli.Close()
+
+	udpCli, err := vnet.Dial("udp", "127.0.0.1:8080")
+	if err != nil {
+		panic(err)
+	}
+	defer udpCli.Close()
+	if _, err := udpCli.Write([]byte("udp-ok")); err != nil {
+		panic(err)
+	}
+	var pkt [16]byte
+	n, _, err := udpSrv.ReadFrom(pkt[:])
+	if err != nil {
+		panic(err)
+	}
+
+	fmt.Println("blocked timeout:", errors.Is(blockedErr, context.DeadlineExceeded))
+	fmt.Println("healed:", string(tcpBody), string(pkt[:n]))
+	// Output:
+	// blocked timeout: true
+	// healed: tcp-ok udp-ok
+}

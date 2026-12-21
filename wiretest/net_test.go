@@ -1,0 +1,1539 @@
+package wiretest_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"math/bits"
+	"math/rand/v2"
+	"net"
+	"net/http"
+	"os"
+	"runtime"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/amikai/testkit/wiretest"
+)
+
+func TestNetMultiClientUDPRoutingAndDial(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		vnet := wiretest.NewNet(42)
+		defer vnet.Close()
+		vnet.SetPacketConfig(wiretest.PacketConfig{
+			MinDelay: 5 * time.Millisecond,
+			MaxDelay: 5 * time.Millisecond,
+		})
+
+		srv := vnet.MustListenPacket("udp", "127.0.0.1:9000")
+		cli1, err := vnet.Dial("udp", "127.0.0.1:9000")
+		if err != nil {
+			t.Fatalf("Dial cli1: %v", err)
+		}
+		defer cli1.Close()
+
+		cli2, err := vnet.Dial("udp", "127.0.0.1:9000")
+		if err != nil {
+			t.Fatalf("Dial cli2: %v", err)
+		}
+		defer cli2.Close()
+
+		rogue := vnet.MustListenPacket("udp", "127.0.0.1:9999")
+
+		if srv.RemoteAddr() != nil {
+			t.Fatalf("unconnected RemoteAddr = %v, want nil", srv.RemoteAddr())
+		}
+		if _, err := srv.Write([]byte("nope")); !errors.Is(err, syscall.EDESTADDRREQ) {
+			t.Fatalf("unconnected Write err = %v, want EDESTADDRREQ", err)
+		}
+		if cli1.RemoteAddr().String() != "127.0.0.1:9000" {
+			t.Fatalf("connected RemoteAddr = %v, want 127.0.0.1:9000", cli1.RemoteAddr())
+		}
+		if cli1.LocalAddr().String() == cli2.LocalAddr().String() {
+			t.Fatalf("ephemeral UDP ports collided: %v", cli1.LocalAddr())
+		}
+
+		start := time.Now()
+		if _, err := cli1.Write([]byte("from-cli1")); err != nil {
+			t.Fatalf("cli1 Write: %v", err)
+		}
+		if _, err := cli2.Write([]byte("from-cli2")); err != nil {
+			t.Fatalf("cli2 Write: %v", err)
+		}
+		if elapsed := time.Since(start); elapsed != 0 {
+			t.Fatalf("Write advanced virtual clock by %v, want 0", elapsed)
+		}
+
+		buf := make([]byte, 64)
+		got := make(map[string]net.Addr)
+		for range 2 {
+			n, from, err := srv.ReadFrom(buf)
+			if err != nil {
+				t.Fatalf("srv ReadFrom: %v", err)
+			}
+			got[string(buf[:n])] = from
+		}
+		if elapsed := time.Since(start); elapsed != 5*time.Millisecond {
+			t.Fatalf("ReadFrom elapsed = %v, want 5ms", elapsed)
+		}
+		if got["from-cli1"].String() != cli1.LocalAddr().String() {
+			t.Fatalf("cli1 source = %v, want %v", got["from-cli1"], cli1.LocalAddr())
+		}
+		if got["from-cli2"].String() != cli2.LocalAddr().String() {
+			t.Fatalf("cli2 source = %v, want %v", got["from-cli2"], cli2.LocalAddr())
+		}
+
+		if _, err := rogue.WriteTo([]byte("spoof"), cli1.LocalAddr()); err != nil {
+			t.Fatalf("rogue WriteTo: %v", err)
+		}
+		if _, err := srv.WriteTo([]byte("reply-1"), got["from-cli1"]); err != nil {
+			t.Fatalf("srv WriteTo cli1: %v", err)
+		}
+		if _, err := srv.WriteTo([]byte("reply-2"), got["from-cli2"]); err != nil {
+			t.Fatalf("srv WriteTo cli2: %v", err)
+		}
+
+		n1, err := cli1.Read(buf)
+		if err != nil || string(buf[:n1]) != "reply-1" {
+			t.Fatalf("cli1 Read = (%q, %v), want reply-1", buf[:n1], err)
+		}
+		n2, err := cli2.Read(buf)
+		if err != nil || string(buf[:n2]) != "reply-2" {
+			t.Fatalf("cli2 Read = (%q, %v), want reply-2", buf[:n2], err)
+		}
+
+		oldAddr := cli1.LocalAddr().String()
+		if err := cli1.Close(); err != nil {
+			t.Fatalf("cli1.Close: %v", err)
+		}
+		rebound, err := vnet.ListenPacket("udp", oldAddr)
+		if err != nil {
+			t.Fatalf("rebind closed UDP ephemeral %s: %v", oldAddr, err)
+		}
+		_ = rebound.Close()
+	})
+}
+
+func TestNetGenuinePacketReordering(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		vnet := wiretest.NewNet(20261218)
+		defer vnet.Close()
+		vnet.SetPacketConfig(wiretest.PacketConfig{
+			MinDelay: 2 * time.Millisecond,
+			MaxDelay: 60 * time.Millisecond,
+		})
+
+		sender := vnet.MustListenPacket("udp", "127.0.0.1:10001")
+		receiver := vnet.MustListenPacket("udp", "127.0.0.1:10002")
+
+		const total = 32
+		sendStart := time.Now()
+		for i := range total {
+			if _, err := sender.WriteTo([]byte{byte(i)}, receiver.LocalAddr()); err != nil {
+				t.Fatalf("WriteTo[%d]: %v", i, err)
+			}
+		}
+		if d := time.Since(sendStart); d != 0 {
+			t.Fatalf("burst WriteTo advanced clock by %v, want 0", d)
+		}
+		if got := vnet.InFlightPackets(); got != total {
+			t.Fatalf("InFlightPackets = %d, want %d", got, total)
+		}
+
+		var order []byte
+		var prevTime time.Time
+		buf := make([]byte, 8)
+		for range total {
+			n, _, err := receiver.ReadFrom(buf)
+			if err != nil || n != 1 {
+				t.Fatalf("ReadFrom = (%d, %v)", n, err)
+			}
+			now := time.Now()
+			if now.Before(prevTime) {
+				t.Fatalf("delivery timestamp went backwards: %v < %v", now, prevTime)
+			}
+			prevTime = now
+			order = append(order, buf[0])
+		}
+
+		sawOutOfOrder := false
+		for i := 1; i < len(order); i++ {
+			if order[i] < order[i-1] {
+				sawOutOfOrder = true
+				break
+			}
+		}
+		st := vnet.PacketStats()
+		if !sawOutOfOrder || st.Reordered == 0 {
+			t.Fatalf("expected packet reordering, got order=%v stats=%+v", order, st)
+		}
+		if st.Sent != total || st.Delivered != total {
+			t.Fatalf("Sent/Delivered = (%d, %d), want (%d, %d)", st.Sent, st.Delivered, total, total)
+		}
+	})
+}
+
+func TestNetPacketDuplicationTruncationAndOneBitCorruption(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		vnet := wiretest.NewNet(777)
+		defer vnet.Close()
+		cfg := wiretest.PacketConfig{
+			MinDelay:    5 * time.Millisecond,
+			MaxDelay:    15 * time.Millisecond,
+			DupRate:     1.0,
+			CorruptRate: 1.0,
+		}
+		vnet.SetPacketConfig(cfg)
+		if vnet.PacketConfig() != cfg {
+			t.Fatalf("PacketConfig = %+v, want %+v", vnet.PacketConfig(), cfg)
+		}
+
+		a := vnet.MustListenPacket("udp", "127.0.0.1:11001")
+		b := vnet.MustListenPacket("udp", "127.0.0.1:11002")
+
+		orig := bytes.Repeat([]byte{0x5A}, 24)
+		if _, err := a.WriteTo(orig, b.LocalAddr()); err != nil {
+			t.Fatal(err)
+		}
+
+		buf1 := make([]byte, 64)
+		n1, _, err := b.ReadFrom(buf1)
+		if err != nil || n1 != len(orig) {
+			t.Fatalf("first copy = (%d, %v)", n1, err)
+		}
+		t1 := time.Now()
+
+		buf2 := make([]byte, 64)
+		n2, _, err := b.ReadFrom(buf2)
+		if err != nil || n2 != len(orig) {
+			t.Fatalf("duplicate copy = (%d, %v)", n2, err)
+		}
+		t2 := time.Now()
+		if !t2.After(t1) {
+			t.Fatalf("duplicate arrived at %v, want > %v", t2, t1)
+		}
+		if !bytes.Equal(buf1[:n1], buf2[:n2]) {
+			t.Fatalf("duplicate payload differs from primary")
+		}
+
+		bitDiffs := 0
+		for i := range orig {
+			bitDiffs += bits.OnesCount8(orig[i] ^ buf1[i])
+		}
+		if bitDiffs != 1 {
+			t.Fatalf("1-bit corruption produced %d bit flips, want 1", bitDiffs)
+		}
+
+		vnet.SetPacketConfig(wiretest.PacketConfig{
+			TruncateRate: 1.0,
+			MaxTruncate:  6,
+		})
+		if _, err := a.WriteTo(orig, b.LocalAddr()); err != nil {
+			t.Fatal(err)
+		}
+		n3, _, err := b.ReadFrom(buf1)
+		if err != nil || n3 < 1 || n3 > 6 {
+			t.Fatalf("truncated len = %d (err=%v), want in [1, 6]", n3, err)
+		}
+
+		if _, err := a.WriteTo([]byte{0xFF}, b.LocalAddr()); err != nil {
+			t.Fatal(err)
+		}
+		n4, _, err := b.ReadFrom(buf1)
+		if err != nil || n4 != 0 {
+			t.Fatalf("1-byte truncated len = %d (err=%v), want 0", n4, err)
+		}
+
+		st := vnet.PacketStats()
+		if st.Duplicated != 1 || st.Corrupted != 1 || st.Truncated != 2 {
+			t.Fatalf("unexpected fault stats: %+v", st)
+		}
+	})
+}
+
+func TestNetAsymmetricUDPPartitionAndHealAll(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		vnet := wiretest.NewNet(99)
+		defer vnet.Close()
+		vnet.SetPacketConfig(wiretest.PacketConfig{
+			MinDelay: 5 * time.Millisecond,
+			MaxDelay: 5 * time.Millisecond,
+		})
+
+		a := vnet.MustListenPacket("udp", "127.0.0.1:12001")
+		b := vnet.MustListenPacket("udp", "127.0.0.1:12002")
+
+		vnet.SetPartition(a.LocalAddr(), b.LocalAddr(), true)
+
+		if _, err := a.WriteTo([]byte("blocked"), b.LocalAddr()); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := b.WriteTo([]byte("reverse-ok"), a.LocalAddr()); err != nil {
+			t.Fatal(err)
+		}
+
+		buf := make([]byte, 32)
+		n, _, err := a.ReadFrom(buf)
+		if err != nil || string(buf[:n]) != "reverse-ok" {
+			t.Fatalf("reverse path B->A failed: (%q, %v)", buf[:n], err)
+		}
+
+		_ = b.SetReadDeadline(time.Now().Add(20 * time.Millisecond))
+		if _, _, err := b.ReadFrom(buf); !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("blocked A->B ReadFrom err = %v, want os.ErrDeadlineExceeded", err)
+		}
+		_ = b.SetReadDeadline(time.Time{})
+
+		vnet.HealAll()
+		if _, err := a.WriteTo([]byte("healed"), b.LocalAddr()); err != nil {
+			t.Fatal(err)
+		}
+		n, _, err = b.ReadFrom(buf)
+		if err != nil || string(buf[:n]) != "healed" {
+			t.Fatalf("healed A->B failed: (%q, %v)", buf[:n], err)
+		}
+		if got := vnet.PacketStats().Partitioned; got != 1 {
+			t.Fatalf("Partitioned = %d, want 1", got)
+		}
+	})
+}
+
+func TestNetPacketQueueOverflowAndShortenedDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		vnet := wiretest.NewNet(88)
+		defer vnet.Close()
+		vnet.SetPacketConfig(wiretest.PacketConfig{
+			QueueCap: 2,
+		})
+
+		a := vnet.MustListenPacket("udp", "127.0.0.1:14001")
+		b := vnet.MustListenPacket("udp", "127.0.0.1:14002")
+
+		for i := range 4 {
+			if _, err := a.WriteTo([]byte{byte(i)}, b.LocalAddr()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		st := vnet.PacketStats()
+		if st.Delivered != 2 || st.QueueDropped != 2 || st.Dropped != 2 {
+			t.Fatalf("QueueCap=2 stats = %+v, want Delivered=2 QueueDropped=2 Dropped=2", st)
+		}
+
+		buf := make([]byte, 8)
+		n, from, ok := b.TryReadFrom(buf)
+		if !ok || n != 1 || buf[0] != 0 || from.String() != a.LocalAddr().String() {
+			t.Fatalf("TryReadFrom[0] = (%d, %v, %v, %v)", n, buf[:n], from, ok)
+		}
+		n, _, err := b.ReadFrom(buf)
+		if err != nil || n != 1 || buf[0] != 1 {
+			t.Fatalf("ReadFrom[1] = (%v, %v)", buf[:n], err)
+		}
+		if _, _, ok := b.TryReadFrom(buf); ok {
+			t.Fatal("TryReadFrom on empty queue returned ok=true")
+		}
+
+		start := time.Now()
+		_ = b.SetReadDeadline(start.Add(time.Hour))
+		errCh := make(chan error, 1)
+		go func() {
+			_, _, err := b.ReadFrom(buf)
+			errCh <- err
+		}()
+		synctest.Wait()
+		time.Sleep(15 * time.Millisecond)
+		_ = b.SetReadDeadline(time.Now().Add(5 * time.Millisecond))
+		if err := <-errCh; !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("shortened deadline err = %v, want os.ErrDeadlineExceeded", err)
+		}
+		if elapsed := time.Since(start); elapsed != 20*time.Millisecond {
+			t.Fatalf("shortened deadline elapsed = %v, want 20ms", elapsed)
+		}
+	})
+}
+
+func TestNetZeroVirtualTimeCloseAndLazyScheduler(t *testing.T) {
+	t.Run("zero-delay and TCP-only spawn no scheduler goroutine", func(t *testing.T) {
+		vnet := wiretest.NewNet(101)
+		defer vnet.Close()
+
+		epA := vnet.MustListenPacket("udp", "127.0.0.1:0")
+		epB := vnet.MustListenPacket("udp", "127.0.0.1:0")
+		ln := vnet.MustListen("tcp", "127.0.0.1:0")
+
+		before := runtime.NumGoroutine()
+		if _, err := epA.WriteTo([]byte("instant"), epB.LocalAddr()); err != nil {
+			t.Fatal(err)
+		}
+		buf := make([]byte, 16)
+		if n, _, err := epB.ReadFrom(buf); err != nil || string(buf[:n]) != "instant" {
+			t.Fatalf("ReadFrom = (%q, %v)", buf[:n], err)
+		}
+		after := runtime.NumGoroutine()
+		if after != before {
+			t.Fatalf("zero-delay Net spawned goroutines: before=%d after=%d", before, after)
+		}
+		_ = ln.Close()
+	})
+
+	t.Run("1h in-flight packet cancels in 0 virtual time on Close", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			vnet := wiretest.NewNet(1234)
+			vnet.SetPacketConfig(wiretest.PacketConfig{
+				MinDelay: time.Hour,
+				MaxDelay: time.Hour,
+				QueueCap: 2,
+			})
+
+			a := vnet.MustListenPacket("udp", "127.0.0.1:13001")
+			b := vnet.MustListenPacket("udp", "127.0.0.1:13002")
+
+			_ = a.SetWriteDeadline(time.Now().Add(-time.Millisecond))
+			if _, err := a.WriteTo([]byte("expired"), b.LocalAddr()); !errors.Is(err, os.ErrDeadlineExceeded) {
+				t.Fatalf("expired WriteTo err = %v, want os.ErrDeadlineExceeded", err)
+			}
+			_ = a.SetDeadline(time.Time{})
+
+			if _, err := a.WriteTo([]byte("long-flight"), b.LocalAddr()); err != nil {
+				t.Fatal(err)
+			}
+			if got := vnet.InFlightPackets(); got != 1 {
+				t.Fatalf("InFlightPackets = %d, want 1", got)
+			}
+
+			readErr := make(chan error, 1)
+			go func() {
+				var buf [16]byte
+				_, _, err := b.ReadFrom(buf[:])
+				readErr <- err
+			}()
+			synctest.Wait()
+
+			closeStart := time.Now()
+			if err := vnet.Close(); err != nil {
+				t.Fatalf("vnet.Close: %v", err)
+			}
+			if err := vnet.Close(); err != nil {
+				t.Fatalf("second vnet.Close: %v", err)
+			}
+			if d := time.Since(closeStart); d != 0 {
+				t.Fatalf("vnet.Close waited %v for 1h in-flight timer, want 0", d)
+			}
+			if err := <-readErr; !errors.Is(err, net.ErrClosed) {
+				t.Fatalf("woken ReadFrom err = %v, want net.ErrClosed", err)
+			}
+		})
+	})
+}
+
+func TestNetStreamListenerSegmentationResetAndPropagation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		vnet := wiretest.NewNet(555)
+		defer vnet.Close()
+
+		ln := vnet.MustListen("tcp", "127.0.0.1:7001")
+		cfg := wiretest.StreamConfig{
+			MinDelay:          2 * time.Millisecond,
+			MaxDelay:          6 * time.Millisecond,
+			MaxJitter:         4 * time.Millisecond,
+			MinSegment:        3,
+			MaxSegment:        7,
+			DisconnectRate:    1.0,
+			MinDisconnectByte: 12,
+			MaxDisconnectByte: 16,
+			ResetRate:         1.0,
+		}
+		vnet.SetStreamConfig(cfg)
+		if vnet.StreamConfig() != cfg || ln.Config() != cfg {
+			t.Fatalf("SetStreamConfig did not propagate to bound listener: got %+v", ln.Config())
+		}
+
+		srvDone := make(chan error, 1)
+		var srvLocal, srvRemote net.Addr
+		go func() {
+			srvConn, err := ln.Accept()
+			if err != nil {
+				srvDone <- err
+				return
+			}
+			defer srvConn.Close()
+			srvLocal = srvConn.LocalAddr()
+			srvRemote = srvConn.RemoteAddr()
+			_, err = io.Copy(io.Discard, srvConn)
+			srvDone <- err
+		}()
+
+		cliConn, err := vnet.DialContext(t.Context(), "tcp", "127.0.0.1:7001")
+		if err != nil {
+			t.Fatalf("DialContext: %v", err)
+		}
+		defer cliConn.Close()
+
+		cliTCP, ok := cliConn.LocalAddr().(*net.TCPAddr)
+		if !ok || !cliTCP.IP.Equal(net.IPv4(127, 0, 0, 1)) || cliTCP.Port < 40000 {
+			t.Fatalf("client LocalAddr = %T %v, want *net.TCPAddr 127.0.0.1:40000+", cliConn.LocalAddr(), cliConn.LocalAddr())
+		}
+		cliTCP.IP[0] = 99
+		if cliConn.LocalAddr().(*net.TCPAddr).IP[0] != 127 {
+			t.Fatal("PipeConn.LocalAddr returned uncloned IP slice")
+		}
+
+		payload := bytes.Repeat([]byte("abcdef0123456789"), 8)
+		_, _ = cliConn.Write(payload)
+		if err := <-srvDone; err == nil {
+			t.Fatal("expected server FaultConn to disconnect mid-stream")
+		}
+		if srvLocal.String() != "127.0.0.1:7001" || srvRemote.String() != cliConn.LocalAddr().String() {
+			t.Fatalf("server addrs = (%v, %v), want (127.0.0.1:7001, %v)", srvLocal, srvRemote, cliConn.LocalAddr())
+		}
+
+		_, rerr := cliConn.Read(make([]byte, 16))
+		if !errors.Is(rerr, syscall.ECONNRESET) {
+			t.Fatalf("client Read after server ResetOnDisconnect = %v, want ECONNRESET", rerr)
+		}
+		var opErr *net.OpError
+		if !errors.As(rerr, &opErr) || opErr.Net != "tcp" {
+			t.Fatalf("client Read OpError = %+v, want Net=\"tcp\"", opErr)
+		}
+
+		faults := ln.Faults()
+		if len(faults) != 1 || faults[0].MaxSegment < 3 || faults[0].MaxSegment > 7 || !faults[0].ResetOnDisconnect {
+			t.Fatalf("unexpected Faults: %+v", faults)
+		}
+		st := ln.Stats()
+		if st.Accepted != 1 || st.Dialed != 1 || st.SegmentedConns != 1 || st.DelayedConns != 1 || st.Disconnects != 1 || st.Resets != 1 {
+			t.Fatalf("unexpected listener StreamStats: %+v", st)
+		}
+		if vnet.StreamStats() != st {
+			t.Fatalf("Net.StreamStats = %+v, want %+v", vnet.StreamStats(), st)
+		}
+	})
+}
+
+func TestStandaloneNewStreamListener(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ln := wiretest.NewStreamListener(123, wiretest.StreamConfig{
+			MinSegment: 4,
+			MaxSegment: 4,
+		})
+		defer ln.Close()
+
+		if ln.Addr().Network() != "pipe" {
+			t.Fatalf("standalone Addr.Network = %q, want pipe", ln.Addr().Network())
+		}
+
+		done := make(chan string, 1)
+		go func() {
+			sc, err := ln.Accept()
+			if err != nil {
+				done <- err.Error()
+				return
+			}
+			defer sc.Close()
+			var buf [16]byte
+			n, _ := sc.Read(buf[:])
+			done <- string(buf[:n])
+		}()
+
+		cc, err := ln.DialContext(t.Context(), "pipe", "localhost:0")
+		if err != nil {
+			t.Fatalf("DialContext: %v", err)
+		}
+		defer cc.Close()
+		if _, err := cc.Write([]byte("0123456789")); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+		if got := <-done; got != "0123" {
+			t.Fatalf("segmented first server Read = %q, want \"0123\"", got)
+		}
+	})
+}
+
+func TestStreamListenerZeroFaultBypassesFaultConn(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		vnet := wiretest.NewNet(20261220)
+		defer vnet.Close()
+
+		ln := vnet.MustListen("tcp", "127.0.0.1:7010")
+
+		acceptOne := func() (net.Conn, net.Conn) {
+			srvCh := make(chan net.Conn, 1)
+			errCh := make(chan error, 1)
+			go func() {
+				sc, err := ln.Accept()
+				if err != nil {
+					errCh <- err
+					return
+				}
+				srvCh <- sc
+			}()
+			cc, err := vnet.DialContext(t.Context(), "tcp", ln.Addr().String())
+			if err != nil {
+				t.Fatalf("DialContext: %v", err)
+			}
+			select {
+			case err := <-errCh:
+				t.Fatalf("Accept: %v", err)
+				return nil, nil
+			case sc := <-srvCh:
+				return sc, cc
+			}
+		}
+
+		srvZero, cliZero := acceptOne()
+		if _, ok := srvZero.(*wiretest.PipeConn); !ok {
+			t.Fatalf("zero-fault Accept returned %T, want *wiretest.PipeConn", srvZero)
+		}
+		if _, err := cliZero.Write([]byte("0123456789")); err != nil {
+			t.Fatalf("cliZero.Write: %v", err)
+		}
+		var buf [16]byte
+		n, err := srvZero.Read(buf[:])
+		if err != nil || string(buf[:n]) != "0123456789" {
+			t.Fatalf("srvZero.Read = (%d, %q, %v), want (10, \"0123456789\", nil)", n, buf[:n], err)
+		}
+		if _, err := srvZero.Write([]byte("abcdefghij")); err != nil {
+			t.Fatalf("srvZero.Write: %v", err)
+		}
+		n, err = cliZero.Read(buf[:])
+		if err != nil || string(buf[:n]) != "abcdefghij" {
+			t.Fatalf("cliZero.Read = (%d, %q, %v), want (10, \"abcdefghij\", nil)", n, buf[:n], err)
+		}
+		_ = srvZero.Close()
+		_ = cliZero.Close()
+
+		ln.SetConfig(wiretest.StreamConfig{MaxSegment: 4})
+		srvSeg, cliSeg := acceptOne()
+		if _, ok := srvSeg.(*wiretest.FaultConn); !ok {
+			t.Fatalf("segmented Accept returned %T, want *wiretest.FaultConn", srvSeg)
+		}
+		if _, err := cliSeg.Write([]byte("0123456789")); err != nil {
+			t.Fatalf("cliSeg.Write: %v", err)
+		}
+		var got bytes.Buffer
+		reads := 0
+		for got.Len() < 10 {
+			n, err := srvSeg.Read(buf[:])
+			if err != nil {
+				t.Fatalf("srvSeg.Read: %v", err)
+			}
+			if n < 1 || n > 4 {
+				t.Fatalf("srvSeg.Read chunk len = %d, want 1..4", n)
+			}
+			reads++
+			got.Write(buf[:n])
+		}
+		if reads < 3 || got.String() != "0123456789" {
+			t.Fatalf("srvSeg reads = %d (%q), want >=3 (\"0123456789\")", reads, got.String())
+		}
+		if _, err := srvSeg.Write([]byte("abcdefghij")); err != nil {
+			t.Fatalf("srvSeg.Write: %v", err)
+		}
+		var reply [10]byte
+		if _, err := io.ReadFull(cliSeg, reply[:]); err != nil || string(reply[:]) != "abcdefghij" {
+			t.Fatalf("cliSeg ReadFull = (%q, %v), want (\"abcdefghij\", nil)", reply[:], err)
+		}
+		_ = srvSeg.Close()
+		_ = cliSeg.Close()
+
+		if st := ln.Stats(); st.Accepted != 2 || st.SegmentedConns != 1 {
+			t.Fatalf("listener Stats = %+v, want Accepted=2 SegmentedConns=1", st)
+		}
+	})
+}
+
+func buildDNSReply(query []byte, truncated bool, ipv4 [4]byte) ([]byte, bool) {
+	if len(query) < 12 {
+		return nil, false
+	}
+	qdCount := binary.BigEndian.Uint16(query[4:6])
+	if qdCount != 1 {
+		return nil, false
+	}
+	pos := 12
+	for pos < len(query) && query[pos] != 0 {
+		labelLen := int(query[pos])
+		if labelLen >= 64 || pos+1+labelLen >= len(query) {
+			return nil, false
+		}
+		pos += 1 + labelLen
+	}
+	if pos+5 > len(query) {
+		return nil, false
+	}
+	qEnd := pos + 5
+	qType := binary.BigEndian.Uint16(query[pos+1 : pos+3])
+
+	var resp []byte
+	resp = append(resp, query[0], query[1])
+	flags := uint16(0x8080) | (uint16(query[2]&0x01) << 8)
+	if truncated {
+		flags |= 0x0200
+	}
+	includeA := !truncated && qType == 1
+	var anCount, nsCount, arCount uint16
+	if includeA {
+		anCount = 1
+	}
+	resp = binary.BigEndian.AppendUint16(resp, flags)
+	resp = binary.BigEndian.AppendUint16(resp, qdCount)
+	resp = binary.BigEndian.AppendUint16(resp, anCount)
+	resp = binary.BigEndian.AppendUint16(resp, nsCount)
+	resp = binary.BigEndian.AppendUint16(resp, arCount)
+	resp = append(resp, query[12:qEnd]...)
+
+	if includeA {
+		resp = append(resp,
+			0xc0, 0x0c,
+			0x00, 0x01,
+			0x00, 0x01,
+			0x00, 0x00, 0x00, 0x3c,
+			0x00, 0x04,
+			ipv4[0], ipv4[1], ipv4[2], ipv4[3],
+		)
+	}
+	return resp, true
+}
+
+func TestNetStdlibResolverDNSUDPToTCPFallback(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		vnet := wiretest.NewNet(2026)
+		defer vnet.Close()
+		vnet.SetPacketConfig(wiretest.PacketConfig{
+			MinDelay: 2 * time.Millisecond,
+			MaxDelay: 4 * time.Millisecond,
+		})
+		vnet.SetStreamConfig(wiretest.StreamConfig{
+			MinDelay:   time.Millisecond,
+			MaxDelay:   2 * time.Millisecond,
+			MinSegment: 5,
+			MaxSegment: 13,
+		})
+
+		udpSrv := vnet.MustListenPacket("udp", "127.0.0.1:5300")
+		tcpLn := vnet.MustListen("tcp", "127.0.0.1:5300")
+
+		var udpQueries atomic.Int32
+		var tcpQueries atomic.Int32
+		var srvWG sync.WaitGroup
+
+		srvWG.Go(func() {
+			buf := make([]byte, 512)
+			for {
+				n, from, err := udpSrv.ReadFrom(buf)
+				if err != nil {
+					return
+				}
+				udpQueries.Add(1)
+				if resp, ok := buildDNSReply(buf[:n], true, [4]byte{192, 0, 2, 42}); ok {
+					_, _ = udpSrv.WriteTo(resp, from)
+				}
+			}
+		})
+
+		srvWG.Go(func() {
+			for {
+				conn, err := tcpLn.Accept()
+				if err != nil {
+					return
+				}
+				srvWG.Go(func() {
+					defer conn.Close()
+					var lenBuf [2]byte
+					for {
+						if _, err := io.ReadFull(conn, lenBuf[:]); err != nil {
+							return
+						}
+						msgLen := int(binary.BigEndian.Uint16(lenBuf[:]))
+						req := make([]byte, msgLen)
+						if _, err := io.ReadFull(conn, req); err != nil {
+							return
+						}
+						tcpQueries.Add(1)
+						resp, ok := buildDNSReply(req, false, [4]byte{192, 0, 2, 42})
+						if !ok {
+							return
+						}
+						var frame []byte
+						frame = binary.BigEndian.AppendUint16(frame, uint16(len(resp)))
+						frame = append(frame, resp...)
+						if _, err := conn.Write(frame); err != nil {
+							return
+						}
+					}
+				})
+			}
+		})
+
+		resolver := &net.Resolver{
+			PreferGo: true,
+			Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+				return vnet.DialContext(ctx, network, "127.0.0.1:5300")
+			},
+		}
+
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+
+		addrs, err := resolver.LookupHost(ctx, "api.internal.test")
+		if err != nil {
+			t.Fatalf("LookupHost: %v", err)
+		}
+		if !slices.Contains(addrs, "192.0.2.42") {
+			t.Fatalf("LookupHost = %v, want 192.0.2.42", addrs)
+		}
+		if udpQueries.Load() == 0 || tcpQueries.Load() == 0 {
+			t.Fatalf("DNS queries: udp=%d tcp=%d, want both > 0", udpQueries.Load(), tcpQueries.Load())
+		}
+		if vnet.StreamStats().Accepted == 0 {
+			t.Fatalf("expected TCP fallback connections, got %+v", vnet.StreamStats())
+		}
+
+		_ = vnet.Close()
+		srvWG.Wait()
+	})
+}
+
+func TestNetStdlibResolverAcrossSynctestBubbles(t *testing.T) {
+	startDNS := func(t *testing.T, seed uint64, ipv4 [4]byte) (*net.Resolver, func()) {
+		t.Helper()
+		vnet := wiretest.NewNet(seed)
+		udpSrv := vnet.MustListenPacket("udp", "127.0.0.1:5300")
+		var srvWG sync.WaitGroup
+		srvWG.Go(func() {
+			buf := make([]byte, 512)
+			for {
+				n, from, err := udpSrv.ReadFrom(buf)
+				if err != nil {
+					return
+				}
+				if resp, ok := buildDNSReply(buf[:n], false, ipv4); ok {
+					_, _ = udpSrv.WriteTo(resp, from)
+				}
+			}
+		})
+		resolver := &net.Resolver{
+			PreferGo: true,
+			Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+				return vnet.DialContext(ctx, network, "127.0.0.1:5300")
+			},
+		}
+		cleanup := func() {
+			_ = vnet.Close()
+			srvWG.Wait()
+		}
+		return resolver, cleanup
+	}
+
+	assertResolve := func(t *testing.T, resolver *net.Resolver, want string) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+		addrs, err := resolver.LookupHost(ctx, "svc.internal.test")
+		if err != nil {
+			t.Fatalf("LookupHost: %v", err)
+		}
+		if !slices.Contains(addrs, want) {
+			t.Fatalf("LookupHost = %v, want %s", addrs, want)
+		}
+	}
+
+	synctest.Test(t, func(t *testing.T) {
+		resolver, cleanup := startDNS(t, 9101, [4]byte{192, 0, 2, 71})
+		defer cleanup()
+		assertResolve(t, resolver, "192.0.2.71")
+		time.Sleep(6 * time.Second)
+		assertResolve(t, resolver, "192.0.2.71")
+	})
+
+	synctest.Test(t, func(t *testing.T) {
+		resolver, cleanup := startDNS(t, 9102, [4]byte{192, 0, 2, 72})
+		defer cleanup()
+		assertResolve(t, resolver, "192.0.2.72")
+	})
+
+	resolver, cleanup := startDNS(t, 9103, [4]byte{192, 0, 2, 73})
+	defer cleanup()
+	assertResolve(t, resolver, "192.0.2.73")
+}
+
+func TestNetStdlibHTTPKeepAliveIsolateFailoverAndHeal(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		vnet := wiretest.NewNet(9001)
+		defer vnet.Close()
+
+		primaryLn := vnet.MustListen("tcp", "127.0.0.1:8001")
+		backupLn := vnet.MustListen("tcp", "127.0.0.1:8002")
+
+		primarySrv := &http.Server{
+			Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = io.WriteString(w, "primary")
+			}),
+		}
+		backupSrv := &http.Server{
+			Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = io.WriteString(w, "backup")
+			}),
+		}
+
+		var srvWG sync.WaitGroup
+		srvWG.Go(func() { _ = primarySrv.Serve(primaryLn) })
+		srvWG.Go(func() { _ = backupSrv.Serve(backupLn) })
+
+		tr := &http.Transport{
+			DialContext:           vnet.DialContext,
+			MaxIdleConnsPerHost:   4,
+			ResponseHeaderTimeout: 150 * time.Millisecond,
+		}
+		client := &http.Client{
+			Transport: tr,
+			Timeout:   300 * time.Millisecond,
+		}
+
+		doGet := func(url string) (string, error) {
+			resp, err := client.Get(url)
+			if err != nil {
+				return "", err
+			}
+			defer resp.Body.Close()
+			body, err := io.ReadAll(resp.Body)
+			return string(body), err
+		}
+		fetchWithFailover := func() (string, error) {
+			if body, err := doGet("http://127.0.0.1:8001/health"); err == nil {
+				return body, nil
+			}
+			return doGet("http://127.0.0.1:8002/health")
+		}
+
+		got1, err := fetchWithFailover()
+		if err != nil || got1 != "primary" {
+			t.Fatalf("initial fetch = (%q, %v), want primary", got1, err)
+		}
+		if primaryLn.Stats().Accepted != 1 {
+			t.Fatalf("primary Accepted = %d, want 1", primaryLn.Stats().Accepted)
+		}
+		synctest.Wait()
+
+		vnet.Isolate(primaryLn.Addr(), true)
+		startFailover := time.Now()
+		got2, err := fetchWithFailover()
+		if err != nil || got2 != "backup" {
+			t.Fatalf("failover fetch = (%q, %v), want backup", got2, err)
+		}
+		if elapsed := time.Since(startFailover); elapsed < 150*time.Millisecond {
+			t.Fatalf("blackholed pooled keep-alive failed too early (%v), expected ResponseHeaderTimeout", elapsed)
+		}
+		if primaryLn.Stats().Accepted != 1 {
+			t.Fatalf("isolated primary accepted unexpected conn: %d", primaryLn.Stats().Accepted)
+		}
+
+		vnet.HealAll()
+		got3, err := fetchWithFailover()
+		if err != nil || got3 != "primary" {
+			t.Fatalf("recovered fetch = (%q, %v), want primary", got3, err)
+		}
+		if primaryLn.Stats().Accepted != 2 {
+			t.Fatalf("recovered primary Accepted = %d, want 2", primaryLn.Stats().Accepted)
+		}
+
+		tr.CloseIdleConnections()
+		_ = primarySrv.Close()
+		_ = backupSrv.Close()
+		_ = vnet.Close()
+		srvWG.Wait()
+		synctest.Wait()
+	})
+}
+
+func TestNetHostWildcardPartitionAndDialFromContext(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		vnet := wiretest.NewNet(314)
+		defer vnet.Close()
+
+		srvLn := vnet.MustListen("tcp", "10.0.0.10:8080")
+		udpSrv := vnet.MustListenPacket("udp", "10.0.0.10:8080")
+
+		var srvWG sync.WaitGroup
+		srvWG.Go(func() {
+			for {
+				c, err := srvLn.Accept()
+				if err != nil {
+					return
+				}
+				srvWG.Go(func() {
+					defer c.Close()
+					_, _ = io.WriteString(c, c.RemoteAddr().String())
+				})
+			}
+		})
+
+		blockedHost := &net.IPAddr{IP: net.ParseIP("10.0.0.1")}
+		vnet.SetPartition(blockedHost, srvLn.Addr(), true)
+
+		dialCtx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+		defer cancel()
+		_, err := vnet.DialFromContext(dialCtx, "tcp", "10.0.0.1:0", "10.0.0.10:8080")
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("blocked host DialFromContext err = %v, want context.DeadlineExceeded", err)
+		}
+		if vnet.StreamStats().Partitioned != 1 || srvLn.Stats().Partitioned != 1 {
+			t.Fatalf("Partitioned stats = (net=%d, ln=%d), want (1, 1)", vnet.StreamStats().Partitioned, srvLn.Stats().Partitioned)
+		}
+
+		allowedConn, err := vnet.DialFromContext(t.Context(), "tcp", "10.0.0.2:0", "10.0.0.10:8080")
+		if err != nil {
+			t.Fatalf("allowed host DialFromContext: %v", err)
+		}
+		echoed, err := io.ReadAll(allowedConn)
+		_ = allowedConn.Close()
+		if err != nil || !strings.HasPrefix(string(echoed), "10.0.0.2:") {
+			t.Fatalf("allowed host echoed = (%q, %v), want prefix 10.0.0.2:", echoed, err)
+		}
+
+		udp1 := vnet.MustListenPacket("udp", "10.0.0.1:0")
+		udp2 := vnet.MustListenPacket("udp", "10.0.0.2:0")
+		_, _ = udp1.WriteTo([]byte("from-1"), udpSrv.LocalAddr())
+		_, _ = udp2.WriteTo([]byte("from-2"), udpSrv.LocalAddr())
+		var buf [16]byte
+		n, from, err := udpSrv.ReadFrom(buf[:])
+		if err != nil || string(buf[:n]) != "from-2" || !strings.HasPrefix(from.String(), "10.0.0.2:") {
+			t.Fatalf("UDP ReadFrom = (%q, %v, %v), want from-2 from 10.0.0.2", buf[:n], from, err)
+		}
+		if vnet.PacketStats().Partitioned != 1 {
+			t.Fatalf("UDP Partitioned = %d, want 1", vnet.PacketStats().Partitioned)
+		}
+
+		dialRes := make(chan error, 1)
+		go func() {
+			c, err := vnet.DialFromContext(t.Context(), "tcp", "10.0.0.1:0", "10.0.0.10:8080")
+			if err == nil {
+				_, _ = io.ReadAll(c)
+				_ = c.Close()
+			}
+			dialRes <- err
+		}()
+		synctest.Wait()
+		time.Sleep(20 * time.Millisecond)
+		vnet.SetPartition(blockedHost, srvLn.Addr(), false)
+		if err := <-dialRes; err != nil {
+			t.Fatalf("unblocked DialFromContext err = %v, want nil", err)
+		}
+
+		_ = vnet.Close()
+		srvWG.Wait()
+	})
+}
+
+func TestNetPartitionedTCPPeerCloseAndResetNoBusySpin(t *testing.T) {
+	t.Run("peer Close while partitioned settles and surfaces EOF and ErrClosedPipe on heal", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			vnet := wiretest.NewNet(601)
+			defer vnet.Close()
+			vnet.SetStreamConfig(wiretest.StreamConfig{
+				ReadBufferSize: 16,
+			})
+
+			ln := vnet.MustListen("tcp", "127.0.0.1:9101")
+			srvCh := make(chan net.Conn, 1)
+			go func() {
+				sc, err := ln.Accept()
+				if err == nil {
+					srvCh <- sc
+				}
+			}()
+
+			cli, err := vnet.Dial("tcp", "127.0.0.1:9101")
+			if err != nil {
+				t.Fatalf("Dial: %v", err)
+			}
+			defer cli.Close()
+			srv := <-srvCh
+
+			vnet.Isolate(ln.Addr(), true)
+
+			readErrCh := make(chan error, 1)
+			go func() {
+				var buf [16]byte
+				_, err := cli.Read(buf[:])
+				readErrCh <- err
+			}()
+
+			writeErrCh := make(chan error, 1)
+			go func() {
+				_, err := cli.Write(bytes.Repeat([]byte("x"), 64))
+				writeErrCh <- err
+			}()
+			synctest.Wait()
+
+			if err := srv.Close(); err != nil {
+				t.Fatalf("srv.Close: %v", err)
+			}
+			synctest.Wait()
+			time.Sleep(100 * time.Millisecond)
+			synctest.Wait()
+
+			select {
+			case err := <-readErrCh:
+				t.Fatalf("partitioned Read returned early before heal: %v", err)
+			case err := <-writeErrCh:
+				t.Fatalf("partitioned Write returned early before heal: %v", err)
+			default:
+			}
+
+			healAt := time.Now()
+			vnet.HealAll()
+			if rerr := <-readErrCh; !errors.Is(rerr, io.EOF) {
+				t.Fatalf("healed Read err = %v, want io.EOF", rerr)
+			}
+			if werr := <-writeErrCh; !errors.Is(werr, io.ErrClosedPipe) {
+				t.Fatalf("healed Write err = %v, want io.ErrClosedPipe", werr)
+			}
+			if d := time.Since(healAt); d != 0 {
+				t.Fatalf("heal wakeup took %v, want 0", d)
+			}
+		})
+	})
+
+	t.Run("peer Reset while partitioned settles and surfaces ECONNRESET on heal", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			vnet := wiretest.NewNet(602)
+			defer vnet.Close()
+
+			ln := vnet.MustListen("tcp", "127.0.0.1:9102")
+			srvCh := make(chan net.Conn, 1)
+			go func() {
+				sc, err := ln.Accept()
+				if err == nil {
+					srvCh <- sc
+				}
+			}()
+
+			cli, err := vnet.Dial("tcp", "127.0.0.1:9102")
+			if err != nil {
+				t.Fatalf("Dial: %v", err)
+			}
+			defer cli.Close()
+			srv := <-srvCh
+
+			if _, err := srv.Write([]byte("in-flight-before-rst")); err != nil {
+				t.Fatalf("srv.Write: %v", err)
+			}
+
+			vnet.Isolate(ln.Addr(), true)
+
+			readErrCh := make(chan error, 1)
+			go func() {
+				var buf [32]byte
+				_, err := cli.Read(buf[:])
+				readErrCh <- err
+			}()
+			synctest.Wait()
+
+			resetter, ok := srv.(interface{ Reset() error })
+			if !ok {
+				t.Fatalf("server conn %T does not implement Reset()", srv)
+			}
+			if err := resetter.Reset(); err != nil {
+				t.Fatalf("srv.Reset: %v", err)
+			}
+			synctest.Wait()
+			time.Sleep(100 * time.Millisecond)
+			synctest.Wait()
+
+			select {
+			case err := <-readErrCh:
+				t.Fatalf("partitioned Read observed RST before heal: %v", err)
+			default:
+			}
+
+			vnet.HealAll()
+			if rerr := <-readErrCh; !errors.Is(rerr, syscall.ECONNRESET) {
+				t.Fatalf("healed Read after Reset = %v, want ECONNRESET", rerr)
+			}
+		})
+	})
+}
+
+func TestNetAddressErrorsRebindAndIPv6(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		vnet := wiretest.NewNet(707)
+		defer vnet.Close()
+
+		if _, err := vnet.Dial("tcp", "127.0.0.1:19999"); !errors.Is(err, syscall.ECONNREFUSED) {
+			t.Fatalf("unbound Dial err = %v, want ECONNREFUSED", err)
+		}
+
+		ln1 := vnet.MustListen("tcp", "0.0.0.0:5353")
+		if ln1.Addr().String() != "127.0.0.1:5353" {
+			t.Fatalf("0.0.0.0:5353 normalized to %v, want 127.0.0.1:5353", ln1.Addr())
+		}
+		if _, err := vnet.Listen("tcp", "localhost:5353"); !errors.Is(err, syscall.EADDRINUSE) {
+			t.Fatalf("duplicate TCP Listen err = %v, want EADDRINUSE", err)
+		}
+		if _, err := vnet.Listen("tcp", "[::]:5353"); !errors.Is(err, syscall.EADDRINUSE) {
+			t.Fatalf("duplicate wildcard [::]:5353 on tcp err = %v, want EADDRINUSE", err)
+		}
+		_ = ln1.Close()
+		if _, err := vnet.Dial("tcp", "127.0.0.1:5353"); !errors.Is(err, syscall.ECONNREFUSED) {
+			t.Fatalf("closed listener Dial err = %v, want ECONNREFUSED", err)
+		}
+		lnRebound := vnet.MustListen("tcp", ":5353")
+		_ = lnRebound.Close()
+
+		ep1 := vnet.MustListenPacket("udp", "localhost:5353")
+		if _, err := vnet.ListenPacket("udp", "127.0.0.1:5353"); !errors.Is(err, syscall.EADDRINUSE) {
+			t.Fatalf("duplicate UDP ListenPacket err = %v, want EADDRINUSE", err)
+		}
+		_ = ep1.Close()
+		epRebound := vnet.MustListenPacket("udp", "127.0.0.1:5353")
+		_ = epRebound.Close()
+
+		ln6 := vnet.MustListen("tcp6", "[::]:5300")
+		if ln6.Addr().String() != "[::1]:5300" {
+			t.Fatalf("tcp6 [::]:5300 normalized to %v, want [::1]:5300", ln6.Addr())
+		}
+		ep6Srv := vnet.MustListenPacket("udp6", "[::1]:0")
+		if !strings.HasPrefix(ep6Srv.LocalAddr().String(), "[::1]:") {
+			t.Fatalf("udp6 [::1]:0 addr = %v, want [::1]:<port>", ep6Srv.LocalAddr())
+		}
+
+		tcpDone := make(chan string, 1)
+		go func() {
+			sc, err := ln6.Accept()
+			if err != nil {
+				tcpDone <- err.Error()
+				return
+			}
+			defer sc.Close()
+			b, _ := io.ReadAll(sc)
+			tcpDone <- sc.RemoteAddr().String() + "|" + string(b)
+		}()
+
+		cli6, err := vnet.Dial("tcp6", ln6.Addr().String())
+		if err != nil {
+			t.Fatalf("Dial tcp6: %v", err)
+		}
+		_, _ = io.WriteString(cli6, "hello-v6")
+		_ = cli6.Close()
+		gotTCP6 := <-tcpDone
+		if !strings.HasPrefix(gotTCP6, "[::1]:") || !strings.HasSuffix(gotTCP6, "|hello-v6") {
+			t.Fatalf("tcp6 result = %q, want [::1]:<port>|hello-v6", gotTCP6)
+		}
+
+		udpCli6, err := vnet.Dial("udp6", ep6Srv.LocalAddr().String())
+		if err != nil {
+			t.Fatalf("Dial udp6: %v", err)
+		}
+		defer udpCli6.Close()
+		if _, err := udpCli6.Write([]byte("ping-v6")); err != nil {
+			t.Fatalf("udpCli6.Write: %v", err)
+		}
+		var buf [32]byte
+		n, from6, err := ep6Srv.ReadFrom(buf[:])
+		if err != nil || string(buf[:n]) != "ping-v6" || !strings.HasPrefix(from6.String(), "[::1]:") {
+			t.Fatalf("ep6Srv.ReadFrom = (%q, %v, %v)", buf[:n], from6, err)
+		}
+
+		expectWiretestPanic(t, func() {
+			vnet.SetPacketConfig(wiretest.PacketConfig{DropRate: math.NaN()})
+		})
+		expectWiretestPanic(t, func() {
+			vnet.SetPacketConfig(wiretest.PacketConfig{MinDelay: 10 * time.Millisecond, MaxDelay: 5 * time.Millisecond})
+		})
+		expectWiretestPanic(t, func() {
+			vnet.SetStreamConfig(wiretest.StreamConfig{MinSegment: 10, MaxSegment: 4})
+		})
+		expectWiretestPanic(t, func() {
+			vnet.SetPartition(nil, ep6Srv.LocalAddr(), true)
+		})
+		expectWiretestPanic(t, func() {
+			vnet.Isolate((*net.IPAddr)(nil), true)
+		})
+	})
+}
+
+func expectWiretestPanic(t *testing.T, fn func()) {
+	t.Helper()
+	defer func() {
+		r := recover()
+		if r == nil {
+			t.Fatal("expected panic, got nil")
+		}
+		msg := fmt.Sprint(r)
+		if !strings.HasPrefix(msg, "wiretest:") {
+			t.Fatalf("panic = %q, want prefix \"wiretest:\"", msg)
+		}
+	}()
+	fn()
+}
+
+type netReplayResult struct {
+	trace       []string
+	pktStats    wiretest.PacketStats
+	streamStats wiretest.StreamStats
+}
+
+func runNetDeterminismWorkload(t *testing.T, seed uint64, prog []byte) netReplayResult {
+	t.Helper()
+	var res netReplayResult
+
+	synctest.Test(t, func(t *testing.T) {
+		epoch := time.Now()
+		ctrl := rand.New(rand.NewPCG(seed, 0xD57E))
+
+		vnet := wiretest.NewNet(seed)
+		vnet.SetPacketConfig(wiretest.PacketConfig{
+			MinDelay:     time.Duration(1+ctrl.IntN(4)) * time.Millisecond,
+			MaxDelay:     time.Duration(8+ctrl.IntN(20)) * time.Millisecond,
+			DropRate:     0.12,
+			DupRate:      0.15,
+			TruncateRate: 0.10,
+			CorruptRate:  0.12,
+			MaxTruncate:  10,
+			QueueCap:     16,
+		})
+		vnet.SetStreamConfig(wiretest.StreamConfig{
+			MinDelay:          time.Millisecond,
+			MaxDelay:          5 * time.Millisecond,
+			MaxJitter:         3 * time.Millisecond,
+			MinSegment:        3,
+			MaxSegment:        16,
+			DisconnectRate:    0.30,
+			MinDisconnectByte: 8,
+			MaxDisconnectByte: 32,
+			ResetRate:         0.50,
+		})
+
+		eps := []*wiretest.PacketEndpoint{
+			vnet.MustListenPacket("udp", "127.0.0.1:15000"),
+			vnet.MustListenPacket("udp", "127.0.0.1:15001"),
+			vnet.MustListenPacket("udp", "10.0.0.1:15002"),
+			vnet.MustListenPacket("udp", "10.0.0.2:15003"),
+		}
+		lns := []*wiretest.StreamListener{
+			vnet.MustListen("tcp", "127.0.0.1:16000"),
+			vnet.MustListen("tcp", "10.0.0.10:16001"),
+		}
+		clientIPs := []string{"127.0.0.1:0", "10.0.0.1:0", "10.0.0.2:0"}
+
+		var srvWG sync.WaitGroup
+		connDoneCh := make([]chan chan string, len(lns))
+		for lnIdx, ln := range lns {
+			ch := make(chan chan string, 1)
+			connDoneCh[lnIdx] = ch
+			srvWG.Go(func() {
+				for {
+					sc, err := ln.Accept()
+					if err != nil {
+						return
+					}
+					done := <-ch
+					srvWG.Go(func() {
+						defer sc.Close()
+						_ = sc.SetDeadline(time.Now().Add(25 * time.Millisecond))
+						var sbuf [24]byte
+						total := 0
+						for {
+							n, rerr := sc.Read(sbuf[:])
+							total += n
+							if n > 0 {
+								tag := fmt.Sprintf("L%d:", lnIdx)
+								_, _ = sc.Write(append([]byte(tag), sbuf[:n]...))
+							}
+							if rerr != nil {
+								done <- fmt.Sprintf("srv=%d:%s", total, netErrTag(rerr))
+								return
+							}
+						}
+					})
+				}
+			})
+		}
+
+		nextByte := func() byte {
+			if len(prog) == 0 {
+				return byte(ctrl.Uint32())
+			}
+			b := prog[0]
+			prog = prog[1:]
+			return b ^ byte(ctrl.Uint32())
+		}
+
+		steps := 12 + int(nextByte()%20)
+		buf := make([]byte, 64)
+
+		for step := range steps {
+			switch nextByte() % 6 {
+			case 0, 1:
+				burst := 1 + int(nextByte()%3)
+				for b := range burst {
+					src := int(nextByte()) % len(eps)
+					dst := (src + 1 + int(nextByte())%(len(eps)-1)) % len(eps)
+					msg := fmt.Sprintf("u-%d-%d-%02x", step, b, nextByte())
+					if _, err := eps[src].WriteTo([]byte(msg), eps[dst].LocalAddr()); err != nil {
+						t.Fatalf("WriteTo: %v", err)
+					}
+				}
+
+			case 2:
+				rx := int(nextByte()) % len(eps)
+				wait := time.Duration(2+int(nextByte()%12)) * time.Millisecond
+				_ = eps[rx].SetReadDeadline(time.Now().Add(wait))
+				n, from, err := eps[rx].ReadFrom(buf)
+				if err != nil {
+					res.trace = append(res.trace, fmt.Sprintf("t=%d|udp-rx=%d|err=%s",
+						time.Since(epoch).Nanoseconds(), rx, netErrTag(err)))
+				} else {
+					res.trace = append(res.trace, fmt.Sprintf("t=%d|udp-rx=%d|from=%s|data=%x",
+						time.Since(epoch).Nanoseconds(), rx, from.String(), buf[:n]))
+				}
+
+			case 3:
+				lnIdx := int(nextByte()) % len(lns)
+				ln := lns[lnIdx]
+				cliLocal := clientIPs[int(nextByte())%len(clientIPs)]
+				srvDone := make(chan string, 1)
+				connDoneCh[lnIdx] <- srvDone
+
+				dctx, cancel := context.WithTimeout(t.Context(), time.Duration(5+int(nextByte()%15))*time.Millisecond)
+				cc, err := vnet.DialFromContext(dctx, "tcp", cliLocal, ln.Addr().String())
+				cancel()
+				if err != nil {
+					<-connDoneCh[lnIdx]
+					res.trace = append(res.trace, fmt.Sprintf("t=%d|tcp-dial=%s->%s|err=%s",
+						time.Since(epoch).Nanoseconds(), cliLocal, ln.Addr(), netErrTag(err)))
+					break
+				}
+				_ = cc.SetDeadline(time.Now().Add(25 * time.Millisecond))
+				msg := fmt.Sprintf("tcp-step-%d-payload-%02x", step, nextByte())
+				wn, werr := cc.Write([]byte(msg))
+				if cw, ok := cc.(interface{ CloseWrite() error }); ok {
+					_ = cw.CloseWrite()
+				}
+				srvSummary := <-srvDone
+				reply, rerr := io.ReadAll(cc)
+				_ = cc.Close()
+				synctest.Wait()
+				res.trace = append(res.trace, fmt.Sprintf("t=%d|tcp=%s|wn=%d|werr=%s|reply=%q|rerr=%s|%s",
+					time.Since(epoch).Nanoseconds(), ln.Addr(), wn, netErrTag(werr), string(reply), netErrTag(rerr), srvSummary))
+
+			case 4:
+				switch nextByte() % 4 {
+				case 0:
+					vnet.HealAll()
+				case 1:
+					i := int(nextByte()) % len(eps)
+					j := (i + 1 + int(nextByte())%(len(eps)-1)) % len(eps)
+					vnet.SetPartition(eps[i].LocalAddr(), eps[j].LocalAddr(), nextByte()&1 == 0)
+				case 2:
+					host := &net.IPAddr{IP: net.ParseIP("10.0.0.1")}
+					target := lns[int(nextByte())%len(lns)].Addr()
+					vnet.SetPartition(host, target, nextByte()&1 == 0)
+				case 3:
+					target := lns[int(nextByte())%len(lns)].Addr()
+					vnet.Isolate(target, nextByte()&1 == 0)
+				}
+
+			case 5:
+				time.Sleep(time.Duration(1+int(nextByte()%10)) * time.Millisecond)
+				synctest.Wait()
+			}
+		}
+
+		vnet.HealAll()
+		time.Sleep(100 * time.Millisecond)
+		synctest.Wait()
+		for i, ep := range eps {
+			for {
+				n, from, ok := ep.TryReadFrom(buf)
+				if !ok {
+					break
+				}
+				res.trace = append(res.trace, fmt.Sprintf("t=%d|drain=%d|from=%s|data=%x",
+					time.Since(epoch).Nanoseconds(), i, from.String(), buf[:n]))
+			}
+		}
+
+		res.pktStats = vnet.PacketStats()
+		res.streamStats = vnet.StreamStats()
+		_ = vnet.Close()
+		srvWG.Wait()
+		synctest.Wait()
+	})
+
+	return res
+}
+
+func netErrTag(err error) string {
+	switch {
+	case err == nil:
+		return "nil"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "ctx-deadline"
+	case errors.Is(err, os.ErrDeadlineExceeded):
+		return "io-deadline"
+	case errors.Is(err, syscall.ECONNRESET):
+		return "ECONNRESET"
+	case errors.Is(err, syscall.ECONNREFUSED):
+		return "ECONNREFUSED"
+	case errors.Is(err, io.ErrClosedPipe):
+		return "ErrClosedPipe"
+	case errors.Is(err, io.EOF):
+		return "EOF"
+	case errors.Is(err, net.ErrClosed):
+		return "ErrClosed"
+	default:
+		return err.Error()
+	}
+}
+
+func TestNetSeedReplayDeterminism(t *testing.T) {
+	for i := range uint64(24) {
+		seed := 0x9E3779B97F4A7C15*i + 20261220
+		r1 := runNetDeterminismWorkload(t, seed, nil)
+		r2 := runNetDeterminismWorkload(t, seed, nil)
+		if r1.pktStats != r2.pktStats {
+			t.Fatalf("seed %d PacketStats diverged: %+v vs %+v", seed, r1.pktStats, r2.pktStats)
+		}
+		if r1.streamStats != r2.streamStats {
+			t.Fatalf("seed %d StreamStats diverged: %+v vs %+v", seed, r1.streamStats, r2.streamStats)
+		}
+		if !slices.Equal(r1.trace, r2.trace) {
+			t.Fatalf("seed %d trace diverged:\nrun1=%v\nrun2=%v", seed, r1.trace, r2.trace)
+		}
+	}
+}
+
+func FuzzNetDeterminism(f *testing.F) {
+	f.Add(uint64(1), []byte{0, 1, 2, 3, 4, 5, 6, 7})
+	f.Add(uint64(42), []byte("udp-tcp-partition-heal-determinism"))
+	f.Add(uint64(20261220), []byte{4, 3, 3, 0, 2, 4, 0, 3, 5, 1, 2})
+	f.Add(uint64(math.MaxUint64), []byte{255, 128, 64, 32, 16, 8, 4, 2, 1})
+
+	f.Fuzz(func(t *testing.T, seed uint64, prog []byte) {
+		if len(prog) > 256 {
+			prog = prog[:256]
+		}
+		r1 := runNetDeterminismWorkload(t, seed, prog)
+		r2 := runNetDeterminismWorkload(t, seed, prog)
+		if r1.pktStats != r2.pktStats {
+			t.Fatalf("seed %d PacketStats diverged:\nrun1=%+v\nrun2=%+v", seed, r1.pktStats, r2.pktStats)
+		}
+		if r1.streamStats != r2.streamStats {
+			t.Fatalf("seed %d StreamStats diverged:\nrun1=%+v\nrun2=%+v", seed, r1.streamStats, r2.streamStats)
+		}
+		if !slices.Equal(r1.trace, r2.trace) {
+			t.Fatalf("seed %d trace diverged:\nrun1=%v\nrun2=%v", seed, r1.trace, r2.trace)
+		}
+	})
+}

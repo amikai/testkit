@@ -1,27 +1,47 @@
-// Package wiretest provides in-memory network transports and deterministic
-// fault wrappers for network tests, including [testing/synctest] virtual-clock
-// tests.
+// Package wiretest provides in-memory network transports, a multi-endpoint
+// virtual network switch, and deterministic fault wrappers for network tests,
+// including [testing/synctest] virtual-clock tests.
 //
 // # Architecture
 //
-// The package has two composable layers. In-memory transports ([PacketConn] for
-// datagrams, [PipeConn] and [PipeListener] for buffered full-duplex streams)
-// replace OS sockets with channel- and timer-based equivalents that block
-// durably under [testing/synctest]. Fault wrappers ([FaultPacketConn],
-// [FaultConn], and [FaultListener]) wrap any [net.PacketConn], [net.Conn], or
-// [net.Listener] to inject deterministic delay, jitter, drops, truncation,
-// stream segmentation, and mid-connection disconnects.
+// The package organizes virtual networking into three composable components.
 //
-// Delay waits block synchronously on bubble-local timers without reordering
-// traffic. Random faults (Jitter and DropRate) draw from independent inbound
-// and outbound [math/rand/v2] PCG streams seeded with Seed, and [FaultListener]
-// derives distinct streams per accepted connection.
+// Point-to-point transports replace OS sockets with channel-based and
+// timer-based equivalents that block durably under [testing/synctest].
+// [PacketConn] pairs two UDP datagram endpoints, while [PipeConn] and
+// [PipeListener] pair buffered full-duplex byte streams with half-close, TCP
+// reset, and read-buffer backpressure.
+//
+// Fault wrappers wrap any [net.PacketConn], [net.Conn], or [net.Listener] to
+// inject deterministic delay, jitter, packet drops, truncation, stream
+// segmentation, and mid-connection disconnects. See [FaultPacketConn],
+// [FaultConn], and [FaultListener]. Delay waits block synchronously on
+// bubble-local timers without reordering traffic. Random faults draw from
+// independent inbound and outbound [math/rand/v2] PCG streams seeded by Seed,
+// and [FaultListener] derives distinct streams per accepted connection.
+//
+// [Net] routes multi-endpoint IPv4 and IPv6 TCP and UDP traffic by virtual
+// host:port address. [Net.Listen] binds [StreamListener] endpoints that assign
+// seeded per-connection [StreamFault] values. [Net.ListenPacket] binds
+// [PacketEndpoint] sockets scheduled through an in-flight delivery heap that
+// models latency, packet reordering, loss, duplication, truncation, and
+// single-bit corruption. [Net.Dial], [Net.DialContext], and
+// [Net.DialFromContext] connect standard library and third-party dialers over
+// the same virtual address table. [Net.SetPartition], [Net.Isolate], and
+// [Net.HealAll] apply and clear directional or host-wide blackhole partitions
+// across UDP packets, pending TCP dials, and established TCP streams.
 //
 // # Bubble creation rules
 //
-// Transports and fault wrappers also work outside a bubble with real timers.
-// When used inside a [testing/synctest] bubble, create every transport and
-// fault wrapper inside the [testing/synctest.Test] callback that uses it.
-// Internal channels and timers bind to the bubble that creates them, and
-// crossing a bubble boundary panics under [testing/synctest].
+// Every transport, [Net] switch, and fault wrapper also runs outside a bubble
+// with real timers. When you run inside [testing/synctest], create each
+// transport, [Net], and fault wrapper inside the [testing/synctest.Test]
+// callback that drives it, and call [Net.Close] before the callback returns.
+// Internal channels, timers, and the lazy UDP delivery scheduler bind to the
+// bubble that creates them. Crossing a bubble boundary panics under
+// [testing/synctest].
+//
+// Package initialization warms Go's pure-Go [net.Resolver] configuration
+// outside any bubble so PreferGo resolvers work across multiple
+// [testing/synctest] bubbles.
 package wiretest
