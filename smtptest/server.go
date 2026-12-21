@@ -655,17 +655,13 @@ func (s *Server) nextExchange() (seq int, hook func(*Exchange)) {
 }
 
 func (s *Server) invokeHook(fn func(*Exchange), ex *Exchange) (ok bool) {
-	if s.t == nil {
-		fn(ex)
-		return true
-	}
 	normalReturn := false
 	defer func() {
 		if rec := recover(); rec != nil {
-			s.t.Errorf("smtptest: panic in OnExchange: %v", rec)
+			s.reportError("smtptest: panic in OnExchange: %v", rec)
 			ok = false
 		} else if !normalReturn {
-			s.t.Errorf("smtptest: OnExchange exited via runtime.Goexit")
+			s.reportError("smtptest: OnExchange exited via runtime.Goexit")
 			ok = false
 		}
 	}()

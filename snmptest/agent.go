@@ -564,17 +564,13 @@ func (a *Agent) handleDatagram(ctx context.Context, conn net.PacketConn, raw []b
 }
 
 func (a *Agent) invokeOnPacket(fn func(*Exchange), ex *Exchange) (ok bool) {
-	if a.t == nil {
-		fn(ex)
-		return true
-	}
 	normalReturn := false
 	defer func() {
 		if rec := recover(); rec != nil {
-			a.t.Errorf("snmptest: panic in OnPacket: %v", rec)
+			a.reportError("snmptest: panic in OnPacket: %v", rec)
 			ok = false
 		} else if !normalReturn {
-			a.t.Errorf("snmptest: OnPacket exited via runtime.Goexit")
+			a.reportError("snmptest: OnPacket exited via runtime.Goexit")
 			ok = false
 		}
 	}()

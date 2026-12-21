@@ -9,6 +9,7 @@ import (
 	"log"
 	"net"
 	"os"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1314,5 +1315,73 @@ func TestAgentWaitResetAndTransportFailures(t *testing.T) {
 	_, waitErr := failAgent.WaitForRequest(ctx, func(RecordedRequest) bool { return true })
 	if !errors.Is(waitErr, readBoom) {
 		t.Fatalf("WaitForRequest on ReadFrom failure = %v, want %v", waitErr, readBoom)
+	}
+}
+
+type snmpSyncBuf struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *snmpSyncBuf) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *snmpSyncBuf) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestAgentStandaloneOnPacketPanicAndGoexit(t *testing.T) {
+	origOut := log.Writer()
+	var logBuf snmpSyncBuf
+	log.SetOutput(&logBuf)
+	defer log.SetOutput(origOut)
+
+	synctest.Test(t, func(t *testing.T) {
+		srvConn, cliConn := wiretest.NewPacketPair(16360, 16361)
+		defer cliConn.Close()
+
+		agent := NewUnstartedAgent()
+		agent.Conn = srvConn
+		agent.Set("1.3.6.1.2.1.1.1.0", OctetString("healthy"))
+		agent.SetOnPacket(func(ex *Exchange) {
+			switch ex.Seq {
+			case 1:
+				panic("standalone-agent-panic")
+			case 2:
+				runtime.Goexit()
+			}
+		})
+		agent.Start()
+
+		reqWire, _ := MarshalPacket(Packet{
+			Version: Version2c, Community: "public", PDUType: PDUGetRequest, RequestID: 1,
+			VarBinds: []VarBind{{OID: MustParseOID("1.3.6.1.2.1.1.1.0"), Value: Null()}},
+		})
+		for range 3 {
+			if _, err := cliConn.Write(reqWire); err != nil {
+				t.Fatal(err)
+			}
+			synctest.Wait()
+		}
+		buf := make([]byte, readBufferSize)
+		n, err := cliConn.Read(buf)
+		if err != nil {
+			t.Fatalf("read seq 3: %v", err)
+		}
+		resp, err := UnmarshalPacket(buf[:n])
+		if err != nil || len(resp.VarBinds) != 1 || resp.VarBinds[0].Value.String() != "healthy" {
+			t.Fatalf("seq 3 reply = (%+v, %v)", resp, err)
+		}
+		agent.Close()
+	})
+
+	logged := logBuf.String()
+	if !strings.Contains(logged, "panic in OnPacket: standalone-agent-panic") || !strings.Contains(logged, "OnPacket exited via runtime.Goexit") {
+		t.Fatalf("missing standalone Agent panic/Goexit logs: %q", logged)
 	}
 }

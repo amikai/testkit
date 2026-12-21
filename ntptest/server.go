@@ -331,17 +331,13 @@ func (s *Server) handlePacket(ctx context.Context, conn net.PacketConn, addr net
 }
 
 func (s *Server) invokeOnPacket(fn func(*Exchange), ex *Exchange) (ok bool) {
-	if s.t == nil {
-		fn(ex)
-		return true
-	}
 	normalReturn := false
 	defer func() {
 		if rec := recover(); rec != nil {
-			s.t.Errorf("ntptest: panic in OnPacket: %v", rec)
+			s.reportError("ntptest: panic in OnPacket: %v", rec)
 			ok = false
 		} else if !normalReturn {
-			s.t.Errorf("ntptest: OnPacket exited via runtime.Goexit")
+			s.reportError("ntptest: OnPacket exited via runtime.Goexit")
 			ok = false
 		}
 	}()

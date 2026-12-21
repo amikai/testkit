@@ -68,10 +68,11 @@
 //
 // Inside a [testing/synctest] bubble, use the in-memory transports from
 // [github.com/amikai/testkit/wiretest]. Construct a [Server] with
-// [NewUnstartedServer], assign a wiretest.PipeListener (optionally wrapped with
-// wiretest.WrapListener) to [Server.Listener] before calling [Server.Start] or
-// [Server.StartTLS], and dial through its DialContext method. For implicit TLS,
-// wrap the dialed connection with [crypto/tls.Client] and
+// [NewUnstartedServer], assign a listener from wiretest.NewNet (via MustListen)
+// or wiretest.NewPipeListener (optionally wrapped with wiretest.WrapListener)
+// to [Server.Listener] before calling [Server.Start] or [Server.StartTLS], and
+// dial through wiretest.Net.DialContext or the listener's DialContext method.
+// For implicit TLS, wrap the dialed connection with [crypto/tls.Client] and
 // [Server.ClientTLSConfig]. A server from [NewUnstartedServer] has no test
 // bound to it and records no transcripts.
 package smtptest

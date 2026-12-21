@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"os"
 	"reflect"
@@ -676,4 +677,91 @@ func TestOnPacketPanicGoexitAndLifecycleGuards(t *testing.T) {
 		s := tacacstest.NewUnstartedServer()
 		_, _ = s.WaitFor(context.Background(), nil)
 	})
+}
+
+type tacacsSyncBuf struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *tacacsSyncBuf) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *tacacsSyncBuf) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestStandaloneOnPacketPanicAndGoexit(t *testing.T) {
+	origOut := log.Writer()
+	var logBuf tacacsSyncBuf
+	log.SetOutput(&logBuf)
+	defer log.SetOutput(origOut)
+
+	synctest.Test(t, func(t *testing.T) {
+		ln := wiretest.NewPipeListener()
+		srv := tacacstest.NewUnstartedServer()
+		srv.Listener = ln
+		srv.Secret = "standalone-secret"
+		srv.SetUser("alice", "pw")
+		srv.SetOnPacket(func(ex *tacacstest.Exchange) {
+			switch ex.Header.SessionID {
+			case 1:
+				panic("standalone-tacacs-panic")
+			case 2:
+				runtime.Goexit()
+			}
+		})
+		srv.Start()
+
+		papBody, _ := (tacacstest.AuthenStart{
+			Action:  tacacstest.AuthenActionLogin,
+			Type:    tacacstest.AuthenTypePAP,
+			Service: tacacstest.AuthenServiceLogin,
+			User:    "alice",
+			Data:    []byte("pw"),
+		}).Encode()
+
+		for _, sid := range []uint32{1, 2} {
+			c, err := ln.DialContext(t.Context(), "tcp", srv.Addr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			w, _ := tacacstest.EncodePacket(tacacstest.Header{
+				Version:   tacacstest.VersionByte(tacacstest.MajorVersion, tacacstest.MinorVersionOne),
+				Type:      tacacstest.TypeAuthentication,
+				SeqNo:     1,
+				SessionID: sid,
+			}, srv.Secret, papBody)
+			_, _ = c.Write(w)
+			var one [1]byte
+			_, _ = c.Read(one[:])
+			_ = c.Close()
+		}
+
+		cOK, err := ln.DialContext(t.Context(), "tcp", srv.Addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, rb := exchangeFrame(t, cOK, srv.Secret, tacacstest.Header{
+			Version:   tacacstest.VersionByte(tacacstest.MajorVersion, tacacstest.MinorVersionOne),
+			Type:      tacacstest.TypeAuthentication,
+			SeqNo:     1,
+			SessionID: 3,
+		}, papBody)
+		_ = cOK.Close()
+		if rep, err := tacacstest.DecodeAuthenReply(rb); err != nil || rep.Status != tacacstest.AuthenStatusPass {
+			t.Fatalf("seq 3 reply = (%+v, %v), want Pass", rep, err)
+		}
+		srv.Close()
+	})
+
+	logged := logBuf.String()
+	if !strings.Contains(logged, "panic in OnPacket: standalone-tacacs-panic") || !strings.Contains(logged, "OnPacket exited via runtime.Goexit") {
+		t.Fatalf("missing standalone TACACS+ panic/Goexit logs: %q", logged)
+	}
 }

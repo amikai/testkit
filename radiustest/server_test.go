@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"net/netip"
 	"os"
@@ -1059,5 +1060,67 @@ func TestAddrBoundariesConcurrentCloseAndTransportErrors(t *testing.T) {
 	}
 	if !strings.Contains(joined, "short write") {
 		t.Fatalf("missing short write error in %q", joined)
+	}
+}
+
+type radiusSyncBuf struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *radiusSyncBuf) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *radiusSyncBuf) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestStandaloneOnPacketPanicAndGoexitRecovery(t *testing.T) {
+	origOut := log.Writer()
+	var logBuf radiusSyncBuf
+	log.SetOutput(&logBuf)
+	defer log.SetOutput(origOut)
+
+	synctest.Test(t, func(t *testing.T) {
+		srvConn, cliConn := wiretest.NewPacketPair(18160, 18161)
+		defer cliConn.Close()
+
+		srv := NewUnstartedServer("secret")
+		srv.Conn = srvConn
+		srv.SetOnPacket(func(ex *Exchange) {
+			switch ex.Seq {
+			case 1:
+				panic("standalone-radius-panic")
+			case 2:
+				runtime.Goexit()
+			}
+		})
+		srv.Start()
+
+		reqAuth := [16]byte{7}
+		wire := buildPAPWire(t, 1, reqAuth, "secret", "u", "p")
+		for range 3 {
+			if _, err := cliConn.Write(wire); err != nil {
+				t.Fatal(err)
+			}
+			synctest.Wait()
+		}
+		buf := make([]byte, MaxPacketLength)
+		n, err := cliConn.Read(buf)
+		if err != nil {
+			t.Fatalf("read seq 3: %v", err)
+		}
+		_ = verifyResponseWire(t, buf[:n], reqAuth, "secret", false)
+		srv.Close()
+	})
+
+	logged := logBuf.String()
+	if !strings.Contains(logged, "panic in OnPacket: standalone-radius-panic") || !strings.Contains(logged, "OnPacket exited via runtime.Goexit") {
+		t.Fatalf("missing standalone RADIUS panic/Goexit logs: %q", logged)
 	}
 }

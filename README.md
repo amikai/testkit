@@ -19,7 +19,7 @@ Go test doubles for network protocols, in the style of `net/http/httptest`, depe
 | [`snmptest`](./snmptest) | SNMP v1/v2c/v3 (UDP) | Agent (`Get`/`GetNext`/`GetBulk`/`Set`) & trap/inform receiver, USM auth/priv, fault hooks |
 | [`syslogtest`](./syslogtest) | Syslog (UDP/TCP/TLS) | RFC 5424 & RFC 3164 collector, auto-framing, `WaitFor`, preserves `ParseErr` on malformed frames |
 | [`tacacstest`](./tacacstest) | TACACS+ (TCP/TLS 1.3) | RFC 8907 & RFC 9887, MD5 obfuscation, single-connect, Authen (ASCII/PAP/CHAP/Enable), Author, Acct, `SetOnPacket`, `WaitFor` |
-| [`wiretest`](./wiretest) | Virtual net (UDP/TCP) | `Net` multi-endpoint switch (`DialContext`, `SetPartition`, `Isolate`, `HealAll`), `PacketConn` & `PipeListener`, seeded packet and stream faults for `testing/synctest` |
+| [`wiretest`](./wiretest) | Virtual net (UDP/TCP) | `Net` multi-endpoint switch (`DialContext`, `SetResolver`, `SetPartition`, `Isolate`, `HealAll`), `PacketConn` & `PipeListener`, seeded packet and stream faults for `testing/synctest` |
 
 ## Quick start
 
@@ -148,6 +148,7 @@ synctest.Test(t, func(t *testing.T) {
 	dns.Listener = vnet.MustListen("tcp", "127.0.0.1:5300")
 	dns.Start()
 	defer dns.Close()
+	vnet.SetResolver(dns.Resolver())
 
 	tr := &http.Transport{DialContext: vnet.DialContext}
 	defer tr.CloseIdleConnections()

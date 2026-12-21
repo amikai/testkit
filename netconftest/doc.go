@@ -40,6 +40,8 @@
 //
 // Inside a [testing/synctest] bubble, use the in-memory transports from
 // [github.com/amikai/testkit/wiretest]. Construct a [Server] with
-// [NewUnstartedServer], assign a wiretest.PipeListener to [Server.Listener]
-// before calling [Server.Start], and dial through its DialContext method.
+// [NewUnstartedServer], assign a listener from wiretest.NewNet (via MustListen)
+// or wiretest.NewPipeListener (optionally wrapped with wiretest.WrapListener)
+// to [Server.Listener] before calling [Server.Start], and dial through
+// wiretest.Net.DialContext or the listener's DialContext method.
 package netconftest

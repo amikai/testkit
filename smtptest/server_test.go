@@ -1,6 +1,7 @@
 package smtptest_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -9,15 +10,18 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"errors"
+	"log"
 	"math/big"
 	"net"
 	"net/smtp"
 	"net/textproto"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/amikai/testkit/smtptest"
@@ -1134,4 +1138,84 @@ func TestListenerWithUnhashableConn(t *testing.T) {
 	w := newWire(t, conn)
 	w.expect(220)
 	w.cmd("NOOP", 250)
+}
+
+type smtpSyncBuf struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *smtpSyncBuf) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *smtpSyncBuf) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestHookGoexitAndStandalonePanicRecovery(t *testing.T) {
+	ft := newFakeTB(t)
+	tbSrv := smtptest.NewTestServer(ft)
+	tbSrv.SetOnExchange(func(ex *smtptest.Exchange) {
+		if ex.Verb == "NOOP" {
+			runtime.Goexit()
+		}
+	})
+	w := greet(t, tbSrv)
+	w.send("NOOP\r\n")
+	w.expectClosed()
+	tbSrv.Close()
+	if !ft.hasError("OnExchange exited via runtime.Goexit") {
+		t.Fatalf("missing Goexit error on fakeTB: %q", ft.errors)
+	}
+
+	origOut := log.Writer()
+	var logBuf smtpSyncBuf
+	log.SetOutput(&logBuf)
+	defer log.SetOutput(origOut)
+
+	synctest.Test(t, func(t *testing.T) {
+		ln := wiretest.NewPipeListener()
+		srv := smtptest.NewUnstartedServer()
+		srv.Listener = ln
+		srv.SetOnExchange(func(ex *smtptest.Exchange) {
+			switch ex.Verb {
+			case "NOOP":
+				panic("standalone-smtp-panic")
+			case "HELP":
+				runtime.Goexit()
+			}
+		})
+		srv.Start()
+
+		for _, cmd := range []string{"NOOP", "HELP"} {
+			c, err := ln.DialContext(t.Context(), "tcp", srv.Addr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wc := newWire(t, c)
+			wc.expect(220)
+			wc.send(cmd + "\r\n")
+			wc.expectClosed()
+		}
+
+		cOK, err := ln.DialContext(t.Context(), "tcp", srv.Addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wOK := newWire(t, cOK)
+		wOK.expect(220)
+		wOK.cmd("RSET", 250)
+		wOK.cmd("QUIT", 221)
+		srv.Close()
+	})
+
+	logged := logBuf.String()
+	if !strings.Contains(logged, "panic in OnExchange: standalone-smtp-panic") || !strings.Contains(logged, "OnExchange exited via runtime.Goexit") {
+		t.Fatalf("missing standalone SMTP panic/Goexit logs: %q", logged)
+	}
 }

@@ -8,6 +8,7 @@ import (
 	"log"
 	"net"
 	"net/netip"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -714,5 +715,52 @@ func TestTrapReceiverEdgeCasesAndTransportErrors(t *testing.T) {
 	defer rFail.Close()
 	if _, err := rFail.WaitFor(ctx, func(Trap) bool { return true }); !errors.Is(err, readBoom) {
 		t.Fatalf("WaitFor on ReadFrom failure = %v, want %v", err, readBoom)
+	}
+}
+
+func TestTrapReceiverStandaloneOnTrapPanicAndGoexit(t *testing.T) {
+	origOut := log.Writer()
+	var logBuf snmpSyncBuf
+	log.SetOutput(&logBuf)
+	defer log.SetOutput(origOut)
+
+	synctest.Test(t, func(t *testing.T) {
+		srvConn, cliConn := wiretest.NewPacketPair(16460, 16461)
+		defer cliConn.Close()
+
+		recv := NewUnstartedTrapReceiver()
+		recv.Conn = srvConn
+		recv.SetOnTrap(func(ex *TrapExchange) {
+			switch ex.Trap.Seq {
+			case 1:
+				panic("standalone-trap-panic")
+			case 2:
+				runtime.Goexit()
+			}
+		})
+		recv.Start()
+
+		for id := int32(1); id <= 3; id++ {
+			w, _ := MarshalPacket(Packet{Version: Version2c, Community: "public", PDUType: PDUInformRequest, RequestID: id})
+			if _, err := cliConn.Write(w); err != nil {
+				t.Fatal(err)
+			}
+			synctest.Wait()
+		}
+		buf := make([]byte, readBufferSize)
+		n, err := cliConn.Read(buf)
+		if err != nil {
+			t.Fatalf("read seq 3 ACK: %v", err)
+		}
+		ack, err := UnmarshalPacket(buf[:n])
+		if err != nil || ack.PDUType != PDUGetResponse || ack.RequestID != 3 {
+			t.Fatalf("seq 3 ACK = (%+v, %v)", ack, err)
+		}
+		recv.Close()
+	})
+
+	logged := logBuf.String()
+	if !strings.Contains(logged, "panic in OnTrap: standalone-trap-panic") || !strings.Contains(logged, "OnTrap exited via runtime.Goexit") {
+		t.Fatalf("missing standalone TrapReceiver panic/Goexit logs: %q", logged)
 	}
 }

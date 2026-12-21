@@ -1,6 +1,7 @@
 package syslogtest
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -1075,3 +1076,61 @@ type customAddrListener struct {
 }
 
 func (l *customAddrListener) Addr() net.Addr { return l.addr }
+
+type syslogSyncBuf struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syslogSyncBuf) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syslogSyncBuf) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestStandaloneOnMessagePanicAndGoexit(t *testing.T) {
+	origOut := log.Writer()
+	var logBuf syslogSyncBuf
+	log.SetOutput(&logBuf)
+	defer log.SetOutput(origOut)
+
+	synctest.Test(t, func(t *testing.T) {
+		srvConn, cliConn := wiretest.NewPacketPair(51492, 51493)
+		defer cliConn.Close()
+
+		srv := NewUnstartedServer()
+		srv.PacketConn = srvConn
+		srv.SetOnMessage(func(m Message) {
+			switch m.Seq {
+			case 1:
+				panic("standalone-syslog-panic")
+			case 2:
+				runtime.Goexit()
+			}
+		})
+		srv.Start()
+
+		for i := 1; i <= 3; i++ {
+			if _, err := fmt.Fprintf(cliConn, "<14>1 - host app - S%d - msg-%d", i, i); err != nil {
+				t.Fatal(err)
+			}
+			synctest.Wait()
+		}
+		msgs, err := srv.Wait(t.Context(), 3)
+		if err != nil || len(msgs) != 3 || msgs[2].MsgID != "S3" {
+			t.Fatalf("Wait(3) = (%+v, %v)", msgs, err)
+		}
+		srv.Close()
+	})
+
+	logged := logBuf.String()
+	if !strings.Contains(logged, "panic in OnMessage: standalone-syslog-panic") || !strings.Contains(logged, "OnMessage exited via runtime.Goexit") {
+		t.Fatalf("missing standalone syslog panic/Goexit logs: %q", logged)
+	}
+}

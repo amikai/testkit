@@ -34,9 +34,9 @@
 //
 // Inside a [testing/synctest] bubble, use the in-memory transports from
 // [github.com/amikai/testkit/wiretest]. Construct a [Server] with
-// [NewUnstartedServer] and assign an endpoint from wiretest.NewPacketPair to
-// [Server.PacketConn] or a wiretest.PipeListener from wiretest.NewPipeListener
-// to [Server.Listener] before calling [Server.Start]. Wrap them with
-// wiretest.WrapPacketConn or wiretest.WrapListener to inject deterministic
-// network faults.
+// [NewUnstartedServer] and assign endpoints from wiretest.NewNet (via
+// MustListenPacket or MustListen) or point-to-point endpoints
+// (wiretest.NewPacketPair, wiretest.NewPipeListener, wiretest.WrapPacketConn,
+// wiretest.WrapListener) to [Server.PacketConn] or [Server.Listener] before
+// calling [Server.Start].
 package syslogtest

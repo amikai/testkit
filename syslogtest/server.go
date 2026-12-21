@@ -483,7 +483,21 @@ func (s *Server) failServe(err error) {
 }
 
 func (s *Server) servePacket(ctx context.Context, conn net.PacketConn) {
-	defer s.wg.Done()
+	normalExit := false
+	defer func() {
+		if !normalExit && ctx.Err() == nil {
+			s.mu.Lock()
+			respawn := !s.closed && ctx.Err() == nil
+			if respawn {
+				s.wg.Add(1)
+			}
+			s.mu.Unlock()
+			if respawn {
+				go s.servePacket(ctx, conn)
+			}
+		}
+		s.wg.Done()
+	}()
 	buf := make([]byte, readBufferSize)
 	for {
 		n, addr, err := conn.ReadFrom(buf)
@@ -498,6 +512,7 @@ func (s *Server) servePacket(ctx context.Context, conn net.PacketConn) {
 				s.failServe(err)
 				s.reportError("syslogtest: packet receive loop exited on ReadFrom error: %v", err)
 			}
+			normalExit = true
 			return
 		}
 	}
@@ -602,16 +617,12 @@ func (s *Server) record(raw []byte, remote string, framing Framing, tlsState *tl
 }
 
 func (s *Server) invokeOnMessage(fn func(Message), msg Message) {
-	if s.t == nil {
-		fn(msg)
-		return
-	}
 	normalReturn := false
 	defer func() {
 		if rec := recover(); rec != nil {
-			s.t.Errorf("syslogtest: panic in OnMessage: %v", rec)
+			s.reportError("syslogtest: panic in OnMessage: %v", rec)
 		} else if !normalReturn {
-			s.t.Errorf("syslogtest: OnMessage exited via runtime.Goexit")
+			s.reportError("syslogtest: OnMessage exited via runtime.Goexit")
 		}
 	}()
 	fn(msg)

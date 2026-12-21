@@ -527,17 +527,13 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn, isTLS bool, maxB
 }
 
 func (s *Server) invokeOnPacket(fn func(*Exchange), ex *Exchange) (ok bool) {
-	if s.t == nil {
-		fn(ex)
-		return true
-	}
 	normalReturn := false
 	defer func() {
 		if rec := recover(); rec != nil {
-			s.t.Errorf("tacacstest: panic in OnPacket: %v", rec)
+			s.reportError("tacacstest: panic in OnPacket: %v", rec)
 			ok = false
 		} else if !normalReturn {
-			s.t.Errorf("tacacstest: OnPacket exited via runtime.Goexit")
+			s.reportError("tacacstest: OnPacket exited via runtime.Goexit")
 			ok = false
 		}
 	}()

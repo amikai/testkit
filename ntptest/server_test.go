@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"net/netip"
 	"os"
@@ -1014,5 +1015,62 @@ func TestVersion1AddrBoundariesAndTransportErrors(t *testing.T) {
 	}
 	if !strings.Contains(joined, "short write") {
 		t.Fatalf("missing short write error in %q", joined)
+	}
+}
+
+type ntpSyncBuf struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *ntpSyncBuf) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *ntpSyncBuf) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestStandaloneOnPacketPanicAndGoexitRecovery(t *testing.T) {
+	origOut := log.Writer()
+	var logBuf ntpSyncBuf
+	log.SetOutput(&logBuf)
+	defer log.SetOutput(origOut)
+
+	synctest.Test(t, func(t *testing.T) {
+		srvConn, cliConn := wiretest.NewPacketPair(12360, 12361)
+		defer cliConn.Close()
+
+		srv := NewUnstartedServer()
+		srv.Conn = srvConn
+		srv.SetOnPacket(func(ex *Exchange) {
+			switch ex.Seq {
+			case 1:
+				panic("standalone-ntp-panic")
+			case 2:
+				runtime.Goexit()
+			}
+		})
+		srv.Start()
+
+		wire, _ := (Packet{Version: 4, Mode: ModeClient, TransmitTime: 1}).MarshalBinary()
+		for range 2 {
+			if _, err := cliConn.Write(wire); err != nil {
+				t.Fatal(err)
+			}
+			synctest.Wait()
+		}
+		res := queryConn(t, cliConn, Packet{Version: 4, Mode: ModeClient})
+		validateNormalReply(t, res)
+		srv.Close()
+	})
+
+	logged := logBuf.String()
+	if !strings.Contains(logged, "panic in OnPacket: standalone-ntp-panic") || !strings.Contains(logged, "OnPacket exited via runtime.Goexit") {
+		t.Fatalf("missing standalone NTP panic/Goexit logs: %q", logged)
 	}
 }

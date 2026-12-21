@@ -496,17 +496,13 @@ func (r *TrapReceiver) writeWire(ctx context.Context, conn net.PacketConn, addr 
 }
 
 func (r *TrapReceiver) invokeOnTrap(fn func(*TrapExchange), ex *TrapExchange) (ok bool) {
-	if r.t == nil {
-		fn(ex)
-		return true
-	}
 	normalReturn := false
 	defer func() {
 		if rec := recover(); rec != nil {
-			r.t.Errorf("snmptest: panic in OnTrap: %v", rec)
+			r.reportError("snmptest: panic in OnTrap: %v", rec)
 			ok = false
 		} else if !normalReturn {
-			r.t.Errorf("snmptest: OnTrap exited via runtime.Goexit")
+			r.reportError("snmptest: OnTrap exited via runtime.Goexit")
 			ok = false
 		}
 	}()

@@ -405,17 +405,13 @@ func (s *Server) handlePacket(ctx context.Context, in packetInput) {
 }
 
 func (s *Server) invokeOnPacket(fn func(*Exchange), ex *Exchange) (ok bool) {
-	if s.t == nil {
-		fn(ex)
-		return true
-	}
 	normalReturn := false
 	defer func() {
 		if rec := recover(); rec != nil {
-			s.t.Errorf("radiustest: panic in OnPacket: %v", rec)
+			s.reportError("radiustest: panic in OnPacket: %v", rec)
 			ok = false
 		} else if !normalReturn {
-			s.t.Errorf("radiustest: OnPacket exited via runtime.Goexit")
+			s.reportError("radiustest: OnPacket exited via runtime.Goexit")
 			ok = false
 		}
 	}()

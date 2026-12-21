@@ -27,9 +27,9 @@
 //
 // Inside a [testing/synctest] bubble, use the in-memory transports from
 // [github.com/amikai/testkit/wiretest]. Construct an [Agent] or [TrapReceiver]
-// with [NewUnstartedAgent] or [NewUnstartedTrapReceiver] and assign an endpoint
-// from wiretest.NewPacketPair to [Agent.Conn] or [TrapReceiver.Conn] before
-// calling [Agent.Start] or [TrapReceiver.Start]. Wrap the endpoint with
-// wiretest.WrapPacketConn to inject deterministic delay, jitter, drops, or
-// truncation.
+// with [NewUnstartedAgent] or [NewUnstartedTrapReceiver] and assign a UDP
+// endpoint from wiretest.NewNet (via MustListenPacket) or
+// wiretest.NewPacketPair (optionally wrapped with wiretest.WrapPacketConn) to
+// [Agent.Conn] or [TrapReceiver.Conn] before calling [Agent.Start] or
+// [TrapReceiver.Start].
 package snmptest

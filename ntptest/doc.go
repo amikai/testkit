@@ -19,8 +19,7 @@
 //
 // Inside a [testing/synctest] bubble, use the in-memory transports from
 // [github.com/amikai/testkit/wiretest]. Construct a [Server] with
-// [NewUnstartedServer] and assign an endpoint from wiretest.NewPacketPair to
-// [Server.Conn] before calling [Server.Start]. Wrap [Server.Conn] with
-// wiretest.WrapPacketConn to inject deterministic delay, jitter, drops, or
-// truncation.
+// [NewUnstartedServer] and assign a UDP endpoint from wiretest.NewNet (via
+// MustListenPacket) or wiretest.NewPacketPair (optionally wrapped with
+// wiretest.WrapPacketConn) to [Server.Conn] before calling [Server.Start].
 package ntptest
