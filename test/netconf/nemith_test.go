@@ -179,3 +179,63 @@ func TestNemithServerDisconnect(t *testing.T) {
 	require.Error(t, err)
 	assert.False(t, errors.Is(err, context.DeadlineExceeded), "client hung instead of seeing the disconnect: %v", err)
 }
+
+func TestNemithConfirmedCommit(t *testing.T) {
+	type confirmedTag struct{}
+	type commitReq struct {
+		XMLName        xml.Name      `xml:"urn:ietf:params:xml:ns:netconf:base:1.0 commit"`
+		Confirmed      *confirmedTag `xml:"confirmed,omitempty"`
+		ConfirmTimeout uint32        `xml:"confirm-timeout,omitempty"`
+		Persist        string        `xml:"persist,omitempty"`
+		PersistID      string        `xml:"persist-id,omitempty"`
+	}
+	type cancelCommitReq struct {
+		XMLName   xml.Name `xml:"urn:ietf:params:xml:ns:netconf:base:1.0 cancel-commit"`
+		PersistID string   `xml:"persist-id,omitempty"`
+	}
+
+	for _, fr := range framings {
+		t.Run(fr.name, func(t *testing.T) {
+			srv := newServer(t, fr.caps)
+			a := dialNemith(t, srv)
+			ctx := t.Context()
+
+			assert.True(t, a.ServerCaps().Has(netconftest.CapConfirmedCommit))
+
+			require.NoError(t, rpc.EditConfig{Target: rpc.Candidate, Config: editedCfg}.Exec(ctx, a))
+			var ok rpc.OkReply
+			require.NoError(t, a.Exec(ctx, commitReq{Confirmed: &confirmedTag{}, ConfirmTimeout: 120}, &ok))
+			require.True(t, bool(ok.OK))
+			assert.Equal(t, editedCfg, srv.Config(netconftest.Running))
+
+			ok = rpc.OkReply{}
+			require.NoError(t, a.Exec(ctx, cancelCommitReq{}, &ok))
+			require.True(t, bool(ok.OK))
+			assert.Equal(t, runningCfg, srv.Config(netconftest.Running))
+
+			// Persistent confirmed commit across sessions.
+			require.NoError(t, rpc.EditConfig{Target: rpc.Candidate, Config: editedCfg}.Exec(ctx, a))
+			ok = rpc.OkReply{}
+			require.NoError(t, a.Exec(ctx, commitReq{
+				Confirmed:      &confirmedTag{},
+				ConfirmTimeout: 120,
+				Persist:        "nemith-p1",
+			}, &ok))
+			require.True(t, bool(ok.OK))
+			require.NoError(t, closeSession(ctx, a))
+			waitOp(t, srv, "close-session")
+			assert.Equal(t, editedCfg, srv.Config(netconftest.Running))
+
+			b := dialNemith(t, srv)
+			err := b.Exec(ctx, cancelCommitReq{}, &ok)
+			var rerr netconf.RPCError
+			require.ErrorAs(t, err, &rerr)
+			assert.Equal(t, string(netconftest.ErrorTagInvalidValue), string(rerr.Tag))
+
+			ok = rpc.OkReply{}
+			require.NoError(t, b.Exec(ctx, commitReq{PersistID: "nemith-p1"}, &ok))
+			require.True(t, bool(ok.OK))
+			assert.Equal(t, editedCfg, srv.Config(netconftest.Running))
+		})
+	}
+}

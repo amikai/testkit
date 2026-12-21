@@ -4,6 +4,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/smtp"
 	"net/textproto"
@@ -49,7 +50,7 @@ func TestUnknownAndUnimplementedCommands(t *testing.T) {
 	w.cmd("FROB", 500)
 	w.cmd("", 500)
 	w.cmd("EXPN staff", 502)
-	w.cmd("BDAT 10 LAST", 502)
+	w.cmd("TURN", 502)
 	w.cmd("EHLO", 501)
 	w.cmd("HELO two words", 501)
 	w.cmd("RSET now", 501)
@@ -198,7 +199,7 @@ func TestEHLOAdvertisement(t *testing.T) {
 		t.Fatalf("greeting = %q", msg)
 	}
 	msg := w.cmd("EHLO client.test", 250)
-	for _, want := range []string{"mx.test greets client.test", "SIZE 4096", "8BITMIME"} {
+	for _, want := range []string{"mx.test greets client.test", "PIPELINING", "SIZE 4096", "8BITMIME", "SMTPUTF8", "CHUNKING"} {
 		if !hasLine(msg, want) {
 			t.Fatalf("EHLO reply %q lacks %q", msg, want)
 		}
@@ -320,6 +321,22 @@ func TestCommandLineTooLongContinues(t *testing.T) {
 	}
 	w.cmd(mailBoth(512+26+500+1), 500)
 	w.cmd(mailBoth(512+26+500), 250)
+	w.cmd("RSET", 250)
+
+	mailUTF8 := func(n int) string {
+		const frame = len("MAIL FROM:<a@> SMTPUTF8\r\n")
+		return "MAIL FROM:<a@" + strings.Repeat("x", n-frame) + "> SMTPUTF8"
+	}
+	w.cmd(mailUTF8(512+10+1), 500)
+	w.cmd(mailUTF8(512+10), 250)
+	w.cmd("RSET", 250)
+
+	mailAll := func(n int) string {
+		const frame = len("MAIL FROM:<a@> SIZE=1 AUTH=<> SMTPUTF8\r\n")
+		return "MAIL FROM:<a@" + strings.Repeat("x", n-frame) + "> SIZE=1 AUTH=<> SMTPUTF8"
+	}
+	w.cmd(mailAll(512+26+500+10+1), 500)
+	w.cmd(mailAll(512+26+500+10), 250)
 }
 
 func TestMailParameterAllowanceIgnoresQuotedLocalPart(t *testing.T) {
@@ -329,6 +346,7 @@ func TestMailParameterAllowanceIgnoresQuotedLocalPart(t *testing.T) {
 	}{
 		{" AUTH=x", 554},
 		{" SIZE=1", 530},
+		{" SMTPUTF8", 516},
 	} {
 		t.Run(strings.TrimSpace(tc.param), func(t *testing.T) {
 			var mailExchanges atomic.Int32
@@ -692,4 +710,282 @@ func slicesContainsSubstr(lines []string, sub string) bool {
 		}
 	}
 	return false
+}
+
+func TestPipelining(t *testing.T) {
+	srv := smtptest.NewTestServer(t)
+	srv.SetOnExchange(func(ex *smtptest.Exchange) {
+		if ex.Verb == "RCPT" && strings.Contains(ex.Arg, "reject@") {
+			ex.Respond(550, "5.1.1 No such user")
+		}
+	})
+	w := greet(t, srv)
+
+	// Pipeline MAIL + partial-fail RCPTs + DATA in a single write (RFC 2920 §3.1).
+	w.send("MAIL FROM:<p1@example.com>\r\n" +
+		"RCPT TO:<reject@example.com>\r\n" +
+		"RCPT TO:<ok@example.com>\r\n" +
+		"DATA\r\n")
+	w.expect(250)
+	w.expect(550)
+	w.expect(250)
+	w.expect(354)
+
+	// Pipeline DATA body terminator + second BDAT transaction + all-fail RCPT/DATA + RSET + QUIT.
+	const bdatBody = "Subject: pipelined bdat\r\n\r\nchunked\r\n"
+	w.send("Subject: pipelined data\r\n\r\nfirst\r\n.\r\n" +
+		"MAIL FROM:<p2@example.com>\r\n" +
+		"RCPT TO:<ok2@example.com>\r\n" +
+		fmt.Sprintf("BDAT %d LAST\r\n%s", len(bdatBody), bdatBody) +
+		"MAIL FROM:<p3@example.com>\r\n" +
+		"RCPT TO:<reject@example.com>\r\n" +
+		"DATA\r\n" +
+		"RSET\r\n" +
+		"QUIT\r\n")
+	for _, want := range []int{250, 250, 250, 250, 250, 550, 503, 250, 221} {
+		w.expect(want)
+	}
+	w.expectClosed()
+
+	msgs, err := srv.Wait(waitCtx(t), 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if msgs[0].From != "p1@example.com" || strings.Join(msgs[0].To, ",") != "ok@example.com" || string(msgs[0].Data) != "Subject: pipelined data\r\n\r\nfirst\r\n" {
+		t.Fatalf("msg[0] = %+v", msgs[0])
+	}
+	if msgs[1].From != "p2@example.com" || strings.Join(msgs[1].To, ",") != "ok2@example.com" || string(msgs[1].Data) != bdatBody {
+		t.Fatalf("msg[1] = %+v", msgs[1])
+	}
+}
+
+func TestSMTPUTF8(t *testing.T) {
+	srv := smtptest.NewTestServer(t)
+	w := greet(t, srv)
+
+	// Non-ASCII addresses without SMTPUTF8 return 553 5.6.7 (RFC 6531 §3.7).
+	if msg := w.cmd("MAIL FROM:<寄件者@例子.測試>", 553); !strings.HasPrefix(msg, "5.6.7") {
+		t.Fatalf("non-ASCII MAIL without SMTPUTF8 = %q", msg)
+	}
+	w.cmd("MAIL FROM:<ascii@example.com>", 250)
+	if msg := w.cmd("RCPT TO:<收件者@例子.測試>", 553); !strings.HasPrefix(msg, "5.6.7") {
+		t.Fatalf("non-ASCII RCPT without SMTPUTF8 = %q", msg)
+	}
+	w.cmd("RSET", 250)
+
+	// Parameter validation: no value, no duplicate, invalid UTF-8.
+	w.cmd("MAIL FROM:<a@example.com> SMTPUTF8=1", 501)
+	w.cmd("MAIL FROM:<a@example.com> SMTPUTF8=", 501)
+	w.cmd("MAIL FROM:<a@example.com> SMTPUTF8 smtputf8", 501)
+	w.cmd("MAIL FROM:<\xff@example.com> SMTPUTF8", 501)
+	w.cmd("MAIL FROM:<用戶\u00a0空白@例子.測試> SMTPUTF8", 501)
+	w.cmd("MAIL FROM:<用戶\u0085控制@例子.測試> SMTPUTF8", 501)
+
+	// RFC 6531 §3.6 permits UTF-8 envelope addresses with 7-bit body transfer.
+	w.cmd("MAIL FROM:<寄件者@例子.測試> BODY=7BIT SMTPUTF8", 250)
+	w.cmd("RSET", 250)
+	w.cmd("MAIL FROM:<寄件者@例子.測試> SMTPUTF8 BODY=7BIT", 250)
+	w.cmd("RSET", 250)
+
+	// Valid internationalized transaction with BODY=8BITMIME SMTPUTF8.
+	w.cmd("MAIL FROM:<寄件者@例子.測試> BODY=8BITMIME smtputf8", 250)
+	w.cmd("RCPT TO:<\xff@example.com>", 501)
+	w.cmd("RCPT TO:<收件者@例子.測試>", 250)
+	w.cmd("RCPT TO:<josé@bücher.example>", 250)
+	w.cmd("DATA", 354)
+	const utf8Body = "From: 寄件者 <寄件者@例子.測試>\r\nSubject: 國際化信件\r\n\r\n內容 UTF-8\r\n"
+	w.send(utf8Body + ".\r\n")
+	w.expect(250)
+
+	// Legacy HELO rejects SMTPUTF8 parameter and non-ASCII addresses.
+	w.cmd("HELO legacy.test", 250)
+	w.cmd("MAIL FROM:<寄件者@例子.測試> SMTPUTF8", 555)
+	w.cmd("MAIL FROM:<寄件者@例子.測試>", 553)
+
+	msgs, err := srv.Wait(waitCtx(t), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := msgs[0]
+	if m.From != "寄件者@例子.測試" || strings.Join(m.To, ",") != "收件者@例子.測試,josé@bücher.example" || string(m.Data) != utf8Body {
+		t.Fatalf("captured UTF-8 message = %+v", m)
+	}
+}
+
+func TestChunkingBDAT(t *testing.T) {
+	srv := smtptest.NewUnstartedServer()
+	srv.MaxMessageSize = 128
+	srv.Start()
+	t.Cleanup(srv.Close)
+
+	w := dialWire(t, srv)
+	w.expect(220)
+
+	// BDAT before EHLO / MAIL / RCPT still drains exact chunk octets.
+	w.send("BDAT 5 LAST\r\nhello")
+	w.expect(503)
+	w.cmd("HELO legacy.test", 250)
+	w.cmd("MAIL FROM:<a@example.com>", 250)
+	w.cmd("RCPT TO:<b@example.com>", 250)
+	w.send("BDAT 5 LAST\r\nhello")
+	w.expect(503)
+
+	// Switch to ESMTP.
+	w.cmd("EHLO client.test", 250)
+	w.send("BDAT 4 LAST\r\ntest")
+	w.expect(503)
+	w.cmd("MAIL FROM:<a@example.com>", 250)
+	w.send("BDAT 4 LAST\r\ntest")
+	w.expect(503)
+	w.cmd("RCPT TO:<b@example.com>", 250)
+
+	// Syntax errors return 501 without reading chunk payload.
+	w.cmd("BDAT", 501)
+	w.cmd("BDAT -1", 501)
+	w.cmd("BDAT 10 EXTRA", 501)
+	w.cmd("BDAT 10 LAST EXTRA", 501)
+	w.cmd("BDAT 10\tLAST", 501)
+
+	// Multi-chunk BDAT preserves leading dots, lone dot lines, bare LF, and 0-byte chunks.
+	const (
+		c1 = "..dots\r\n.\r\n"
+		c2 = "bare\nlf\x00bin\r\n"
+	)
+	w.send(fmt.Sprintf("BDAT %d\r\n%s", len(c1), c1))
+	w.expect(250)
+	// Mixing DATA or adding RCPT after BDAT is rejected with 503.
+	w.cmd("DATA", 503)
+	w.cmd("RCPT TO:<extra@example.com>", 503)
+	w.send("BDAT 0\r\n")
+	w.expect(250)
+	w.send(fmt.Sprintf("BDAT %d last\r\n%s", len(c2), c2))
+	w.expect(250)
+
+	// Empty message via BDAT 0 LAST.
+	w.cmd("MAIL FROM:<>", 250)
+	w.cmd("RCPT TO:<b@example.com>", 250)
+	w.send("BDAT 0 LAST\r\n")
+	w.expect(250)
+
+	// Oversized BDAT drains all octets so subsequent commands stay aligned.
+	w.cmd("MAIL FROM:<big@example.com>", 250)
+	w.cmd("RCPT TO:<b@example.com>", 250)
+	oversized := strings.Repeat("Z", 100)
+	w.send(fmt.Sprintf("BDAT %d\r\n%s", len(oversized), oversized))
+	w.expect(250)
+	w.send(fmt.Sprintf("BDAT %d LAST\r\n%s", len(oversized), oversized))
+	w.expect(552)
+	w.cmd("NOOP", 250)
+
+	// Non-LAST oversized BDAT followed by pipelined LAST chunk does not commit partial data.
+	w.cmd("MAIL FROM:<big2@example.com>", 250)
+	w.cmd("RCPT TO:<b@example.com>", 250)
+	huge := strings.Repeat("Q", 140)
+	w.send(fmt.Sprintf("BDAT %d\r\n%sBDAT 3 LAST\r\nend", len(huge), huge))
+	w.expect(552)
+	w.expect(552)
+	w.cmd("NOOP", 250)
+
+	// StageDataEnd hook sees complete assembled BDAT payload and can veto delivery.
+	var vetoNonLast atomic.Int32
+	vetoNonLast.Store(2)
+	seenEnd := make(chan string, 3)
+	srv.SetOnExchange(func(ex *smtptest.Exchange) {
+		if ex.Stage == smtptest.StageCommand && ex.Verb == "BDAT" && strings.HasPrefix(ex.Arg, "5") {
+			if vetoNonLast.Add(-1) >= 0 {
+				ex.Respond(451, "4.3.0 Chunk rejected")
+				return
+			}
+		}
+		if ex.Stage == smtptest.StageDataEnd && ex.Verb == "BDAT" {
+			seenEnd <- string(ex.Data)
+			if strings.Contains(string(ex.Data), "veto-end") {
+				ex.Respond(451, "4.3.0 Try later")
+			}
+		}
+	})
+
+	w.cmd("MAIL FROM:<h1@example.com>", 250)
+	w.cmd("RCPT TO:<b@example.com>", 250)
+	w.send("BDAT 5\r\nfirstBDAT 4 LAST\r\ntail")
+	w.expect(451)
+	w.expect(503)
+
+	// After a rejected non-LAST chunk, subsequent pipelined chunks return 503 even if oversized.
+	w.cmd("MAIL FROM:<h1b@example.com>", 250)
+	w.cmd("RCPT TO:<b@example.com>", 250)
+	w.send(fmt.Sprintf("BDAT 5\r\nfirstBDAT %d\r\n%sBDAT %d LAST\r\n%s", len(huge), huge, len(huge), huge))
+	w.expect(451)
+	w.expect(503)
+	w.expect(503)
+
+	w.cmd("MAIL FROM:<h2@example.com>", 250)
+	w.cmd("RCPT TO:<b@example.com>", 250)
+	w.send("BDAT 8 LAST\r\nveto-end")
+	w.expect(451)
+
+	msgs := srv.Messages()
+	if len(msgs) != 2 {
+		t.Fatalf("Count = %d, want 2", len(msgs))
+	}
+	if string(msgs[0].Data) != c1+c2 {
+		t.Fatalf("msgs[0].Data = %q, want %q", msgs[0].Data, c1+c2)
+	}
+	if len(msgs[1].Data) != 0 {
+		t.Fatalf("msgs[1].Data = %q, want empty", msgs[1].Data)
+	}
+	if got := <-seenEnd; got != "" {
+		t.Fatalf("failed non-LAST BDAT passed Data=%q to StageDataEnd, want empty", got)
+	}
+	if got := <-seenEnd; got != "" {
+		t.Fatalf("failed non-LAST BDAT with oversized tail passed Data=%q to StageDataEnd, want empty", got)
+	}
+	if got := <-seenEnd; got != "veto-end" {
+		t.Fatalf("StageDataEnd Data = %q, want veto-end", got)
+	}
+
+	// MaxMessageSize == math.MaxInt64 must not overflow BDAT size accounting.
+	maxSrv := smtptest.NewUnstartedServer()
+	maxSrv.MaxMessageSize = math.MaxInt64
+	maxSrv.Start()
+	t.Cleanup(maxSrv.Close)
+	mw := greet(t, maxSrv)
+	mw.cmd("MAIL FROM:<max@example.com>", 250)
+	mw.cmd("RCPT TO:<b@example.com>", 250)
+	mw.send("BDAT 4\r\ntestBDAT 3 LAST\r\ning")
+	mw.expect(250)
+	mw.expect(250)
+	if got := maxSrv.Messages(); len(got) != 1 || string(got[0].Data) != "testing" {
+		t.Fatalf("MaxInt64 BDAT messages = %+v", got)
+	}
+}
+
+func TestBDATOverlongLineAndRequireTLS(t *testing.T) {
+	// BDAT accepts lines longer than maxTextLine (1000 octets) up to MaxMessageSize.
+	srv := smtptest.NewTestSTARTTLSServer(t)
+	srv.SetRequireTLS(true)
+
+	w := dialWire(t, srv)
+	w.expect(220)
+	w.cmd("EHLO client.test", 250)
+	// Plaintext BDAT under RequireTLS drains payload and returns 530.
+	w.send("BDAT 6 LAST\r\nsecret")
+	w.expect(530)
+	w.cmd("BDAT bad", 530)
+	w.cmd("STARTTLS", 220)
+	w.startTLS(srv.ClientTLSConfig())
+	w.cmd("EHLO secure.test", 250)
+	w.cmd("MAIL FROM:<a@example.com>", 250)
+	w.cmd("RCPT TO:<b@example.com>", 250)
+	longLine := strings.Repeat("L", 1500) + "\r\n"
+	w.send(fmt.Sprintf("BDAT %d LAST\r\n%s", len(longLine), longLine))
+	w.expect(250)
+
+	msgs, err := srv.Wait(waitCtx(t), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(msgs[0].Data) != longLine {
+		t.Fatalf("Data len = %d, want %d", len(msgs[0].Data), len(longLine))
+	}
 }

@@ -168,6 +168,51 @@ func TestTranscriptLoggedOnFailure(t *testing.T) {
 			},
 			forbidden: []string{"review-sentinel"},
 		},
+		"BDATChunkRedaction": {
+			newServer: smtptest.NewTestServer,
+			drive: func(t *testing.T, srv *smtptest.Server) {
+				w := greet(t, srv)
+				w.cmd("AUTH PLAIN "+ir, 235)
+				w.cmd("MAIL FROM:<a@example.com>", 250)
+				w.cmd("RCPT TO:<b@example.com>", 250)
+				const c1 = "Subject: bdat-secret-1\r\n\r\n"
+				const c2 = "bdat-secret-2\r\n"
+				w.send(fmt.Sprintf("BDAT %d\r\n%s", len(c1), c1))
+				w.expect(250)
+				w.send(fmt.Sprintf("BDAT %d LAST\r\n%s", len(c2), c2))
+				w.expect(250)
+				w.cmd("NOOP", 250)
+			},
+			want: []string{
+				"C: BDAT 26",
+				"C: [bdat chunk: 26 bytes]",
+				"S: 250 2.0.0 26 octets received",
+				"C: BDAT 15 LAST",
+				"C: [bdat chunk: 15 bytes]",
+				"S: 250 2.0.0 Ok: queued",
+				"C: NOOP",
+			},
+			forbidden: []string{"bdat-secret-1", "bdat-secret-2"},
+		},
+		"QuarantineAfterMalformedBDAT": {
+			newServer: smtptest.NewTestServer,
+			drive: func(t *testing.T, srv *smtptest.Server) {
+				w := greet(t, srv)
+				w.cmd("AUTH PLAIN "+ir, 235)
+				w.cmd("MAIL FROM:<a@example.com>", 250)
+				w.cmd("RCPT TO:<b@example.com>", 250)
+				w.send("BDAT badsize\r\nNOOP bdat-sentinel\r\n")
+				w.expect(501)
+				w.expect(250)
+			},
+			want: []string{
+				"C: BDAT badsize",
+				"S: 501 5.5.4 Syntax: BDAT <chunk-size> [LAST]",
+				"C: [18 bytes, redacted after rejected BDAT]",
+				"S: 250 [text redacted]",
+			},
+			forbidden: []string{"bdat-sentinel"},
+		},
 		"UnimplementedVerb": {
 			newServer: smtptest.NewTestServer,
 			drive: func(t *testing.T, srv *smtptest.Server) {
@@ -551,7 +596,7 @@ func TestTranscriptQuarantineIgnoresHookVerbRewrite(t *testing.T) {
 }
 
 func TestTranscriptQuarantineMalformedAuthAndData(t *testing.T) {
-	for _, verb := range []string{"DATA\t", "DATA\t ", "dataX", "DATA\u00a0", "AUTHX", " DATA", "\tDATA", " AUTH", " AUTH LOGIN"} {
+	for _, verb := range []string{"DATA\t", "DATA\t ", "dataX", "DATA\u00a0", "AUTHX", " DATA", "\tDATA", " AUTH", " AUTH LOGIN", " BDAT", "BDAT\t", "bdatX"} {
 		t.Run(fmt.Sprintf("%q", verb), func(t *testing.T) {
 			ft := newFakeTB(t)
 			srv := smtptest.NewTestServer(ft)
@@ -563,9 +608,13 @@ func TestTranscriptQuarantineMalformedAuthAndData(t *testing.T) {
 				w.expect(code)
 			}
 			tr := failAndAssertHidden(t, ft, "synthetic-malformed.test")
+			upper := strings.ToUpper(strings.TrimSpace(verb))
 			want := "rejected DATA"
-			if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(verb)), "AUTH") {
+			switch {
+			case strings.HasPrefix(upper, "AUTH"):
 				want = "rejected AUTH"
+			case strings.HasPrefix(upper, "BDAT"):
+				want = "rejected BDAT"
 			}
 			if !strings.Contains(tr, "redacted after "+want) {
 				t.Fatalf("transcript lacks quarantine reason %q:\n%s", want, tr)

@@ -1,6 +1,11 @@
 package smtptest
 
-import "strings"
+import (
+	"strconv"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+)
 
 // parsePath parses `<keyword><path> [params]` as in "FROM:<a@b> SIZE=10"
 // (RFC 5321 §4.1.2). The returned path has its angle brackets and any source
@@ -53,6 +58,54 @@ func closingBracket(s string) int {
 
 func looksLikeMailbox(s string) bool {
 	return printableToken(s) && strings.Contains(s, "@")
+}
+
+// looksLikeUTF8Mailbox reports whether s is a syntactically plausible mailbox
+// under RFC 6531 (valid UTF-8 containing '@', with printable ASCII and
+// non-control, non-whitespace UTF-8 non-ASCII runes) and whether it contains
+// any non-ASCII rune requiring the SMTPUTF8 MAIL parameter.
+func looksLikeUTF8Mailbox(s string) (ok, hasNonASCII bool) {
+	if s == "" || !utf8.ValidString(s) || !strings.Contains(s, "@") {
+		return false, false
+	}
+	for _, r := range s {
+		if r < 0x80 {
+			if r <= ' ' || r == 0x7f {
+				return false, false
+			}
+			continue
+		}
+		hasNonASCII = true
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return false, false
+		}
+	}
+	return true, hasNonASCII
+}
+
+// parseBDATArg parses `<chunk-size> [LAST]` (RFC 3030 §2) separated by ASCII
+// spaces.
+func parseBDATArg(arg string) (size int64, last, ok bool) {
+	var parts []string
+	for p := range strings.SplitSeq(arg, " ") {
+		if p != "" {
+			parts = append(parts, p)
+		}
+	}
+	if len(parts) == 0 || len(parts) > 2 || !allDigits(parts[0]) {
+		return 0, false, false
+	}
+	n, err := strconv.ParseInt(parts[0], 10, 64)
+	if err != nil || n < 0 {
+		return 0, false, false
+	}
+	if len(parts) == 2 {
+		if !strings.EqualFold(parts[1], "LAST") {
+			return 0, false, false
+		}
+		last = true
+	}
+	return n, last, true
 }
 
 func printableToken(s string) bool {

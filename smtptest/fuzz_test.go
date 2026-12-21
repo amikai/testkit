@@ -122,13 +122,15 @@ func classifyNextLine(b []byte) (nextLineKind, int) {
 }
 
 func FuzzParsePathAndCommandLimit(f *testing.F) {
-	f.Add("MAIL", "FROM:<alice@example.com> SIZE=123 AUTH=alice+40example.com", "quoted")
+	f.Add("MAIL", "FROM:<alice@example.com> SIZE=123 AUTH=alice+40example.com SMTPUTF8", "quoted")
+	f.Add("MAIL", "FROM:<用戶@例子.測試> SMTPUTF8", "utf8")
 	f.Add("MAIL", "FROM:<>", " SIZE=1 AUTH=x")
-	f.Add("MAIL", `FROM:<"a AUTH=x SIZE=1"@example.com>`, `a"b\c> SIZE=1 AUTH=y`)
+	f.Add("MAIL", `FROM:<"a AUTH=x SIZE=1 SMTPUTF8"@example.com>`, `a"b\c> SIZE=1 AUTH=y`)
 	f.Add("MAIL", "FROM:<@relay.one,@relay.two:bob@example.com> BODY=8BITMIME", "")
 	f.Add("MAIL", "FROM:<@relay.only:>", "SIZE=9")
 	f.Add("RCPT", "TO:<Postmaster>", "AUTH=smuggled")
 	f.Add("RCPT", `TO:<"weird>local"@example.com> SIZE=10`, "SIZE=10")
+	f.Add("BDAT", "128 LAST", "")
 
 	f.Fuzz(func(t *testing.T, verb, arg, localRaw string) {
 		upperVerb := strings.ToUpper(verb)
@@ -144,9 +146,14 @@ func FuzzParsePathAndCommandLimit(f *testing.F) {
 						t.Fatalf("parsePath(%q, %q) returned invalid param token %q", arg, kw, p)
 					}
 				}
-				_ = looksLikeMailbox(path)
+				ascOK := looksLikeMailbox(path)
+				utfOK, nonASCII := looksLikeUTF8Mailbox(path)
+				if !nonASCII && ascOK != utfOK {
+					t.Fatalf("ASCII mailbox mismatch on %q: looksLikeMailbox=%v looksLikeUTF8Mailbox=%v", path, ascOK, utfOK)
+				}
 			}
 		}
+		_, _, _ = parseBDATArg(arg)
 
 		gotLimit := commandLimit(upperVerb, arg)
 		if upperVerb != "MAIL" {
@@ -161,7 +168,7 @@ func FuzzParsePathAndCommandLimit(f *testing.F) {
 				}
 			} else {
 				want := maxCommandLine
-				hasSize, hasAuth := false, false
+				hasSize, hasAuth, hasUTF8 := false, false, false
 				for _, p := range params {
 					if len(p) >= 5 && strings.EqualFold(p[:5], "SIZE=") {
 						hasSize = true
@@ -169,12 +176,18 @@ func FuzzParsePathAndCommandLimit(f *testing.F) {
 					if len(p) >= 5 && strings.EqualFold(p[:5], "AUTH=") {
 						hasAuth = true
 					}
+					if strings.EqualFold(p, "SMTPUTF8") {
+						hasUTF8 = true
+					}
 				}
 				if hasSize {
 					want += sizeParamAllowance
 				}
 				if hasAuth {
 					want += authParamAllowance
+				}
+				if hasUTF8 {
+					want += smtputf8ParamAllowance
 				}
 				if gotLimit != want {
 					t.Fatalf("commandLimit(MAIL, %q) = %d, want %d (params=%q)", arg, gotLimit, want, params)
@@ -193,11 +206,11 @@ func FuzzParsePathAndCommandLimit(f *testing.F) {
 			}
 			quoted.WriteByte(c)
 		}
-		smuggleArg := `FROM:<"` + quoted.String() + ` SIZE=100 AUTH=secret"@example.com>`
+		smuggleArg := `FROM:<"` + quoted.String() + ` SIZE=100 AUTH=secret SMTPUTF8"@example.com>`
 		if lim := commandLimit("MAIL", smuggleArg); lim != maxCommandLine {
 			t.Fatalf("quoted local part smuggled allowance in %q: limit = %d, want %d", smuggleArg, lim, maxCommandLine)
 		}
-		if lim := commandLimit("RCPT", `TO:<"`+quoted.String()+` SIZE=100 AUTH=secret"@example.com>`); lim != maxCommandLine {
+		if lim := commandLimit("RCPT", `TO:<"`+quoted.String()+` SIZE=100 AUTH=secret SMTPUTF8"@example.com>`); lim != maxCommandLine {
 			t.Fatalf("RCPT smuggled allowance: limit = %d, want %d", lim, maxCommandLine)
 		}
 
@@ -359,7 +372,7 @@ func buildFuzzClientStream(raw []byte, user, secret, b64User, b64Secret, b64Plai
 		atLineStart := len(out) == 0 || bytes.HasSuffix(out, []byte("\r\n"))
 		if atLineStart && cleaned[i] == 0xff && i+1 < len(cleaned) {
 			i++
-			switch cleaned[i] % 8 {
+			switch cleaned[i] % 10 {
 			case 0:
 				out = append(out, ("AUTH PLAIN " + b64Plain + "\r\n")...)
 			case 1:
@@ -376,6 +389,11 @@ func buildFuzzClientStream(raw []byte, user, secret, b64User, b64Secret, b64Plai
 				out = append(out, ("AUTH UNKNOWN " + secret + "\r\nNOOP " + secret + "\r\n")...)
 			case 7:
 				out = append(out, (strings.Repeat("!", 600) + "\r\nNOOP " + secret + "\r\n")...)
+			case 8:
+				payload := "Subject: bdat\r\n\r\n" + secret + "\r\n"
+				out = append(out, fmt.Sprintf("BDAT %d LAST\r\n%s", len(payload), payload)...)
+			case 9:
+				out = append(out, ("BDAT bogus\r\nNOOP " + secret + "\r\n")...)
 			}
 			continue
 		}

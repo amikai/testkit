@@ -25,11 +25,14 @@
 // # Scope
 //
 // Built-in operations cover get, get-config, edit-config, copy-config,
-// delete-config, lock, unlock, commit, discard-changes, validate,
-// close-session, kill-session, and create-subscription (RFC 5277), gated by
-// [Server.Capabilities]. Unknown operations return operation-not-supported.
-// Locks follow RFC 6241 §7.5 and release when the holding session ends or is
-// killed.
+// delete-config, lock, unlock, commit (including RFC 6241 §8.4 confirmed
+// commits with confirm-timeout, persist, and persist-id), cancel-commit,
+// discard-changes, validate, close-session, kill-session, and
+// create-subscription (RFC 5277), gated by [Server.Capabilities]. Unknown
+// operations return operation-not-supported. Locks follow RFC 6241 §7.5 and
+// release when the holding session ends or is killed. Unconfirmed commits roll
+// back automatically when confirm-timeout (default 600s) expires or when the
+// owning session ends without a persist token.
 //
 // The server has no YANG schema. Datastores hold opaque XML, built-in
 // edit-config checks the target and lock without mutating datastore content,

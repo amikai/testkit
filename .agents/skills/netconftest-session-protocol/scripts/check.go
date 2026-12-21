@@ -34,9 +34,9 @@ type coveredFile struct {
 }
 
 var coveredFiles = []coveredFile{
-	{path: "netconftest/server.go", sha256: "0daf1ca67c355e6c4b176be5b5234f21f1f03a33cf71487005ea71ba17888faf"},
-	{path: "netconftest/session.go", sha256: "e363d98fa816903bda74d6a6e7de184acc725fe280b7a08cf260504917c998c8"},
-	{path: "netconftest/ops.go", sha256: "3e75e25af8efaa5ac189e38bc440e6e00d3863442a61a2ed660e09ff3f0a18d1"},
+	{path: "netconftest/server.go", sha256: "7c13c098b9a1c159eca6ede7612503c275f49898b011e5cbd2a117d670e27433"},
+	{path: "netconftest/session.go", sha256: "624cd53c7e68728f275c1cc06bbe43cda6b45466312888fc69b488cf1dcb7b6b"},
+	{path: "netconftest/ops.go", sha256: "b5523dbfdabd32b09568679fff3b5f89c35d14bbdc645761475bb24324eed3bd"},
 }
 
 type extractedFacts struct {
@@ -47,6 +47,8 @@ type extractedFacts struct {
 	UnlockCandidateClearsDirty           bool
 	LockRejectsDirtyCandidate            bool
 	CommitChecksRunningAndCandidateLocks bool
+	CancelCommitChecksLocks              bool
+	TeardownRollsBackConfirmed           bool
 }
 
 func (f extractedFacts) renderTLA() string {
@@ -64,6 +66,8 @@ ParseErrLocksWmuAndChecksCtx == %s
 UnlockCandidateClearsDirty == %s
 LockRejectsDirtyCandidate == %s
 CommitChecksRunningAndCandidateLocks == %s
+CancelCommitChecksLocks == %s
+TeardownRollsBackConfirmed == %s
 ====
 `,
 		b(f.WmuIsChannelMutex),
@@ -73,6 +77,8 @@ CommitChecksRunningAndCandidateLocks == %s
 		b(f.UnlockCandidateClearsDirty),
 		b(f.LockRejectsDirtyCandidate),
 		b(f.CommitChecksRunningAndCandidateLocks),
+		b(f.CancelCommitChecksLocks),
+		b(f.TeardownRollsBackConfirmed),
 	)
 }
 
@@ -81,7 +87,7 @@ func main() {
 }
 
 func run() int {
-	thorough := flag.Bool("thorough", false, "run MaxRPCs=3 2.3M-state sweep instead of fast MaxRPCs=2 check")
+	thorough := flag.Bool("thorough", false, "run MaxRPCs=3 6.95M-state sweep instead of fast MaxRPCs=2 check")
 	strictDrift := flag.Bool("strict-drift", false, "exit non-zero if covered Go files or SKILL.md drift from pinned SHA-256 digests")
 	exportDir := flag.String("export-dir", "", "optional scratch directory outside the repo to stage TLA+ files")
 	workers := flag.Int("workers", min(max(runtime.NumCPU()/2, 1), 4), "number of TLC worker threads")
@@ -109,6 +115,8 @@ func run() int {
 	fmt.Printf("  UnlockCandidateClearsDirty           = %v\n", facts.UnlockCandidateClearsDirty)
 	fmt.Printf("  LockRejectsDirtyCandidate            = %v\n", facts.LockRejectsDirtyCandidate)
 	fmt.Printf("  CommitChecksRunningAndCandidateLocks = %v\n", facts.CommitChecksRunningAndCandidateLocks)
+	fmt.Printf("  CancelCommitChecksLocks              = %v\n", facts.CancelCommitChecksLocks)
+	fmt.Printf("  TeardownRollsBackConfirmed           = %v\n", facts.TeardownRollsBackConfirmed)
 
 	stageDir := *exportDir
 	cleanup := func() {}
@@ -385,7 +393,8 @@ func extractCodeFacts(repoRoot string) (extractedFacts, error) {
 	facts.RespondLockOrder, facts.RespondChecksCtxUnderSrvMu = checkRespondMethod(sessFile)
 	facts.ParseErrLocksWmuAndChecksCtx = checkHandleParseError(sessFile)
 	facts.UnlockCandidateClearsDirty = checkUnlockLocked(sessFile)
-	facts.LockRejectsDirtyCandidate, facts.CommitChecksRunningAndCandidateLocks = checkBuiltinOps(opsFile)
+	facts.TeardownRollsBackConfirmed = checkTeardownConfirmed(sessFile)
+	facts.LockRejectsDirtyCandidate, facts.CommitChecksRunningAndCandidateLocks, facts.CancelCommitChecksLocks = checkBuiltinOps(opsFile)
 	return facts, nil
 }
 
@@ -565,10 +574,35 @@ func checkUnlockLocked(file *ast.File) bool {
 	return clearsCandidate
 }
 
-func checkBuiltinOps(file *ast.File) (lockRejectsDirty, commitChecksBoth bool) {
+func checkTeardownConfirmed(file *ast.File) bool {
+	fn := findMethod(file, "session", "teardownLocked")
+	if fn == nil || fn.Body == nil {
+		return false
+	}
+	var checksConfirmed, checksPersist, callsRollback bool
+	ast.Inspect(fn.Body, func(n ast.Node) bool {
+		switch v := n.(type) {
+		case *ast.SelectorExpr:
+			if v.Sel.Name == "confirmed" {
+				checksConfirmed = true
+			}
+			if v.Sel.Name == "hasPersist" {
+				checksPersist = true
+			}
+		case *ast.CallExpr:
+			if sel, ok := v.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "rollbackConfirmedLocked" {
+				callsRollback = true
+			}
+		}
+		return true
+	})
+	return checksConfirmed && checksPersist && callsRollback
+}
+
+func checkBuiltinOps(file *ast.File) (lockRejectsDirty, commitChecksBoth, cancelChecksBoth bool) {
 	fn := findMethod(file, "session", "builtinLocked")
 	if fn == nil || fn.Body == nil {
-		return false, false
+		return false, false, false
 	}
 
 	ast.Inspect(fn.Body, func(n ast.Node) bool {
@@ -586,11 +620,13 @@ func checkBuiltinOps(file *ast.File) (lockRejectsDirty, commitChecksBoth bool) {
 				lockRejectsDirty = checkLockCase(cc.Body)
 			case `"commit"`:
 				commitChecksBoth = checkCommitCase(cc.Body)
+			case `"cancel-commit"`:
+				cancelChecksBoth = checkCommitCase(cc.Body)
 			}
 		}
 		return true
 	})
-	return lockRejectsDirty, commitChecksBoth
+	return lockRejectsDirty, commitChecksBoth, cancelChecksBoth
 }
 
 func checkLockCase(stmts []ast.Stmt) bool {

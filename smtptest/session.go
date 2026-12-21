@@ -2,6 +2,7 @@ package smtptest
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/fips140"
 	"crypto/tls"
@@ -42,15 +43,21 @@ type session struct {
 	esmtp       bool
 	authUser    string
 	authOffered bool
-	// quarantine names the event, a rejected AUTH or DATA or an over-long
-	// line, after which client lines are logged by length only. A client
-	// that misses the rejection keeps sending credentials or message content,
-	// which can parse as commands.
+	// quarantine names the event, a rejected AUTH or DATA, a malformed BDAT,
+	// or an over-long line, after which client lines are logged by length
+	// only. A client that misses the rejection keeps sending credentials or
+	// message content, which can parse as commands.
 	quarantine string
 
 	from       string
 	mailParams []string
+	smtputf8   bool
 	to         []string
+	inBDAT     bool
+	bdatFailed bool
+	bdatTooBig bool
+	bdatData   []byte
+	bdatSize   int64
 }
 
 type step struct {
@@ -86,6 +93,7 @@ var commands = map[string]command{
 	"MAIL":     {(*session).cmdMAIL, gateBeforeDispatch},
 	"RCPT":     {(*session).cmdRCPT, gateBeforeDispatch},
 	"DATA":     {(*session).cmdDATA, gateBeforeDispatch},
+	"BDAT":     {nil, gateInHandler},
 	"RSET":     {(*session).cmdRSET, gateExempt},
 	"NOOP":     {(*session).cmdNOOP, gateExempt},
 	"QUIT":     {(*session).cmdQUIT, gateExempt},
@@ -96,7 +104,7 @@ var commands = map[string]command{
 }
 
 var unimplemented = map[string]bool{
-	"EXPN": true, "TURN": true, "ETRN": true, "BDAT": true,
+	"EXPN": true, "TURN": true, "ETRN": true,
 	"SEND": true, "SOML": true, "SAML": true,
 }
 
@@ -172,6 +180,9 @@ func (c *session) command(line string) (open bool) {
 
 	quarantine := quarantineReason(line)
 	c.noteCommand(verb, arg, line)
+	if verb == "BDAT" {
+		return c.handleBDAT(arg, line, quarantine)
+	}
 	st := c.dispatch(verb, arg)
 	if verb == "STARTTLS" && st.valid && c.br.Buffered() > 0 {
 		// CVE-2011-0411: plaintext pipelined behind STARTTLS would otherwise
@@ -190,8 +201,9 @@ func (c *session) command(line string) (open bool) {
 
 // quarantineReason names the transcript quarantine that a rejection of the
 // raw command line starts. It matches a prefix after leading whitespace,
-// not the parsed verb: " DATA" and "DATA\t" are unknown verbs, yet a client
-// that meant DATA or AUTH still sends its body or credentials next.
+// not the parsed verb: " DATA", "DATA\t", and " BDAT" are unknown verbs, yet a
+// client that meant DATA, BDAT, or AUTH still sends its body or credentials
+// next.
 func quarantineReason(line string) string {
 	trimmed := strings.TrimLeftFunc(line, unicode.IsSpace)
 	switch {
@@ -199,6 +211,8 @@ func quarantineReason(line string) string {
 		return "rejected AUTH"
 	case len(trimmed) >= 4 && strings.EqualFold(trimmed[:4], "DATA"):
 		return "rejected DATA"
+	case len(trimmed) >= 4 && strings.EqualFold(trimmed[:4], "BDAT"):
+		return "rejected BDAT"
 	}
 	return ""
 }
@@ -242,16 +256,20 @@ func commandLimit(verb, arg string) int {
 	if !ok {
 		return limit
 	}
-	var size, auth bool
+	var size, auth, utf8Param bool
 	for _, p := range params {
 		size = size || hasPrefixFold(p, "SIZE=")
 		auth = auth || hasPrefixFold(p, "AUTH=")
+		utf8Param = utf8Param || strings.EqualFold(p, "SMTPUTF8")
 	}
 	if size {
 		limit += sizeParamAllowance
 	}
 	if auth {
 		limit += authParamAllowance
+	}
+	if utf8Param {
+		limit += smtputf8ParamAllowance
 	}
 	return limit
 }
@@ -416,7 +434,8 @@ func (c *session) greet(helo string, esmtp, authOffered bool) {
 }
 
 func (c *session) resetTransaction() {
-	c.from, c.mailParams, c.to = "", nil, nil
+	c.from, c.mailParams, c.smtputf8, c.to = "", nil, false, nil
+	c.inBDAT, c.bdatFailed, c.bdatTooBig, c.bdatData, c.bdatSize = false, false, false, nil, 0
 	if c.phase > phaseReady {
 		c.phase = phaseReady
 	}
@@ -429,8 +448,11 @@ func (c *session) cmdEHLO(arg string) step {
 	offer := c.srv.authEligible(c.tls != nil)
 	lines := []string{
 		c.srv.hostname + " greets " + arg,
+		"PIPELINING",
 		"SIZE " + strconv.FormatInt(c.srv.maxSize, 10),
 		"8BITMIME",
+		"SMTPUTF8",
+		"CHUNKING",
 	}
 	if c.srv.tlsConfig != nil && !c.srv.implicitTLS && c.tls == nil {
 		lines = append(lines, "STARTTLS")
@@ -472,64 +494,83 @@ func (c *session) cmdMAIL(arg string) step {
 	if !ok {
 		return reject(501, "5.5.4 Syntax: MAIL FROM:<address>")
 	}
-	if from != "" && !looksLikeMailbox(from) {
-		return reject(501, "5.1.7 Bad sender address syntax")
+	var fromNonASCII bool
+	if from != "" {
+		validAddr, nonASCII := looksLikeUTF8Mailbox(from)
+		if !validAddr {
+			return reject(501, "5.1.7 Bad sender address syntax")
+		}
+		fromNonASCII = nonASCII
 	}
 	if len(params) > 0 && !c.esmtp {
 		return reject(555, "5.5.4 MAIL parameters require EHLO")
 	}
-	if r, ok := c.checkMailParams(params); !ok {
+	r, smtputf8, ok := c.checkMailParams(params)
+	if !ok {
 		return step{reply: r}
+	}
+	if fromNonASCII && !smtputf8 {
+		return reject(553, "5.6.7 Non-ASCII sender address requires SMTPUTF8")
 	}
 	return step{
 		valid:  true,
 		reply:  reply(250, "2.1.0 OK"),
 		expect: expect250,
 		apply: func() {
-			c.from, c.mailParams = from, params
+			c.from, c.mailParams, c.smtputf8 = from, params, smtputf8
 			c.phase = phaseMail
 		},
 	}
 }
 
-func (c *session) checkMailParams(params []string) (Reply, bool) {
+func (c *session) checkMailParams(params []string) (Reply, bool, bool) {
 	seen := make(map[string]bool, len(params))
+	var smtputf8 bool
 	for _, p := range params {
 		key, val, hasVal := strings.Cut(p, "=")
 		key = strings.ToUpper(key)
 		if seen[key] {
-			return reply(501, "5.5.4 Duplicate MAIL parameter "+key), false
+			return reply(501, "5.5.4 Duplicate MAIL parameter "+key), false, false
 		}
 		seen[key] = true
 		switch key {
 		case "SIZE":
 			if !hasVal || len(val) > 20 || !allDigits(val) {
-				return reply(501, "5.5.4 Syntax: SIZE=<octets>"), false
+				return reply(501, "5.5.4 Syntax: SIZE=<octets>"), false, false
 			}
 			if n, err := strconv.ParseUint(val, 10, 64); err != nil || n > uint64(c.srv.maxSize) {
-				return reply(552, "5.3.4 Message size exceeds fixed limit"), false
+				return reply(552, "5.3.4 Message size exceeds fixed limit"), false, false
 			}
 		case "BODY":
-			if v := strings.ToUpper(val); v != "7BIT" && v != "8BITMIME" {
-				return reply(501, "5.5.4 Syntax: BODY=7BIT|8BITMIME"), false
+			v := strings.ToUpper(val)
+			if !hasVal || (v != "7BIT" && v != "8BITMIME") {
+				return reply(501, "5.5.4 Syntax: BODY=7BIT|8BITMIME"), false, false
 			}
 		case "AUTH":
 			if !c.authOffered {
-				return reply(555, "5.5.4 AUTH parameter not supported"), false
+				return reply(555, "5.5.4 AUTH parameter not supported"), false, false
 			}
-			if val != "<>" && (val == "" || !validXtext(val)) {
-				return reply(501, "5.5.4 Syntax: AUTH=<xtext>"), false
+			if !hasVal || (val != "<>" && (val == "" || !validXtext(val))) {
+				return reply(501, "5.5.4 Syntax: AUTH=<xtext>"), false, false
 			}
+		case "SMTPUTF8":
+			if hasVal {
+				return reply(501, "5.5.4 Syntax: SMTPUTF8 takes no value"), false, false
+			}
+			smtputf8 = true
 		default:
-			return reply(555, "5.5.4 Unsupported MAIL parameter "+key), false
+			return reply(555, "5.5.4 Unsupported MAIL parameter "+key), false, false
 		}
 	}
-	return Reply{}, true
+	return Reply{}, smtputf8, true
 }
 
 func (c *session) cmdRCPT(arg string) step {
 	if c.phase != phaseMail && c.phase != phaseRcpt {
 		return reject(503, "5.5.1 Need MAIL command")
+	}
+	if c.inBDAT {
+		return reject(503, "5.5.1 RCPT not permitted after BDAT")
 	}
 	to, params, ok := parsePath(arg, "TO:")
 	if !ok {
@@ -538,8 +579,14 @@ func (c *session) cmdRCPT(arg string) step {
 	if len(params) > 0 {
 		return reject(555, "5.5.4 RCPT parameters not supported")
 	}
-	if !looksLikeMailbox(to) && !strings.EqualFold(to, "postmaster") {
-		return reject(501, "5.1.3 Bad recipient address syntax")
+	if !strings.EqualFold(to, "postmaster") {
+		validAddr, nonASCII := looksLikeUTF8Mailbox(to)
+		if !validAddr {
+			return reject(501, "5.1.3 Bad recipient address syntax")
+		}
+		if nonASCII && !c.smtputf8 {
+			return reject(553, "5.6.7 Non-ASCII recipient address requires SMTPUTF8")
+		}
 	}
 	if len(c.to) >= maxRecipients {
 		return reject(452, "4.5.3 Too many recipients")
@@ -559,6 +606,9 @@ func (c *session) cmdDATA(arg string) step {
 	if arg != "" {
 		return reject(501, "5.5.4 Syntax: DATA")
 	}
+	if c.inBDAT {
+		return reject(503, "5.5.1 Cannot mix DATA and BDAT")
+	}
 	switch c.phase {
 	case phaseInit, phaseReady:
 		return reject(503, "5.5.1 Need MAIL command")
@@ -571,6 +621,121 @@ func (c *session) cmdDATA(arg string) step {
 		expect: expect354,
 		then:   c.receiveData,
 	}
+}
+
+func (c *session) handleBDAT(arg, line, quarantine string) bool {
+	chunkSize, last, ok := parseBDATArg(arg)
+	if !ok {
+		st := reject(501, "5.5.4 Syntax: BDAT <chunk-size> [LAST]")
+		if c.tls == nil && c.srv.tlsRequired() {
+			st = reject(530, "5.7.0 Must issue a STARTTLS command first")
+		}
+		return c.finish(c.exchange(StageCommand, "BDAT", arg, line), st, quarantine)
+	}
+
+	var preErr step
+	hasPreErr := true
+	switch {
+	case c.tls == nil && c.srv.tlsRequired():
+		preErr = reject(530, "5.7.0 Must issue a STARTTLS command first")
+	case c.phase == phaseInit:
+		preErr = reject(503, "5.5.1 Need MAIL command")
+	case !c.esmtp:
+		preErr = reject(503, "5.5.1 BDAT requires EHLO")
+	case c.phase == phaseReady:
+		preErr = reject(503, "5.5.1 Need MAIL command")
+	case c.phase == phaseMail:
+		preErr = reject(503, "5.5.1 Need RCPT command")
+	default:
+		hasPreErr = false
+	}
+
+	tooBig := !hasPreErr && !c.bdatFailed && (c.bdatTooBig || chunkSize > c.srv.maxSize-c.bdatSize)
+	willBuffer := !hasPreErr && !c.bdatFailed && !tooBig
+
+	var chunk []byte
+	if willBuffer {
+		var buf bytes.Buffer
+		if chunkSize > 0 {
+			buf.Grow(int(min(chunkSize, 64<<10)))
+			n, err := io.CopyN(&buf, c.br, chunkSize)
+			if err != nil {
+				c.notef("C: [bdat chunk aborted: %d of %d bytes]", n, chunkSize)
+				return false
+			}
+		}
+		chunk = buf.Bytes()
+	} else if chunkSize > 0 {
+		n, err := io.CopyN(io.Discard, c.br, chunkSize)
+		if err != nil {
+			c.notef("C: [bdat chunk aborted: %d of %d bytes]", n, chunkSize)
+			return false
+		}
+	}
+	c.notef("C: [bdat chunk: %d bytes]", chunkSize)
+
+	if hasPreErr {
+		return c.finish(c.exchange(StageCommand, "BDAT", arg, line), preErr, "")
+	}
+
+	if !last {
+		if c.bdatFailed {
+			return c.finish(c.exchange(StageCommand, "BDAT", arg, line), reject(503, "5.5.1 Previous BDAT command failed"), "")
+		}
+		if tooBig {
+			c.inBDAT = true
+			c.bdatTooBig = true
+			c.bdatData = nil
+			return c.finish(c.exchange(StageCommand, "BDAT", arg, line), reject(552, "5.3.4 Message size exceeds fixed limit"), "")
+		}
+		applied := false
+		st := step{
+			valid:  true,
+			reply:  reply(250, fmt.Sprintf("2.0.0 %d octets received", chunkSize)),
+			expect: expect250,
+			apply: func() {
+				applied = true
+				c.inBDAT = true
+				c.bdatData = append(c.bdatData, chunk...)
+				c.bdatSize += chunkSize
+			},
+		}
+		open := c.finish(c.exchange(StageCommand, "BDAT", arg, line), st, "")
+		if !applied {
+			c.inBDAT = true
+			c.bdatFailed = true
+			c.bdatData = nil
+			c.bdatSize = 0
+		}
+		return open
+	}
+
+	ex := c.exchange(StageDataEnd, "BDAT", arg, line)
+	var st step
+	switch {
+	case c.bdatFailed:
+		st = reject(503, "5.5.1 Previous BDAT command failed")
+	case tooBig:
+		st = reject(552, "5.3.4 Message size exceeds fixed limit")
+	default:
+		var data []byte
+		if len(c.bdatData) == 0 {
+			data = chunk
+		} else {
+			data = append(c.bdatData, chunk...)
+		}
+		c.bdatData = nil
+		ex.Data = data
+		st = step{
+			valid:  true,
+			reply:  reply(250, "2.0.0 Ok: queued"),
+			expect: expect250,
+			apply:  func() { c.srv.record(c.message(data)) },
+		}
+	}
+	open := c.finish(ex, st, "")
+	c.resetTransaction()
+	return open
 }
 
 func (c *session) receiveData() bool {

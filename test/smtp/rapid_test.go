@@ -71,6 +71,7 @@ type smtpModel struct {
 	maxSize        int
 	from           string
 	mailParams     []string
+	smtputf8       bool
 	rcpts          []string
 	committed      []expectedMessage
 	nextSeq        int
@@ -363,6 +364,7 @@ func (m *smtpSessionMachine) openConn(rt *rapid.T) {
 	m.model.authedUser = ""
 	m.model.from = ""
 	m.model.mailParams = nil
+	m.model.smtputf8 = false
 	m.model.rcpts = nil
 	m.model.quarantined = false
 }
@@ -441,6 +443,7 @@ func (m *smtpSessionMachine) serverTLSNeeded() bool {
 func (m *smtpSessionMachine) resetModelTx() {
 	m.model.from = ""
 	m.model.mailParams = nil
+	m.model.smtputf8 = false
 	m.model.rcpts = nil
 	if m.model.phase > phaseReady {
 		m.model.phase = phaseReady
@@ -488,6 +491,11 @@ func (m *smtpSessionMachine) Greet(rt *rapid.T) {
 		}
 		if !hasLineInReply(msg, "SIZE "+strconv.Itoa(m.model.maxSize)) {
 			rt.Fatalf("EHLO missing SIZE %d in %q", m.model.maxSize, msg)
+		}
+		for _, ext := range []string{"PIPELINING", "8BITMIME", "SMTPUTF8", "CHUNKING"} {
+			if !hasLineInReply(msg, ext) {
+				rt.Fatalf("EHLO missing %s in %q", ext, msg)
+			}
 		}
 	} else {
 		m.model.esmtp = false
@@ -545,6 +553,7 @@ func (m *smtpSessionMachine) StartTLS(rt *rapid.T) {
 	m.model.authedUser = ""
 	m.model.from = ""
 	m.model.mailParams = nil
+	m.model.smtputf8 = false
 	m.model.rcpts = nil
 }
 
@@ -665,7 +674,11 @@ func (m *smtpSessionMachine) Auth(rt *rapid.T) {
 
 func (m *smtpSessionMachine) Mail(rt *rapid.T) {
 	nullSender := rapid.IntRange(0, 3).Draw(rt, "nullSender") == 0
+	nonASCIISender := !nullSender && rapid.IntRange(0, 4).Draw(rt, "utf8Sender") == 0
 	senderAddr := "sender@example.com"
+	if nonASCIISender {
+		senderAddr = "寄件者@例子.測試"
+	}
 	wirePath := "<" + senderAddr + ">"
 	if nullSender {
 		senderAddr = ""
@@ -677,6 +690,7 @@ func (m *smtpSessionMachine) Mail(rt *rapid.T) {
 	var params []string
 	sizeOver := false
 	authUnsupported := false
+	smtputf8 := false
 
 	switch rapid.IntRange(0, 3).Draw(rt, "sizeChoice") {
 	case 1:
@@ -689,7 +703,8 @@ func (m *smtpSessionMachine) Mail(rt *rapid.T) {
 	}
 
 	if rapid.IntRange(0, 2).Draw(rt, "bodyChoice") == 0 {
-		params = append(params, rapid.SampledFrom([]string{"BODY=7BIT", "BODY=8BITMIME"}).Draw(rt, "bodyVal"))
+		bodyVal := rapid.SampledFrom([]string{"BODY=7BIT", "BODY=8BITMIME"}).Draw(rt, "bodyVal")
+		params = append(params, bodyVal)
 	}
 
 	if rapid.IntRange(0, 2).Draw(rt, "mailAuthParam") == 0 {
@@ -698,6 +713,11 @@ func (m *smtpSessionMachine) Mail(rt *rapid.T) {
 		if !m.model.authOffered {
 			authUnsupported = true
 		}
+	}
+
+	if rapid.IntRange(0, 2).Draw(rt, "smtputf8Choice") == 0 {
+		smtputf8 = true
+		params = append(params, "SMTPUTF8")
 	}
 
 	line := "MAIL FROM:" + wirePath
@@ -720,11 +740,14 @@ func (m *smtpSessionMachine) Mail(rt *rapid.T) {
 		m.expectCode(rt, line, 552)
 	case authUnsupported:
 		m.expectCode(rt, line, 555)
+	case nonASCIISender && !smtputf8:
+		m.expectCode(rt, line, 553)
 	default:
 		m.expectCode(rt, line, 250)
 		m.model.phase = phaseMail
 		m.model.from = senderAddr
 		m.model.mailParams = params
+		m.model.smtputf8 = smtputf8
 		m.model.rcpts = nil
 	}
 }
@@ -734,6 +757,7 @@ func (m *smtpSessionMachine) Rcpt(rt *rapid.T) {
 		"rcpt1@example.com",
 		"rcpt2@example.com",
 		"Postmaster",
+		"收件者@例子.測試",
 	}).Draw(rt, "rcptAddr")
 	line := "RCPT TO:<" + addr + ">"
 
@@ -743,6 +767,10 @@ func (m *smtpSessionMachine) Rcpt(rt *rapid.T) {
 	}
 	if m.model.phase != phaseMail && m.model.phase != phaseRcpt {
 		m.expectCode(rt, line, 503)
+		return
+	}
+	if addr == "收件者@例子.測試" && !m.model.smtputf8 {
+		m.expectCode(rt, line, 553)
 		return
 	}
 
@@ -892,6 +920,125 @@ func (m *smtpSessionMachine) Data(rt *rapid.T) {
 	m.resetModelTx()
 }
 
+func (m *smtpSessionMachine) Bdat(rt *rapid.T) {
+	if rapid.IntRange(0, 12).Draw(rt, "bdatBadSyntax") == 0 {
+		bad := rapid.SampledFrom([]string{"BDAT", "BDAT -1", "BDAT 5 EXTRA", "BDAT 5\tLAST"}).Draw(rt, "badBdatCmd")
+		if !m.model.tlsActive && m.model.requireTLS {
+			m.expectCode(rt, bad, 530)
+		} else {
+			m.expectCode(rt, bad, 501)
+		}
+		m.model.quarantined = true
+		return
+	}
+
+	sendChunk := func(payload string, last bool, want int) {
+		cmd := fmt.Sprintf("BDAT %d", len(payload))
+		if last {
+			cmd += " LAST"
+		}
+		m.refreshDeadline()
+		if _, err := io.WriteString(m.conn, cmd+"\r\n"+payload); err != nil {
+			rt.Fatalf("write %q: %v", cmd, err)
+		}
+		got, msg, err := m.tp.ReadResponse(0)
+		if err != nil || got != want {
+			rt.Fatalf("%q -> (%d %q, %v), want %d", cmd, got, msg, err, want)
+		}
+	}
+
+	switch {
+	case !m.model.tlsActive && m.model.requireTLS:
+		sendChunk(m.freshCanary("bdatpre"), true, 530)
+		return
+	case m.model.phase != phaseRcpt || !m.model.esmtp:
+		sendChunk(m.freshCanary("bdatseq"), true, 503)
+		return
+	}
+
+	kind := rapid.IntRange(0, 3).Draw(rt, "bdatKind")
+	if kind == 2 && m.model.maxSize > 64<<10 {
+		kind = 1
+	}
+
+	switch kind {
+	case 0:
+		sendChunk("", true, 250)
+		m.model.nextSeq++
+		m.model.committed = append(m.model.committed, expectedMessage{
+			seq:        m.model.nextSeq,
+			connID:     m.model.connID,
+			helo:       m.model.helo,
+			esmtp:      m.model.esmtp,
+			authUser:   m.model.authedUser,
+			tlsActive:  m.model.tlsActive,
+			from:       m.model.from,
+			mailParams: slices.Clone(m.model.mailParams),
+			to:         slices.Clone(m.model.rcpts),
+			data:       nil,
+		})
+		m.resetModelTx()
+
+	case 2:
+		over := strings.Repeat("B", m.model.maxSize+16)
+		sendChunk(over, true, 552)
+		m.resetModelTx()
+
+	default:
+		canary := m.freshCanary("bdatbody")
+		nChunks := rapid.IntRange(1, 3).Draw(rt, "nBdatChunks")
+		var full bytes.Buffer
+		chunks := make([]string, 0, nChunks)
+		for i := range nChunks {
+			piece := rapid.SampledFrom([]string{
+				"",
+				"..raw-dot\r\n.\r\n",
+				"bare\nlf-allowed\n",
+				"Subject: " + canary + "\r\n\r\n",
+			}).Draw(rt, fmt.Sprintf("bdatPiece_%d", i))
+			if full.Len()+len(piece) > m.model.maxSize {
+				piece = ""
+			}
+			full.WriteString(piece)
+			chunks = append(chunks, piece)
+		}
+		for i := 0; i < len(chunks)-1; i++ {
+			sendChunk(chunks[i], false, 250)
+		}
+		expectEnd := 250
+		vetoEnd := false
+		if rapid.IntRange(0, 4).Draw(rt, "vetoBdatEnd") == 0 {
+			vetoEnd = true
+			expectEnd = rapid.SampledFrom([]int{451, 550}).Draw(rt, "bdatVetoCode")
+			m.vetoMu.Lock()
+			m.nextVeto = vetoDataEnd
+			m.vetoCode = expectEnd
+			m.vetoMu.Unlock()
+		}
+		sendChunk(chunks[len(chunks)-1], true, expectEnd)
+		if expectEnd == 250 && !vetoEnd {
+			m.model.nextSeq++
+			var data []byte
+			if full.Len() > 0 {
+				data = append([]byte(nil), full.Bytes()...)
+			}
+			m.model.committed = append(m.model.committed, expectedMessage{
+				seq:        m.model.nextSeq,
+				connID:     m.model.connID,
+				helo:       m.model.helo,
+				esmtp:      m.model.esmtp,
+				authUser:   m.model.authedUser,
+				tlsActive:  m.model.tlsActive,
+				from:       m.model.from,
+				mailParams: slices.Clone(m.model.mailParams),
+				to:         slices.Clone(m.model.rcpts),
+				data:       data,
+			})
+		}
+		m.resetModelTx()
+	}
+}
+
 func (m *smtpSessionMachine) RsetNoopAndAuxVerbs(rt *rapid.T) {
 	switch rapid.IntRange(0, 4).Draw(rt, "auxKind") {
 	case 0:
@@ -929,14 +1076,14 @@ func (m *smtpSessionMachine) RsetNoopAndAuxVerbs(rt *rapid.T) {
 		m.expectCode(rt, "HELP", want)
 
 	case 4:
-		verb := rapid.SampledFrom([]string{"EXPN", "TURN", "ETRN", "BDAT", "SEND", "SOML", "SAML"}).Draw(rt, "unimplVerb")
+		verb := rapid.SampledFrom([]string{"EXPN", "TURN", "ETRN", "SEND", "SOML", "SAML"}).Draw(rt, "unimplVerb")
 		canary := m.freshCanary("unimpl")
 		m.expectCode(rt, verb+" "+canary, 502)
 	}
 }
 
 func (m *smtpSessionMachine) TriggerQuarantineAndProbeCanary(rt *rapid.T) {
-	trigger := rapid.IntRange(0, 2).Draw(rt, "quarantineTrigger")
+	trigger := rapid.IntRange(0, 3).Draw(rt, "quarantineTrigger")
 	switch trigger {
 	case 0:
 		raw := rapid.SampledFrom([]string{" DATA", "\tDATA", "DATA\t"}).Draw(rt, "malformedData")
@@ -947,6 +1094,9 @@ func (m *smtpSessionMachine) TriggerQuarantineAndProbeCanary(rt *rapid.T) {
 	case 2:
 		overLen := rapid.SampledFrom([]int{520, 1200}).Draw(rt, "overCmdLen")
 		m.expectCode(rt, "NOOP "+strings.Repeat("Q", overLen), 500)
+	case 3:
+		raw := rapid.SampledFrom([]string{" BDAT", "BDAT\t", "bdatX"}).Draw(rt, "malformedBdat")
+		m.expectCode(rt, raw, 500)
 	}
 	m.model.quarantined = true
 	probeCanary := m.freshCanary("quarantineprobe")

@@ -235,6 +235,13 @@ func (se *session) teardownLocked() {
 	se.notifQ = nil
 	delete(se.srv.live, se.id)
 	se.srv.releaseLocksLocked(se.id)
+	if cc := se.srv.confirmed; cc != nil && cc.sessionID == se.id {
+		if cc.hasPersist {
+			cc.sessionID = 0
+		} else {
+			se.srv.rollbackConfirmedLocked()
+		}
+	}
 }
 
 func (s *Server) releaseLocksLocked(id uint32) {

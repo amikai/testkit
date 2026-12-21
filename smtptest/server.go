@@ -51,9 +51,9 @@ type Server struct {
 	// otherwise [Server.Start] panics.
 	Hostname string
 
-	// MaxMessageSize caps the unstuffed message size in bytes and is
-	// advertised through the SIZE extension. Zero means 10 MiB; negative
-	// values panic at [Server.Start].
+	// MaxMessageSize caps the accepted message size in bytes (dot-unstuffed for
+	// DATA, raw chunk octets for BDAT) and is advertised through the SIZE
+	// extension. Zero means 10 MiB; negative values panic at [Server.Start].
 	MaxMessageSize int64
 
 	t           testing.TB
@@ -102,7 +102,7 @@ type Message struct {
 	From       string   // reverse-path without angle brackets; "" for the null sender
 	MailParams []string // MAIL FROM parameters as sent, such as "SIZE=123"
 	To         []string // accepted recipients in order
-	Data       []byte   // dot-unstuffed content with CRLF line endings, terminator removed
+	Data       []byte   // message content: dot-unstuffed CRLF lines without terminator for DATA, or raw chunk octets for BDAT
 }
 
 // NewServer starts and returns a plaintext [Server] bound to a loopback TCP

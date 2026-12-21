@@ -128,3 +128,43 @@ func TestJuniperServerDisconnect(t *testing.T) {
 	_, err := s.Exec(juniper.RawMethod("<get/>"))
 	require.Error(t, err)
 }
+
+func TestJuniperConfirmedCommit(t *testing.T) {
+	for _, fr := range framings {
+		t.Run(fr.name, func(t *testing.T) {
+			srv := newServer(t, fr.caps)
+			a := dialJuniper(t, srv)
+			assert.Contains(t, a.ServerCapabilities, netconftest.CapConfirmedCommit)
+
+			_, err := a.Exec(juniper.MethodEditConfig("candidate", editedCfg))
+			require.NoError(t, err)
+			_, err = a.Exec(juniper.RawMethod("<commit><confirmed/><confirm-timeout>120</confirm-timeout></commit>"))
+			require.NoError(t, err)
+			assert.Equal(t, editedCfg, srv.Config(netconftest.Running))
+
+			_, err = a.Exec(juniper.RawMethod("<cancel-commit/>"))
+			require.NoError(t, err)
+			assert.Equal(t, runningCfg, srv.Config(netconftest.Running))
+
+			// Persistent confirmed commit survives session close and can be confirmed from a new session.
+			_, err = a.Exec(juniper.MethodEditConfig("candidate", editedCfg))
+			require.NoError(t, err)
+			_, err = a.Exec(juniper.RawMethod("<commit><confirmed/><confirm-timeout>120</confirm-timeout><persist>juniper-p1</persist></commit>"))
+			require.NoError(t, err)
+			_, err = a.Exec(juniper.RawMethod("<close-session/>"))
+			require.NoError(t, err)
+			waitOp(t, srv, "close-session")
+			assert.Equal(t, editedCfg, srv.Config(netconftest.Running))
+
+			b := dialJuniper(t, srv)
+			_, err = b.Exec(juniper.RawMethod("<commit><persist-id>wrong</persist-id></commit>"))
+			var rpcErr *juniper.RPCError
+			require.ErrorAs(t, err, &rpcErr)
+			assert.Equal(t, string(netconftest.ErrorTagInvalidValue), rpcErr.Tag)
+
+			_, err = b.Exec(juniper.RawMethod("<commit><persist-id>juniper-p1</persist-id></commit>"))
+			require.NoError(t, err)
+			assert.Equal(t, editedCfg, srv.Config(netconftest.Running))
+		})
+	}
+}

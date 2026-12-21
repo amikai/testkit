@@ -869,3 +869,278 @@ func badElementQName(t *testing.T, raw string) xml.Name {
 		}
 	}
 }
+
+func TestConfirmedCommitCapabilities(t *testing.T) {
+	t.Run("without_confirmed_commit_capability", func(t *testing.T) {
+		srv := netconftest.NewUnstartedServer()
+		srv.Capabilities = []string{netconftest.CapBase11, netconftest.CapCandidate}
+		srv.Start()
+		t.Cleanup(srv.Close)
+
+		srv.SetConfig(netconftest.Running, runningCfg)
+		srv.SetConfig(netconftest.Candidate, otherCfg)
+		c := open(t, srv)
+
+		c.rpc(`<commit><confirmed/></commit>`).err(t, "operation-not-supported")
+		c.rpc(`<commit><confirmed/><confirm-timeout>30</confirm-timeout></commit>`).err(t, "operation-not-supported")
+		c.rpc(`<commit><confirmed/><persist>p1</persist></commit>`).err(t, "operation-not-supported")
+		c.rpc(`<commit><persist-id>p1</persist-id></commit>`).err(t, "operation-not-supported")
+		c.rpc(`<cancel-commit/>`).err(t, "operation-not-supported")
+		if got := srv.Config(netconftest.Running); got != runningCfg {
+			t.Fatalf("running changed on unsupported confirmed commit: %q", got)
+		}
+
+		c.rpc(`<commit/>`).ok(t)
+		if got := srv.Config(netconftest.Running); got != otherCfg {
+			t.Fatalf("plain commit running = %q, want %q", got, otherCfg)
+		}
+	})
+
+	t.Run("confirmed_commit_1_0_only", func(t *testing.T) {
+		srv := netconftest.NewUnstartedServer()
+		srv.Capabilities = []string{
+			netconftest.CapBase11,
+			netconftest.CapCandidate,
+			netconftest.CapConfirmedCommit10,
+		}
+		srv.Start()
+		t.Cleanup(srv.Close)
+
+		srv.SetConfig(netconftest.Running, runningCfg)
+		srv.SetConfig(netconftest.Candidate, otherCfg)
+		c := open(t, srv)
+
+		c.rpc(`<commit><confirmed/><persist>p1</persist></commit>`).err(t, "operation-not-supported")
+		c.rpc(`<commit><persist-id>p1</persist-id></commit>`).err(t, "operation-not-supported")
+		c.rpc(`<cancel-commit/>`).err(t, "operation-not-supported")
+		if got := srv.Config(netconftest.Running); got != runningCfg {
+			t.Fatalf("running changed after rejected 1.1 parameters: %q", got)
+		}
+
+		c.rpc(`<commit><confirmed/><confirm-timeout>120</confirm-timeout></commit>`).ok(t)
+		if got := srv.Config(netconftest.Running); got != otherCfg {
+			t.Fatalf("confirmed commit 1.0 running = %q, want %q", got, otherCfg)
+		}
+		c.rpc(`<commit/>`).ok(t)
+		if got := srv.Config(netconftest.Running); got != otherCfg {
+			t.Fatalf("confirming commit 1.0 running = %q, want %q", got, otherCfg)
+		}
+	})
+
+	t.Run("without_candidate_capability", func(t *testing.T) {
+		srv := netconftest.NewUnstartedServer()
+		srv.Capabilities = []string{netconftest.CapBase11, netconftest.CapConfirmedCommit}
+		srv.Start()
+		t.Cleanup(srv.Close)
+
+		c := open(t, srv)
+		c.rpc(`<commit><confirmed/></commit>`).err(t, "operation-not-supported")
+		c.rpc(`<cancel-commit/>`).err(t, "operation-not-supported")
+	})
+}
+
+func TestConfirmedCommitParameterValidation(t *testing.T) {
+	srv := netconftest.NewTestServer(t)
+	srv.SetConfig(netconftest.Running, runningCfg)
+	srv.SetConfig(netconftest.Candidate, otherCfg)
+	c := open(t, srv)
+
+	for _, tc := range []struct {
+		name string
+		op   string
+		tag  string
+	}{
+		{"non_empty_confirmed", `<commit><confirmed>true</confirmed></commit>`, "invalid-value"},
+		{"timeout_without_confirmed", `<commit><confirm-timeout>60</confirm-timeout></commit>`, "invalid-value"},
+		{"timeout_zero", `<commit><confirmed/><confirm-timeout>0</confirm-timeout></commit>`, "invalid-value"},
+		{"timeout_negative", `<commit><confirmed/><confirm-timeout>-5</confirm-timeout></commit>`, "invalid-value"},
+		{"timeout_bare_plus", `<commit><confirmed/><confirm-timeout>+</confirm-timeout></commit>`, "invalid-value"},
+		{"timeout_overflow_uint32", `<commit><confirmed/><confirm-timeout>4294967296</confirm-timeout></commit>`, "invalid-value"},
+		{"persist_without_confirmed", `<commit><persist>tok</persist></commit>`, "invalid-value"},
+		{"persist_whitespace_only", `<commit><confirmed/><persist>   </persist></commit>`, "invalid-value"},
+		{"persist_id_whitespace_only", `<commit><persist-id>  </persist-id></commit>`, "invalid-value"},
+		{"persist_id_without_active_confirmed", `<commit><persist-id>tok</persist-id></commit>`, "invalid-value"},
+		{"duplicate_confirmed", `<commit><confirmed/><confirmed/></commit>`, "unknown-element"},
+		{"duplicate_timeout", `<commit><confirmed/><confirm-timeout>10</confirm-timeout><confirm-timeout>20</confirm-timeout></commit>`, "unknown-element"},
+		{"duplicate_persist", `<commit><confirmed/><persist>a</persist><persist>b</persist></commit>`, "unknown-element"},
+		{"duplicate_persist_id", `<commit><persist-id>a</persist-id><persist-id>b</persist-id></commit>`, "unknown-element"},
+		{"cancel_when_inactive", `<cancel-commit/>`, "operation-failed"},
+		{"cancel_persist_id_when_inactive", `<cancel-commit><persist-id>tok</persist-id></cancel-commit>`, "invalid-value"},
+		{"cancel_empty_persist_id", `<cancel-commit><persist-id> </persist-id></cancel-commit>`, "invalid-value"},
+		{"cancel_duplicate_persist_id", `<cancel-commit><persist-id>a</persist-id><persist-id>b</persist-id></cancel-commit>`, "unknown-element"},
+		{"cancel_unexpected_confirmed", `<cancel-commit><confirmed/></cancel-commit>`, "unknown-element"},
+		{"cancel_unexpected_timeout", `<cancel-commit><confirm-timeout>10</confirm-timeout></cancel-commit>`, "unknown-element"},
+		{"cancel_unexpected_persist", `<cancel-commit><persist>a</persist></cancel-commit>`, "unknown-element"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c.rpc(tc.op).err(t, tc.tag)
+			if got := srv.Config(netconftest.Running); got != runningCfg {
+				t.Fatalf("invalid %s mutated running to %q", tc.name, got)
+			}
+		})
+	}
+
+	// xs:unsignedInt collapses surrounding XML whitespace and allows '+'.
+	c.rpc(`<commit><confirmed/><confirm-timeout> +120 </confirm-timeout></commit>`).ok(t)
+	if got := srv.Config(netconftest.Running); got != otherCfg {
+		t.Fatalf("valid confirmed commit running = %q, want %q", got, otherCfg)
+	}
+	c.rpc(`<cancel-commit/>`).ok(t)
+	if got := srv.Config(netconftest.Running); got != runningCfg {
+		t.Fatalf("running after cancel-commit = %q, want %q", got, runningCfg)
+	}
+}
+
+func TestConfirmedCommitCancelAndLocks(t *testing.T) {
+	srv := netconftest.NewTestServer(t)
+	srv.SetConfig(netconftest.Running, runningCfg)
+	a := open(t, srv)
+	b := open(t, srv)
+	aID := a.serverHello.SessionID
+
+	a.rpc(`<copy-config><target><candidate/></target><source><config>` + otherCfg + `</config></source></copy-config>`).ok(t)
+	a.rpc(`<commit><confirmed/></commit>`).ok(t)
+	if got := srv.Config(netconftest.Running); got != otherCfg {
+		t.Fatalf("running after confirmed commit = %q, want %q", got, otherCfg)
+	}
+
+	// Non-persistent confirmed commit rejects commits and cancels from other sessions.
+	e := b.rpc(`<commit/>`).err(t, "in-use")
+	if !strings.Contains(e.Info.Inner, "<session-id>"+aID+"</session-id>") {
+		t.Errorf("foreign commit error-info = %q, want session %s", e.Info.Inner, aID)
+	}
+	b.rpc(`<commit><persist-id>x</persist-id></commit>`).err(t, "invalid-value")
+	e = b.rpc(`<cancel-commit/>`).err(t, "in-use")
+	if !strings.Contains(e.Info.Inner, "<session-id>"+aID+"</session-id>") {
+		t.Errorf("foreign cancel-commit error-info = %q, want session %s", e.Info.Inner, aID)
+	}
+	b.rpc(`<cancel-commit><persist-id>x</persist-id></cancel-commit>`).err(t, "invalid-value")
+
+	a.rpc(`<cancel-commit/>`).ok(t)
+	if got := srv.Config(netconftest.Running); got != runningCfg {
+		t.Fatalf("running after owner cancel-commit = %q, want %q", got, runningCfg)
+	}
+	if got := srv.Config(netconftest.Candidate); got != runningCfg {
+		t.Fatalf("candidate after cancel-commit = %q, want %q", got, runningCfg)
+	}
+	a.rpc(`<cancel-commit/>`).err(t, "operation-failed")
+
+	// Foreign locks on running or candidate block persistent confirm/cancel.
+	a.rpc(`<copy-config><target><candidate/></target><source><config>` + otherCfg + `</config></source></copy-config>`).ok(t)
+	a.rpc(`<commit><confirmed/><persist>p-lock</persist></commit>`).ok(t)
+	a.rpc(`<lock><target><running/></target></lock>`).ok(t)
+
+	b.rpc(`<cancel-commit><persist-id>p-lock</persist-id></cancel-commit>`).err(t, "in-use")
+	b.rpc(`<commit><persist-id>p-lock</persist-id></commit>`).err(t, "in-use")
+	if got := srv.Config(netconftest.Running); got != otherCfg {
+		t.Fatalf("foreign cancel-commit bypassed running lock: %q", got)
+	}
+
+	a.rpc(`<unlock><target><running/></target></unlock>`).ok(t)
+	a.rpc(`<lock><target><candidate/></target></lock>`).ok(t)
+	b.rpc(`<cancel-commit><persist-id>p-lock</persist-id></cancel-commit>`).err(t, "in-use")
+	a.rpc(`<unlock><target><candidate/></target></unlock>`).ok(t)
+
+	b.rpc(`<cancel-commit><persist-id>p-lock</persist-id></cancel-commit>`).ok(t)
+	if got := srv.Config(netconftest.Running); got != runningCfg {
+		t.Fatalf("running after unlocked persistent cancel-commit = %q, want %q", got, runningCfg)
+	}
+
+	// RFC 6241 §8.4.4.1: cancel-commit reverts running without discarding
+	// uncommitted edits staged in a locked candidate by the canceling session.
+	const stagedCfg = `<system xmlns="urn:example:sys"><hostname>staged</hostname></system>`
+	a.rpc(`<lock><target><candidate/></target></lock>`).ok(t)
+	a.rpc(`<copy-config><target><candidate/></target><source><config>` + otherCfg + `</config></source></copy-config>`).ok(t)
+	a.rpc(`<commit><confirmed/></commit>`).ok(t)
+	a.rpc(`<copy-config><target><candidate/></target><source><config>` + stagedCfg + `</config></source></copy-config>`).ok(t)
+	a.rpc(`<cancel-commit/>`).ok(t)
+	if got := srv.Config(netconftest.Running); got != runningCfg {
+		t.Fatalf("running after cancel-commit with locked candidate = %q, want %q", got, runningCfg)
+	}
+	if got := srv.Config(netconftest.Candidate); got != stagedCfg {
+		t.Fatalf("cancel-commit discarded locked candidate edits: got %q, want %q", got, stagedCfg)
+	}
+	a.rpc(`<unlock><target><candidate/></target></unlock>`).ok(t)
+	if got := srv.Config(netconftest.Candidate); got != runningCfg {
+		t.Fatalf("candidate after unlock = %q, want %q", got, runningCfg)
+	}
+}
+
+func TestConfirmedCommitFollowUpPersistTransitions(t *testing.T) {
+	const thirdCfg = `<system xmlns="urn:example:sys"><hostname>r2</hostname></system>`
+
+	t.Run("preserve_existing_persist", func(t *testing.T) {
+		srv := netconftest.NewTestServer(t)
+		srv.SetConfig(netconftest.Running, runningCfg)
+		a := open(t, srv)
+		a.rpc(`<copy-config><target><candidate/></target><source><config>` + otherCfg + `</config></source></copy-config>`).ok(t)
+		a.rpc(`<commit><confirmed/><persist>p-keep</persist></commit>`).ok(t)
+		a.rpc(`<close-session/>`).ok(t)
+		a.expectClosed()
+
+		// Follow-up from a second session with persist-id and no new <persist> preserves p-keep.
+		b := open(t, srv)
+		b.rpc(`<copy-config><target><candidate/></target><source><config>` + thirdCfg + `</config></source></copy-config>`).ok(t)
+		b.rpc(`<commit><confirmed/><persist-id>p-keep</persist-id></commit>`).ok(t)
+		b.rpc(`<close-session/>`).ok(t)
+		b.expectClosed()
+
+		waitFor(t, func() bool { return len(srv.Sessions()) == 2 })
+		if got := srv.Config(netconftest.Running); got != thirdCfg {
+			t.Fatalf("running after follow-up without new persist = %q, want %q", got, thirdCfg)
+		}
+
+		c := open(t, srv)
+		c.rpc(`<cancel-commit><persist-id>p-keep</persist-id></cancel-commit>`).ok(t)
+		if got := srv.Config(netconftest.Running); got != runningCfg {
+			t.Fatalf("running after cancel-commit = %q, want pre-initial %q", got, runningCfg)
+		}
+	})
+
+	t.Run("rotate_to_new_persist", func(t *testing.T) {
+		srv := netconftest.NewTestServer(t)
+		srv.SetConfig(netconftest.Running, runningCfg)
+		a := open(t, srv)
+		a.rpc(`<copy-config><target><candidate/></target><source><config>` + otherCfg + `</config></source></copy-config>`).ok(t)
+		a.rpc(`<commit><confirmed/><persist>p-old</persist></commit>`).ok(t)
+		a.rpc(`<close-session/>`).ok(t)
+		a.expectClosed()
+
+		b := open(t, srv)
+		b.rpc(`<copy-config><target><candidate/></target><source><config>` + thirdCfg + `</config></source></copy-config>`).ok(t)
+		b.rpc(`<commit><confirmed/><persist>p-new</persist><persist-id>p-old</persist-id></commit>`).ok(t)
+		b.rpc(`<close-session/>`).ok(t)
+		b.expectClosed()
+
+		c := open(t, srv)
+		c.rpc(`<commit><persist-id>p-old</persist-id></commit>`).err(t, "invalid-value")
+		c.rpc(`<cancel-commit><persist-id>p-old</persist-id></cancel-commit>`).err(t, "invalid-value")
+		c.rpc(`<commit><persist-id>p-new</persist-id></commit>`).ok(t)
+		if got := srv.Config(netconftest.Running); got != thirdCfg {
+			t.Fatalf("running after rotated persist confirm = %q, want %q", got, thirdCfg)
+		}
+	})
+
+	t.Run("upgrade_ephemeral_to_persistent", func(t *testing.T) {
+		srv := netconftest.NewTestServer(t)
+		srv.SetConfig(netconftest.Running, runningCfg)
+		a := open(t, srv)
+		a.rpc(`<copy-config><target><candidate/></target><source><config>` + otherCfg + `</config></source></copy-config>`).ok(t)
+		a.rpc(`<commit><confirmed/></commit>`).ok(t)
+
+		// Same session upgrades the ongoing ephemeral commit to persistent via follow-up <persist>.
+		a.rpc(`<copy-config><target><candidate/></target><source><config>` + thirdCfg + `</config></source></copy-config>`).ok(t)
+		a.rpc(`<commit><confirmed/><persist>p-up</persist></commit>`).ok(t)
+		a.rpc(`<close-session/>`).ok(t)
+		a.expectClosed()
+
+		b := open(t, srv)
+		if got := srv.Config(netconftest.Running); got != thirdCfg {
+			t.Fatalf("upgraded persistent commit rolled back on owner close-session: %q", got)
+		}
+		b.rpc(`<cancel-commit><persist-id>p-up</persist-id></cancel-commit>`).ok(t)
+		if got := srv.Config(netconftest.Running); got != runningCfg {
+			t.Fatalf("running after canceling upgraded persistent commit = %q, want pre-initial %q", got, runningCfg)
+		}
+	})
+}

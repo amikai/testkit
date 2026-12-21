@@ -27,8 +27,8 @@ const (
 // base10Caps is a server that only speaks end-of-message framing.
 var base10Caps = []string{
 	netconftest.CapBase10, netconftest.CapWritableRunning, netconftest.CapCandidate,
-	netconftest.CapStartup, netconftest.CapValidate, netconftest.CapNotification,
-	netconftest.CapInterleave,
+	netconftest.CapConfirmedCommit, netconftest.CapStartup, netconftest.CapValidate,
+	netconftest.CapNotification, netconftest.CapInterleave,
 }
 
 type framing struct {

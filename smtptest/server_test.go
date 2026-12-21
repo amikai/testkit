@@ -45,8 +45,31 @@ func TestNetSMTPSendMail(t *testing.T) {
 	if m.From != "a@example.com" || !slices.Equal(m.To, []string{"b@example.com", "c@example.com"}) {
 		t.Fatalf("envelope = %q -> %q", m.From, m.To)
 	}
-	if !slices.Equal(m.MailParams, []string{"BODY=8BITMIME"}) || m.Helo != "localhost" || !m.ESMTP {
+	if !slices.Equal(m.MailParams, []string{"BODY=8BITMIME", "SMTPUTF8"}) || m.Helo != "localhost" || !m.ESMTP {
 		t.Fatalf("session = %+v", m)
+	}
+}
+
+func TestNetSMTPSendMailUTF8(t *testing.T) {
+	srv := smtptest.NewTestServer(t)
+	const (
+		from = "寄件者@例子.測試"
+		to   = "收件者@例子.測試"
+		body = "Subject: UTF-8 測試\r\n\r\n你好，世界\r\n"
+	)
+	if err := smtp.SendMail(srv.Addr, nil, from, []string{to}, []byte(body)); err != nil {
+		t.Fatal(err)
+	}
+	msgs, err := srv.Wait(waitCtx(t), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := msgs[0]
+	if m.From != from || !slices.Equal(m.To, []string{to}) || string(m.Data) != body {
+		t.Fatalf("UTF-8 message = %+v", m)
+	}
+	if !slices.Equal(m.MailParams, []string{"BODY=8BITMIME", "SMTPUTF8"}) {
+		t.Fatalf("MailParams = %q", m.MailParams)
 	}
 }
 

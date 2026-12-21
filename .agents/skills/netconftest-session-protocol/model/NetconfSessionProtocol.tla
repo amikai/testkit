@@ -13,6 +13,8 @@ AllOps == {
     "lock_run", "lock_cand",
     "unlock_run", "unlock_cand",
     "edit_cand", "commit", "discard",
+    "commit_confirmed", "commit_persist", "confirm_persist",
+    "cancel_commit", "cancel_persist",
     "subscribe", "close_session", "kill_other",
     "parse_err", "handler_raw"
 }
@@ -26,6 +28,9 @@ VARIABLES
     candDirty,
     candVal,
     candDirtyUnowned,
+    ccMode,
+    ccOwner,
+    ccRollback,
     locks,
     live,
     rpcs,
@@ -49,6 +54,7 @@ VARIABLES
 
 vars == <<
     srvClosed, srvMuHeldBy, running, candDirty, candVal, candDirtyUnowned,
+    ccMode, ccOwner, ccRollback,
     locks, live, rpcs, appliedEffects, lockViolation, killedActed,
     sessPhase, ctxDone, subscribed, notifQ, wmu, wmuSleeping,
     rpcPC, curOp, pendingReply, pendingClose, notifPC, wire,
@@ -74,6 +80,51 @@ CandValAfterRelease(lks, sid, dirty, cval, runVal) ==
     THEN runVal
     ELSE IF dirty THEN cval ELSE runVal
 
+\* Server.rollbackConfirmedLocked preserves locked candidate edits while resetting unlocked candidate.
+RollbackCandDirty(lks, dirty) ==
+    IF lks["candidate"] = "none" THEN FALSE ELSE dirty
+
+RollbackCandVal(lks, dirty, cval, rbVal) ==
+    IF lks["candidate"] = "none" \/ ~dirty THEN rbVal ELSE cval
+
+RollbackCandUnowned(lks, unowned) ==
+    IF lks["candidate"] = "none" THEN FALSE ELSE unowned
+
+\* Ephemeral confirmed-commit rollback on owning session teardown (RFC 6241 §8.4.1).
+EphemeralRollbackFires(sid) ==
+    TeardownRollsBackConfirmed /\ ccMode = "ephemeral" /\ ccOwner = sid
+
+RunningAfterTeardown(sid) ==
+    IF EphemeralRollbackFires(sid) THEN ccRollback ELSE running
+
+CandDirtyAfterTeardown(lks, sid, dirty) ==
+    LET postLocks == ReleaseLocksFor(lks, sid) IN
+    IF EphemeralRollbackFires(sid)
+    THEN RollbackCandDirty(postLocks, dirty)
+    ELSE CandDirtyAfterRelease(lks, sid, dirty)
+
+CandValAfterTeardown(lks, sid, dirty, cval) ==
+    LET postLocks == ReleaseLocksFor(lks, sid)
+        nextRun == RunningAfterTeardown(sid)
+    IN IF EphemeralRollbackFires(sid)
+       THEN RollbackCandVal(postLocks, dirty, cval, nextRun)
+       ELSE CandValAfterRelease(lks, sid, dirty, cval, nextRun)
+
+CandUnownedAfterTeardown(lks, sid, unowned) ==
+    LET postLocks == ReleaseLocksFor(lks, sid) IN
+    IF EphemeralRollbackFires(sid)
+    THEN RollbackCandUnowned(postLocks, unowned)
+    ELSE IF lks["candidate"] = sid /\ UnlockCandidateClearsDirty THEN FALSE ELSE unowned
+
+CCModeAfterTeardown(sid) ==
+    IF EphemeralRollbackFires(sid) THEN "none" ELSE ccMode
+
+CCOwnerAfterTeardown(sid) ==
+    IF EphemeralRollbackFires(sid) THEN "none" ELSE ccOwner
+
+CCRollbackAfterTeardown(sid) ==
+    IF EphemeralRollbackFires(sid) THEN "init" ELSE ccRollback
+
 Init ==
     /\ srvClosed = FALSE
     /\ srvMuHeldBy = "none"
@@ -81,6 +132,9 @@ Init ==
     /\ candDirty = FALSE
     /\ candVal = "init"
     /\ candDirtyUnowned = FALSE
+    /\ ccMode = "none"
+    /\ ccOwner = "none"
+    /\ ccRollback = "init"
     /\ locks = [ds \in Datastores |-> "none"]
     /\ live = {}
     /\ rpcs = << >>
@@ -111,6 +165,7 @@ OpenSession(s) ==
     /\ live' = live \cup {s}
     /\ UNCHANGED <<
             srvClosed, srvMuHeldBy, running, candDirty, candVal, candDirtyUnowned,
+            ccMode, ccOwner, ccRollback,
             locks, rpcs, appliedEffects, lockViolation, killedActed,
             ctxDone, subscribed, notifQ, wmu, wmuSleeping,
             rpcPC, curOp, pendingReply, pendingClose, notifPC, wire,
@@ -131,6 +186,7 @@ BeginRPC(s, op) ==
     /\ rpcPC' = [rpcPC EXCEPT ![s] = IF op = "parse_err" THEN "wait_wmu" ELSE "in_delay"]
     /\ UNCHANGED <<
             srvClosed, srvMuHeldBy, running, candDirty, candVal, candDirtyUnowned,
+            ccMode, ccOwner, ccRollback,
             locks, live, rpcs, appliedEffects, lockViolation, killedActed,
             sessPhase, ctxDone, subscribed, notifQ, wmu, wmuSleeping,
             pendingReply, pendingClose, notifPC, wire, notifCount
@@ -149,6 +205,7 @@ FinishDelay(s) ==
             /\ UNCHANGED <<curOp, sessPhase>>
     /\ UNCHANGED <<
             srvClosed, srvMuHeldBy, running, candDirty, candVal, candDirtyUnowned,
+            ccMode, ccOwner, ccRollback,
             locks, live, rpcs, appliedEffects, lockViolation, killedActed,
             ctxDone, subscribed, notifQ, wmu, wmuSleeping,
             pendingReply, pendingClose, notifPC, wire, rpcCount, notifCount
@@ -174,10 +231,15 @@ AbortSendRawTearDown(s) ==
     /\ notifQ' = [notifQ EXCEPT ![s] = << >>]
     /\ live' = live \ {s}
     /\ locks' = ReleaseLocksFor(locks, s)
-    /\ candDirty' = CandDirtyAfterRelease(locks, s, candDirty)
-    /\ candVal' = CandValAfterRelease(locks, s, candDirty, candVal, running)
+    /\ running' = RunningAfterTeardown(s)
+    /\ candDirty' = CandDirtyAfterTeardown(locks, s, candDirty)
+    /\ candVal' = CandValAfterTeardown(locks, s, candDirty, candVal)
+    /\ candDirtyUnowned' = CandUnownedAfterTeardown(locks, s, candDirtyUnowned)
+    /\ ccMode' = CCModeAfterTeardown(s)
+    /\ ccOwner' = CCOwnerAfterTeardown(s)
+    /\ ccRollback' = CCRollbackAfterTeardown(s)
     /\ UNCHANGED <<
-            srvClosed, srvMuHeldBy, running, candDirtyUnowned,
+            srvClosed, srvMuHeldBy,
             lockViolation, killedActed, wmu, wmuSleeping,
             curOp, pendingReply, pendingClose, notifPC, wire, rpcCount, notifCount
        >>
@@ -189,6 +251,7 @@ AbortSendRawAcquireWmu(s) ==
     /\ rpcPC' = [rpcPC EXCEPT ![s] = "abort_raw_write"]
     /\ UNCHANGED <<
             srvClosed, srvMuHeldBy, running, candDirty, candVal, candDirtyUnowned,
+            ccMode, ccOwner, ccRollback,
             locks, live, rpcs, appliedEffects, lockViolation, killedActed,
             sessPhase, ctxDone, subscribed, notifQ, wmuSleeping,
             curOp, pendingReply, pendingClose, notifPC, wire, rpcCount, notifCount
@@ -205,6 +268,7 @@ AbortSendRawFinishWrite(s) ==
     /\ sessPhase' = [sessPhase EXCEPT ![s] = "ended"]
     /\ UNCHANGED <<
             srvClosed, srvMuHeldBy, running, candDirty, candVal, candDirtyUnowned,
+            ccMode, ccOwner, ccRollback,
             locks, live, rpcs, appliedEffects, lockViolation, killedActed,
             ctxDone, subscribed, notifQ, pendingReply, pendingClose, notifPC,
             rpcCount, notifCount
@@ -236,6 +300,7 @@ HandleParseError(s) ==
             /\ UNCHANGED <<sessPhase, wmu, pendingReply>>
     /\ UNCHANGED <<
             srvClosed, srvMuHeldBy, running, candDirty, candVal, candDirtyUnowned,
+            ccMode, ccOwner, ccRollback,
             locks, live, rpcs, appliedEffects, lockViolation,
             ctxDone, subscribed, notifQ, wmuSleeping,
             pendingClose, notifPC, rpcCount, notifCount
@@ -243,111 +308,200 @@ HandleParseError(s) ==
 
 \* session.builtinLocked inside Server.mu (netconftest/ops.go).
 ApplyBuiltin(s, op) ==
-    LET other == OtherSession(s) IN
+    LET other == OtherSession(s)
+        runBlocked == locks["running"] # "none" /\ locks["running"] # s
+        candBlocked == locks["candidate"] # "none" /\ locks["candidate"] # s
+        commitLockRejected == IF CommitChecksRunningAndCandidateLocks
+                              THEN (runBlocked \/ candBlocked)
+                              ELSE candBlocked
+        cancelLockRejected == IF CancelCommitChecksLocks
+                              THEN (runBlocked \/ candBlocked)
+                              ELSE FALSE
+        newRun == IF candDirty THEN candVal ELSE running
+        nextRollback == IF ccMode = "none" THEN running ELSE ccRollback
+    IN
     CASE op = "lock_run" ->
             IF locks["running"] # "none"
             THEN /\ locks' = locks
                  /\ pendingReply' = [pendingReply EXCEPT ![s] = "err"]
-                 /\ UNCHANGED <<running, candDirty, candVal, candDirtyUnowned, subscribed, ctxDone, notifQ, live, lockViolation, pendingClose>>
+                 /\ UNCHANGED <<running, candDirty, candVal, candDirtyUnowned, ccMode, ccOwner, ccRollback, subscribed, ctxDone, notifQ, live, lockViolation, pendingClose>>
             ELSE /\ locks' = [locks EXCEPT !["running"] = s]
                  /\ pendingReply' = [pendingReply EXCEPT ![s] = "ok"]
-                 /\ UNCHANGED <<running, candDirty, candVal, candDirtyUnowned, subscribed, ctxDone, notifQ, live, lockViolation, pendingClose>>
+                 /\ UNCHANGED <<running, candDirty, candVal, candDirtyUnowned, ccMode, ccOwner, ccRollback, subscribed, ctxDone, notifQ, live, lockViolation, pendingClose>>
       [] op = "lock_cand" ->
             IF locks["candidate"] # "none" \/ (LockRejectsDirtyCandidate /\ candDirty)
             THEN /\ locks' = locks
                  /\ pendingReply' = [pendingReply EXCEPT ![s] = "err"]
-                 /\ UNCHANGED <<running, candDirty, candVal, candDirtyUnowned, subscribed, ctxDone, notifQ, live, lockViolation, pendingClose>>
+                 /\ UNCHANGED <<running, candDirty, candVal, candDirtyUnowned, ccMode, ccOwner, ccRollback, subscribed, ctxDone, notifQ, live, lockViolation, pendingClose>>
             ELSE /\ locks' = [locks EXCEPT !["candidate"] = s]
                  /\ pendingReply' = [pendingReply EXCEPT ![s] = "ok"]
-                 /\ UNCHANGED <<running, candDirty, candVal, candDirtyUnowned, subscribed, ctxDone, notifQ, live, lockViolation, pendingClose>>
+                 /\ UNCHANGED <<running, candDirty, candVal, candDirtyUnowned, ccMode, ccOwner, ccRollback, subscribed, ctxDone, notifQ, live, lockViolation, pendingClose>>
       [] op = "unlock_run" ->
             IF locks["running"] # s
             THEN /\ locks' = locks
                  /\ pendingReply' = [pendingReply EXCEPT ![s] = "err"]
-                 /\ UNCHANGED <<running, candDirty, candVal, candDirtyUnowned, subscribed, ctxDone, notifQ, live, lockViolation, pendingClose>>
+                 /\ UNCHANGED <<running, candDirty, candVal, candDirtyUnowned, ccMode, ccOwner, ccRollback, subscribed, ctxDone, notifQ, live, lockViolation, pendingClose>>
             ELSE /\ locks' = [locks EXCEPT !["running"] = "none"]
                  /\ pendingReply' = [pendingReply EXCEPT ![s] = "ok"]
-                 /\ UNCHANGED <<running, candDirty, candVal, candDirtyUnowned, subscribed, ctxDone, notifQ, live, lockViolation, pendingClose>>
+                 /\ UNCHANGED <<running, candDirty, candVal, candDirtyUnowned, ccMode, ccOwner, ccRollback, subscribed, ctxDone, notifQ, live, lockViolation, pendingClose>>
       [] op = "unlock_cand" ->
             IF locks["candidate"] # s
             THEN /\ locks' = locks
                  /\ candDirty' = candDirty
                  /\ candVal' = candVal
                  /\ pendingReply' = [pendingReply EXCEPT ![s] = "err"]
-                 /\ UNCHANGED <<running, candDirtyUnowned, subscribed, ctxDone, notifQ, live, lockViolation, pendingClose>>
+                 /\ UNCHANGED <<running, candDirtyUnowned, ccMode, ccOwner, ccRollback, subscribed, ctxDone, notifQ, live, lockViolation, pendingClose>>
             ELSE /\ locks' = [locks EXCEPT !["candidate"] = "none"]
                  /\ candDirty' = IF UnlockCandidateClearsDirty THEN FALSE ELSE candDirty
                  /\ candVal' = IF UnlockCandidateClearsDirty THEN running ELSE candVal
                  /\ pendingReply' = [pendingReply EXCEPT ![s] = "ok"]
-                 /\ UNCHANGED <<running, candDirtyUnowned, subscribed, ctxDone, notifQ, live, lockViolation, pendingClose>>
+                 /\ UNCHANGED <<running, candDirtyUnowned, ccMode, ccOwner, ccRollback, subscribed, ctxDone, notifQ, live, lockViolation, pendingClose>>
       [] op = "edit_cand" ->
             IF locks["candidate"] # "none" /\ locks["candidate"] # s
             THEN /\ candDirty' = candDirty
                  /\ candVal' = candVal
                  /\ candDirtyUnowned' = candDirtyUnowned
                  /\ pendingReply' = [pendingReply EXCEPT ![s] = "err"]
-                 /\ UNCHANGED <<running, locks, subscribed, ctxDone, notifQ, live, lockViolation, pendingClose>>
+                 /\ UNCHANGED <<running, ccMode, ccOwner, ccRollback, locks, subscribed, ctxDone, notifQ, live, lockViolation, pendingClose>>
             ELSE /\ candDirty' = TRUE
                  /\ candVal' = s
                  /\ candDirtyUnowned' = (locks["candidate"] = "none")
                  /\ pendingReply' = [pendingReply EXCEPT ![s] = "ok"]
-                 /\ UNCHANGED <<running, locks, subscribed, ctxDone, notifQ, live, lockViolation, pendingClose>>
+                 /\ UNCHANGED <<running, ccMode, ccOwner, ccRollback, locks, subscribed, ctxDone, notifQ, live, lockViolation, pendingClose>>
       [] op = "commit" ->
-            LET runBlocked == locks["running"] # "none" /\ locks["running"] # s
-                candBlocked == locks["candidate"] # "none" /\ locks["candidate"] # s
-                rejected == IF CommitChecksRunningAndCandidateLocks
-                            THEN (runBlocked \/ candBlocked)
-                            ELSE candBlocked
-            IN IF rejected
-               THEN /\ pendingReply' = [pendingReply EXCEPT ![s] = "err"]
-                    /\ UNCHANGED <<running, candDirty, candVal, candDirtyUnowned, locks, subscribed, ctxDone, notifQ, live, lockViolation, pendingClose>>
-               ELSE /\ lockViolation' = (lockViolation \/ runBlocked \/ candBlocked)
-                    /\ running' = IF candDirty THEN candVal ELSE running
-                    /\ candDirty' = FALSE
-                    /\ candVal' = IF candDirty THEN candVal ELSE running
-                    /\ candDirtyUnowned' = FALSE
-                    /\ pendingReply' = [pendingReply EXCEPT ![s] = "ok"]
-                    /\ UNCHANGED <<locks, subscribed, ctxDone, notifQ, live, pendingClose>>
+            IF commitLockRejected \/ (ccMode = "ephemeral" /\ ccOwner # s) \/ ccMode = "persist"
+            THEN /\ pendingReply' = [pendingReply EXCEPT ![s] = "err"]
+                 /\ UNCHANGED <<running, candDirty, candVal, candDirtyUnowned, ccMode, ccOwner, ccRollback, locks, subscribed, ctxDone, notifQ, live, lockViolation, pendingClose>>
+            ELSE /\ lockViolation' = (lockViolation \/ runBlocked \/ candBlocked)
+                 /\ running' = newRun
+                 /\ candDirty' = FALSE
+                 /\ candVal' = newRun
+                 /\ candDirtyUnowned' = FALSE
+                 /\ ccMode' = "none"
+                 /\ ccOwner' = "none"
+                 /\ ccRollback' = "init"
+                 /\ pendingReply' = [pendingReply EXCEPT ![s] = "ok"]
+                 /\ UNCHANGED <<locks, subscribed, ctxDone, notifQ, live, pendingClose>>
+      [] op = "commit_confirmed" ->
+            IF commitLockRejected \/ (ccMode = "ephemeral" /\ ccOwner # s) \/ ccMode = "persist"
+            THEN /\ pendingReply' = [pendingReply EXCEPT ![s] = "err"]
+                 /\ UNCHANGED <<running, candDirty, candVal, candDirtyUnowned, ccMode, ccOwner, ccRollback, locks, subscribed, ctxDone, notifQ, live, lockViolation, pendingClose>>
+            ELSE /\ lockViolation' = (lockViolation \/ runBlocked \/ candBlocked)
+                 /\ running' = newRun
+                 /\ candDirty' = FALSE
+                 /\ candVal' = newRun
+                 /\ candDirtyUnowned' = FALSE
+                 /\ ccMode' = "ephemeral"
+                 /\ ccOwner' = s
+                 /\ ccRollback' = nextRollback
+                 /\ pendingReply' = [pendingReply EXCEPT ![s] = "ok"]
+                 /\ UNCHANGED <<locks, subscribed, ctxDone, notifQ, live, pendingClose>>
+      [] op = "commit_persist" ->
+            IF commitLockRejected \/ (ccMode = "ephemeral" /\ ccOwner # s) \/ ccMode = "persist"
+            THEN /\ pendingReply' = [pendingReply EXCEPT ![s] = "err"]
+                 /\ UNCHANGED <<running, candDirty, candVal, candDirtyUnowned, ccMode, ccOwner, ccRollback, locks, subscribed, ctxDone, notifQ, live, lockViolation, pendingClose>>
+            ELSE /\ lockViolation' = (lockViolation \/ runBlocked \/ candBlocked)
+                 /\ running' = newRun
+                 /\ candDirty' = FALSE
+                 /\ candVal' = newRun
+                 /\ candDirtyUnowned' = FALSE
+                 /\ ccMode' = "persist"
+                 /\ ccOwner' = "none"
+                 /\ ccRollback' = nextRollback
+                 /\ pendingReply' = [pendingReply EXCEPT ![s] = "ok"]
+                 /\ UNCHANGED <<locks, subscribed, ctxDone, notifQ, live, pendingClose>>
+      [] op = "confirm_persist" ->
+            IF commitLockRejected \/ ccMode # "persist"
+            THEN /\ pendingReply' = [pendingReply EXCEPT ![s] = "err"]
+                 /\ UNCHANGED <<running, candDirty, candVal, candDirtyUnowned, ccMode, ccOwner, ccRollback, locks, subscribed, ctxDone, notifQ, live, lockViolation, pendingClose>>
+            ELSE /\ lockViolation' = (lockViolation \/ runBlocked \/ candBlocked)
+                 /\ running' = newRun
+                 /\ candDirty' = FALSE
+                 /\ candVal' = newRun
+                 /\ candDirtyUnowned' = FALSE
+                 /\ ccMode' = "none"
+                 /\ ccOwner' = "none"
+                 /\ ccRollback' = "init"
+                 /\ pendingReply' = [pendingReply EXCEPT ![s] = "ok"]
+                 /\ UNCHANGED <<locks, subscribed, ctxDone, notifQ, live, pendingClose>>
+      [] op = "cancel_commit" ->
+            IF cancelLockRejected \/ ccMode # "ephemeral" \/ ccOwner # s
+            THEN /\ pendingReply' = [pendingReply EXCEPT ![s] = "err"]
+                 /\ UNCHANGED <<running, candDirty, candVal, candDirtyUnowned, ccMode, ccOwner, ccRollback, locks, subscribed, ctxDone, notifQ, live, lockViolation, pendingClose>>
+            ELSE /\ lockViolation' = (lockViolation \/ runBlocked \/ candBlocked)
+                 /\ running' = ccRollback
+                 /\ candDirty' = RollbackCandDirty(locks, candDirty)
+                 /\ candVal' = RollbackCandVal(locks, candDirty, candVal, ccRollback)
+                 /\ candDirtyUnowned' = RollbackCandUnowned(locks, candDirtyUnowned)
+                 /\ ccMode' = "none"
+                 /\ ccOwner' = "none"
+                 /\ ccRollback' = "init"
+                 /\ pendingReply' = [pendingReply EXCEPT ![s] = "ok"]
+                 /\ UNCHANGED <<locks, subscribed, ctxDone, notifQ, live, pendingClose>>
+      [] op = "cancel_persist" ->
+            IF cancelLockRejected \/ ccMode # "persist"
+            THEN /\ pendingReply' = [pendingReply EXCEPT ![s] = "err"]
+                 /\ UNCHANGED <<running, candDirty, candVal, candDirtyUnowned, ccMode, ccOwner, ccRollback, locks, subscribed, ctxDone, notifQ, live, lockViolation, pendingClose>>
+            ELSE /\ lockViolation' = (lockViolation \/ runBlocked \/ candBlocked)
+                 /\ running' = ccRollback
+                 /\ candDirty' = RollbackCandDirty(locks, candDirty)
+                 /\ candVal' = RollbackCandVal(locks, candDirty, candVal, ccRollback)
+                 /\ candDirtyUnowned' = RollbackCandUnowned(locks, candDirtyUnowned)
+                 /\ ccMode' = "none"
+                 /\ ccOwner' = "none"
+                 /\ ccRollback' = "init"
+                 /\ pendingReply' = [pendingReply EXCEPT ![s] = "ok"]
+                 /\ UNCHANGED <<locks, subscribed, ctxDone, notifQ, live, pendingClose>>
       [] op = "discard" ->
             IF locks["candidate"] # "none" /\ locks["candidate"] # s
             THEN /\ pendingReply' = [pendingReply EXCEPT ![s] = "err"]
-                 /\ UNCHANGED <<running, candDirty, candVal, candDirtyUnowned, locks, subscribed, ctxDone, notifQ, live, lockViolation, pendingClose>>
+                 /\ UNCHANGED <<running, candDirty, candVal, candDirtyUnowned, ccMode, ccOwner, ccRollback, locks, subscribed, ctxDone, notifQ, live, lockViolation, pendingClose>>
             ELSE /\ candDirty' = FALSE
                  /\ candVal' = running
                  /\ candDirtyUnowned' = FALSE
                  /\ pendingReply' = [pendingReply EXCEPT ![s] = "ok"]
-                 /\ UNCHANGED <<running, locks, subscribed, ctxDone, notifQ, live, lockViolation, pendingClose>>
+                 /\ UNCHANGED <<running, ccMode, ccOwner, ccRollback, locks, subscribed, ctxDone, notifQ, live, lockViolation, pendingClose>>
       [] op = "subscribe" ->
             IF subscribed[s]
             THEN /\ pendingReply' = [pendingReply EXCEPT ![s] = "err"]
-                 /\ UNCHANGED <<running, candDirty, candVal, candDirtyUnowned, locks, subscribed, ctxDone, notifQ, live, lockViolation, pendingClose>>
+                 /\ UNCHANGED <<running, candDirty, candVal, candDirtyUnowned, ccMode, ccOwner, ccRollback, locks, subscribed, ctxDone, notifQ, live, lockViolation, pendingClose>>
             ELSE /\ subscribed' = [subscribed EXCEPT ![s] = TRUE]
                  /\ pendingReply' = [pendingReply EXCEPT ![s] = "ok_sub"]
-                 /\ UNCHANGED <<running, candDirty, candVal, candDirtyUnowned, locks, ctxDone, notifQ, live, lockViolation, pendingClose>>
+                 /\ UNCHANGED <<running, candDirty, candVal, candDirtyUnowned, ccMode, ccOwner, ccRollback, locks, ctxDone, notifQ, live, lockViolation, pendingClose>>
       [] op = "close_session" ->
             /\ ctxDone' = [ctxDone EXCEPT ![s] = TRUE]
             /\ subscribed' = [subscribed EXCEPT ![s] = FALSE]
             /\ notifQ' = [notifQ EXCEPT ![s] = << >>]
             /\ live' = live \ {s}
             /\ locks' = ReleaseLocksFor(locks, s)
-            /\ candDirty' = CandDirtyAfterRelease(locks, s, candDirty)
-            /\ candVal' = CandValAfterRelease(locks, s, candDirty, candVal, running)
+            /\ running' = RunningAfterTeardown(s)
+            /\ candDirty' = CandDirtyAfterTeardown(locks, s, candDirty)
+            /\ candVal' = CandValAfterTeardown(locks, s, candDirty, candVal)
+            /\ candDirtyUnowned' = CandUnownedAfterTeardown(locks, s, candDirtyUnowned)
+            /\ ccMode' = CCModeAfterTeardown(s)
+            /\ ccOwner' = CCOwnerAfterTeardown(s)
+            /\ ccRollback' = CCRollbackAfterTeardown(s)
             /\ pendingReply' = [pendingReply EXCEPT ![s] = "ok_close"]
             /\ pendingClose' = [pendingClose EXCEPT ![s] = TRUE]
-            /\ UNCHANGED <<running, candDirtyUnowned, lockViolation>>
+            /\ UNCHANGED <<lockViolation>>
       [] op = "kill_other" ->
             IF other \notin live \/ other = s
             THEN /\ pendingReply' = [pendingReply EXCEPT ![s] = "err"]
-                 /\ UNCHANGED <<running, candDirty, candVal, candDirtyUnowned, locks, subscribed, ctxDone, notifQ, live, lockViolation, pendingClose>>
+                 /\ UNCHANGED <<running, candDirty, candVal, candDirtyUnowned, ccMode, ccOwner, ccRollback, locks, subscribed, ctxDone, notifQ, live, lockViolation, pendingClose>>
             ELSE /\ ctxDone' = [ctxDone EXCEPT ![other] = TRUE]
                  /\ subscribed' = [subscribed EXCEPT ![other] = FALSE]
                  /\ notifQ' = [notifQ EXCEPT ![other] = << >>]
                  /\ live' = live \ {other}
                  /\ locks' = ReleaseLocksFor(locks, other)
-                 /\ candDirty' = CandDirtyAfterRelease(locks, other, candDirty)
-                 /\ candVal' = CandValAfterRelease(locks, other, candDirty, candVal, running)
+                 /\ running' = RunningAfterTeardown(other)
+                 /\ candDirty' = CandDirtyAfterTeardown(locks, other, candDirty)
+                 /\ candVal' = CandValAfterTeardown(locks, other, candDirty, candVal)
+                 /\ candDirtyUnowned' = CandUnownedAfterTeardown(locks, other, candDirtyUnowned)
+                 /\ ccMode' = CCModeAfterTeardown(other)
+                 /\ ccOwner' = CCOwnerAfterTeardown(other)
+                 /\ ccRollback' = CCRollbackAfterTeardown(other)
                  /\ pendingReply' = [pendingReply EXCEPT ![s] = "ok"]
-                 /\ UNCHANGED <<running, candDirtyUnowned, lockViolation, pendingClose>>
+                 /\ UNCHANGED <<lockViolation, pendingClose>>
 
 RespondInvertedBlockOnWmu(s) ==
     /\ RespondLockOrder = "inverted"
@@ -360,6 +514,7 @@ RespondInvertedBlockOnWmu(s) ==
     /\ rpcPC' = [rpcPC EXCEPT ![s] = "hold_srv_wait_wmu"]
     /\ UNCHANGED <<
             srvClosed, running, candDirty, candVal, candDirtyUnowned,
+            ccMode, ccOwner, ccRollback,
             locks, live, rpcs, appliedEffects, lockViolation, killedActed,
             sessPhase, ctxDone, subscribed, notifQ, wmu, wmuSleeping,
             curOp, pendingReply, pendingClose, notifPC, wire, rpcCount, notifCount
@@ -385,7 +540,9 @@ RespondCommitCriticalSection(s) ==
             /\ curOp' = [curOp EXCEPT ![s] = "none"]
             /\ sessPhase' = [sessPhase EXCEPT ![s] = "ended"]
             /\ UNCHANGED <<
-                    running, candDirty, candVal, candDirtyUnowned, locks, live,
+                    running, candDirty, candVal, candDirtyUnowned,
+                    ccMode, ccOwner, ccRollback,
+                    locks, live,
                     rpcs, appliedEffects, lockViolation, killedActed,
                     ctxDone, subscribed, notifQ, wmu, pendingReply, pendingClose
                >>
@@ -409,6 +566,7 @@ RespondWriteOnlyAcquireWmu(s) ==
     /\ rpcPC' = [rpcPC EXCEPT ![s] = "write_reply"]
     /\ UNCHANGED <<
             srvClosed, srvMuHeldBy, running, candDirty, candVal, candDirtyUnowned,
+            ccMode, ccOwner, ccRollback,
             locks, live, rpcs, appliedEffects, lockViolation, killedActed,
             sessPhase, ctxDone, subscribed, notifQ, wmuSleeping,
             curOp, pendingReply, pendingClose, notifPC, wire, rpcCount, notifCount
@@ -423,6 +581,7 @@ WmuWriteEnterVirtualDelay(s) ==
     /\ wmuSleeping' = [wmuSleeping EXCEPT ![s] = TRUE]
     /\ UNCHANGED <<
             srvClosed, srvMuHeldBy, running, candDirty, candVal, candDirtyUnowned,
+            ccMode, ccOwner, ccRollback,
             locks, live, rpcs, appliedEffects, lockViolation, killedActed,
             sessPhase, ctxDone, subscribed, notifQ, wmu,
             rpcPC, curOp, pendingReply, pendingClose, notifPC, wire, rpcCount, notifCount
@@ -442,6 +601,7 @@ RespondFinishWrite(s) ==
     /\ sessPhase' = [sessPhase EXCEPT ![s] = IF pendingClose[s] \/ ctxDone[s] THEN "ended" ELSE "active"]
     /\ UNCHANGED <<
             srvClosed, srvMuHeldBy, running, candDirty, candVal, candDirtyUnowned,
+            ccMode, ccOwner, ccRollback,
             locks, live, rpcs, appliedEffects, lockViolation, killedActed,
             ctxDone, subscribed, notifQ, notifPC, rpcCount, notifCount
        >>
@@ -459,6 +619,7 @@ ServerNotify ==
         ELSE notifQ[s]]
     /\ UNCHANGED <<
             srvClosed, srvMuHeldBy, running, candDirty, candVal, candDirtyUnowned,
+            ccMode, ccOwner, ccRollback,
             locks, live, rpcs, appliedEffects, lockViolation, killedActed,
             sessPhase, ctxDone, subscribed, wmu, wmuSleeping,
             rpcPC, curOp, pendingReply, pendingClose, notifPC, wire, rpcCount
@@ -474,6 +635,7 @@ NotifAcquireWmu(s) ==
     /\ notifPC' = [notifPC EXCEPT ![s] = "wait_srv_mu"]
     /\ UNCHANGED <<
             srvClosed, srvMuHeldBy, running, candDirty, candVal, candDirtyUnowned,
+            ccMode, ccOwner, ccRollback,
             locks, live, rpcs, appliedEffects, lockViolation, killedActed,
             sessPhase, ctxDone, subscribed, notifQ, wmuSleeping,
             rpcPC, curOp, pendingReply, pendingClose, wire, rpcCount, notifCount
@@ -493,6 +655,7 @@ NotifInspectUnderSrvMu(s) ==
             /\ notifPC' = [notifPC EXCEPT ![s] = "writing"]
     /\ UNCHANGED <<
             srvClosed, srvMuHeldBy, running, candDirty, candVal, candDirtyUnowned,
+            ccMode, ccOwner, ccRollback,
             locks, live, rpcs, appliedEffects, lockViolation, killedActed,
             sessPhase, ctxDone, subscribed, wmuSleeping,
             rpcPC, curOp, pendingReply, pendingClose, wire, rpcCount, notifCount
@@ -508,9 +671,30 @@ NotifFinishWrite(s) ==
     /\ notifPC' = [notifPC EXCEPT ![s] = IF ctxDone[s] THEN "stopped" ELSE "idle"]
     /\ UNCHANGED <<
             srvClosed, srvMuHeldBy, running, candDirty, candVal, candDirtyUnowned,
+            ccMode, ccOwner, ccRollback,
             locks, live, rpcs, appliedEffects, lockViolation, killedActed,
             sessPhase, ctxDone, subscribed, notifQ,
             rpcPC, curOp, pendingReply, pendingClose, rpcCount, notifCount
+       >>
+
+\* Server.startConfirmTimerLocked timeout expiration under Server.mu (netconftest/server.go).
+ConfirmTimeoutExpire ==
+    /\ srvMuHeldBy = "none"
+    /\ ~srvClosed
+    /\ ccMode # "none"
+    /\ running' = ccRollback
+    /\ candDirty' = RollbackCandDirty(locks, candDirty)
+    /\ candVal' = RollbackCandVal(locks, candDirty, candVal, ccRollback)
+    /\ candDirtyUnowned' = RollbackCandUnowned(locks, candDirtyUnowned)
+    /\ ccMode' = "none"
+    /\ ccOwner' = "none"
+    /\ ccRollback' = "init"
+    /\ UNCHANGED <<
+            srvClosed, srvMuHeldBy,
+            locks, live, rpcs, appliedEffects, lockViolation, killedActed,
+            sessPhase, ctxDone, subscribed, notifQ, wmu, wmuSleeping,
+            rpcPC, curOp, pendingReply, pendingClose, notifPC, wire,
+            rpcCount, notifCount
        >>
 
 \* Client channel EOF / abrupt disconnect (netconftest/session.go).
@@ -523,11 +707,16 @@ ClientDisconnect(s) ==
     /\ notifQ' = [notifQ EXCEPT ![s] = << >>]
     /\ live' = live \ {s}
     /\ locks' = ReleaseLocksFor(locks, s)
-    /\ candDirty' = CandDirtyAfterRelease(locks, s, candDirty)
-    /\ candVal' = CandValAfterRelease(locks, s, candDirty, candVal, running)
+    /\ running' = RunningAfterTeardown(s)
+    /\ candDirty' = CandDirtyAfterTeardown(locks, s, candDirty)
+    /\ candVal' = CandValAfterTeardown(locks, s, candDirty, candVal)
+    /\ candDirtyUnowned' = CandUnownedAfterTeardown(locks, s, candDirtyUnowned)
+    /\ ccMode' = CCModeAfterTeardown(s)
+    /\ ccOwner' = CCOwnerAfterTeardown(s)
+    /\ ccRollback' = CCRollbackAfterTeardown(s)
     /\ sessPhase' = [sessPhase EXCEPT ![s] = IF rpcPC[s] = "idle" THEN "ended" ELSE "active"]
     /\ UNCHANGED <<
-            srvClosed, srvMuHeldBy, running, candDirtyUnowned,
+            srvClosed, srvMuHeldBy,
             rpcs, appliedEffects, lockViolation, killedActed,
             wmu, wmuSleeping, rpcPC, curOp, pendingReply, pendingClose, notifPC, wire,
             rpcCount, notifCount
@@ -540,6 +729,7 @@ ReapKilledIdleSession(s) ==
     /\ sessPhase' = [sessPhase EXCEPT ![s] = "ended"]
     /\ UNCHANGED <<
             srvClosed, srvMuHeldBy, running, candDirty, candVal, candDirtyUnowned,
+            ccMode, ccOwner, ccRollback,
             locks, live, rpcs, appliedEffects, lockViolation, killedActed,
             ctxDone, subscribed, notifQ, wmu, wmuSleeping,
             rpcPC, curOp, pendingReply, pendingClose, notifPC, wire, rpcCount, notifCount
@@ -557,8 +747,12 @@ ServerClose ==
     /\ locks' = [ds \in Datastores |-> "none"]
     /\ candDirty' = IF locks["candidate"] # "none" /\ UnlockCandidateClearsDirty THEN FALSE ELSE candDirty
     /\ candVal' = IF locks["candidate"] # "none" /\ UnlockCandidateClearsDirty THEN running ELSE candVal
+    /\ candDirtyUnowned' = IF locks["candidate"] # "none" /\ UnlockCandidateClearsDirty THEN FALSE ELSE candDirtyUnowned
+    /\ ccMode' = "none"
+    /\ ccOwner' = "none"
+    /\ ccRollback' = "init"
     /\ UNCHANGED <<
-            srvMuHeldBy, running, candDirtyUnowned,
+            srvMuHeldBy, running,
             rpcs, appliedEffects, lockViolation, killedActed,
             sessPhase, wmu, wmuSleeping, rpcPC, curOp, pendingReply, pendingClose,
             notifPC, wire, rpcCount, notifCount
@@ -593,6 +787,7 @@ StepServerNotify == ServerNotify
 StepNotifAcquireWmu == \E s \in Sessions : NotifAcquireWmu(s)
 StepNotifInspectUnderSrvMu == \E s \in Sessions : NotifInspectUnderSrvMu(s)
 StepNotifFinishWrite == \E s \in Sessions : NotifFinishWrite(s)
+StepConfirmTimeoutExpire == ConfirmTimeoutExpire
 StepClientDisconnect == \E s \in Sessions : ClientDisconnect(s)
 StepReapKilledIdle == \E s \in Sessions : ReapKilledIdleSession(s)
 StepServerClose == ServerClose
@@ -615,6 +810,7 @@ Next ==
     \/ StepNotifAcquireWmu
     \/ StepNotifInspectUnderSrvMu
     \/ StepNotifFinishWrite
+    \/ StepConfirmTimeoutExpire
     \/ StepClientDisconnect
     \/ StepReapKilledIdle
     \/ StepServerClose
@@ -668,4 +864,11 @@ SynctestWmuDurableBlocking ==
         /\ wmuSleeping[s]
         /\ (rpcPC[s] \in {"wait_wmu", "write_only_wait_wmu", "abort_raw_wait_wmu"}
             \/ (notifPC[s] = "idle" /\ (Len(notifQ[s]) > 0 \/ ctxDone[s])))
+
+\* 8. Confirmed-commit ownership and rollback safety (RFC 6241 §8.4):
+\*    - An ephemeral confirmed commit is never retained by a dead or disconnected session.
+\*    - Persistent or inactive confirmed-commit states retain no dangling session owner.
+ConfirmedCommitSafety ==
+    /\ (ccMode = "ephemeral" => (ccOwner \in live /\ ~ctxDone[ccOwner] /\ ~srvClosed))
+    /\ (ccMode \in {"none", "persist"} => ccOwner = "none")
 ====

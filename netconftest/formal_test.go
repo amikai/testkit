@@ -1824,4 +1824,76 @@ func TestFormalSessionConcurrencyInvariants(t *testing.T) {
 			}
 		})
 	})
+
+	t.Run("ConfirmedCommitSafety", func(t *testing.T) {
+		rpcConfirmed := []byte(`<rpc xmlns="` + baseNS + `" message-id="cc"><commit><confirmed/></commit></rpc>`)
+		rpcConfirmedPersist := []byte(`<rpc xmlns="` + baseNS + `" message-id="ccp"><commit><confirmed/><persist>p1</persist></commit></rpc>`)
+		rpcCancelPersist := []byte(`<rpc xmlns="` + baseNS + `" message-id="can"><cancel-commit><persist-id>p1</persist-id></cancel-commit></rpc>`)
+
+		t.Run("dead_non_persistent_owner_never_retains_confirmed_commit", func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				srv := newEmptyFormalServer(DefaultCapabilities())
+				defer srv.Close()
+				var sess [2]*session
+				if err := openFormalSession(srv, &sess, 0); err != nil {
+					t.Fatal(err)
+				}
+				if err := openFormalSession(srv, &sess, 1); err != nil {
+					t.Fatal(err)
+				}
+
+				sess[0].handleMessage(rpcCopyInlineCand1)
+				sess[0].handleMessage(rpcConfirmed)
+				if got := srv.Config(Running); got != formalCfg1 {
+					t.Fatalf("running after confirmed commit = %q, want %q", got, formalCfg1)
+				}
+
+				sess[1].handleMessage(rpcKill1)
+				srv.wg.Wait()
+				synctest.Wait()
+
+				srv.mu.Lock()
+				cc := srv.confirmed
+				run := srv.running
+				srv.mu.Unlock()
+				if cc != nil || run != formalCfg0 {
+					t.Fatalf("ConfirmedCommitSafety violated after kill-session: confirmed=%+v running=%q", cc, run)
+				}
+			})
+		})
+
+		t.Run("foreign_lock_blocks_persistent_cancel_and_timeout_restores", func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				srv := newEmptyFormalServer(DefaultCapabilities())
+				defer srv.Close()
+				var sess [2]*session
+				if err := openFormalSession(srv, &sess, 0); err != nil {
+					t.Fatal(err)
+				}
+				if err := openFormalSession(srv, &sess, 1); err != nil {
+					t.Fatal(err)
+				}
+
+				sess[0].handleMessage(rpcCopyInlineCand1)
+				sess[0].handleMessage(rpcConfirmedPersist)
+				sess[0].handleMessage(rpcLockRunning)
+
+				sess[1].ch.(*memSSHChannel).resetStepFrames()
+				sess[1].handleMessage(rpcCancelPersist)
+				frames, _, _, _, _, _ := sess[1].ch.(*memSSHChannel).snapshotFrames()
+				if len(frames) != 1 || frames[0].errorTag != string(ErrorTagInUse) {
+					t.Fatalf("foreign-locked cancel-commit frames = %+v, want in-use", frames)
+				}
+				if got := srv.Config(Running); got != formalCfg1 {
+					t.Fatalf("foreign-locked cancel-commit mutated running to %q", got)
+				}
+
+				time.Sleep(defaultConfirmTimeout)
+				synctest.Wait()
+				if got := srv.Config(Running); got != formalCfg0 {
+					t.Fatalf("timeout rollback running = %q, want %q", got, formalCfg0)
+				}
+			})
+		})
+	})
 }

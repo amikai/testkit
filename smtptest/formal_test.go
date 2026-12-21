@@ -34,6 +34,9 @@ type smtpModelState struct {
 	tlsActive   bool
 	authed      bool
 	authOffered bool
+	smtputf8    bool
+	inBDAT      bool
+	bdatTooBig  bool
 	rcptCount   uint8
 	quarantined bool
 	msgs        uint8
@@ -52,8 +55,8 @@ func (s smtpModelState) String() string {
 		phaseName = "rcpt"
 	}
 	return fmt.Sprintf(
-		"{open:%v phase:%s helo:%v esmtp:%v tls:%v authed:%v authOffered:%v rcpt:%d quarantined:%v msgs:%d}",
-		s.open, phaseName, s.hasHelo, s.esmtp, s.tlsActive, s.authed, s.authOffered, s.rcptCount, s.quarantined, s.msgs,
+		"{open:%v phase:%s helo:%v esmtp:%v tls:%v authed:%v authOffered:%v utf8:%v bdat:%v/%v rcpt:%d quarantined:%v msgs:%d}",
+		s.open, phaseName, s.hasHelo, s.esmtp, s.tlsActive, s.authed, s.authOffered, s.smtputf8, s.inBDAT, s.bdatTooBig, s.rcptCount, s.quarantined, s.msgs,
 	)
 }
 
@@ -79,10 +82,17 @@ const (
 	inputMailSizeBig
 	inputMailAuthNull
 	inputMailAuthSecret
+	inputMailUTF8Param
+	inputMailUTF8NoParam
 	inputRcpt
+	inputRcptUTF8
 	inputDataOK
 	inputDataOverlongLine
 	inputDataOversizedBody
+	inputBDATChunk
+	inputBDATLast
+	inputBDATOversized
+	inputBDATBadSyntax
 	inputRset
 	inputNoop
 	inputVrfy
@@ -212,10 +222,17 @@ func formalClientInputs() []smtpClientInput {
 		{kind: inputMailSizeBig, label: "MAIL FROM:<a@example.com> SIZE=999", wire: "MAIL FROM:<a@example.com> SIZE=999\r\n", verb: "MAIL", hasMailParams: true},
 		{kind: inputMailAuthNull, label: "MAIL FROM:<a@example.com> AUTH=<>", wire: "MAIL FROM:<a@example.com> AUTH=<>\r\n", verb: "MAIL", hasMailParams: true},
 		{kind: inputMailAuthSecret, label: "MAIL FROM:<a@example.com> AUTH=secret", wire: "MAIL FROM:<a@example.com> AUTH=secret\r\n", verb: "MAIL", hasMailParams: true},
+		{kind: inputMailUTF8Param, label: "MAIL FROM:<寄件者@例子.測試> SMTPUTF8", wire: "MAIL FROM:<寄件者@例子.測試> SMTPUTF8\r\n", verb: "MAIL", hasMailParams: true},
+		{kind: inputMailUTF8NoParam, label: "MAIL FROM:<寄件者@例子.測試>", wire: "MAIL FROM:<寄件者@例子.測試>\r\n", verb: "MAIL"},
 		{kind: inputRcpt, label: "RCPT TO:<b@example.com>", wire: "RCPT TO:<b@example.com>\r\n", verb: "RCPT"},
+		{kind: inputRcptUTF8, label: "RCPT TO:<收件者@例子.測試>", wire: "RCPT TO:<收件者@例子.測試>\r\n", verb: "RCPT"},
 		{kind: inputDataOK, label: "DATA [valid 7B body]", wire: "DATA\r\nhello\r\n.\r\n", verb: "DATA"},
 		{kind: inputDataOverlongLine, label: "DATA [overlong line]", wire: "DATA\r\n" + strings.Repeat("x", maxTextLine+5) + "\r\n.\r\n", verb: "DATA"},
 		{kind: inputDataOversizedBody, label: "DATA [oversized 80B body]", wire: "DATA\r\n" + strings.Repeat("01234567\r\n", 8) + ".\r\n", verb: "DATA"},
+		{kind: inputBDATChunk, label: "BDAT 5 [chunk]", wire: "BDAT 5\r\nhello", verb: "BDAT"},
+		{kind: inputBDATLast, label: "BDAT 7 LAST", wire: "BDAT 7 LAST\r\nhello\r\n", verb: "BDAT"},
+		{kind: inputBDATOversized, label: "BDAT 80 [oversized]", wire: "BDAT 80\r\n" + strings.Repeat("secret01", 10), verb: "BDAT"},
+		{kind: inputBDATBadSyntax, label: "BDAT bad", wire: "BDAT bad\r\n", verb: "BDAT"},
 		{kind: inputRset, label: "RSET", wire: "RSET\r\n", verb: "RSET"},
 		{kind: inputNoop, label: "NOOP", wire: "NOOP\r\n", verb: "NOOP"},
 		{kind: inputVrfy, label: "VRFY user", wire: "VRFY user\r\n", verb: "VRFY"},
@@ -259,6 +276,9 @@ func snapshotModelState(srv *Server, sess *session, open bool) smtpModelState {
 		tlsActive:   sess.tls != nil,
 		authed:      sess.authUser != "",
 		authOffered: sess.authOffered,
+		smtputf8:    sess.smtputf8,
+		inBDAT:      sess.inBDAT,
+		bdatTooBig:  sess.bdatTooBig,
 		rcptCount:   uint8(rcpt),
 		quarantined: sess.quarantine != "",
 		msgs:        uint8(msgs),
@@ -318,6 +338,9 @@ func hydrateModelState(regime smtpPolicyRegime, st smtpModelState, fix *formalTL
 		phase:       st.phase,
 		esmtp:       st.esmtp,
 		authOffered: st.authOffered,
+		smtputf8:    st.smtputf8,
+		inBDAT:      st.inBDAT,
+		bdatTooBig:  st.bdatTooBig,
 	}
 	if st.hasHelo {
 		sess.helo = "client.test"
@@ -334,12 +357,20 @@ func hydrateModelState(regime smtpPolicyRegime, st smtpModelState, fix *formalTL
 	}
 	if st.phase == phaseMail || st.phase == phaseRcpt {
 		sess.from = "a@example.com"
+		if st.smtputf8 {
+			sess.from = "寄件者@例子.測試"
+			sess.mailParams = []string{"SMTPUTF8"}
+		}
 	}
 	if st.rcptCount > 0 {
 		sess.to = make([]string, st.rcptCount)
 		for i := range sess.to {
 			sess.to[i] = "b@example.com"
 		}
+	}
+	if st.inBDAT && !st.bdatTooBig {
+		sess.bdatData = []byte("ok:")
+		sess.bdatSize = 3
 	}
 	return srv, sess, ts, &replyBuf
 }
@@ -536,8 +567,11 @@ func verifyTransitionInvariants(
 	if (sess.phase == phaseMail || sess.phase == phaseRcpt) != (sess.from != "") {
 		fail(st, next, in, replies, transcript, fmt.Sprintf("phase=%d out of sync with from=%q", sess.phase, sess.from))
 	}
-	if sess.phase <= phaseReady && (sess.from != "" || len(sess.mailParams) != 0 || len(sess.to) != 0) {
+	if sess.phase <= phaseReady && (sess.from != "" || len(sess.mailParams) != 0 || sess.smtputf8 || len(sess.to) != 0 || sess.inBDAT || sess.bdatFailed || sess.bdatTooBig || len(sess.bdatData) != 0 || sess.bdatSize != 0) {
 		fail(st, next, in, replies, transcript, "stale transaction state retained outside mail transaction")
+	}
+	if sess.inBDAT && sess.phase != phaseRcpt {
+		fail(st, next, in, replies, transcript, "inBDAT=true outside phaseRcpt")
 	}
 	if (sess.helo != "") != (sess.phase != phaseInit) {
 		fail(st, next, in, replies, transcript, fmt.Sprintf("helo=%q out of sync with phase=%d", sess.helo, sess.phase))
@@ -561,6 +595,7 @@ func verifyTransitionInvariants(
 		}
 		if next.phase != st.phase || next.hasHelo != st.hasHelo || next.esmtp != st.esmtp ||
 			next.tlsActive != st.tlsActive || next.authed != st.authed || next.authOffered != st.authOffered ||
+			next.smtputf8 != st.smtputf8 || next.inBDAT != st.inBDAT || next.bdatTooBig != st.bdatTooBig ||
 			next.rcptCount != st.rcptCount {
 			fail(st, next, in, replies, transcript, "RFC 3207 §4 RequireTLS gate mutated session state before STARTTLS")
 		}
@@ -576,6 +611,14 @@ func verifyTransitionInvariants(
 		}
 		if next.authOffered != wantOffer {
 			fail(st, next, in, replies, transcript, fmt.Sprintf("EHLO authOffered=%v, want %v", next.authOffered, wantOffer))
+		}
+		for _, ext := range []string{"PIPELINING", "8BITMIME", "SMTPUTF8", "CHUNKING"} {
+			hasExt := slices.ContainsFunc(replyLines, func(l string) bool {
+				return l == "250-"+ext || l == "250 "+ext
+			})
+			if !hasExt {
+				fail(st, next, in, replies, transcript, fmt.Sprintf("EHLO missing %s advertisement", ext))
+			}
 		}
 		hasAuthLine := slices.ContainsFunc(replyLines, func(l string) bool {
 			return strings.HasPrefix(l, "250-AUTH ") || strings.HasPrefix(l, "250 AUTH ")
@@ -680,6 +723,10 @@ func verifyTransitionInvariants(
 			if code != 555 || next.phase != phaseReady {
 				fail(st, next, in, replies, transcript, fmt.Sprintf("RFC 5321 MAIL parameters without EHLO returned %d (phase=%d), want 555 in phaseReady", code, next.phase))
 			}
+		case in.kind == inputMailUTF8NoParam:
+			if code != 553 || next.phase != phaseReady {
+				fail(st, next, in, replies, transcript, fmt.Sprintf("RFC 6531 non-ASCII MAIL without SMTPUTF8 returned %d, want 553", code))
+			}
 		case in.kind == inputMailSizeBig:
 			if code != 552 || next.phase != phaseReady {
 				fail(st, next, in, replies, transcript, fmt.Sprintf("RFC 1870 oversized MAIL SIZE=999 returned %d, want 552", code))
@@ -689,13 +736,14 @@ func verifyTransitionInvariants(
 				fail(st, next, in, replies, transcript, fmt.Sprintf("RFC 4954 MAIL AUTH= without offered AUTH returned %d, want 555", code))
 			}
 		default:
-			if code != 250 || next.phase != phaseMail {
-				fail(st, next, in, replies, transcript, fmt.Sprintf("RFC 5321 valid MAIL returned %d (phase=%d), want 250 and phaseMail", code, next.phase))
+			wantUTF8 := in.kind == inputMailUTF8Param
+			if code != 250 || next.phase != phaseMail || next.smtputf8 != wantUTF8 {
+				fail(st, next, in, replies, transcript, fmt.Sprintf("RFC 5321 valid MAIL returned %d (phase=%d utf8=%v), want 250 and phaseMail", code, next.phase, next.smtputf8))
 			}
 		}
 	}
 
-	if in.kind == inputRcpt {
+	if in.kind == inputRcpt || in.kind == inputRcptUTF8 {
 		code := replies[0]
 		switch {
 		case regime.requireTLS && !st.tlsActive:
@@ -705,6 +753,14 @@ func verifyTransitionInvariants(
 		case st.phase != phaseMail && st.phase != phaseRcpt:
 			if code != 503 || next.phase != st.phase || next.rcptCount != st.rcptCount {
 				fail(st, next, in, replies, transcript, fmt.Sprintf("RFC 5321 RCPT outside transaction returned %d, want 503", code))
+			}
+		case st.inBDAT:
+			if code != 503 || next.rcptCount != st.rcptCount {
+				fail(st, next, in, replies, transcript, fmt.Sprintf("RFC 3030 RCPT after BDAT returned %d, want 503", code))
+			}
+		case in.kind == inputRcptUTF8 && !st.smtputf8:
+			if code != 553 || next.rcptCount != st.rcptCount {
+				fail(st, next, in, replies, transcript, fmt.Sprintf("RFC 6531 non-ASCII RCPT without SMTPUTF8 returned %d, want 553", code))
 			}
 		default:
 			wantRcpt := min(st.rcptCount+1, 2)
@@ -720,9 +776,9 @@ func verifyTransitionInvariants(
 			if len(replies) != 1 || replies[0] != 530 || next.phase != st.phase || srv.Count() != prevMsgCount {
 				fail(st, next, in, replies, transcript, fmt.Sprintf("DATA before required STARTTLS returned %v, want [530]", replies))
 			}
-		case st.phase != phaseRcpt:
+		case st.phase != phaseRcpt || st.inBDAT:
 			if len(replies) != 1 || replies[0] != 503 || next.phase != st.phase || srv.Count() != prevMsgCount {
-				fail(st, next, in, replies, transcript, fmt.Sprintf("RFC 5321 DATA before RCPT returned %v, want [503]", replies))
+				fail(st, next, in, replies, transcript, fmt.Sprintf("RFC 5321/3030 DATA before RCPT or in BDAT returned %v, want [503]", replies))
 			}
 		default:
 			if len(replies) != 2 || replies[0] != 354 {
@@ -748,6 +804,47 @@ func verifyTransitionInvariants(
 		}
 	}
 
+	if in.verb == "BDAT" {
+		code := replies[0]
+		switch {
+		case regime.requireTLS && !st.tlsActive:
+			if code != 530 || srv.Count() != prevMsgCount {
+				fail(st, next, in, replies, transcript, fmt.Sprintf("BDAT before required STARTTLS returned %d, want 530", code))
+			}
+		case in.kind == inputBDATBadSyntax:
+			if code != 501 || !next.quarantined || srv.Count() != prevMsgCount {
+				fail(st, next, in, replies, transcript, fmt.Sprintf("malformed BDAT returned %d (quarantined=%v), want 501 and quarantined", code, next.quarantined))
+			}
+		case st.phase != phaseRcpt || !st.esmtp:
+			if code != 503 || next.phase != st.phase || srv.Count() != prevMsgCount {
+				fail(st, next, in, replies, transcript, fmt.Sprintf("RFC 3030 BDAT outside ESMTP phaseRcpt returned %d, want 503", code))
+			}
+		case in.kind == inputBDATChunk:
+			if st.bdatTooBig {
+				if code != 552 || !next.inBDAT || !next.bdatTooBig || srv.Count() != prevMsgCount {
+					fail(st, next, in, replies, transcript, fmt.Sprintf("BDAT chunk after oversized failure returned %d, want 552", code))
+				}
+			} else if code != 250 || !next.inBDAT || next.bdatTooBig || srv.Count() != prevMsgCount {
+				fail(st, next, in, replies, transcript, fmt.Sprintf("valid non-LAST BDAT returned %d, want 250", code))
+			}
+		case in.kind == inputBDATOversized:
+			if code != 552 || !next.inBDAT || !next.bdatTooBig || srv.Count() != prevMsgCount {
+				fail(st, next, in, replies, transcript, fmt.Sprintf("oversized BDAT chunk returned %d, want 552", code))
+			}
+		case in.kind == inputBDATLast:
+			if next.phase != phaseReady || next.inBDAT || next.bdatTooBig || next.rcptCount != 0 {
+				fail(st, next, in, replies, transcript, "BDAT LAST failed to reset transaction back to phaseReady")
+			}
+			if st.bdatTooBig {
+				if code != 552 || srv.Count() != prevMsgCount {
+					fail(st, next, in, replies, transcript, fmt.Sprintf("BDAT LAST after oversized chunk returned %d, want 552", code))
+				}
+			} else if code != 250 || srv.Count() != prevMsgCount+1 {
+				fail(st, next, in, replies, transcript, fmt.Sprintf("valid BDAT LAST returned %d (count=%d->%d), want 250", code, prevMsgCount, srv.Count()))
+			}
+		}
+	}
+
 	msgs := srv.Messages()
 	for _, m := range msgs {
 		if regime.hasUsers && m.AuthUser == "" {
@@ -765,8 +862,16 @@ func verifyTransitionInvariants(
 		if (m.AuthUser != "") != st.authed {
 			fail(st, next, in, replies, transcript, "recorded message AuthUser does not match session auth state")
 		}
-		if m.ESMTP != st.esmtp || m.Helo != "client.test" || m.From != "a@example.com" || len(m.To) != int(st.rcptCount) || string(m.Data) != "hello\r\n" {
-			fail(st, next, in, replies, transcript, fmt.Sprintf("recorded message metadata mismatch: %+v", m))
+		wantFrom := "a@example.com"
+		if st.smtputf8 {
+			wantFrom = "寄件者@例子.測試"
+		}
+		wantData := "hello\r\n"
+		if in.kind == inputBDATLast && st.inBDAT {
+			wantData = "ok:hello\r\n"
+		}
+		if m.ESMTP != st.esmtp || m.Helo != "client.test" || m.From != wantFrom || len(m.To) != int(st.rcptCount) || string(m.Data) != wantData {
+			fail(st, next, in, replies, transcript, fmt.Sprintf("recorded message metadata mismatch: %+v (want from=%q data=%q)", m, wantFrom, wantData))
 		}
 	}
 
@@ -776,9 +881,10 @@ func verifyTransitionInvariants(
 
 	rejectedAuth := (in.kind == inputAuthValid || in.kind == inputAuthWrong || in.kind == inputAuthTab || in.kind == inputAuthLoginOK || in.kind == inputAuthLoginCancel) && replies[len(replies)-1] != 235
 	rejectedData := (in.kind == inputDataOK || in.kind == inputDataOverlongLine || in.kind == inputDataOversizedBody || in.kind == inputSpaceData) && replies[0] >= 400
+	rejectedMalformedBDAT := in.kind == inputBDATBadSyntax && replies[0] >= 400
 	overlongTriggered := in.overlong || (in.kind == inputDataOverlongLine && len(replies) == 2 && replies[1] == 554)
-	if (rejectedAuth || rejectedData || overlongTriggered) && !next.quarantined {
-		fail(st, next, in, replies, transcript, "transcript quarantine trigger missed on rejected AUTH/DATA or overlong line")
+	if (rejectedAuth || rejectedData || rejectedMalformedBDAT || overlongTriggered) && !next.quarantined {
+		fail(st, next, in, replies, transcript, "transcript quarantine trigger missed on rejected AUTH/DATA, malformed BDAT, or overlong line")
 	}
 
 	for _, secret := range []string{"secret", "AGFsaWNlAHNlY3JldA==", "AGFsaWNlAHdyb25n", "YWxpY2U=", "c2VjcmV0", "hello"} {
@@ -799,7 +905,9 @@ func verifyTransitionInvariants(
 				if !strings.HasPrefix(tl, "C: [") || !strings.HasSuffix(tl, "]") {
 					fail(st, next, in, replies, transcript, fmt.Sprintf("quarantined client line %q was not redacted to bracketed metadata", tl))
 				}
-				if !in.overlong && !strings.Contains(tl, "bytes, redacted after ") && !strings.HasPrefix(tl, "C: [message data:") {
+				if !in.overlong && !strings.Contains(tl, "bytes, redacted after ") &&
+					!strings.HasPrefix(tl, "C: [message data:") &&
+					!strings.HasPrefix(tl, "C: [bdat chunk:") {
 					fail(st, next, in, replies, transcript, fmt.Sprintf("quarantined client command %q lacks byte-length quarantine redaction", tl))
 				}
 			}

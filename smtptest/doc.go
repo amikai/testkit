@@ -10,22 +10,25 @@
 //
 // [Server] implements RFC 5321 commands (greeting, EHLO, HELO, MAIL including
 // the null reverse-path, RCPT, DATA, RSET, NOOP, QUIT, VRFY returning 252, and
-// HELP) and advertises SIZE (RFC 1870), 8BITMIME (RFC 6152), STARTTLS
-// (RFC 3207), and AUTH (RFC 4954). EXPN, TURN, ETRN, BDAT, SEND, SOML, and
-// SAML return 502. Replies flush one at a time, so pipelining clients work even
-// though PIPELINING is not advertised.
+// HELP) plus CHUNKING (BDAT, RFC 3030), and advertises PIPELINING (RFC 2920),
+// SIZE (RFC 1870), 8BITMIME (RFC 6152), SMTPUTF8 (RFC 6531), CHUNKING
+// (RFC 3030), STARTTLS (RFC 3207), and AUTH (RFC 4954). EXPN, TURN, ETRN,
+// SEND, SOML, and SAML return 502.
 //
-// Framing is strict. A bare CR or LF closes the connection to guard against
-// SMTP smuggling and surface client line-ending bugs. Command lines are limited
-// to 512 octets, plus 26 for MAIL SIZE= and 500 for MAIL AUTH=. Longer lines
-// return 500 and leave the session open. A message line over 1000 octets or a
-// message larger than [Server.MaxMessageSize] (default 10 MiB) is drained and
-// rejected with 554 or 552. A transaction accepts at most 1000 recipients, and
+// Framing is strict. A bare CR or LF in command lines or DATA bodies closes
+// the connection to guard against SMTP smuggling and surface client line-ending
+// bugs. Command lines are limited to 512 octets, plus 26 for MAIL SIZE=, 500
+// for MAIL AUTH=, and 10 for MAIL SMTPUTF8. Longer lines return 500 and leave
+// the session open. A DATA line over 1000 octets or a message larger than
+// [Server.MaxMessageSize] (default 10 MiB, enforced across both DATA and BDAT)
+// is drained and rejected with 554 or 552. BDAT transfers exact octet counts
+// without dot-stuffing or DATA line-length limits and cannot be mixed with DATA
+// in the same transaction. A transaction accepts at most 1000 recipients, and
 // further RCPT commands return "452 4.5.3 Too many recipients".
 //
-// PIPELINING, SMTPUTF8, ENHANCEDSTATUSCODES, CHUNKING (BDAT, RFC 3030), DSN
-// (RFC 3461), LMTP, relaying, XOAUTH2, and SCRAM are out of scope. [Server]
-// does not parse message headers or MIME. Use [net/mail] on [Message.Data].
+// BINARYMIME (RFC 3030), ENHANCEDSTATUSCODES, DSN (RFC 3461), LMTP, relaying,
+// XOAUTH2, and SCRAM are out of scope. [Server] does not parse message headers
+// or MIME. Use [net/mail] on [Message.Data].
 //
 // # TLS and authentication
 //
@@ -57,12 +60,12 @@
 // cleanup registered before the server was created comes too late to trigger
 // transcript output.
 //
-// Transcripts redact AUTH payloads, MAIL AUTH= values, message bodies,
-// [Exchange.SendRaw] bytes, and unknown or unimplemented commands. After an
-// AUTH exchange fails, an AUTH or DATA command is rejected, or a command or
-// message line exceeds the length limit, subsequent client lines on that
-// connection log only their byte count and subsequent replies log only their
-// status code.
+// Transcripts redact AUTH payloads, MAIL AUTH= values, message bodies (both
+// DATA and BDAT chunks), [Exchange.SendRaw] bytes, and unknown or unimplemented
+// commands. After an AUTH exchange fails, an AUTH or DATA command is rejected,
+// a BDAT command has invalid syntax, or a command or message line exceeds the
+// length limit, subsequent client lines on that connection log only their byte
+// count and subsequent replies log only their status code.
 //
 // # testing/synctest
 //

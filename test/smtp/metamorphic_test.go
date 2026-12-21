@@ -67,7 +67,9 @@ func TestMetamorphicSMTPStreamSegmentationInvariance(t *testing.T) {
 				"DATA",
 				"..dot-at-start\r\n\r\nsecond committed body\r\n..another-dot",
 				".",
-				"QUIT",
+				"MAIL FROM:<寄件者@例子.測試> BODY=8BITMIME SMTPUTF8",
+				"RCPT TO:<收件者@例子.測試>",
+				"BDAT 14\r\n..raw-dot\nbareBDAT 9 LAST\r\n\r\n.\r\ndoneQUIT",
 			}, "\r\n") + "\r\n"),
 		},
 		{
@@ -304,6 +306,25 @@ func metaDrawSMTPStream(rt *rapid.T, maxSize int64) []byte {
 				}
 				continue
 			}
+			if esmtp && rapid.Bool().Draw(rt, "useBDAT") {
+				nChunks := rapid.IntRange(1, 3).Draw(rt, "nBdatChunks")
+				for ci := range nChunks {
+					piece := rapid.SampledFrom([]string{
+						"",
+						"..raw-dot\r\n.\r\n",
+						"bare\nlf-chunk\n",
+						"Subject: bdat meta\r\n\r\nutf8 內容\r\n",
+					}).Draw(rt, fmt.Sprintf("bdatPiece_%d", ci))
+					cmd := fmt.Sprintf("BDAT %d", len(piece))
+					if ci == nChunks-1 {
+						cmd += " LAST"
+					}
+					writeLine(cmd)
+					buf.WriteString(piece)
+				}
+				state = stReady
+				continue
+			}
 			writeLine("DATA")
 			bodyKind := rapid.IntRange(0, 5).Draw(rt, "bodyKind")
 			switch bodyKind {
@@ -367,7 +388,7 @@ func metaDrawSMTPStream(rt *rapid.T, maxSize int64) []byte {
 			unk := rapid.SampledFrom([]string{
 				"UNKNOWN",
 				"XYZZY 1 2 3",
-				"BDAT 10 LAST",
+				"TURN",
 			}).Draw(rt, "unkCmd")
 			writeLine(unk)
 		case 12:

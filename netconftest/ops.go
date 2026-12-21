@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // builtinEffect is what happens to the session after a built-in reply.
@@ -163,6 +164,10 @@ func (se *session) builtinLocked(p *parsedRPC) (reply, builtinEffect) {
 		return okReply(), effectNone
 
 	case "commit":
+		cp, rerr := s.parseCommitParamsLocked(p.params)
+		if rerr != nil {
+			return errorReply(*rerr), effectNone
+		}
 		// RFC 6241 §8.3.4.1: commit fails if either datastore is locked by
 		// another session.
 		if rerr := se.notLockedByOtherLocked(Running); rerr != nil {
@@ -171,11 +176,20 @@ func (se *session) builtinLocked(p *parsedRPC) (reply, builtinEffect) {
 		if rerr := se.notLockedByOtherLocked(Candidate); rerr != nil {
 			return errorReply(*rerr), effectNone
 		}
-		if s.candidate != nil {
-			s.running = *s.candidate
-			s.candidate = nil
+		return se.commitLocked(cp), effectNone
+
+	case "cancel-commit":
+		persistID, hasPersistID, rerr := parseCancelCommitParams(p.params)
+		if rerr != nil {
+			return errorReply(*rerr), effectNone
 		}
-		return okReply(), effectNone
+		if rerr := se.notLockedByOtherLocked(Running); rerr != nil {
+			return errorReply(*rerr), effectNone
+		}
+		if rerr := se.notLockedByOtherLocked(Candidate); rerr != nil {
+			return errorReply(*rerr), effectNone
+		}
+		return se.cancelCommitLocked(persistID, hasPersistID), effectNone
 
 	case "discard-changes":
 		if rerr := se.notLockedByOtherLocked(Candidate); rerr != nil {
@@ -207,6 +221,279 @@ func (se *session) builtinLocked(p *parsedRPC) (reply, builtinEffect) {
 		return se.killSessionLocked(p.params.SessionID), effectNone
 	}
 	return notSupported(p.op.Local), effectNone // unreachable: supportedLocked
+}
+
+type commitParams struct {
+	confirmed    bool
+	timeout      time.Duration
+	hasPersist   bool
+	persist      string
+	hasPersistID bool
+	persistID    string
+}
+
+func (s *Server) parseCommitParamsLocked(params opParams) (commitParams, *RPCError) {
+	if len(params.Confirmed) > 1 {
+		return commitParams{}, duplicateElemError("confirmed")
+	}
+	if len(params.ConfirmTimeout) > 1 {
+		return commitParams{}, duplicateElemError("confirm-timeout")
+	}
+	if len(params.Persist) > 1 {
+		return commitParams{}, duplicateElemError("persist")
+	}
+	if len(params.PersistID) > 1 {
+		return commitParams{}, duplicateElemError("persist-id")
+	}
+
+	if len(params.Persist) > 0 || len(params.PersistID) > 0 {
+		if rerr := s.needCapLocked(CapConfirmedCommit, "commit"); rerr != nil {
+			return commitParams{}, rerr
+		}
+	}
+	if len(params.Confirmed) > 0 || len(params.ConfirmTimeout) > 0 {
+		if !slices.Contains(s.caps, CapConfirmedCommit) && !slices.Contains(s.caps, CapConfirmedCommit10) {
+			return commitParams{}, &RPCError{
+				Type: ErrorTypeProtocol, Tag: ErrorTagOperationNotSupported,
+				Message: "confirmed commit needs " + CapConfirmedCommit,
+			}
+		}
+	}
+
+	cp := commitParams{timeout: defaultConfirmTimeout}
+	if len(params.Confirmed) == 1 {
+		if !isXMLSpace(params.Confirmed[0].Inner) {
+			return commitParams{}, &RPCError{
+				Type: ErrorTypeProtocol, Tag: ErrorTagInvalidValue,
+				Message: "confirmed must be an empty element",
+				Info:    "<bad-element>confirmed</bad-element>",
+			}
+		}
+		cp.confirmed = true
+	}
+
+	if len(params.ConfirmTimeout) == 1 {
+		if !cp.confirmed {
+			return commitParams{}, &RPCError{
+				Type: ErrorTypeProtocol, Tag: ErrorTagInvalidValue,
+				Message: "confirm-timeout requires confirmed",
+				Info:    "<bad-element>confirm-timeout</bad-element>",
+			}
+		}
+		text := strings.Trim(params.ConfirmTimeout[0], " \t\r\n")
+		secs, err := strconv.ParseUint(strings.TrimPrefix(text, "+"), 10, 32)
+		if err != nil || secs == 0 || text == "" || text == "+" {
+			return commitParams{}, &RPCError{
+				Type: ErrorTypeProtocol, Tag: ErrorTagInvalidValue,
+				Message: "confirm-timeout must be a positive 32-bit integer",
+				Info:    "<bad-element>confirm-timeout</bad-element>",
+			}
+		}
+		cp.timeout = time.Duration(secs) * time.Second
+	}
+
+	if len(params.Persist) == 1 {
+		if !cp.confirmed {
+			return commitParams{}, &RPCError{
+				Type: ErrorTypeProtocol, Tag: ErrorTagInvalidValue,
+				Message: "persist requires confirmed",
+				Info:    "<bad-element>persist</bad-element>",
+			}
+		}
+		if strings.Trim(params.Persist[0], " \t\r\n") == "" {
+			return commitParams{}, &RPCError{
+				Type: ErrorTypeProtocol, Tag: ErrorTagInvalidValue,
+				Message: "persist must not be empty",
+				Info:    "<bad-element>persist</bad-element>",
+			}
+		}
+		cp.hasPersist = true
+		cp.persist = params.Persist[0]
+	}
+
+	if len(params.PersistID) == 1 {
+		if strings.Trim(params.PersistID[0], " \t\r\n") == "" {
+			return commitParams{}, &RPCError{
+				Type: ErrorTypeProtocol, Tag: ErrorTagInvalidValue,
+				Message: "persist-id must not be empty",
+				Info:    "<bad-element>persist-id</bad-element>",
+			}
+		}
+		cp.hasPersistID = true
+		cp.persistID = params.PersistID[0]
+	}
+	return cp, nil
+}
+
+func (se *session) commitLocked(cp commitParams) reply {
+	s := se.srv
+	cc := s.confirmed
+	if cc == nil {
+		if cp.hasPersistID {
+			return errorReply(RPCError{
+				Type: ErrorTypeProtocol, Tag: ErrorTagInvalidValue,
+				Message: "no matching persistent confirmed commit is active",
+			})
+		}
+		if !cp.confirmed {
+			if s.candidate != nil {
+				s.running = *s.candidate
+				s.candidate = nil
+			}
+			return okReply()
+		}
+		rollback := s.running
+		if s.candidate != nil {
+			s.running = *s.candidate
+			s.candidate = nil
+		}
+		s.startConfirmTimerLocked(&confirmedCommit{
+			rollbackRunning: rollback,
+			sessionID:       se.id,
+			hasPersist:      cp.hasPersist,
+			persist:         cp.persist,
+		}, cp.timeout)
+		return okReply()
+	}
+
+	if cc.hasPersist {
+		if !cp.hasPersistID || cp.persistID != cc.persist {
+			return errorReply(RPCError{
+				Type: ErrorTypeProtocol, Tag: ErrorTagInvalidValue,
+				Message: "persist-id does not match the ongoing confirmed commit",
+			})
+		}
+	} else {
+		if cp.hasPersistID {
+			return errorReply(RPCError{
+				Type: ErrorTypeProtocol, Tag: ErrorTagInvalidValue,
+				Message: "ongoing confirmed commit is not persistent",
+			})
+		}
+		if se.id != cc.sessionID {
+			id := strconv.FormatUint(uint64(cc.sessionID), 10)
+			return errorReply(RPCError{
+				Type: ErrorTypeProtocol, Tag: ErrorTagInUse,
+				Message: "a confirmed commit is active on session " + id,
+				Info:    "<session-id>" + id + "</session-id>",
+			})
+		}
+	}
+
+	if !cp.confirmed {
+		s.stopConfirmedLocked()
+		if s.candidate != nil {
+			s.running = *s.candidate
+			s.candidate = nil
+		}
+		return okReply()
+	}
+
+	// Follow-up confirmed commit (RFC 6241 §8.4.1): preserve the pre-initial
+	// rollback image while applying any new candidate edits and resetting the
+	// confirm timer.
+	rollback := cc.rollbackRunning
+	nextHasPersist := cp.hasPersist || cc.hasPersist
+	nextPersist := cc.persist
+	if cp.hasPersist {
+		nextPersist = cp.persist
+	}
+	s.stopConfirmedLocked()
+	if s.candidate != nil {
+		s.running = *s.candidate
+		s.candidate = nil
+	}
+	s.startConfirmTimerLocked(&confirmedCommit{
+		rollbackRunning: rollback,
+		sessionID:       se.id,
+		hasPersist:      nextHasPersist,
+		persist:         nextPersist,
+	}, cp.timeout)
+	return okReply()
+}
+
+func parseCancelCommitParams(params opParams) (persistID string, hasPersistID bool, rerr *RPCError) {
+	if len(params.Confirmed) > 0 {
+		return "", false, unknownElemError("confirmed")
+	}
+	if len(params.ConfirmTimeout) > 0 {
+		return "", false, unknownElemError("confirm-timeout")
+	}
+	if len(params.Persist) > 0 {
+		return "", false, unknownElemError("persist")
+	}
+	if len(params.PersistID) > 1 {
+		return "", false, duplicateElemError("persist-id")
+	}
+	if len(params.PersistID) == 1 {
+		if strings.Trim(params.PersistID[0], " \t\r\n") == "" {
+			return "", false, &RPCError{
+				Type: ErrorTypeProtocol, Tag: ErrorTagInvalidValue,
+				Message: "persist-id must not be empty",
+				Info:    "<bad-element>persist-id</bad-element>",
+			}
+		}
+		return params.PersistID[0], true, nil
+	}
+	return "", false, nil
+}
+
+func (se *session) cancelCommitLocked(persistID string, hasPersistID bool) reply {
+	s := se.srv
+	cc := s.confirmed
+	if cc == nil {
+		if hasPersistID {
+			return errorReply(RPCError{
+				Type: ErrorTypeProtocol, Tag: ErrorTagInvalidValue,
+				Message: "no matching persistent confirmed commit is active",
+			})
+		}
+		return errorReply(RPCError{
+			Type: ErrorTypeProtocol, Tag: ErrorTagOperationFailed,
+			Message: "no confirmed commit is active",
+		})
+	}
+	if cc.hasPersist {
+		if !hasPersistID || persistID != cc.persist {
+			return errorReply(RPCError{
+				Type: ErrorTypeProtocol, Tag: ErrorTagInvalidValue,
+				Message: "persist-id does not match the ongoing confirmed commit",
+			})
+		}
+	} else {
+		if hasPersistID {
+			return errorReply(RPCError{
+				Type: ErrorTypeProtocol, Tag: ErrorTagInvalidValue,
+				Message: "ongoing confirmed commit is not persistent",
+			})
+		}
+		if se.id != cc.sessionID {
+			id := strconv.FormatUint(uint64(cc.sessionID), 10)
+			return errorReply(RPCError{
+				Type: ErrorTypeProtocol, Tag: ErrorTagInUse,
+				Message: "a confirmed commit is active on session " + id,
+				Info:    "<session-id>" + id + "</session-id>",
+			})
+		}
+	}
+	s.rollbackConfirmedLocked()
+	return okReply()
+}
+
+func duplicateElemError(elem string) *RPCError {
+	return &RPCError{
+		Type: ErrorTypeProtocol, Tag: ErrorTagUnknownElement,
+		Message: "duplicate " + elem + " element",
+		Info:    "<bad-element>" + elem + "</bad-element>",
+	}
+}
+
+func unknownElemError(elem string) *RPCError {
+	return &RPCError{
+		Type: ErrorTypeProtocol, Tag: ErrorTagUnknownElement,
+		Message: "unexpected " + elem + " element",
+		Info:    "<bad-element>" + elem + "</bad-element>",
+	}
 }
 
 func (se *session) createSubscriptionLocked(params opParams) (reply, builtinEffect) {
@@ -434,6 +721,11 @@ func (s *Server) supportedLocked(op xml.Name) *RPCError {
 			return nil
 		case "commit", "discard-changes":
 			return s.needCapLocked(CapCandidate, op.Local)
+		case "cancel-commit":
+			if rerr := s.needCapLocked(CapCandidate, op.Local); rerr != nil {
+				return rerr
+			}
+			return s.needCapLocked(CapConfirmedCommit, op.Local)
 		case "validate":
 			return s.needCapLocked(CapValidate, op.Local)
 		}

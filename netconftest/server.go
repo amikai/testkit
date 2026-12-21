@@ -19,24 +19,27 @@ import (
 // Capability URIs the server understands. Advertise a subset through
 // [Server.Capabilities] to change which datastores and operations exist.
 const (
-	CapBase10          = "urn:ietf:params:netconf:base:1.0"
-	CapBase11          = "urn:ietf:params:netconf:base:1.1"
-	CapWritableRunning = "urn:ietf:params:netconf:capability:writable-running:1.0"
-	CapCandidate       = "urn:ietf:params:netconf:capability:candidate:1.0"
-	CapStartup         = "urn:ietf:params:netconf:capability:startup:1.0"
-	CapValidate        = "urn:ietf:params:netconf:capability:validate:1.1"
-	CapNotification    = "urn:ietf:params:netconf:capability:notification:1.0"
-	CapInterleave      = "urn:ietf:params:netconf:capability:interleave:1.0"
-	CapRollbackOnError = "urn:ietf:params:netconf:capability:rollback-on-error:1.0"
+	CapBase10            = "urn:ietf:params:netconf:base:1.0"
+	CapBase11            = "urn:ietf:params:netconf:base:1.1"
+	CapWritableRunning   = "urn:ietf:params:netconf:capability:writable-running:1.0"
+	CapCandidate         = "urn:ietf:params:netconf:capability:candidate:1.0"
+	CapStartup           = "urn:ietf:params:netconf:capability:startup:1.0"
+	CapValidate          = "urn:ietf:params:netconf:capability:validate:1.1"
+	CapNotification      = "urn:ietf:params:netconf:capability:notification:1.0"
+	CapInterleave        = "urn:ietf:params:netconf:capability:interleave:1.0"
+	CapConfirmedCommit   = "urn:ietf:params:netconf:capability:confirmed-commit:1.1"
+	CapConfirmedCommit10 = "urn:ietf:params:netconf:capability:confirmed-commit:1.0"
+	CapRollbackOnError   = "urn:ietf:params:netconf:capability:rollback-on-error:1.0"
 )
 
 // DefaultCapabilities returns the capabilities advertised when
 // [Server.Capabilities] is nil: both base versions, writable-running,
-// candidate, startup, validate, notification, and interleave.
+// candidate, confirmed-commit:1.1, startup, validate, notification, and
+// interleave.
 func DefaultCapabilities() []string {
 	return []string{
 		CapBase10, CapBase11, CapWritableRunning, CapCandidate,
-		CapStartup, CapValidate, CapNotification, CapInterleave,
+		CapConfirmedCommit, CapStartup, CapValidate, CapNotification, CapInterleave,
 	}
 }
 
@@ -71,7 +74,10 @@ type Server struct {
 	// exists only with [CapCandidate], startup only with [CapStartup],
 	// edit-config and copy-config may target running only with
 	// [CapWritableRunning], commit and discard-changes need [CapCandidate],
-	// validate needs [CapValidate], create-subscription needs [CapNotification],
+	// confirmed commit and cancel-commit need [CapCandidate] plus
+	// [CapConfirmedCommit] (or [CapConfirmedCommit10] for basic confirmed
+	// commit), validate needs [CapValidate], create-subscription needs
+	// [CapNotification],
 	// and subscribed sessions accept RPCs other than close-session only with
 	// [CapInterleave].
 	Capabilities []string
@@ -97,6 +103,7 @@ type Server struct {
 	startup   string
 	state     string
 	locks     map[Datastore]uint32
+	confirmed *confirmedCommit
 
 	sessionSeq uint32
 	rpcSeq     int
@@ -213,6 +220,7 @@ func (s *Server) Close() {
 	if s.cancel != nil {
 		s.cancel()
 	}
+	s.stopConfirmedLocked()
 	s.broadcastLocked()
 	conns := make([]net.Conn, 0, len(s.conns))
 	for c := range s.conns {
@@ -329,6 +337,63 @@ func (s *Server) configLocked(ds Datastore) string {
 		return s.startup
 	}
 	panic(fmt.Sprintf("netconftest: unknown datastore %q", ds))
+}
+
+const defaultConfirmTimeout = 600 * time.Second
+
+type confirmedCommit struct {
+	rollbackRunning string
+	sessionID       uint32
+	hasPersist      bool
+	persist         string
+	stop            chan struct{}
+}
+
+func (s *Server) stopConfirmedLocked() {
+	if s.confirmed != nil {
+		if s.confirmed.stop != nil {
+			close(s.confirmed.stop)
+		}
+		s.confirmed = nil
+	}
+}
+
+func (s *Server) rollbackConfirmedLocked() {
+	cc := s.confirmed
+	if cc == nil {
+		return
+	}
+	if cc.stop != nil {
+		close(cc.stop)
+	}
+	s.confirmed = nil
+	s.running = cc.rollbackRunning
+	if s.locks[Candidate] == 0 {
+		s.candidate = nil
+	}
+}
+
+func (s *Server) startConfirmTimerLocked(cc *confirmedCommit, timeout time.Duration) {
+	if s.closed {
+		return
+	}
+	stop := make(chan struct{})
+	cc.stop = stop
+	s.confirmed = cc
+	s.wg.Go(func() {
+		t := time.NewTimer(timeout)
+		defer t.Stop()
+		select {
+		case <-t.C:
+			s.mu.Lock()
+			if s.confirmed == cc && !s.closed {
+				s.rollbackConfirmedLocked()
+			}
+			s.mu.Unlock()
+		case <-stop:
+		case <-s.ctx.Done():
+		}
+	})
 }
 
 // SetRPCHandler installs h, which sees every parsed <rpc> before the built-in

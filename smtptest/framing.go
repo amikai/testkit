@@ -8,15 +8,16 @@ import (
 )
 
 const (
-	maxCommandLine     = 512 // RFC 5321 §4.5.3.1.4, including CRLF
-	sizeParamAllowance = 26  // RFC 1870 §3
-	authParamAllowance = 500
-	maxTextLine        = 1000  // RFC 5321 §4.5.3.1.6, including CRLF
-	maxAuthLine        = 12288 // RFC 4954 §4 suggested limit
-	defaultMaxSize     = 10 << 20
-	maxRecipients      = 1000 // RFC 5321 §4.5.3.1.8 requires at least 100
-	maxReadLine        = maxCommandLine + sizeParamAllowance + authParamAllowance
-	tlsQuitLinger      = time.Second
+	maxCommandLine         = 512 // RFC 5321 §4.5.3.1.4, including CRLF
+	sizeParamAllowance     = 26  // RFC 1870 §3
+	authParamAllowance     = 500
+	smtputf8ParamAllowance = 10    // RFC 6531 §3.4 (" SMTPUTF8")
+	maxTextLine            = 1000  // RFC 5321 §4.5.3.1.6, including CRLF
+	maxAuthLine            = 12288 // RFC 4954 §4 suggested limit
+	defaultMaxSize         = 10 << 20
+	maxRecipients          = 1000 // RFC 5321 §4.5.3.1.8 requires at least 100
+	maxReadLine            = maxCommandLine + sizeParamAllowance + authParamAllowance + smtputf8ParamAllowance
+	tlsQuitLinger          = time.Second
 )
 
 var (

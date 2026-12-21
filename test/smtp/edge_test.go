@@ -268,3 +268,41 @@ func TestAuthRequirementAndCRAMMD5(t *testing.T) {
 		assert.Equal(t, user, m.AuthUser)
 	})
 }
+
+func TestExtensionsInterop(t *testing.T) {
+	t.Run("emersion_extensions_and_smtputf8", func(t *testing.T) {
+		srv := smtptest.NewTestServer(t)
+		c, err := smtp.Dial(srv.Addr)
+		require.NoError(t, err)
+		defer c.Close()
+
+		for _, ext := range []string{"PIPELINING", "8BITMIME", "SMTPUTF8", "CHUNKING"} {
+			ok, _ := c.Extension(ext)
+			assert.True(t, ok, "missing EHLO extension %s", ext)
+		}
+
+		const (
+			utf8From = "寄件者@例子.測試"
+			utf8To   = "收件者@例子.測試"
+			utf8Body = "Subject: 國際化互通測試\r\n\r\nHello SMTPUTF8\r\n"
+		)
+		require.NoError(t, c.SendMail(utf8From, []string{utf8To}, strings.NewReader(utf8Body)))
+		require.NoError(t, c.Quit())
+
+		m := waitMessages(t, srv, 1)[0]
+		assert.Equal(t, utf8From, m.From)
+		assert.Equal(t, []string{utf8To}, m.To)
+		assert.Contains(t, m.MailParams, "SMTPUTF8")
+		assert.Equal(t, utf8Body, string(m.Data))
+	})
+
+	t.Run("wneessen_gomail_negotiates_smtputf8", func(t *testing.T) {
+		srv := newServer(t, smtptest.NewTestServer)
+		msg := newGoMailMsg(t, rcpt)
+		c := newGoMailClient(t, srv, gomail.WithTLSPolicy(gomail.NoTLS), gomail.WithSMTPAuth(gomail.SMTPAuthPlainNoEnc))
+		require.NoError(t, c.DialAndSend(msg))
+
+		m := onlyMessage(t, srv)
+		assert.Contains(t, m.MailParams, "SMTPUTF8")
+	})
+}

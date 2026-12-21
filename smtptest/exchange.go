@@ -19,7 +19,8 @@ const (
 	StageCommand
 	// StageAuth is the reply to one AUTH continuation response line.
 	StageAuth
-	// StageDataEnd is the final reply after the DATA terminator.
+	// StageDataEnd is the final reply after the DATA terminator or a BDAT LAST
+	// chunk.
 	StageDataEnd
 )
 
@@ -110,7 +111,7 @@ type Exchange struct {
 	Seq        int    // 1-based server-wide exchange sequence
 	ConnID     int    // 1-based connection sequence
 	Stage      Stage  // protocol point of this reply
-	Verb       string // upper-cased command verb; "AUTH" for StageAuth; "" otherwise
+	Verb       string // upper-cased command verb; "AUTH" for StageAuth; "BDAT" or "" for StageDataEnd
 	Arg        string // command argument text after the verb
 	Line       string // command line without CRLF
 	RemoteAddr string // client address
@@ -121,7 +122,7 @@ type Exchange struct {
 	From     string   // reverse-path of the open transaction
 	To       []string // recipients accepted so far
 
-	Data []byte // StageDataEnd only: the unstuffed message content
+	Data []byte // StageDataEnd only: message content (dot-unstuffed for DATA, raw octets for BDAT)
 
 	// Reply is the structured reply to send. A 4xx or 5xx code vetoes the
 	// pending state change, and a 421 reply closes the connection after it is

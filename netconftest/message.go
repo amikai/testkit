@@ -262,15 +262,23 @@ type parsedRPC struct {
 // opParams collects the parameters of the built-in operations. Names match
 // by namespace URI, so prefixed and default-namespace clients both work and
 // look-alike elements from other namespaces are ignored.
+type emptyElem struct {
+	Inner []byte `xml:",innerxml"`
+}
+
 type opParams struct {
-	Source    []datastoreRef `xml:"urn:ietf:params:xml:ns:netconf:base:1.0 source"`
-	Target    []datastoreRef `xml:"urn:ietf:params:xml:ns:netconf:base:1.0 target"`
-	SessionID []string       `xml:"urn:ietf:params:xml:ns:netconf:base:1.0 session-id"`
-	Stream    *string        `xml:"urn:ietf:params:xml:ns:netconf:notification:1.0 stream"`
-	StartTime *string        `xml:"urn:ietf:params:xml:ns:netconf:notification:1.0 startTime"`
-	StopTime  *string        `xml:"urn:ietf:params:xml:ns:netconf:notification:1.0 stopTime"`
-	URL       *string        `xml:"urn:ietf:params:xml:ns:netconf:base:1.0 url"`
-	Config    *struct{}      `xml:"urn:ietf:params:xml:ns:netconf:base:1.0 config"`
+	Source         []datastoreRef `xml:"urn:ietf:params:xml:ns:netconf:base:1.0 source"`
+	Target         []datastoreRef `xml:"urn:ietf:params:xml:ns:netconf:base:1.0 target"`
+	SessionID      []string       `xml:"urn:ietf:params:xml:ns:netconf:base:1.0 session-id"`
+	Confirmed      []emptyElem    `xml:"urn:ietf:params:xml:ns:netconf:base:1.0 confirmed"`
+	ConfirmTimeout []string       `xml:"urn:ietf:params:xml:ns:netconf:base:1.0 confirm-timeout"`
+	Persist        []string       `xml:"urn:ietf:params:xml:ns:netconf:base:1.0 persist"`
+	PersistID      []string       `xml:"urn:ietf:params:xml:ns:netconf:base:1.0 persist-id"`
+	Stream         *string        `xml:"urn:ietf:params:xml:ns:netconf:notification:1.0 stream"`
+	StartTime      *string        `xml:"urn:ietf:params:xml:ns:netconf:notification:1.0 startTime"`
+	StopTime       *string        `xml:"urn:ietf:params:xml:ns:netconf:notification:1.0 stopTime"`
+	URL            *string        `xml:"urn:ietf:params:xml:ns:netconf:base:1.0 url"`
+	Config         *struct{}      `xml:"urn:ietf:params:xml:ns:netconf:base:1.0 config"`
 }
 
 // datastoreRef is a <source> or <target> holding one datastore name element,
