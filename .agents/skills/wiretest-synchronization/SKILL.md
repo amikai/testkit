@@ -1,21 +1,21 @@
 ---
 name: wiretest-synchronization
-description: Formally verifies wiretest PipeConn, FaultConn, and Net lock ordering, blackhole partition isolation, half-close and reset semantics, waiter wakeups, and testing/synctest progress with TLA+ and TLC. Run whenever editing or reviewing wiretest/pipe.go, wiretest/fault.go, or wiretest/net.go.
+description: Formally verifies wiretest PipeConn, FaultConn, PacketEndpoint, and Net lock ordering, lazy UDP packet scheduling, timer preemption, blackhole partition isolation, half-close and reset semantics, waiter wakeups, and testing/synctest progress with TLA+ and TLC. Run whenever editing or reviewing wiretest/pipe.go, wiretest/fault.go, or wiretest/net.go.
 ---
 
-# Wiretest synchronization, partition, and synctest progress verification
+# Wiretest synchronization, packet scheduler, and synctest progress verification
 
-This skill checks the concurrent synchronization protocol of `wiretest` with TLA+ and `TLC` `v1.7.4`. It extracts synchronization facts directly from the Go AST of `wiretest/pipe.go`, `wiretest/fault.go`, and `wiretest/net.go`.
+This skill checks the concurrent synchronization and virtual-clock packet scheduling protocols of `wiretest` with TLA+ and `TLC` `v1.7.4`. It runs two orthogonal models, `WiretestSync.tla` and `WiretestScheduler.tla`, over synchronization facts extracted directly from the Go AST of `wiretest/pipe.go`, `wiretest/fault.go`, and `wiretest/net.go`.
 
 ## Coverage and sync record
 
-The last confirmed sync commit is `d48a67d`. Advance the sync commit and pinned digests only after `WiretestSync.tla` matches the updated Go critical sections and passes `--thorough`. When covered files change without a recheck, run `/maintain-formal-verification-skill`.
+The last confirmed sync commit is `d48a67d`. Advance the sync commit and pinned digests only after `WiretestSync.tla` and `WiretestScheduler.tla` match the updated Go critical sections and pass `--thorough`. When covered files change without a recheck, run `/maintain-formal-verification-skill`.
 
 CI enforces these LF-normalized SHA-256 digests with `--strict-drift`:
 
 - `wiretest/pipe.go` has digest `18024f0934a93e439ac219224391f15197fa0b97919bfb440ad94f76cf03ae31`. Covered functions are `newAddressedPipePair`, `newPairCloseTracker`, `(*PipeConn).lockHalves`, `(*PipeConn).Reset`, `(*PipeConn).SetDeadline`, `(*pipeHalf).setBlocked`, `(*pipeHalf).localReadErrLocked`, `(*pipeHalf).writeErrLocked`, `(*pipeHalf).acquireWrite`, `(*pipeHalf).read`, `(*pipeHalf).write`, `(*pipeHalf).closeRead`, `(*pipeHalf).closeWrite`, `(*pipeHalf).resetReadLocked`, and `(*pipeHalf).resetWriteLocked`.
 - `wiretest/fault.go` has digest `4fc6f0d028f9a61616fd6b302574c51d575be5b725f1ab0e4d6c00a06acac71e`. Covered functions are `(*faultGate).closeLocked`, `(*faultGate).closeReadLocked`, `(*faultGate).closeWriteLocked`, `(*faultGate).disconnectLocked`, `(*faultGate).acquireDir`, `(*faultGate).waitUntil`, `(*FaultPacketConn).Close`, `(*FaultConn).Close`, and `(*FaultConn).Reset`.
-- `wiretest/net.go` has digest `7687ce7da8b02d4a21aa21008bc705d442ed267fa7e82d39c19ae0bb5fe24320`. Covered functions are `(*Net).dialTCP`, `(*Net).removeStream`, `(*Net).SetPartition`, `(*Net).Isolate`, `(*Net).HealAll`, `(*Net).syncActiveStreamsLocked`, and `(*Net).Close`.
+- `wiretest/net.go` has digest `7687ce7da8b02d4a21aa21008bc705d442ed267fa7e82d39c19ae0bb5fe24320`. Covered functions are `(*Net).dialTCP`, `(*Net).removeStream`, `(*Net).SetPartition`, `(*Net).Isolate`, `(*Net).HealAll`, `(*Net).syncActiveStreamsLocked`, `(*Net).Close`, `(*Net).runScheduler`, `(*Net).flushDueLocked`, `(*Net).deliverLocked`, `(*PacketEndpoint).TryReadFrom`, `(*PacketEndpoint).ReadFrom`, `(*PacketEndpoint).WriteTo`, `(*PacketEndpoint).Close`, `(*PacketEndpoint).closeLocked`, `(*PacketEndpoint).SetDeadline`, and `(*PacketEndpoint).SetReadDeadline`.
 
 Check whether covered files or `SKILL.md` drifted from the pinned digests:
 
@@ -25,29 +25,31 @@ go run ./.agents/skills/wiretest-synchronization/scripts/check.go --strict-drift
 
 ## Run the check
 
-Run the fast default check from the repository root:
+Run the fast default check for both `WiretestSync.tla` and `WiretestScheduler.tla` from the repository root:
 
 ```sh
 go run ./.agents/skills/wiretest-synchronization/scripts/check.go
 ```
 
-Before you commit edits to covered files, run the full-duplex sweep with strict drift detection:
+Before you commit edits to covered files, run the thorough sweep for both models with strict drift detection:
 
 ```sh
 go run ./.agents/skills/wiretest-synchronization/scripts/check.go --thorough --strict-drift
 ```
 
-The `scripts/check.go` runner parses `wiretest/pipe.go`, `wiretest/fault.go`, and `wiretest/net.go` with `go/parser` and `go/ast` and writes `CodeFacts.tla` into a temporary directory outside the repository. It verifies `tla2tools.jar` `v1.7.4` against SHA-256 `936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88` and runs TLC with deadlock detection enabled.
+The `scripts/check.go` runner parses `wiretest/pipe.go`, `wiretest/fault.go`, and `wiretest/net.go` with `go/parser` and `go/ast` and writes `CodeFacts.tla` into a temporary directory outside the repository. It verifies `tla2tools.jar` `v1.7.4` against SHA-256 `936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88` and runs TLC on both specifications with deadlock detection enabled.
 
-To inspect a counterexample or render the lifecycle diagram, stage the model files and `CodeFacts.tla` in a scratch directory outside the repository:
+To inspect a counterexample or render a lifecycle diagram, stage the model files and `CodeFacts.tla` in a scratch directory outside the repository:
 
 ```sh
 go run ./.agents/skills/wiretest-synchronization/scripts/check.go --export-dir /tmp/wiretest-tla-stage
 ```
 
-Read every TLA+ result with `/statechart` on the staged `WiretestSync.tla`, `WiretestChart.cfg`, and `WiretestView.mjs` files in `/tmp/wiretest-tla-stage`.
+Read every TLA+ result with `/statechart` on the staged files in `/tmp/wiretest-tla-stage`. Use `WiretestSync.tla`, `WiretestChart.cfg`, and `WiretestView.mjs` for the TCP stream, partition, and half-close lifecycle. Use `WiretestScheduler.tla`, `WiretestSchedulerChart.cfg`, and `WiretestSchedulerView.mjs` for the lazy UDP packet scheduler, timer preemption, and switch shutdown lifecycle.
 
 ## Verified properties and harms
+
+`WiretestSync.tla` verifies TCP stream, partition, and `FaultConn` synchronization:
 
 1. **NoLockOrderCycle.** Multi-lock operations acquire `Net.mu`, then `pipeHalf[0].mu`, then `pipeHalf[1].mu`, and `pairCloseTracker.fire` plus `(*Net).Close` stream teardown run after releasing `pipeHalf.mu` and `Net.mu`. Reversing either lock boundary causes an AB-BA deadlock between concurrent `Reset` or `SetDeadline` calls, or between `PipeConn.Close` and `Net.SetPartition`.
 2. **NoSynctestBusySpin.** When `pipeHalf.blocked` is true, `read`, `acquireWrite`, and `write` set peer close and `readable` channels to `nil` before `waitDeadline`. Leaving an already-closed peer channel active while `blocked` prevents loop exit causes `select` to spin without blocking and freezes the `testing/synctest` clock.
@@ -56,16 +58,28 @@ Read every TLA+ result with `/statechart` on the staged `WiretestSync.tla`, `Wir
 5. **HalfCloseAndResetSemantics.** `CloseWrite` retains unread FIFO bytes until the peer drains them before `io.EOF`, `Reset` and `CloseRead` discard unread bytes, and `Read` checks `net.ErrClosed` then `os.ErrDeadlineExceeded` then `syscall.ECONNRESET` before data or `io.EOF`. Skipping buffer discard or changing error order breaks TCP half-close and RST semantics.
 6. **StreamRegistryCleanOnTeardown.** After all four half-directions close, a partitioned dial cancels, or `Net.Close` runs, `Net` deletes the stream entry and frees the client ephemeral TCP port. Leaking either registration produces false `syscall.EADDRINUSE` errors or stale partition updates on closed streams.
 
+`WiretestScheduler.tla` verifies the `Net` UDP packet scheduler and `PacketEndpoint`:
+
+1. **NoSchedulerCloseDeadlock.** `(*Net).Close` closes `closedCh` and unlocks `Net.mu` before `wg.Wait`, and every `select` in `(*Net).runScheduler` exits on `closedCh` and runs `defer n.wg.Done()`. Calling `wg.Wait` under `Net.mu` or omitting a `closedCh` exit hangs `Net.Close` forever when `runScheduler` is parked or acquiring `Net.mu`.
+2. **NoSchedulerBusySpin.** Both the empty-heap and timer `select` statements in `(*Net).runScheduler` snapshot `schedWake` and `closedCh` under `Net.mu` and block without a `default` branch. A non-blocking `select` loop spins while waiting for flight delays and freezes the `testing/synctest` virtual clock.
+3. **LazySchedulerOnlyForDelayedPackets.** `(*PacketEndpoint).WriteTo` calls `flushDueLocked` before checking whether `inflight` still needs `runScheduler`. Skipping the synchronous flush spawns a background scheduler goroutine even on zero-delay networks and adds unnecessary goroutine teardown to tests.
+4. **NoMissedTimerPreemption.** `(*PacketEndpoint).WriteTo` signals `schedWake` whenever a delayed packet enters an empty `inflight` heap on an already-started scheduler or becomes due earlier than the previous heap head. Omitting either wakeup leaves `runScheduler` parked on an idle wait or a later timer and delays earlier packets past their scheduled delivery time.
+5. **NoStrandedPacketOrReader.** `(*PacketEndpoint).TryReadFrom` and `(*PacketEndpoint).ReadFrom` both flush due packets under `Net.mu`, and `ReadFrom` snapshots `readable`, `readWake`, `closedCh`, and `Net.closedCh` before `Net.mu.Unlock`. `SetDeadline` and `SetReadDeadline` signal `readWake` under `Net.mu`, while `(*PacketEndpoint).closeLocked` and `(*Net).Close` close `closedCh` and clear `inflight` and endpoint queues under `Net.mu`. Reading `readable` or `readWake` after `Net.mu.Unlock` races with `notifyChan` channel replacement, and omitting `closedCh` close leaves `ReadFrom` hung when a packet, deadline, or close arrives.
+6. **QueueBoundAndDeliveryAccounting.** `(*Net).deliverLocked` enforces `QueueCap` on `PacketEndpoint.queue`, and while `Net` and `PacketEndpoint` remain open every sent packet is accounted for across partitioned drops, queue-full drops, `inflight` packets, queued packets, and delivered reads. Skipping the capacity check lets slow UDP readers grow memory without bound.
+
 ## Bounds and exclusions
 
-- **Default scope in `WiretestSync.cfg`.** Explores `101,906` distinct states across one TCP stream pair over two ordered `pipeHalf` buffers with `DataHalves = {0}`, `BufMax = 1`, `MaxWrites = 1`, and `MaxChunkSize = 2`. Includes a second concurrent writer on `acquireWrite`, one `Net` partition and heal cycle, concurrent dual-lock `Reset` and `SetDeadline`, read and write deadlines, `faultGate` waiters, and two-phase `Net.Close`.
-- **Thorough scope in `WiretestThorough.cfg`.** Explores `1,525,431` distinct states with `DataHalves = {0, 1}`, `BufMax = 1`, `MaxWrites = 2`, and `MaxChunkSize = 1` for full-duplex concurrent reads, writes, independent four-half closes, directional partitions, dual-lock operations, `faultGate` waiters, and `Net.Close`.
-- **Chart scope in `WiretestChart.cfg`.** Explores `351` distinct states for the single-direction dial, partition, heal, FIFO write, half-close drain, and teardown state diagram.
-- **Exclusions.** Leaves out UDP `PacketEndpoint` queueing, the lazy `(*Net).runScheduler` packet delivery loop and `packetHeap` ordering, PRNG statistical distributions in `math/rand/v2`, and host-port string parsing in `parseVirtualHostPort`. Unit tests, `-race` `synctest` checks, `rapid` property suites, and `FuzzNetDeterminism` in `wiretest/net_test.go` cover those paths.
+- **Default TCP scope in `WiretestSync.cfg`.** Explores `101,906` distinct states across one TCP stream pair over two ordered `pipeHalf` buffers with `DataHalves = {0}`, `BufMax = 1`, `MaxWrites = 1`, and `MaxChunkSize = 2`. Includes a second concurrent writer on `acquireWrite`, one `Net` partition and heal cycle, concurrent dual-lock `Reset` and `SetDeadline`, read and write deadlines, `faultGate` waiters, and two-phase `Net.Close`.
+- **Thorough TCP scope in `WiretestThorough.cfg`.** Explores `1,525,431` distinct states with `DataHalves = {0, 1}`, `BufMax = 1`, `MaxWrites = 2`, and `MaxChunkSize = 1` for full-duplex concurrent reads, writes, independent four-half closes, directional partitions, dual-lock operations, `faultGate` waiters, and `Net.Close`.
+- **Chart TCP scope in `WiretestChart.cfg`.** Explores `351` distinct states for the single-direction dial, partition, heal, FIFO write, half-close drain, and teardown state diagram.
+- **Default UDP scheduler scope in `WiretestScheduler.cfg`.** Explores `12,571` distinct states across a discrete `testing/synctest` virtual clock with `MaxSends = 2`, `Delays = {0, 1, 2}`, `QueueCap = 1`, `MaxPartOps = 1`, `MaxDeadlines = 1`, `AllowEndpointClose = TRUE`, and `AllowNetClose = TRUE`. Exercises zero-delay synchronous flush, lazy scheduler startup, shorter-delay timer preemption, receive-queue overflow drops, UDP partition and heal, read deadlines, `PacketEndpoint.Close`, and two-phase `Net.Close` waiting on `wg.Wait`.
+- **Thorough UDP scheduler scope in `WiretestSchedulerThorough.cfg`.** Explores `43,735` distinct states with `MaxSends = 3`, `Delays = {0, 1, 2}`, `QueueCap = 2`, `MaxPartOps = 1`, `MaxDeadlines = 1`, `AllowEndpointClose = TRUE`, and `AllowNetClose = TRUE`.
+- **Chart UDP scheduler scope in `WiretestSchedulerChart.cfg`.** Explores `492` distinct states with `MaxSends = 2`, `Delays = {0, 1, 2}`, `QueueCap = 2`, `MaxPartOps = 0`, `MaxDeadlines = 0`, `AllowEndpointClose = FALSE`, and `AllowNetClose = TRUE` for the lazy startup, timer preemption, buffer flush, and switch shutdown diagram.
+- **Exclusions.** Probabilistic `DropRate` and `DupRate` branches and unbound, closed, or connected-peer-filtered UDP destinations fall outside the open-endpoint five-bucket packet sum. The models also omit `packetHeap` slice index arithmetic, PRNG statistical distributions in `math/rand/v2`, datagram payload corruption or truncation rates, and host-port string parsing in `parseVirtualHostPort`. Unit tests, `-race` `synctest` checks, `rapid` property suites, and `FuzzNetDeterminism` in `wiretest/net_test.go` cover those paths.
 
 ## Distinguish a product bug from model drift
 
 1. Inspect the shortest counterexample path with `/statechart`.
 2. Replay each transition inside a `synctest.Test` in `wiretest/pipe_test.go`, `wiretest/fault_test.go`, or `wiretest/net_test.go`.
-3. If the Go test deadlocks, freezes the `synctest` clock, leaks peer state across a partition, strands a waiter, reorders errors, or leaks a client port, fix `wiretest`. Never weaken the TLA+ invariant to make a broken run pass.
-4. If an intentional Go change added a guard or changed lock boundaries so the counterexample cannot occur, update `scripts/check.go` and `model/WiretestSync.tla` to match the new critical sections. Confirm each invariant still fails when its guard is broken, rerun `--thorough`, and update the sync commit and pinned SHA-256 digests in `scripts/check.go` and `SKILL.md`.
+3. If the Go test deadlocks, freezes the `synctest` clock, delays an earlier UDP packet behind a later timer, leaks peer state across a partition, strands a waiter, overflows `QueueCap`, reorders errors, or leaks a client port, fix `wiretest`. Never weaken a TLA+ invariant to make a broken run pass.
+4. If an intentional Go change added a guard or changed lock boundaries so the counterexample cannot occur, update `scripts/check.go`, `model/WiretestSync.tla`, and `model/WiretestScheduler.tla` to match the new critical sections. Confirm each invariant still fails when its guard is broken, rerun `--thorough`, and update the sync commit and pinned SHA-256 digests in `scripts/check.go` and `SKILL.md`.

@@ -1,0 +1,448 @@
+---- MODULE WiretestScheduler ----
+EXTENDS Naturals, Sequences, FiniteSets, TLC, CodeFacts
+
+CONSTANTS
+    MaxSends,
+    Delays,
+    QueueCap,
+    MaxPartOps,
+    MaxDeadlines,
+    AllowEndpointClose,
+    AllowNetClose
+
+Min(a, b) == IF a < b THEN a ELSE b
+
+MaxDelay == CHOOSE d \in Delays : \A d2 \in Delays : d >= d2
+MaxTime == (MaxSends * MaxDelay) + MaxDeadlines + 1
+
+MinDeliverAt(s) == Head(s)
+
+RECURSIVE InsertSorted(_, _)
+InsertSorted(s, v) ==
+    IF Len(s) = 0
+    THEN << v >>
+    ELSE IF v < Head(s)
+         THEN << v >> \o s
+         ELSE << Head(s) >> \o InsertSorted(Tail(s), v)
+
+RECURSIVE DueCount(_, _)
+DueCount(s, t) ==
+    IF Len(s) = 0 \/ Head(s) > t
+    THEN 0
+    ELSE 1 + DueCount(Tail(s), t)
+
+RECURSIVE DropDue(_, _)
+DropDue(s, t) ==
+    IF Len(s) = 0 \/ Head(s) > t
+    THEN s
+    ELSE DropDue(Tail(s), t)
+
+RECURSIVE RepeatOnes(_)
+RepeatOnes(n) ==
+    IF n = 0
+    THEN << >>
+    ELSE << 1 >> \o RepeatOnes(n - 1)
+
+VARIABLES
+    netMu,
+    now,
+    netClosed,
+    closePC,
+    partitioned,
+    partOps,
+    inflight,
+    sawPositiveDelay,
+    schedStarted,
+    wgCount,
+    schedPC,
+    schedTimerDue,
+    schedWoken,
+    schedWatchesClose,
+    schedBusySpun,
+    epQueue,
+    epClosed,
+    readPC,
+    readWoken,
+    readSnapshottedUnderMu,
+    readDeadlineSet,
+    readDeadline,
+    readSnapDeadlineSet,
+    readSnapDeadline,
+    deadlineCount,
+    sendsCount,
+    partitionedCount,
+    queueDropped,
+    deliveredCount
+
+clockVars == <<netMu, now>>
+closeVars == <<netClosed, closePC>>
+partVars == <<partitioned, partOps>>
+schedVars == <<inflight, sawPositiveDelay, schedStarted, wgCount, schedPC, schedTimerDue, schedWoken, schedWatchesClose, schedBusySpun>>
+epVars == <<epQueue, epClosed, readPC, readWoken, readSnapshottedUnderMu, readDeadlineSet, readDeadline, readSnapDeadlineSet, readSnapDeadline, deadlineCount>>
+statVars == <<sendsCount, partitionedCount, queueDropped, deliveredCount>>
+
+vars == <<
+    netMu, now,
+    netClosed, closePC,
+    partitioned, partOps,
+    inflight, sawPositiveDelay, schedStarted, wgCount, schedPC, schedTimerDue, schedWoken, schedWatchesClose, schedBusySpun,
+    epQueue, epClosed, readPC, readWoken, readSnapshottedUnderMu, readDeadlineSet, readDeadline, readSnapDeadlineSet, readSnapDeadline, deadlineCount,
+    sendsCount, partitionedCount, queueDropped, deliveredCount
+>>
+
+Init ==
+    /\ netMu = "free"
+    /\ now = 0
+    /\ netClosed = FALSE
+    /\ closePC = "idle"
+    /\ partitioned = FALSE
+    /\ partOps = 0
+    /\ inflight = << >>
+    /\ sawPositiveDelay = FALSE
+    /\ schedStarted = FALSE
+    /\ wgCount = 0
+    /\ schedPC = "unstarted"
+    /\ schedTimerDue = 0
+    /\ schedWoken = FALSE
+    /\ schedWatchesClose = FALSE
+    /\ schedBusySpun = FALSE
+    /\ epQueue = << >>
+    /\ epClosed = FALSE
+    /\ readPC = "idle"
+    /\ readWoken = FALSE
+    /\ readSnapshottedUnderMu = FALSE
+    /\ readDeadlineSet = FALSE
+    /\ readDeadline = 0
+    /\ readSnapDeadlineSet = FALSE
+    /\ readSnapDeadline = 0
+    /\ deadlineCount = 0
+    /\ sendsCount = 0
+    /\ partitionedCount = 0
+    /\ queueDropped = 0
+    /\ deliveredCount = 0
+
+PacketWriteTo(delay) ==
+    /\ delay \in Delays
+    /\ netMu = "free"
+    /\ ~netClosed
+    /\ ~epClosed
+    /\ sendsCount < MaxSends
+    /\ sendsCount' = sendsCount + 1
+    /\ IF partitioned
+       THEN /\ partitionedCount' = partitionedCount + 1
+            /\ UNCHANGED <<clockVars, closeVars, partVars, schedVars, epVars, queueDropped, deliveredCount>>
+       ELSE /\ sawPositiveDelay' = (sawPositiveDelay \/ delay > 0)
+            /\ LET hadHead == Len(inflight) > 0
+                   prevHead == IF hadHead THEN Head(inflight) ELSE 0
+                   pushed == InsertSorted(inflight, now + delay)
+                   due == IF SchedulerFlushesBeforeLazyStart THEN DueCount(pushed, now) ELSE 0
+                   afterFlush == IF SchedulerFlushesBeforeLazyStart THEN DropDue(pushed, now) ELSE pushed
+                   effCap == IF DeliverEnforcesQueueCapAndNotifiesReadable THEN QueueCap ELSE (QueueCap + MaxSends + 1)
+                   avail == IF effCap > Len(epQueue) THEN effCap - Len(epQueue) ELSE 0
+                   enq == Min(due, avail)
+                   dropped == due - enq
+               IN /\ inflight' = afterFlush
+                  /\ epQueue' = epQueue \o RepeatOnes(enq)
+                  /\ queueDropped' = queueDropped + dropped
+                  /\ readWoken' = IF enq > 0 /\ DeliverEnforcesQueueCapAndNotifiesReadable /\ readPC = "waiting" /\ readSnapshottedUnderMu
+                                  THEN TRUE
+                                  ELSE readWoken
+                  /\ IF Len(afterFlush) > 0
+                     THEN IF ~schedStarted
+                          THEN /\ schedStarted' = TRUE
+                               /\ wgCount' = wgCount + 1
+                               /\ schedPC' = "runnable"
+                               /\ UNCHANGED <<schedTimerDue, schedWoken, schedWatchesClose>>
+                          ELSE /\ IF SchedulerWakesOnEmptyOrEarlierHead /\ (~hadHead \/ Head(afterFlush) < prevHead)
+                                  THEN schedWoken' = IF schedPC \in {"wait_idle", "wait_timer"} THEN TRUE ELSE schedWoken
+                                  ELSE schedWoken' = schedWoken
+                               /\ UNCHANGED <<schedStarted, wgCount, schedPC, schedTimerDue, schedWatchesClose>>
+                     ELSE UNCHANGED <<schedStarted, wgCount, schedPC, schedTimerDue, schedWoken, schedWatchesClose>>
+            /\ UNCHANGED <<
+                    clockVars, closeVars, partVars, schedBusySpun,
+                    epClosed, readPC, readSnapshottedUnderMu, readDeadlineSet, readDeadline, readSnapDeadlineSet, readSnapDeadline, deadlineCount,
+                    partitionedCount, deliveredCount
+               >>
+
+SchedulerLockAndStep ==
+    /\ netMu = "free"
+    /\ schedPC = "runnable"
+    /\ IF netClosed
+       THEN /\ schedPC' = "exited"
+            /\ wgCount' = wgCount - 1
+            /\ schedTimerDue' = 0
+            /\ schedWoken' = FALSE
+            /\ schedWatchesClose' = FALSE
+            /\ UNCHANGED <<inflight, epQueue, readWoken, queueDropped>>
+       ELSE LET due == DueCount(inflight, now)
+                rem == DropDue(inflight, now)
+                effCap == IF DeliverEnforcesQueueCapAndNotifiesReadable THEN QueueCap ELSE (QueueCap + MaxSends + 1)
+                canDeliver == ~epClosed \/ ~DeliverEnforcesQueueCapAndNotifiesReadable
+                avail == IF canDeliver /\ effCap > Len(epQueue) THEN effCap - Len(epQueue) ELSE 0
+                enq == IF canDeliver THEN Min(due, avail) ELSE 0
+                dropped == IF canDeliver THEN due - enq ELSE 0
+            IN /\ inflight' = rem
+               /\ epQueue' = epQueue \o RepeatOnes(enq)
+               /\ queueDropped' = queueDropped + dropped
+               /\ readWoken' = IF enq > 0 /\ DeliverEnforcesQueueCapAndNotifiesReadable /\ readPC = "waiting" /\ readSnapshottedUnderMu
+                               THEN TRUE
+                               ELSE readWoken
+               /\ wgCount' = wgCount
+               /\ schedWoken' = FALSE
+               /\ schedWatchesClose' = NetCloseAndSchedulerExitCleanly
+               /\ IF Len(rem) = 0
+                  THEN /\ schedPC' = "wait_idle"
+                       /\ schedTimerDue' = 0
+                  ELSE /\ schedPC' = "wait_timer"
+                       /\ schedTimerDue' = Head(rem)
+    /\ UNCHANGED <<
+            clockVars, closeVars, partVars,
+            sawPositiveDelay, schedStarted, schedBusySpun,
+            epClosed, readPC, readSnapshottedUnderMu, readDeadlineSet, readDeadline, readSnapDeadlineSet, readSnapDeadline, deadlineCount,
+            sendsCount, partitionedCount, deliveredCount
+       >>
+
+SchedulerWakeFromSelect ==
+    /\ \/ (schedPC = "wait_idle" /\ schedWoken)
+       \/ (schedPC = "wait_timer" /\ (schedWoken \/ now >= schedTimerDue))
+    /\ schedPC' = "runnable"
+    /\ schedTimerDue' = 0
+    /\ schedWoken' = FALSE
+    /\ schedWatchesClose' = FALSE
+    /\ UNCHANGED <<
+            clockVars, closeVars, partVars,
+            inflight, sawPositiveDelay, schedStarted, wgCount, schedBusySpun,
+            epVars, statVars
+       >>
+
+SchedulerCloseFromSelect ==
+    /\ schedPC \in {"wait_idle", "wait_timer"}
+    /\ netClosed
+    /\ schedWatchesClose
+    /\ schedPC' = "exited"
+    /\ wgCount' = wgCount - 1
+    /\ schedTimerDue' = 0
+    /\ schedWoken' = FALSE
+    /\ schedWatchesClose' = FALSE
+    /\ UNCHANGED <<
+            clockVars, closeVars, partVars,
+            inflight, sawPositiveDelay, schedStarted, schedBusySpun,
+            epVars, statVars
+       >>
+
+SchedulerSpuriousSpin ==
+    /\ schedPC \in {"wait_idle", "wait_timer"}
+    /\ ~SchedulerSelectsWithoutDefaultSpin
+    /\ ~schedBusySpun
+    /\ schedBusySpun' = TRUE
+    /\ UNCHANGED <<
+            clockVars, closeVars, partVars,
+            inflight, sawPositiveDelay, schedStarted, wgCount, schedPC, schedTimerDue, schedWoken, schedWatchesClose,
+            epVars, statVars
+       >>
+
+PacketReadFromStep ==
+    /\ netMu = "free"
+    /\ \/ (readPC = "idle" /\ ~epClosed /\ ~netClosed /\ ~(readDeadlineSet /\ now >= readDeadline))
+       \/ (readPC = "waiting" /\ (readWoken \/ (readSnapDeadlineSet /\ now >= readSnapDeadline)))
+    /\ IF epClosed \/ netClosed \/ (readDeadlineSet /\ now >= readDeadline)
+       THEN /\ readPC' = "idle"
+            /\ readWoken' = FALSE
+            /\ readSnapshottedUnderMu' = FALSE
+            /\ readSnapDeadlineSet' = FALSE
+            /\ readSnapDeadline' = 0
+            /\ UNCHANGED <<inflight, epQueue, queueDropped, deliveredCount>>
+       ELSE LET due == IF PacketReadFromSnapshotsUnderMuAndFlushesDue THEN DueCount(inflight, now) ELSE 0
+                rem == IF PacketReadFromSnapshotsUnderMuAndFlushesDue THEN DropDue(inflight, now) ELSE inflight
+                effCap == IF DeliverEnforcesQueueCapAndNotifiesReadable THEN QueueCap ELSE (QueueCap + MaxSends + 1)
+                avail == IF effCap > Len(epQueue) THEN effCap - Len(epQueue) ELSE 0
+                enq == Min(due, avail)
+                dropped == due - enq
+                qAfterFlush == epQueue \o RepeatOnes(enq)
+            IN /\ inflight' = rem
+               /\ queueDropped' = queueDropped + dropped
+               /\ IF Len(qAfterFlush) > 0
+                  THEN /\ epQueue' = Tail(qAfterFlush)
+                       /\ deliveredCount' = deliveredCount + 1
+                       /\ readPC' = "idle"
+                       /\ readWoken' = FALSE
+                       /\ readSnapshottedUnderMu' = FALSE
+                       /\ readSnapDeadlineSet' = FALSE
+                       /\ readSnapDeadline' = 0
+                  ELSE /\ epQueue' = qAfterFlush
+                       /\ deliveredCount' = deliveredCount
+                       /\ readPC' = "waiting"
+                       /\ readWoken' = FALSE
+                       /\ readSnapshottedUnderMu' = PacketReadFromSnapshotsUnderMuAndFlushesDue
+                       /\ readSnapDeadlineSet' = readDeadlineSet
+                       /\ readSnapDeadline' = IF readDeadlineSet THEN readDeadline ELSE 0
+    /\ UNCHANGED <<
+            clockVars, closeVars, partVars,
+            sawPositiveDelay, schedStarted, wgCount, schedPC, schedTimerDue, schedWoken, schedWatchesClose, schedBusySpun,
+            epClosed, readDeadlineSet, readDeadline, deadlineCount,
+            sendsCount, partitionedCount
+       >>
+
+PacketSetReadDeadline(delta) ==
+    /\ delta \in {0, 1}
+    /\ netMu = "free"
+    /\ ~netClosed
+    /\ ~epClosed
+    /\ deadlineCount < MaxDeadlines
+    /\ deadlineCount' = deadlineCount + 1
+    /\ readDeadlineSet' = TRUE
+    /\ readDeadline' = now + delta
+    /\ readWoken' = IF readPC = "waiting" /\ readSnapshottedUnderMu /\ PacketReadFromSnapshotsUnderMuAndFlushesDue
+                    THEN TRUE
+                    ELSE readWoken
+    /\ UNCHANGED <<
+            clockVars, closeVars, partVars, schedVars,
+            epQueue, epClosed, readPC, readSnapshottedUnderMu, readSnapDeadlineSet, readSnapDeadline,
+            statVars
+       >>
+
+NetSetPartition ==
+    /\ netMu = "free"
+    /\ ~netClosed
+    /\ ~partitioned
+    /\ partOps < MaxPartOps
+    /\ partitioned' = TRUE
+    /\ partOps' = partOps + 1
+    /\ UNCHANGED <<clockVars, closeVars, schedVars, epVars, statVars>>
+
+NetHealAll ==
+    /\ netMu = "free"
+    /\ ~netClosed
+    /\ partitioned
+    /\ partitioned' = FALSE
+    /\ UNCHANGED <<clockVars, closeVars, partOps, schedVars, epVars, statVars>>
+
+PacketEndpointClose ==
+    /\ AllowEndpointClose
+    /\ netMu = "free"
+    /\ ~netClosed
+    /\ ~epClosed
+    /\ epClosed' = TRUE
+    /\ epQueue' = IF PacketReadFromSnapshotsUnderMuAndFlushesDue THEN << >> ELSE epQueue
+    /\ readWoken' = IF readPC = "waiting" /\ readSnapshottedUnderMu /\ PacketReadFromSnapshotsUnderMuAndFlushesDue
+                    THEN TRUE
+                    ELSE readWoken
+    /\ UNCHANGED <<
+            clockVars, closeVars, partVars, schedVars,
+            readPC, readSnapshottedUnderMu, readDeadlineSet, readDeadline, readSnapDeadlineSet, readSnapDeadline, deadlineCount,
+            statVars
+       >>
+
+NetCloseBegin ==
+    /\ AllowNetClose
+    /\ netMu = "free"
+    /\ ~netClosed
+    /\ closePC = "idle"
+    /\ netClosed' = TRUE
+    /\ closePC' = "wait_wg"
+    /\ netMu' = IF NetCloseAndSchedulerExitCleanly THEN "free" ELSE "close_wg"
+    /\ inflight' = IF PacketReadFromSnapshotsUnderMuAndFlushesDue THEN << >> ELSE inflight
+    /\ epClosed' = IF PacketReadFromSnapshotsUnderMuAndFlushesDue THEN TRUE ELSE epClosed
+    /\ epQueue' = IF PacketReadFromSnapshotsUnderMuAndFlushesDue THEN << >> ELSE epQueue
+    /\ readWoken' = IF readPC = "waiting" /\ readSnapshottedUnderMu /\ PacketReadFromSnapshotsUnderMuAndFlushesDue
+                    THEN TRUE
+                    ELSE readWoken
+    /\ UNCHANGED <<
+            now, partVars,
+            sawPositiveDelay, schedStarted, wgCount, schedPC, schedTimerDue, schedWoken, schedWatchesClose, schedBusySpun,
+            readPC, readSnapshottedUnderMu, readDeadlineSet, readDeadline, readSnapDeadlineSet, readSnapDeadline, deadlineCount,
+            statVars
+       >>
+
+NetCloseFinishWgWait ==
+    /\ closePC = "wait_wg"
+    /\ wgCount = 0
+    /\ closePC' = "done"
+    /\ netMu' = "free"
+    /\ UNCHANGED <<now, netClosed, partVars, schedVars, epVars, statVars>>
+
+SchedulerDurablyBlocked ==
+    /\ schedPC # "runnable"
+    /\ (schedPC = "wait_idle" => (~schedWoken /\ ~(netClosed /\ schedWatchesClose)))
+    /\ (schedPC = "wait_timer" => (~schedWoken /\ ~(netClosed /\ schedWatchesClose) /\ now < schedTimerDue))
+
+ReaderDurablyBlocked ==
+    readPC = "waiting" =>
+        (~readWoken /\ ~(readSnapDeadlineSet /\ now >= readSnapDeadline))
+
+HasPendingTimer ==
+    \/ (schedPC = "wait_timer" /\ now < schedTimerDue)
+    \/ (readPC = "waiting" /\ readSnapDeadlineSet /\ now < readSnapDeadline)
+    \/ (readDeadlineSet /\ ~epClosed /\ ~netClosed /\ now < readDeadline)
+
+AdvanceClock ==
+    /\ netMu = "free"
+    /\ ~(closePC = "wait_wg" /\ wgCount = 0)
+    /\ SchedulerDurablyBlocked
+    /\ ReaderDurablyBlocked
+    /\ HasPendingTimer
+    /\ now < MaxTime
+    /\ now' = now + 1
+    /\ UNCHANGED <<netMu, closeVars, partVars, schedVars, epVars, statVars>>
+
+AllQuiescent ==
+    /\ netMu = "free"
+    /\ Len(inflight) = 0
+    /\ readPC = "idle"
+    /\ \/ (netClosed /\ closePC = "done" /\ wgCount = 0 /\ schedPC \in {"unstarted", "exited"} /\ Len(epQueue) = 0)
+       \/ (~AllowNetClose /\ epClosed /\ closePC = "idle" /\ schedPC \in {"unstarted", "wait_idle"} /\ ~schedWoken)
+       \/ (~AllowNetClose /\ ~AllowEndpointClose /\ closePC = "idle" /\ sendsCount = MaxSends /\ Len(epQueue) = 0 /\ schedPC \in {"unstarted", "wait_idle"} /\ ~schedWoken)
+
+Done ==
+    /\ AllQuiescent
+    /\ UNCHANGED vars
+
+StepPacketWriteTo == \E d \in Delays : PacketWriteTo(d)
+StepPacketSetReadDeadline == \E d \in {0, 1} : PacketSetReadDeadline(d)
+
+Next ==
+    \/ StepPacketWriteTo
+    \/ SchedulerLockAndStep
+    \/ SchedulerWakeFromSelect
+    \/ SchedulerCloseFromSelect
+    \/ PacketReadFromStep
+    \/ StepPacketSetReadDeadline
+    \/ NetSetPartition
+    \/ NetHealAll
+    \/ PacketEndpointClose
+    \/ NetCloseBegin
+    \/ NetCloseFinishWgWait
+    \/ AdvanceClock
+    \/ SchedulerSpuriousSpin
+    \/ Done
+
+NoSchedulerCloseDeadlock ==
+    /\ ~(closePC = "wait_wg" /\ netMu # "free" /\ wgCount > 0)
+    /\ ~(closePC = "wait_wg" /\ wgCount > 0 /\ schedPC \in {"wait_idle", "wait_timer"} /\ ~schedWatchesClose)
+
+NoSchedulerBusySpin ==
+    ~schedBusySpun
+
+LazySchedulerOnlyForDelayedPackets ==
+    ~sawPositiveDelay => (~schedStarted /\ wgCount = 0 /\ schedPC = "unstarted")
+
+NoMissedTimerPreemption ==
+    (netMu = "free" /\ ~netClosed /\ Len(inflight) > 0) =>
+        /\ schedStarted
+        /\ (schedPC = "wait_idle" => schedWoken)
+        /\ (schedPC = "wait_timer" =>
+            (schedWoken \/ (schedTimerDue <= MinDeliverAt(inflight) /\ now <= MinDeliverAt(inflight))))
+
+NoStrandedPacketOrReader ==
+    /\ ((netMu = "free" /\ readPC = "waiting") =>
+        /\ ((epClosed \/ netClosed \/ Len(epQueue) > 0) => readWoken)
+        /\ ((readDeadlineSet /\ now >= readDeadline) =>
+            (readWoken \/ (readSnapDeadlineSet /\ now >= readSnapDeadline))))
+    /\ ((netClosed /\ closePC = "done") =>
+        (wgCount = 0 /\ schedPC \in {"unstarted", "exited"} /\ Len(inflight) = 0 /\ Len(epQueue) = 0))
+
+QueueBoundAndDeliveryAccounting ==
+    /\ Len(epQueue) <= QueueCap
+    /\ ((~netClosed /\ ~epClosed) =>
+        sendsCount = partitionedCount + queueDropped + deliveredCount + Len(epQueue) + Len(inflight))
+====

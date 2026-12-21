@@ -40,14 +40,20 @@ var coveredFiles = []coveredFile{
 }
 
 type extractedFacts struct {
-	LockHalvesOrdersByHalfOrder          bool
-	CloseTrackerFiresOutsideHalfMu       bool
-	BlockedWaitOmitsPeerCloseAndReadable bool
-	UnblockNotifiesReadAndWriteWake      bool
-	HalfClosePreservesAndResetDiscards   bool
-	FaultCloseClosesGateChannels         bool
-	PartitionGatesPeerObservations       bool
-	StreamTeardownUnregistersFromNet     bool
+	LockHalvesOrdersByHalfOrder                 bool
+	CloseTrackerFiresOutsideHalfMu              bool
+	BlockedWaitOmitsPeerCloseAndReadable        bool
+	UnblockNotifiesReadAndWriteWake             bool
+	HalfClosePreservesAndResetDiscards          bool
+	FaultCloseClosesGateChannels                bool
+	PartitionGatesPeerObservations              bool
+	StreamTeardownUnregistersFromNet            bool
+	SchedulerFlushesBeforeLazyStart             bool
+	SchedulerWakesOnEmptyOrEarlierHead          bool
+	DeliverEnforcesQueueCapAndNotifiesReadable  bool
+	SchedulerSelectsWithoutDefaultSpin          bool
+	NetCloseAndSchedulerExitCleanly             bool
+	PacketReadFromSnapshotsUnderMuAndFlushesDue bool
 }
 
 func (f extractedFacts) renderTLA() string {
@@ -66,6 +72,12 @@ HalfClosePreservesAndResetDiscards == %s
 FaultCloseClosesGateChannels == %s
 PartitionGatesPeerObservations == %s
 StreamTeardownUnregistersFromNet == %s
+SchedulerFlushesBeforeLazyStart == %s
+SchedulerWakesOnEmptyOrEarlierHead == %s
+DeliverEnforcesQueueCapAndNotifiesReadable == %s
+SchedulerSelectsWithoutDefaultSpin == %s
+NetCloseAndSchedulerExitCleanly == %s
+PacketReadFromSnapshotsUnderMuAndFlushesDue == %s
 ====
 `,
 		b(f.LockHalvesOrdersByHalfOrder),
@@ -76,6 +88,12 @@ StreamTeardownUnregistersFromNet == %s
 		b(f.FaultCloseClosesGateChannels),
 		b(f.PartitionGatesPeerObservations),
 		b(f.StreamTeardownUnregistersFromNet),
+		b(f.SchedulerFlushesBeforeLazyStart),
+		b(f.SchedulerWakesOnEmptyOrEarlierHead),
+		b(f.DeliverEnforcesQueueCapAndNotifiesReadable),
+		b(f.SchedulerSelectsWithoutDefaultSpin),
+		b(f.NetCloseAndSchedulerExitCleanly),
+		b(f.PacketReadFromSnapshotsUnderMuAndFlushesDue),
 	)
 }
 
@@ -105,14 +123,20 @@ func run() int {
 		return failf("extract Go AST facts: %v", err)
 	}
 	fmt.Printf("Extracted Go AST facts:\n")
-	fmt.Printf("  LockHalvesOrdersByHalfOrder          = %v\n", facts.LockHalvesOrdersByHalfOrder)
-	fmt.Printf("  CloseTrackerFiresOutsideHalfMu       = %v\n", facts.CloseTrackerFiresOutsideHalfMu)
-	fmt.Printf("  BlockedWaitOmitsPeerCloseAndReadable = %v\n", facts.BlockedWaitOmitsPeerCloseAndReadable)
-	fmt.Printf("  UnblockNotifiesReadAndWriteWake      = %v\n", facts.UnblockNotifiesReadAndWriteWake)
-	fmt.Printf("  HalfClosePreservesAndResetDiscards   = %v\n", facts.HalfClosePreservesAndResetDiscards)
-	fmt.Printf("  FaultCloseClosesGateChannels         = %v\n", facts.FaultCloseClosesGateChannels)
-	fmt.Printf("  PartitionGatesPeerObservations       = %v\n", facts.PartitionGatesPeerObservations)
-	fmt.Printf("  StreamTeardownUnregistersFromNet     = %v\n", facts.StreamTeardownUnregistersFromNet)
+	fmt.Printf("  LockHalvesOrdersByHalfOrder                   = %v\n", facts.LockHalvesOrdersByHalfOrder)
+	fmt.Printf("  CloseTrackerFiresOutsideHalfMu                = %v\n", facts.CloseTrackerFiresOutsideHalfMu)
+	fmt.Printf("  BlockedWaitOmitsPeerCloseAndReadable          = %v\n", facts.BlockedWaitOmitsPeerCloseAndReadable)
+	fmt.Printf("  UnblockNotifiesReadAndWriteWake               = %v\n", facts.UnblockNotifiesReadAndWriteWake)
+	fmt.Printf("  HalfClosePreservesAndResetDiscards            = %v\n", facts.HalfClosePreservesAndResetDiscards)
+	fmt.Printf("  FaultCloseClosesGateChannels                  = %v\n", facts.FaultCloseClosesGateChannels)
+	fmt.Printf("  PartitionGatesPeerObservations                = %v\n", facts.PartitionGatesPeerObservations)
+	fmt.Printf("  StreamTeardownUnregistersFromNet              = %v\n", facts.StreamTeardownUnregistersFromNet)
+	fmt.Printf("  SchedulerFlushesBeforeLazyStart               = %v\n", facts.SchedulerFlushesBeforeLazyStart)
+	fmt.Printf("  SchedulerWakesOnEmptyOrEarlierHead            = %v\n", facts.SchedulerWakesOnEmptyOrEarlierHead)
+	fmt.Printf("  DeliverEnforcesQueueCapAndNotifiesReadable    = %v\n", facts.DeliverEnforcesQueueCapAndNotifiesReadable)
+	fmt.Printf("  SchedulerSelectsWithoutDefaultSpin            = %v\n", facts.SchedulerSelectsWithoutDefaultSpin)
+	fmt.Printf("  NetCloseAndSchedulerExitCleanly               = %v\n", facts.NetCloseAndSchedulerExitCleanly)
+	fmt.Printf("  PacketReadFromSnapshotsUnderMuAndFlushesDue   = %v\n", facts.PacketReadFromSnapshotsUnderMuAndFlushesDue)
 
 	stageDir := *exportDir
 	cleanup := func() {}
@@ -146,6 +170,11 @@ func run() int {
 		"WiretestThorough.cfg",
 		"WiretestChart.cfg",
 		"WiretestView.mjs",
+		"WiretestScheduler.tla",
+		"WiretestScheduler.cfg",
+		"WiretestSchedulerThorough.cfg",
+		"WiretestSchedulerChart.cfg",
+		"WiretestSchedulerView.mjs",
 	} {
 		src := filepath.Join(modelDir, name)
 		data, err := os.ReadFile(src)
@@ -169,30 +198,16 @@ func run() int {
 		return failf("resolve tla2tools.jar: %v", err)
 	}
 
-	cfgName := "WiretestSync.cfg"
+	syncCfg := "WiretestSync.cfg"
+	schedCfg := "WiretestScheduler.cfg"
 	if *thorough {
-		cfgName = "WiretestThorough.cfg"
+		syncCfg = "WiretestThorough.cfg"
+		schedCfg = "WiretestSchedulerThorough.cfg"
 	}
 
-	start := time.Now()
-	cmd := exec.Command(
-		"java",
-		"-XX:+UseParallelGC",
-		"-cp", jarPath,
-		"tlc2.TLC",
-		"-workers", strconv.Itoa(*workers),
-		"-cleanup",
-		"-config", cfgName,
-		"WiretestSync.tla",
-	)
-	cmd.Dir = stageDir
-	var out bytes.Buffer
-	cmd.Stdout = &out
-	cmd.Stderr = &out
-	runErr := cmd.Run()
-	elapsed := time.Since(start).Round(10 * time.Millisecond)
-
-	if !reportTLCResult(cfgName, elapsed, out.String(), runErr) {
+	syncOK := runTLCSpec(jarPath, stageDir, *workers, "WiretestSync.tla", syncCfg)
+	schedOK := runTLCSpec(jarPath, stageDir, *workers, "WiretestScheduler.tla", schedCfg)
+	if !syncOK || !schedOK {
 		return 1
 	}
 	if *strictDrift && driftReport != "" {
@@ -257,7 +272,7 @@ func checkCoveredDigests(repoRoot, skillDir string, strict bool) (string, error)
 	if len(skillMissing) > 0 {
 		fmt.Fprintf(&b, "  SKILL.md missing pinned SHA-256 digest for: %s\n", strings.Join(skillMissing, ", "))
 	}
-	fmt.Fprintf(&b, "  Confirm WiretestSync.tla describes every modified path, rerun --thorough,\n")
+	fmt.Fprintf(&b, "  Confirm WiretestSync.tla and WiretestScheduler.tla describe every modified path, rerun --thorough,\n")
 	fmt.Fprintf(&b, "  and update the pinned digests in both scripts/check.go and SKILL.md:\n")
 	for _, cf := range current {
 		fmt.Fprintf(&b, "    %s: %s\n", cf.path, cf.sha256)
@@ -346,6 +361,31 @@ func verifySHA256(path, wantHex string) (bool, error) {
 	return hex.EncodeToString(h.Sum(nil)) == wantHex, nil
 }
 
+func runTLCSpec(jarPath, stageDir string, workers int, specName, cfgName string) bool {
+	metaDir := filepath.Join(stageDir, ".tlc-"+strings.TrimSuffix(specName, ".tla"))
+	defer func() { _ = os.RemoveAll(metaDir) }()
+
+	start := time.Now()
+	cmd := exec.Command(
+		"java",
+		"-XX:+UseParallelGC",
+		"-cp", jarPath,
+		"tlc2.TLC",
+		"-workers", strconv.Itoa(workers),
+		"-metadir", metaDir,
+		"-cleanup",
+		"-config", cfgName,
+		specName,
+	)
+	cmd.Dir = stageDir
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &out
+	runErr := cmd.Run()
+	elapsed := time.Since(start).Round(10 * time.Millisecond)
+	return reportTLCResult(cfgName, elapsed, out.String(), runErr)
+}
+
 func reportTLCResult(cfgName string, elapsed time.Duration, raw string, runErr error) bool {
 	lines := strings.Split(raw, "\n")
 	var statsLine string
@@ -401,14 +441,20 @@ func extractCodeFacts(repoRoot string) (extractedFacts, error) {
 	}
 
 	return extractedFacts{
-		LockHalvesOrdersByHalfOrder:          checkLockHalvesOrder(pipeFile),
-		CloseTrackerFiresOutsideHalfMu:       checkCloseTrackerOutsideHalfMu(pipeFile, netFile),
-		BlockedWaitOmitsPeerCloseAndReadable: checkBlockedWaitOmitsPeerChans(pipeFile),
-		UnblockNotifiesReadAndWriteWake:      checkUnblockNotifiesWakes(pipeFile, netFile),
-		HalfClosePreservesAndResetDiscards:   checkHalfCloseAndReset(pipeFile),
-		FaultCloseClosesGateChannels:         checkFaultCloseGateChans(faultFile),
-		PartitionGatesPeerObservations:       checkPartitionGatesPeerObs(pipeFile, netFile),
-		StreamTeardownUnregistersFromNet:     checkStreamTeardownRegistry(pipeFile, netFile),
+		LockHalvesOrdersByHalfOrder:                 checkLockHalvesOrder(pipeFile),
+		CloseTrackerFiresOutsideHalfMu:              checkCloseTrackerOutsideHalfMu(pipeFile, netFile),
+		BlockedWaitOmitsPeerCloseAndReadable:        checkBlockedWaitOmitsPeerChans(pipeFile),
+		UnblockNotifiesReadAndWriteWake:             checkUnblockNotifiesWakes(pipeFile, netFile),
+		HalfClosePreservesAndResetDiscards:          checkHalfCloseAndReset(pipeFile),
+		FaultCloseClosesGateChannels:                checkFaultCloseGateChans(faultFile),
+		PartitionGatesPeerObservations:              checkPartitionGatesPeerObs(pipeFile, netFile),
+		StreamTeardownUnregistersFromNet:            checkStreamTeardownRegistry(pipeFile, netFile),
+		SchedulerFlushesBeforeLazyStart:             checkSchedulerFlushesBeforeLazyStart(netFile),
+		SchedulerWakesOnEmptyOrEarlierHead:          checkSchedulerWakesOnEmptyOrEarlierHead(netFile),
+		DeliverEnforcesQueueCapAndNotifiesReadable:  checkDeliverEnforcesQueueCapAndReadable(netFile),
+		SchedulerSelectsWithoutDefaultSpin:          checkSchedulerSelectsWithoutDefaultSpin(netFile),
+		NetCloseAndSchedulerExitCleanly:             checkNetCloseAndSchedulerExitCleanly(netFile),
+		PacketReadFromSnapshotsUnderMuAndFlushesDue: checkPacketReadFromSnapshotsAndFlushes(netFile),
 	}, nil
 }
 
@@ -1587,6 +1633,929 @@ func blockReturnsSelector(b *ast.BlockStmt, pkgIdent, selName string) bool {
 func exprMentionsSelector(e ast.Expr, selName string) bool {
 	found := false
 	ast.Inspect(e, func(n ast.Node) bool {
+		if sel, ok := n.(*ast.SelectorExpr); ok && sel.Sel.Name == selName {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
+}
+
+func checkSchedulerFlushesBeforeLazyStart(netFile *ast.File) bool {
+	writeToFn := findMethod(netFile, "PacketEndpoint", "WriteTo")
+	flushFn := findMethod(netFile, "Net", "flushDueLocked")
+	if writeToFn == nil || writeToFn.Body == nil || blockHasDeferUnlock(writeToFn.Body) {
+		return false
+	}
+	if flushFn == nil || flushFn.Body == nil || !nodeCallsSelector(flushFn.Body, "heap", "Pop") || !blockCallsMethod(flushFn.Body, "deliverLocked") {
+		return false
+	}
+
+	lockIdx := -1
+	firstPushIdx := -1
+	lastPushIdx := -1
+	flushIdx := -1
+	lazyIfIdx := -1
+	unlockIdx := -1
+
+	for i, stmt := range writeToFn.Body.List {
+		if stmtHasHeapPushField(stmt, "inflight") {
+			if firstPushIdx < 0 {
+				firstPushIdx = i
+			}
+			lastPushIdx = i
+		}
+		if lockIdx < 0 && isTopLevelSelectorCall(stmt, "mu", "Lock") {
+			lockIdx = i
+			continue
+		}
+		if lockIdx >= 0 && flushIdx < 0 && isTopLevelMethodCall(stmt, "flushDueLocked") {
+			flushIdx = i
+			continue
+		}
+		if ifs, ok := stmt.(*ast.IfStmt); ok && lazyIfIdx < 0 && isLenFieldGreaterZero(ifs.Cond, "inflight") {
+			if checkLazySchedulerStartOnly(ifs.Body) {
+				lazyIfIdx = i
+			}
+			continue
+		}
+		if lazyIfIdx >= 0 && unlockIdx < 0 && isTopLevelSelectorCall(stmt, "mu", "Unlock") {
+			unlockIdx = i
+		}
+	}
+
+	return lockIdx >= 0 &&
+		firstPushIdx > lockIdx &&
+		lastPushIdx >= firstPushIdx &&
+		flushIdx > lastPushIdx &&
+		lazyIfIdx > flushIdx &&
+		unlockIdx > lazyIfIdx
+}
+
+func checkLazySchedulerStartOnly(b *ast.BlockStmt) bool {
+	if b == nil {
+		return false
+	}
+	for _, stmt := range b.List {
+		innerIf, ok := stmt.(*ast.IfStmt)
+		if !ok || !isNegatedFieldExpr(innerIf.Cond, "schedStarted") || innerIf.Body == nil {
+			continue
+		}
+		startedIdx := -1
+		wgAddIdx := -1
+		goIdx := -1
+		for i, s := range innerIf.Body.List {
+			if startedIdx < 0 && stmtAssignsFieldBool(s, "schedStarted", true) {
+				startedIdx = i
+			}
+			if wgAddIdx < 0 && stmtCallsSelectorIntArg(s, "wg", "Add", 1) {
+				wgAddIdx = i
+			}
+			if goIdx < 0 && isGoMethodStmt(s, "runScheduler") {
+				goIdx = i
+			}
+		}
+		return startedIdx >= 0 && wgAddIdx >= 0 && goIdx > wgAddIdx
+	}
+	return false
+}
+
+func checkSchedulerWakesOnEmptyOrEarlierHead(netFile *ast.File) bool {
+	writeToFn := findMethod(netFile, "PacketEndpoint", "WriteTo")
+	if writeToFn == nil || writeToFn.Body == nil || blockHasDeferUnlock(writeToFn.Body) {
+		return false
+	}
+	lockIdx := -1
+	hadHeadIdx := -1
+	prevHeadIfIdx := -1
+	firstPushIdx := -1
+	lastPushIdx := -1
+	wakeIfIdx := -1
+	unlockIdx := -1
+
+	for i, stmt := range writeToFn.Body.List {
+		if stmtHasHeapPushField(stmt, "inflight") {
+			if firstPushIdx < 0 {
+				firstPushIdx = i
+			}
+			lastPushIdx = i
+		}
+		if lockIdx < 0 && isTopLevelSelectorCall(stmt, "mu", "Lock") {
+			lockIdx = i
+			continue
+		}
+		if lockIdx >= 0 && hadHeadIdx < 0 && assignsIdentLenFieldGreaterZero(stmt, "hadHead", "inflight") {
+			hadHeadIdx = i
+			continue
+		}
+		if hadHeadIdx >= 0 && prevHeadIfIdx < 0 && isPrevHeadCaptureIf(stmt) {
+			prevHeadIfIdx = i
+			continue
+		}
+		if ifs, ok := stmt.(*ast.IfStmt); ok && prevHeadIfIdx >= 0 && wakeIfIdx < 0 && isLenFieldGreaterZero(ifs.Cond, "inflight") {
+			if checkLazySchedulerWakeOnly(ifs.Body) {
+				wakeIfIdx = i
+			}
+			continue
+		}
+		if wakeIfIdx >= 0 && unlockIdx < 0 && isTopLevelSelectorCall(stmt, "mu", "Unlock") {
+			unlockIdx = i
+		}
+	}
+
+	return lockIdx >= 0 &&
+		hadHeadIdx > lockIdx &&
+		prevHeadIfIdx > hadHeadIdx &&
+		firstPushIdx > prevHeadIfIdx &&
+		lastPushIdx >= firstPushIdx &&
+		wakeIfIdx > lastPushIdx &&
+		unlockIdx > wakeIfIdx
+}
+
+func checkLazySchedulerWakeOnly(b *ast.BlockStmt) bool {
+	if b == nil {
+		return false
+	}
+	for _, stmt := range b.List {
+		innerIf, ok := stmt.(*ast.IfStmt)
+		if !ok || !isNegatedFieldExpr(innerIf.Cond, "schedStarted") {
+			continue
+		}
+		elseIf, ok := innerIf.Else.(*ast.IfStmt)
+		if !ok || elseIf.Body == nil || !isNotHadHeadOrDeliverAtBefore(elseIf.Cond) {
+			return false
+		}
+		return blockNotifiesChanField(elseIf.Body, "schedWake")
+	}
+	return false
+}
+
+func checkDeliverEnforcesQueueCapAndReadable(netFile *ast.File) bool {
+	deliverFn := findMethod(netFile, "Net", "deliverLocked")
+	return checkDeliverLockedBoundsAndReadable(deliverFn)
+}
+
+func checkDeliverLockedBoundsAndReadable(fn *ast.FuncDecl) bool {
+	if fn == nil || fn.Body == nil {
+		return false
+	}
+	closedIfIdx := -1
+	capIfIdx := -1
+	appendIdx := -1
+	notifyIdx := -1
+	for i, stmt := range fn.Body.List {
+		if ifs, ok := stmt.(*ast.IfStmt); ok {
+			if closedIfIdx < 0 && ifs.Else == nil && isNotOkOrDstClosed(ifs.Cond) && blockHasReturn(ifs.Body) {
+				closedIfIdx = i
+				continue
+			}
+			if closedIfIdx >= 0 && capIfIdx < 0 && ifs.Else == nil && isLenFieldGeqIdent(ifs.Cond, "queue", "qCap") && blockHasReturn(ifs.Body) {
+				capIfIdx = i
+				continue
+			}
+		}
+		if capIfIdx >= 0 && appendIdx < 0 && stmtAppendsField(stmt, "queue") {
+			appendIdx = i
+		}
+		if appendIdx >= 0 && notifyIdx < 0 && stmtNotifiesChanField(stmt, "readable") {
+			notifyIdx = i
+		}
+	}
+	return closedIfIdx >= 0 && capIfIdx > closedIfIdx && appendIdx > capIfIdx && notifyIdx > appendIdx
+}
+
+func checkSchedulerSelectsWithoutDefaultSpin(netFile *ast.File) bool {
+	return checkSchedulerLoopShape(netFile, false)
+}
+
+func checkSchedulerSelectsCloseExit(netFile *ast.File) bool {
+	return checkSchedulerLoopShape(netFile, true)
+}
+
+func checkSchedulerLoopShape(netFile *ast.File, checkCloseExit bool) bool {
+	fn := findMethod(netFile, "Net", "runScheduler")
+	if fn == nil || fn.Body == nil || blockHasDeferUnlock(fn.Body) {
+		return false
+	}
+	deferDoneIdx := -1
+	forIdx := -1
+	var loop *ast.ForStmt
+	for i, stmt := range fn.Body.List {
+		if deferDoneIdx < 0 && isDeferSelectorCall(stmt, "wg", "Done") {
+			deferDoneIdx = i
+		}
+		if fs, ok := stmt.(*ast.ForStmt); ok && forIdx < 0 {
+			forIdx = i
+			loop = fs
+		}
+	}
+	if loop == nil || loop.Body == nil {
+		return false
+	}
+	if checkCloseExit && (deferDoneIdx < 0 || forIdx <= deferDoneIdx) {
+		return false
+	}
+
+	lockIdx := -1
+	closedIfIdx := -1
+	flushIdx := -1
+	emptyIfIdx := -1
+	wakeSnapIdx := -1
+	closeSnapIdx := -1
+	unlockIdx := -1
+	timerIdx := -1
+	selectIdx := -1
+
+	for i, stmt := range loop.Body.List {
+		if lockIdx < 0 && isTopLevelSelectorCall(stmt, "mu", "Lock") {
+			lockIdx = i
+			continue
+		}
+		if ifs, ok := stmt.(*ast.IfStmt); ok && lockIdx >= 0 && closedIfIdx < 0 {
+			if isFieldSelectorExpr(ifs.Cond, "closed") && blockUnlocksMuAndReturns(ifs.Body) {
+				closedIfIdx = i
+			}
+			continue
+		}
+		if lockIdx >= 0 && flushIdx < 0 && isTopLevelMethodCall(stmt, "flushDueLocked") {
+			flushIdx = i
+			continue
+		}
+		if ifs, ok := stmt.(*ast.IfStmt); ok && flushIdx >= 0 && emptyIfIdx < 0 && isLenFieldEqZero(ifs.Cond, "inflight") {
+			if checkIdleSchedulerBranch(ifs.Body, checkCloseExit) {
+				emptyIfIdx = i
+			}
+			continue
+		}
+		if emptyIfIdx >= 0 {
+			if wakeSnapIdx < 0 && assignsIdentFromField(stmt, "wake", "schedWake") {
+				wakeSnapIdx = i
+			}
+			if closeSnapIdx < 0 && assignsIdentFromField(stmt, "closedCh", "closedCh") {
+				closeSnapIdx = i
+			}
+			if unlockIdx < 0 && isTopLevelSelectorCall(stmt, "mu", "Unlock") {
+				unlockIdx = i
+			}
+			if timerIdx < 0 && assignsIdentPkgCall(stmt, "timer", "time", "NewTimer") {
+				timerIdx = i
+			}
+			if sel, ok := stmt.(*ast.SelectStmt); ok && selectIdx < 0 {
+				if checkTimerSchedulerSelect(sel, checkCloseExit) {
+					selectIdx = i
+				}
+			}
+		}
+	}
+
+	if checkCloseExit && (closedIfIdx <= lockIdx || flushIdx <= closedIfIdx || closeSnapIdx <= emptyIfIdx || unlockIdx <= closeSnapIdx) {
+		return false
+	}
+	return lockIdx >= 0 &&
+		flushIdx > lockIdx &&
+		emptyIfIdx > flushIdx &&
+		wakeSnapIdx > emptyIfIdx &&
+		unlockIdx > wakeSnapIdx &&
+		timerIdx > emptyIfIdx &&
+		selectIdx > unlockIdx &&
+		selectIdx > timerIdx
+}
+
+func checkIdleSchedulerBranch(b *ast.BlockStmt, checkCloseExit bool) bool {
+	if b == nil {
+		return false
+	}
+	wakeIdx := -1
+	closeIdx := -1
+	unlockIdx := -1
+	selectIdx := -1
+	for i, stmt := range b.List {
+		if wakeIdx < 0 && assignsIdentFromField(stmt, "wake", "schedWake") {
+			wakeIdx = i
+		}
+		if closeIdx < 0 && assignsIdentFromField(stmt, "closedCh", "closedCh") {
+			closeIdx = i
+		}
+		if unlockIdx < 0 && isTopLevelSelectorCall(stmt, "mu", "Unlock") {
+			unlockIdx = i
+		}
+		if sel, ok := stmt.(*ast.SelectStmt); ok && selectIdx < 0 {
+			if checkIdleSchedulerSelect(sel, checkCloseExit) {
+				selectIdx = i
+			}
+		}
+	}
+	if checkCloseExit && (closeIdx < 0 || unlockIdx <= closeIdx) {
+		return false
+	}
+	return wakeIdx >= 0 && unlockIdx > wakeIdx && selectIdx > unlockIdx
+}
+
+func checkIdleSchedulerSelect(sel *ast.SelectStmt, checkCloseExit bool) bool {
+	if sel == nil || sel.Body == nil || len(sel.Body.List) == 0 {
+		return false
+	}
+	hasWake := false
+	hasCloseReturn := false
+	for _, s := range sel.Body.List {
+		cc, ok := s.(*ast.CommClause)
+		if !ok {
+			return false
+		}
+		if !checkCloseExit && cc.Comm == nil {
+			return false
+		}
+		if cc.Comm != nil && isRecvIdentStmt(cc.Comm, "wake") {
+			hasWake = true
+		}
+		if cc.Comm != nil && isRecvIdentStmt(cc.Comm, "closedCh") && stmtSliceHasReturn(cc.Body) {
+			hasCloseReturn = true
+		}
+	}
+	if checkCloseExit {
+		return hasCloseReturn
+	}
+	return hasWake
+}
+
+func checkTimerSchedulerSelect(sel *ast.SelectStmt, checkCloseExit bool) bool {
+	if sel == nil || sel.Body == nil || len(sel.Body.List) == 0 {
+		return false
+	}
+	hasTimer := false
+	hasWakeStop := false
+	hasCloseStopReturn := false
+	for _, s := range sel.Body.List {
+		cc, ok := s.(*ast.CommClause)
+		if !ok {
+			return false
+		}
+		if !checkCloseExit && cc.Comm == nil {
+			return false
+		}
+		if cc.Comm != nil && isRecvSelectorStmt(cc.Comm, "timer", "C") {
+			hasTimer = true
+		}
+		if cc.Comm != nil && isRecvIdentStmt(cc.Comm, "wake") && stmtSliceCallsSelector(cc.Body, "timer", "Stop") {
+			hasWakeStop = true
+		}
+		if cc.Comm != nil && isRecvIdentStmt(cc.Comm, "closedCh") && stmtSliceCallsStopBeforeReturn(cc.Body, "timer") {
+			hasCloseStopReturn = true
+		}
+	}
+	if checkCloseExit {
+		return hasCloseStopReturn
+	}
+	return hasTimer && hasWakeStop
+}
+
+func netCloseLockedRegion(closeFn *ast.FuncDecl) (*ast.BlockStmt, int, int) {
+	if closeFn == nil || closeFn.Body == nil || blockHasDeferUnlock(closeFn.Body) {
+		return nil, -1, -1
+	}
+	lockIdx := -1
+	unlockIdx := -1
+	for i, stmt := range closeFn.Body.List {
+		if lockIdx < 0 && isTopLevelSelectorCall(stmt, "mu", "Lock") {
+			lockIdx = i
+			continue
+		}
+		if lockIdx >= 0 && unlockIdx < 0 && isTopLevelSelectorCall(stmt, "mu", "Unlock") {
+			unlockIdx = i
+			break
+		}
+	}
+	if lockIdx < 0 || unlockIdx <= lockIdx {
+		return nil, -1, -1
+	}
+	return &ast.BlockStmt{List: closeFn.Body.List[lockIdx+1 : unlockIdx]}, lockIdx, unlockIdx
+}
+
+func checkNetCloseAndSchedulerExitCleanly(netFile *ast.File) bool {
+	if !checkSchedulerSelectsCloseExit(netFile) {
+		return false
+	}
+	closeFn := findMethod(netFile, "Net", "Close")
+	lockedRegion, _, unlockIdx := netCloseLockedRegion(closeFn)
+	if lockedRegion == nil {
+		return false
+	}
+
+	wgWaitIdx := -1
+	for i := unlockIdx + 1; i < len(closeFn.Body.List); i++ {
+		if isTopLevelSelectorCall(closeFn.Body.List[i], "wg", "Wait") {
+			wgWaitIdx = i
+		}
+	}
+	if wgWaitIdx <= unlockIdx {
+		return false
+	}
+	for i := 0; i <= unlockIdx; i++ {
+		if nodeCallsSelector(closeFn.Body.List[i], "wg", "Wait") {
+			return false
+		}
+	}
+
+	return blockAssignsFieldBool(lockedRegion, "closed", true) &&
+		blockClosesChanField(lockedRegion, "closedCh")
+}
+
+func checkPacketReadFromSnapshotsAndFlushes(netFile *ast.File) bool {
+	readFromFn := findMethod(netFile, "PacketEndpoint", "ReadFrom")
+	tryReadFn := findMethod(netFile, "PacketEndpoint", "TryReadFrom")
+	setDlFn := findMethod(netFile, "PacketEndpoint", "SetDeadline")
+	setReadDlFn := findMethod(netFile, "PacketEndpoint", "SetReadDeadline")
+	epCloseFn := findMethod(netFile, "PacketEndpoint", "Close")
+	epCloseLockedFn := findMethod(netFile, "PacketEndpoint", "closeLocked")
+	netCloseFn := findMethod(netFile, "Net", "Close")
+	if readFromFn == nil || readFromFn.Body == nil || blockHasDeferUnlock(readFromFn.Body) {
+		return false
+	}
+	if tryReadFn == nil || tryReadFn.Body == nil || !callsMethodUnderMu(tryReadFn.Body, "flushDueLocked") {
+		return false
+	}
+	if !checkSetReadDeadlineNotifiesUnderMu(setDlFn) || !checkSetReadDeadlineNotifiesUnderMu(setReadDlFn) {
+		return false
+	}
+	if epCloseFn == nil || epCloseFn.Body == nil || blockHasDeferUnlock(epCloseFn.Body) || !callsMethodUnderMu(epCloseFn.Body, "closeLocked") {
+		return false
+	}
+	if epCloseLockedFn == nil || epCloseLockedFn.Body == nil ||
+		!blockAssignsFieldBool(epCloseLockedFn.Body, "closed", true) ||
+		!blockAssignsFieldIdent(epCloseLockedFn.Body, "queue", "nil") ||
+		!blockClosesChanField(epCloseLockedFn.Body, "closedCh") ||
+		!stmtCallsBuiltinOnField(epCloseLockedFn.Body, "delete", "udpEndpoints") {
+		return false
+	}
+	netLocked, _, _ := netCloseLockedRegion(netCloseFn)
+	if netLocked == nil ||
+		!blockAssignsFieldIdent(netLocked, "inflight", "nil") ||
+		!nodeMentionsSelector(netLocked, "udpEndpoints") ||
+		!blockCallsMethod(netLocked, "closeLocked") {
+		return false
+	}
+
+	loop := findFirstForLoop(readFromFn)
+	if loop == nil || loop.Body == nil || blockHasDeferUnlock(loop.Body) {
+		return false
+	}
+
+	lockIdx := -1
+	closedIfIdx := -1
+	dlIfIdx := -1
+	flushIdx := -1
+	queueIfIdx := -1
+	snapDlIdx := -1
+	snapReadableIdx := -1
+	snapWakeIdx := -1
+	snapClosedIdx := -1
+	snapNetClosedIdx := -1
+	unlockIdx := -1
+	waitIdx := -1
+	var waitCall *ast.CallExpr
+
+	for i, stmt := range loop.Body.List {
+		if lockIdx < 0 && isTopLevelSelectorCall(stmt, "mu", "Lock") {
+			lockIdx = i
+			continue
+		}
+		if ifs, ok := stmt.(*ast.IfStmt); ok && lockIdx >= 0 {
+			if closedIfIdx < 0 && isOrOfClosedFields(ifs.Cond) && blockUnlocksMuAndReturns(ifs.Body) {
+				closedIfIdx = i
+				continue
+			}
+			if closedIfIdx >= 0 && dlIfIdx < 0 && exprMentionsSelector(ifs.Cond, "readDeadline") && blockUnlocksMuAndReturns(ifs.Body) {
+				dlIfIdx = i
+				continue
+			}
+			if flushIdx >= 0 && queueIfIdx < 0 && isLenFieldGreaterZero(ifs.Cond, "queue") && blockUnlocksMuAndReturns(ifs.Body) {
+				queueIfIdx = i
+				continue
+			}
+		}
+		if dlIfIdx >= 0 && flushIdx < 0 && isTopLevelMethodCall(stmt, "flushDueLocked") {
+			flushIdx = i
+			continue
+		}
+		if queueIfIdx >= 0 {
+			if snapDlIdx < 0 && assignsIdentFromReceiverField(stmt, "dl", "e", "readDeadline") {
+				snapDlIdx = i
+			}
+			if snapReadableIdx < 0 && assignsIdentFromReceiverField(stmt, "readable", "e", "readable") {
+				snapReadableIdx = i
+			}
+			if snapWakeIdx < 0 && assignsIdentFromReceiverField(stmt, "wake", "e", "readWake") {
+				snapWakeIdx = i
+			}
+			if snapClosedIdx < 0 && assignsIdentFromReceiverField(stmt, "closedCh", "e", "closedCh") {
+				snapClosedIdx = i
+			}
+			if snapNetClosedIdx < 0 && assignsIdentFromReceiverField(stmt, "netClosed", "vn", "closedCh") {
+				snapNetClosedIdx = i
+			}
+			if unlockIdx < 0 && isTopLevelSelectorCall(stmt, "mu", "Unlock") {
+				unlockIdx = i
+			}
+			if call := findFuncCallInStmt(stmt, "waitDeadline"); call != nil && waitIdx < 0 {
+				waitIdx = i
+				waitCall = call
+			}
+		}
+	}
+
+	if lockIdx < 0 || closedIfIdx <= lockIdx || dlIfIdx <= closedIfIdx || flushIdx <= dlIfIdx || queueIfIdx <= flushIdx {
+		return false
+	}
+	for _, sIdx := range []int{snapDlIdx, snapReadableIdx, snapWakeIdx, snapClosedIdx, snapNetClosedIdx} {
+		if sIdx <= queueIfIdx || unlockIdx <= sIdx {
+			return false
+		}
+	}
+	if waitIdx <= unlockIdx || waitCall == nil || len(waitCall.Args) != 5 {
+		return false
+	}
+	wantArgs := []string{"dl", "closedCh", "netClosed", "readable", "wake"}
+	for idx, want := range wantArgs {
+		id, ok := waitCall.Args[idx].(*ast.Ident)
+		if !ok || id.Name != want {
+			return false
+		}
+	}
+	for i := unlockIdx; i < waitIdx; i++ {
+		for _, v := range wantArgs {
+			if stmtAssignsIdent(loop.Body.List[i], v) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func checkSetReadDeadlineNotifiesUnderMu(fn *ast.FuncDecl) bool {
+	if fn == nil || fn.Body == nil || blockHasDeferUnlock(fn.Body) {
+		return false
+	}
+	lockIdx := -1
+	assignIdx := -1
+	notifyIdx := -1
+	unlockIdx := -1
+	for i, stmt := range fn.Body.List {
+		if lockIdx < 0 && isTopLevelSelectorCall(stmt, "mu", "Lock") {
+			lockIdx = i
+		}
+		if lockIdx >= 0 && assignIdx < 0 && stmtAssignsSelectorField(stmt, "readDeadline") {
+			assignIdx = i
+		}
+		if assignIdx >= 0 && notifyIdx < 0 && stmtNotifiesChanField(stmt, "readWake") {
+			notifyIdx = i
+		}
+		if lockIdx >= 0 && unlockIdx < 0 && isTopLevelSelectorCall(stmt, "mu", "Unlock") {
+			unlockIdx = i
+		}
+	}
+	return lockIdx >= 0 && assignIdx > lockIdx && notifyIdx > assignIdx && unlockIdx > notifyIdx
+}
+
+func isTopLevelMethodCall(stmt ast.Stmt, method string) bool {
+	es, ok := stmt.(*ast.ExprStmt)
+	if !ok {
+		return false
+	}
+	call, ok := es.X.(*ast.CallExpr)
+	if !ok {
+		return false
+	}
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	return ok && sel.Sel.Name == method
+}
+
+func isDeferSelectorCall(stmt ast.Stmt, field, method string) bool {
+	ds, ok := stmt.(*ast.DeferStmt)
+	return ok && isSelectorCall(ds.Call, field, method)
+}
+
+func isGoMethodStmt(stmt ast.Stmt, method string) bool {
+	gs, ok := stmt.(*ast.GoStmt)
+	if !ok {
+		return false
+	}
+	sel, ok := gs.Call.Fun.(*ast.SelectorExpr)
+	return ok && sel.Sel.Name == method
+}
+
+func isFieldSelectorExpr(e ast.Expr, field string) bool {
+	sel, ok := e.(*ast.SelectorExpr)
+	return ok && sel.Sel.Name == field
+}
+
+func isLenFieldCall(e ast.Expr, field string) bool {
+	call, ok := e.(*ast.CallExpr)
+	if !ok || len(call.Args) != 1 {
+		return false
+	}
+	id, ok := call.Fun.(*ast.Ident)
+	if !ok || id.Name != "len" {
+		return false
+	}
+	return isFieldSelectorExpr(call.Args[0], field)
+}
+
+func isLenFieldGreaterZero(e ast.Expr, field string) bool {
+	bin, ok := e.(*ast.BinaryExpr)
+	if !ok || bin.Op != token.GTR {
+		return false
+	}
+	lit, ok := bin.Y.(*ast.BasicLit)
+	return ok && lit.Kind == token.INT && lit.Value == "0" && isLenFieldCall(bin.X, field)
+}
+
+func isLenFieldEqZero(e ast.Expr, field string) bool {
+	bin, ok := e.(*ast.BinaryExpr)
+	if !ok || bin.Op != token.EQL {
+		return false
+	}
+	lit, ok := bin.Y.(*ast.BasicLit)
+	return ok && lit.Kind == token.INT && lit.Value == "0" && isLenFieldCall(bin.X, field)
+}
+
+func isLenFieldGeqIdent(e ast.Expr, field, ident string) bool {
+	bin, ok := e.(*ast.BinaryExpr)
+	if !ok || bin.Op != token.GEQ {
+		return false
+	}
+	id, ok := bin.Y.(*ast.Ident)
+	return ok && id.Name == ident && isLenFieldCall(bin.X, field)
+}
+
+func assignsIdentLenFieldGreaterZero(stmt ast.Stmt, lhsIdent, field string) bool {
+	as, ok := stmt.(*ast.AssignStmt)
+	if !ok || len(as.Lhs) != 1 || len(as.Rhs) != 1 {
+		return false
+	}
+	id, ok := as.Lhs[0].(*ast.Ident)
+	return ok && id.Name == lhsIdent && isLenFieldGreaterZero(as.Rhs[0], field)
+}
+
+func isPrevHeadCaptureIf(stmt ast.Stmt) bool {
+	ifs, ok := stmt.(*ast.IfStmt)
+	if !ok || ifs.Body == nil {
+		return false
+	}
+	condID, ok := ifs.Cond.(*ast.Ident)
+	if !ok || condID.Name != "hadHead" {
+		return false
+	}
+	for _, s := range ifs.Body.List {
+		as, ok := s.(*ast.AssignStmt)
+		if !ok || len(as.Lhs) != 1 || len(as.Rhs) != 1 {
+			continue
+		}
+		lhs, ok := as.Lhs[0].(*ast.Ident)
+		sel, okS := as.Rhs[0].(*ast.SelectorExpr)
+		if ok && okS && lhs.Name == "prevHead" && sel.Sel.Name == "deliverAt" {
+			return true
+		}
+	}
+	return false
+}
+
+func stmtHasHeapPushField(stmt ast.Stmt, field string) bool {
+	found := false
+	ast.Inspect(stmt, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok || len(call.Args) < 2 || !isSelectorCall(call, "heap", "Push") {
+			return true
+		}
+		arg := call.Args[0]
+		for {
+			p, ok := arg.(*ast.ParenExpr)
+			if !ok {
+				break
+			}
+			arg = p.X
+		}
+		if u, ok := arg.(*ast.UnaryExpr); ok && u.Op == token.AND && isFieldSelectorExpr(u.X, field) {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
+}
+
+func isNotOkOrDstClosed(e ast.Expr) bool {
+	bin, ok := e.(*ast.BinaryExpr)
+	if !ok || bin.Op != token.LOR {
+		return false
+	}
+	return (isNegatedIdent(bin.X, "ok") && isRecvFieldExpr(bin.Y, "dst", "closed")) ||
+		(isRecvFieldExpr(bin.X, "dst", "closed") && isNegatedIdent(bin.Y, "ok"))
+}
+
+func isNotHadHeadOrDeliverAtBefore(e ast.Expr) bool {
+	bin, ok := e.(*ast.BinaryExpr)
+	if !ok || bin.Op != token.LOR {
+		return false
+	}
+	return (isNegatedIdent(bin.X, "hadHead") && isDeliverAtBeforePrevHead(bin.Y)) ||
+		(isDeliverAtBeforePrevHead(bin.X) && isNegatedIdent(bin.Y, "hadHead"))
+}
+
+func isDeliverAtBeforePrevHead(e ast.Expr) bool {
+	call, ok := e.(*ast.CallExpr)
+	if !ok || len(call.Args) != 1 {
+		return false
+	}
+	arg, ok := call.Args[0].(*ast.Ident)
+	if !ok || arg.Name != "prevHead" {
+		return false
+	}
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok || sel.Sel.Name != "Before" {
+		return false
+	}
+	inner, ok := sel.X.(*ast.SelectorExpr)
+	return ok && inner.Sel.Name == "deliverAt"
+}
+
+func stmtAssignsFieldBool(stmt ast.Stmt, field string, want bool) bool {
+	return blockAssignsFieldBool(&ast.BlockStmt{List: []ast.Stmt{stmt}}, field, want)
+}
+
+func stmtCallsSelectorIntArg(stmt ast.Stmt, field, method string, want int) bool {
+	return blockCallsSelectorIntArg(&ast.BlockStmt{List: []ast.Stmt{stmt}}, field, method, want)
+}
+
+func stmtNotifiesChanField(stmt ast.Stmt, field string) bool {
+	return blockNotifiesChanField(&ast.BlockStmt{List: []ast.Stmt{stmt}}, field)
+}
+
+func stmtAppendsField(stmt ast.Stmt, field string) bool {
+	as, ok := stmt.(*ast.AssignStmt)
+	if !ok || len(as.Lhs) != 1 || len(as.Rhs) != 1 || !isFieldSelectorExpr(as.Lhs[0], field) {
+		return false
+	}
+	call, ok := as.Rhs[0].(*ast.CallExpr)
+	if !ok || len(call.Args) < 2 {
+		return false
+	}
+	id, ok := call.Fun.(*ast.Ident)
+	return ok && id.Name == "append" && isFieldSelectorExpr(call.Args[0], field)
+}
+
+func stmtAssignsSelectorField(stmt ast.Stmt, field string) bool {
+	as, ok := stmt.(*ast.AssignStmt)
+	if !ok {
+		return false
+	}
+	for _, lhs := range as.Lhs {
+		if isFieldSelectorExpr(lhs, field) {
+			return true
+		}
+	}
+	return false
+}
+
+func assignsIdentFromField(stmt ast.Stmt, lhsIdent, field string) bool {
+	as, ok := stmt.(*ast.AssignStmt)
+	if !ok || len(as.Lhs) != 1 || len(as.Rhs) != 1 {
+		return false
+	}
+	id, ok := as.Lhs[0].(*ast.Ident)
+	return ok && id.Name == lhsIdent && isFieldSelectorExpr(as.Rhs[0], field)
+}
+
+func assignsIdentFromReceiverField(stmt ast.Stmt, lhsIdent, recvIdent, field string) bool {
+	as, ok := stmt.(*ast.AssignStmt)
+	if !ok || len(as.Lhs) != 1 || len(as.Rhs) != 1 {
+		return false
+	}
+	id, ok := as.Lhs[0].(*ast.Ident)
+	if !ok || id.Name != lhsIdent {
+		return false
+	}
+	sel, ok := as.Rhs[0].(*ast.SelectorExpr)
+	if !ok || sel.Sel.Name != field {
+		return false
+	}
+	recv, ok := sel.X.(*ast.Ident)
+	return ok && recv.Name == recvIdent
+}
+
+func assignsIdentPkgCall(stmt ast.Stmt, lhsIdent, pkgIdent, funcName string) bool {
+	as, ok := stmt.(*ast.AssignStmt)
+	if !ok || len(as.Lhs) != 1 || len(as.Rhs) != 1 {
+		return false
+	}
+	id, ok := as.Lhs[0].(*ast.Ident)
+	if !ok || id.Name != lhsIdent {
+		return false
+	}
+	call, ok := as.Rhs[0].(*ast.CallExpr)
+	return ok && isSelectorCall(call, pkgIdent, funcName)
+}
+
+func blockUnlocksMuAndReturns(b *ast.BlockStmt) bool {
+	if b == nil {
+		return false
+	}
+	unlockIdx := -1
+	retIdx := -1
+	for i, s := range b.List {
+		if unlockIdx < 0 && isTopLevelSelectorCall(s, "mu", "Unlock") {
+			unlockIdx = i
+		}
+		if _, ok := s.(*ast.ReturnStmt); ok && retIdx < 0 {
+			retIdx = i
+		}
+	}
+	return unlockIdx >= 0 && retIdx > unlockIdx
+}
+
+func isRecvIdentStmt(stmt ast.Stmt, ident string) bool {
+	es, ok := stmt.(*ast.ExprStmt)
+	if !ok {
+		return false
+	}
+	u, ok := es.X.(*ast.UnaryExpr)
+	if !ok || u.Op != token.ARROW {
+		return false
+	}
+	id, ok := u.X.(*ast.Ident)
+	return ok && id.Name == ident
+}
+
+func isRecvSelectorStmt(stmt ast.Stmt, recvIdent, field string) bool {
+	es, ok := stmt.(*ast.ExprStmt)
+	if !ok {
+		return false
+	}
+	u, ok := es.X.(*ast.UnaryExpr)
+	if !ok || u.Op != token.ARROW {
+		return false
+	}
+	sel, ok := u.X.(*ast.SelectorExpr)
+	if !ok || sel.Sel.Name != field {
+		return false
+	}
+	id, ok := sel.X.(*ast.Ident)
+	return ok && id.Name == recvIdent
+}
+
+func stmtSliceHasReturn(stmts []ast.Stmt) bool {
+	for _, s := range stmts {
+		if _, ok := s.(*ast.ReturnStmt); ok {
+			return true
+		}
+	}
+	return false
+}
+
+func stmtSliceCallsSelector(stmts []ast.Stmt, recvIdent, method string) bool {
+	for _, s := range stmts {
+		if isTopLevelSelectorCall(s, recvIdent, method) {
+			return true
+		}
+	}
+	return false
+}
+
+func stmtSliceCallsStopBeforeReturn(stmts []ast.Stmt, timerIdent string) bool {
+	stopIdx := -1
+	retIdx := -1
+	for i, s := range stmts {
+		if stopIdx < 0 && isTopLevelSelectorCall(s, timerIdent, "Stop") {
+			stopIdx = i
+		}
+		if _, ok := s.(*ast.ReturnStmt); ok && retIdx < 0 {
+			retIdx = i
+		}
+	}
+	return stopIdx >= 0 && retIdx > stopIdx
+}
+
+func isOrOfClosedFields(e ast.Expr) bool {
+	bin, ok := e.(*ast.BinaryExpr)
+	if !ok || bin.Op != token.LOR {
+		return false
+	}
+	return (isRecvFieldExpr(bin.X, "e", "closed") && isRecvFieldExpr(bin.Y, "vn", "closed")) ||
+		(isRecvFieldExpr(bin.X, "vn", "closed") && isRecvFieldExpr(bin.Y, "e", "closed"))
+}
+
+func isRecvFieldExpr(e ast.Expr, recvIdent, field string) bool {
+	sel, ok := e.(*ast.SelectorExpr)
+	if !ok || sel.Sel.Name != field {
+		return false
+	}
+	id, ok := sel.X.(*ast.Ident)
+	return ok && id.Name == recvIdent
+}
+
+func nodeMentionsSelector(node ast.Node, selName string) bool {
+	found := false
+	ast.Inspect(node, func(n ast.Node) bool {
 		if sel, ok := n.(*ast.SelectorExpr); ok && sel.Sel.Name == selName {
 			found = true
 			return false
