@@ -19,7 +19,7 @@ Go test doubles for network protocols, in the style of `net/http/httptest`, depe
 | [`snmptest`](./snmptest) | SNMP v1/v2c/v3 (UDP) | Agent (`Get`/`GetNext`/`GetBulk`/`Set`) & trap/inform receiver, USM auth/priv, fault hooks |
 | [`syslogtest`](./syslogtest) | Syslog (UDP/TCP/TLS) | RFC 5424 & RFC 3164 collector, auto-framing, `WaitFor`, preserves `ParseErr` on malformed frames |
 | [`tacacstest`](./tacacstest) | TACACS+ (TCP/TLS 1.3) | RFC 8907 & RFC 9887, MD5 obfuscation, single-connect, Authen (ASCII/PAP/CHAP/Enable), Author, Acct, `SetOnPacket`, `WaitFor` |
-| [`wiretest`](./wiretest) | Virtual net (UDP/TCP) | In-memory `PacketConn` & `PipeListener`, deterministic delay, jitter, drop, truncation, and disconnect faults for `testing/synctest` |
+| [`wiretest`](./wiretest) | Virtual net (UDP/TCP) | `Net` multi-endpoint switch (`DialContext`, `SetPartition`, `Isolate`, `HealAll`), `PacketConn` & `PipeListener`, seeded packet and stream faults for `testing/synctest` |
 
 ## Quick start
 
@@ -138,23 +138,28 @@ rec, err := srv.WaitFor(ctx, func(r tacacstest.Record) bool {
 
 ```go
 synctest.Test(t, func(t *testing.T) {
+	vnet := wiretest.NewNet(42)
+	defer vnet.Close()
+	vnet.SetPacketConfig(wiretest.PacketConfig{MinDelay: 5 * time.Millisecond, MaxDelay: 20 * time.Millisecond})
+	vnet.SetStreamConfig(wiretest.StreamConfig{MinDelay: 2 * time.Millisecond, MaxSegment: 32})
+
+	dns := dnstest.NewUnstartedServer()
+	dns.PacketConn = vnet.MustListenPacket("udp", "127.0.0.1:5300")
+	dns.Listener = vnet.MustListen("tcp", "127.0.0.1:5300")
+	dns.Start()
+	defer dns.Close()
+
+	tr := &http.Transport{DialContext: vnet.DialContext}
+	defer tr.CloseIdleConnections()
+	vnet.Isolate(dns.Listener.Addr(), true)
+	vnet.HealAll()
+
 	srvConn, cliConn := wiretest.NewPacketPair(12301, 12302)
 	defer cliConn.Close()
+	pconn := wiretest.WrapPacketConn(srvConn, wiretest.PacketFault{DropFirst: 1, Delay: 50 * time.Millisecond})
+	defer pconn.Close()
 
-	srv := ntptest.NewUnstartedServer()
-	srv.Conn = wiretest.WrapPacketConn(srvConn, wiretest.PacketFault{
-		DropFirst: 1,
-		Delay:     50 * time.Millisecond,
-		Direction: wiretest.DirInbound,
-	})
-	srv.Start()
-	defer srv.Close()
-
-	// Stream protocols use wiretest.NewPipeListener and wiretest.WrapListener.
-	ln := wiretest.WrapListener(wiretest.NewPipeListener(), wiretest.StreamFault{
-		Delay:      20 * time.Millisecond,
-		MaxSegment: 8,
-	})
+	ln := wiretest.WrapListener(wiretest.NewPipeListener(), wiretest.StreamFault{Delay: 20 * time.Millisecond, MaxSegment: 8})
 	defer ln.Close()
 })
 ```
@@ -164,7 +169,7 @@ synctest.Test(t, func(t *testing.T) {
 - **Minimal dependencies**: the root module uses only the Go standard library and `golang.org/x` (`x/crypto/ssh` for `netconftest`).
 - **Automatic cleanup**: `NewTest*` constructors bind loopback ports and register `t.Cleanup`.
 - **Fault injection**: use `SetOnPacket` / `SetOnQuery` / `SetOnRequest` / `SetOnExchange` / `SetRPCHandler` to drop packets, add latency, override replies, or send raw bytes.
-- **`testing/synctest` ready**: use `NewUnstarted*` with `wiretest.NewPacketPair` or `wiretest.NewPipeListener` for virtual-clock tests, and wrap them with `wiretest.WrapPacketConn` or `wiretest.WrapListener` for deterministic network faults.
+- **`testing/synctest` ready**: attach `NewUnstarted*` servers to `wiretest.NewNet` for multi-endpoint TCP and UDP routing, partitions (`SetPartition`, `Isolate`, `HealAll`), and seeded faults, or use `NewPacketPair`, `NewPipeListener`, `WrapPacketConn`, and `WrapListener` for point-to-point links.
 
 ## License
 

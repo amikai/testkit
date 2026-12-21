@@ -23,15 +23,15 @@ import (
 	"pgregory.net/rapid"
 
 	"github.com/amikai/testkit/restconftest"
-	"github.com/amikai/testkit/test/internal/dstnet"
 	"github.com/amikai/testkit/wiretest"
 )
 
 type restconfSimResult struct {
 	httpReqs     int
 	httpsReqs    int
-	httpStats    dstnet.StreamStats
-	httpsStats   dstnet.StreamStats
+	netStats     wiretest.StreamStats
+	httpStats    wiretest.StreamStats
+	httpsStats   wiretest.StreamStats
 	stateSummary string
 	trace        []string
 }
@@ -145,7 +145,9 @@ func runRestconfDST(t *testing.T, seed uint64, steps int) restconfSimResult {
 		const operationalSeed = `{"ro":true,"clock":"utc"}`
 		const initialSlotJSON = `{"gen_a":1,"gen_b":1,"seq":0}`
 
-		sh := dstnet.NewStreamHub(seed, dstnet.StreamConfig{
+		vnet := wiretest.NewNet(seed)
+		defer vnet.Close()
+		vnet.SetStreamConfig(wiretest.StreamConfig{
 			MinDelay:          time.Millisecond,
 			MaxDelay:          4 * time.Millisecond,
 			MaxJitter:         2 * time.Millisecond,
@@ -157,13 +159,12 @@ func runRestconfDST(t *testing.T, seed uint64, steps int) restconfSimResult {
 			ResetRate:         0.50,
 			Direction:         wiretest.DirInbound,
 		})
-		defer sh.Close()
 
-		httpLn := sh.Listen("restconf-http")
+		httpLn := vnet.MustListen("tcp", "127.0.0.1:8080")
 		httpSrv := restconftest.NewUnstartedServer()
 		httpSrv.Listener = httpLn
 
-		httpsLn := sh.Listen("restconf-https")
+		httpsLn := vnet.MustListen("tcp", "127.0.0.1:8443")
 		tlsSrvRng := rand.New(rand.NewPCG(seed, 0x8040))
 		httpsSrv := restconftest.NewUnstartedServer()
 		httpsSrv.Listener = httpsLn
@@ -231,7 +232,7 @@ func runRestconfDST(t *testing.T, seed uint64, steps int) restconfSimResult {
 			}
 			c.reconnects++
 			if !c.useTLS {
-				raw, err := httpLn.DialContext(context.Background(), "tcp", httpSrv.Addr)
+				raw, err := vnet.DialContext(context.Background(), "tcp", httpSrv.Addr)
 				if err != nil {
 					return nil, nil, false
 				}
@@ -241,7 +242,7 @@ func runRestconfDST(t *testing.T, seed uint64, steps int) restconfSimResult {
 				synctest.Wait()
 				return c.conn, c.br, true
 			}
-			raw, err := httpsLn.DialContext(context.Background(), "tcp", httpsSrv.Addr)
+			raw, err := vnet.DialContext(context.Background(), "tcp", httpsSrv.Addr)
 			if err != nil {
 				return nil, nil, false
 			}
@@ -530,7 +531,7 @@ func runRestconfDST(t *testing.T, seed uint64, steps int) restconfSimResult {
 		for _, c := range clients {
 			c.resetConn()
 		}
-		sh.SetConfig(dstnet.StreamConfig{
+		vnet.SetStreamConfig(wiretest.StreamConfig{
 			MinDelay:       time.Millisecond,
 			MaxDelay:       2 * time.Millisecond,
 			MinSegment:     16,
@@ -582,6 +583,7 @@ func runRestconfDST(t *testing.T, seed uint64, steps int) restconfSimResult {
 
 		res.httpReqs = len(httpSrv.Requests())
 		res.httpsReqs = len(httpsSrv.Requests())
+		res.netStats = vnet.StreamStats()
 		res.httpStats = httpLn.Stats()
 		res.httpsStats = httpsLn.Stats()
 		res.stateSummary = summarizeRestconfServer("http", httpSrv) + "\n" + summarizeRestconfServer("https", httpsSrv)
@@ -589,7 +591,7 @@ func runRestconfDST(t *testing.T, seed uint64, steps int) restconfSimResult {
 		closeStart := time.Now()
 		httpSrv.Close()
 		httpsSrv.Close()
-		_ = sh.Close()
+		_ = vnet.Close()
 		if d := time.Since(closeStart); d != 0 {
 			t.Fatalf("RESTCONF Close waited %v virtual time, want 0", d)
 		}
@@ -604,13 +606,14 @@ func checkRestconfChaosSeed(t *testing.T, seed uint64, steps int) {
 	r2 := runRestconfDST(t, seed, steps)
 	if r1.httpReqs != r2.httpReqs ||
 		r1.httpsReqs != r2.httpsReqs ||
+		r1.netStats != r2.netStats ||
 		r1.httpStats != r2.httpStats ||
 		r1.httpsStats != r2.httpsStats ||
 		r1.stateSummary != r2.stateSummary {
-		t.Fatalf("seed %d RESTCONF simulation diverged:\nrun1=(http=%d https=%d httpStats=%+v httpsStats=%+v)\nrun2=(http=%d https=%d httpStats=%+v httpsStats=%+v)\nstate1=%s\nstate2=%s",
+		t.Fatalf("seed %d RESTCONF simulation diverged:\nrun1=(http=%d https=%d netStats=%+v httpStats=%+v httpsStats=%+v)\nrun2=(http=%d https=%d netStats=%+v httpStats=%+v httpsStats=%+v)\nstate1=%s\nstate2=%s",
 			seed,
-			r1.httpReqs, r1.httpsReqs, r1.httpStats, r1.httpsStats,
-			r2.httpReqs, r2.httpsReqs, r2.httpStats, r2.httpsStats,
+			r1.httpReqs, r1.httpsReqs, r1.netStats, r1.httpStats, r1.httpsStats,
+			r2.httpReqs, r2.httpsReqs, r2.netStats, r2.httpStats, r2.httpsStats,
 			r1.stateSummary, r2.stateSummary)
 	}
 	if !slices.Equal(r1.trace, r2.trace) {
@@ -637,7 +640,7 @@ func TestDSTRestconfChaos(t *testing.T) {
 
 	t.Run("ConcurrentClientGoroutinesOptimisticCAS", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			ln := dstnet.NewSeededStreamListener(20261220, dstnet.StreamConfig{
+			ln := wiretest.NewStreamListener(20261220, wiretest.StreamConfig{
 				MinDelay:          time.Millisecond,
 				MaxDelay:          3 * time.Millisecond,
 				MaxJitter:         time.Millisecond,
@@ -677,7 +680,7 @@ func TestDSTRestconfChaos(t *testing.T) {
 			var healed atomic.Bool
 			maybeHeal := func() {
 				if totalAttempts.Add(1) >= 16 && healed.CompareAndSwap(false, true) {
-					ln.SetConfig(dstnet.StreamConfig{
+					ln.SetConfig(wiretest.StreamConfig{
 						MinDelay:       time.Millisecond,
 						MaxDelay:       2 * time.Millisecond,
 						MinSegment:     16,

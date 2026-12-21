@@ -18,15 +18,15 @@ import (
 	"pgregory.net/rapid"
 
 	"github.com/amikai/testkit/tacacstest"
-	"github.com/amikai/testkit/test/internal/dstnet"
 	"github.com/amikai/testkit/wiretest"
 )
 
 type tacacsSimResult struct {
 	trace    []string
 	reqCount int64
-	tcpStats dstnet.StreamStats
-	tlsStats dstnet.StreamStats
+	netStats wiretest.StreamStats
+	tcpStats wiretest.StreamStats
+	tlsStats wiretest.StreamStats
 }
 
 type tacacsDSTClient struct {
@@ -88,7 +88,9 @@ func runTACACSDST(t *testing.T, seed uint64, steps int) tacacsSimResult {
 		epoch := time.Now()
 		const tcpSecret = "dst-tacacs-secret"
 
-		sh := dstnet.NewStreamHub(seed, dstnet.StreamConfig{
+		vnet := wiretest.NewNet(seed)
+		defer vnet.Close()
+		vnet.SetStreamConfig(wiretest.StreamConfig{
 			MinDelay:          time.Millisecond,
 			MaxDelay:          4 * time.Millisecond,
 			MaxJitter:         2 * time.Millisecond,
@@ -100,14 +102,13 @@ func runTACACSDST(t *testing.T, seed uint64, steps int) tacacsSimResult {
 			ResetRate:         0.50,
 			Direction:         wiretest.DirInbound,
 		})
-		defer sh.Close()
 
-		tcpLn := sh.Listen("tacacs-tcp")
+		tcpLn := vnet.MustListen("tcp", "127.0.0.1:4900")
 		tcpSrv := tacacstest.NewUnstartedServer()
 		tcpSrv.Listener = tcpLn
 		tcpSrv.Secret = tcpSecret
 
-		tlsLn := sh.Listen("tacacs-tls")
+		tlsLn := vnet.MustListen("tcp", "127.0.0.1:4949")
 		tlsSrvRng := rand.New(rand.NewPCG(seed, 0x9887))
 		tlsSrv := tacacstest.NewUnstartedServer()
 		tlsSrv.Listener = tlsLn
@@ -156,14 +157,14 @@ func runTACACSDST(t *testing.T, seed uint64, steps int) tacacsSimResult {
 			}
 			c.reconnects++
 			if !c.useTLS {
-				raw, err := tcpLn.DialContext(context.Background(), "tcp", tcpSrv.Addr)
+				raw, err := vnet.DialContext(context.Background(), "tcp", tcpSrv.Addr)
 				if err != nil {
 					return nil, false
 				}
 				c.conn = raw
 				return raw, true
 			}
-			raw, err := tlsLn.DialContext(context.Background(), "tcp", tlsSrv.Addr)
+			raw, err := vnet.DialContext(context.Background(), "tcp", tlsSrv.Addr)
 			if err != nil {
 				return nil, false
 			}
@@ -375,7 +376,7 @@ func runTACACSDST(t *testing.T, seed uint64, steps int) tacacsSimResult {
 		for _, c := range clients {
 			c.resetConn()
 		}
-		sh.SetConfig(dstnet.StreamConfig{
+		vnet.SetStreamConfig(wiretest.StreamConfig{
 			MinDelay:       time.Millisecond,
 			MaxDelay:       2 * time.Millisecond,
 			MinSegment:     16,
@@ -402,13 +403,14 @@ func runTACACSDST(t *testing.T, seed uint64, steps int) tacacsSimResult {
 		synctest.Wait()
 
 		res.reqCount = tcpSrv.RequestCount() + tlsSrv.RequestCount()
+		res.netStats = vnet.StreamStats()
 		res.tcpStats = tcpLn.Stats()
 		res.tlsStats = tlsLn.Stats()
 
 		closeStart := time.Now()
 		tcpSrv.Close()
 		tlsSrv.Close()
-		_ = sh.Close()
+		_ = vnet.Close()
 		if d := time.Since(closeStart); d != 0 {
 			t.Fatalf("TACACS+ Close waited %v virtual time, want 0", d)
 		}
@@ -421,10 +423,10 @@ func checkTACACSChaosSeed(t *testing.T, seed uint64, steps int) {
 	t.Helper()
 	r1 := runTACACSDST(t, seed, steps)
 	r2 := runTACACSDST(t, seed, steps)
-	if r1.reqCount != r2.reqCount || r1.tcpStats != r2.tcpStats || r1.tlsStats != r2.tlsStats {
-		t.Fatalf("seed %d TACACS+ stats diverged:\nrun1=(%d, %+v, %+v)\nrun2=(%d, %+v, %+v)",
-			seed, r1.reqCount, r1.tcpStats, r1.tlsStats,
-			r2.reqCount, r2.tcpStats, r2.tlsStats)
+	if r1.reqCount != r2.reqCount || r1.netStats != r2.netStats || r1.tcpStats != r2.tcpStats || r1.tlsStats != r2.tlsStats {
+		t.Fatalf("seed %d TACACS+ stats diverged:\nrun1=(%d, %+v, %+v, %+v)\nrun2=(%d, %+v, %+v, %+v)",
+			seed, r1.reqCount, r1.netStats, r1.tcpStats, r1.tlsStats,
+			r2.reqCount, r2.netStats, r2.tcpStats, r2.tlsStats)
 	}
 	if !slices.Equal(r1.trace, r2.trace) {
 		t.Fatalf("seed %d TACACS+ trace diverged (len %d vs %d)", seed, len(r1.trace), len(r2.trace))
@@ -445,7 +447,7 @@ func TestDSTTACACSChaos(t *testing.T) {
 	t.Run("ConcurrentClientGoroutinesSingleConnect", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			const secret = "concurrent-tacacs-key"
-			ln := dstnet.NewSeededStreamListener(20261220, dstnet.StreamConfig{
+			ln := wiretest.NewStreamListener(20261220, wiretest.StreamConfig{
 				MinDelay:          time.Millisecond,
 				MaxDelay:          3 * time.Millisecond,
 				MinSegment:        1,
@@ -478,7 +480,7 @@ func TestDSTTACACSChaos(t *testing.T) {
 						succeeded := false
 						for attempt := range 8 {
 							if attempt == 4 {
-								ln.SetConfig(dstnet.StreamConfig{
+								ln.SetConfig(wiretest.StreamConfig{
 									MinDelay:   time.Millisecond,
 									MaxDelay:   2 * time.Millisecond,
 									MinSegment: 8,

@@ -8,6 +8,7 @@ import (
 	"io"
 	"math/rand/v2"
 	"net"
+	"net/http"
 	"slices"
 	"strconv"
 	"strings"
@@ -19,22 +20,23 @@ import (
 	"pgregory.net/rapid"
 
 	"github.com/amikai/testkit/dnstest"
-	"github.com/amikai/testkit/test/internal/dstnet"
+	"github.com/amikai/testkit/restconftest"
 	"github.com/amikai/testkit/wiretest"
 )
 
 type dnsSimResult struct {
-	trace      []string
-	queryCount int
-	pktStats   dstnet.PacketStats
-	tcpStats   dstnet.StreamStats
-	tlsStats   dstnet.StreamStats
+	trace       []string
+	queryCount  int
+	pktStats    wiretest.PacketStats
+	streamStats wiretest.StreamStats
+	tcpStats    wiretest.StreamStats
+	tlsStats    wiretest.StreamStats
 }
 
 type dnsClientMachine struct {
 	id          int
 	useDoT      bool
-	ep          *dstnet.PacketEndpoint
+	ep          *wiretest.PacketEndpoint
 	rng         *rand.Rand
 	nextID      uint16
 	pendingID   uint16
@@ -141,7 +143,9 @@ func runDNSDST(t *testing.T, seed uint64, steps int) dnsSimResult {
 		epoch := time.Now()
 		ctrl := rand.New(rand.NewPCG(seed, 0x0053))
 
-		hub := dstnet.NewPacketHub(seed, dstnet.LinkConfig{
+		vnet := wiretest.NewNet(seed)
+		defer vnet.Close()
+		vnet.SetPacketConfig(wiretest.PacketConfig{
 			MinDelay:     2 * time.Millisecond,
 			MaxDelay:     35 * time.Millisecond,
 			DropRate:     0.14,
@@ -151,9 +155,7 @@ func runDNSDST(t *testing.T, seed uint64, steps int) dnsSimResult {
 			MaxTruncate:  20,
 			QueueCap:     128,
 		})
-		defer hub.Close()
-
-		sh := dstnet.NewStreamHub(seed, dstnet.StreamConfig{
+		vnet.SetStreamConfig(wiretest.StreamConfig{
 			MinDelay:          time.Millisecond,
 			MaxDelay:          4 * time.Millisecond,
 			MaxJitter:         2 * time.Millisecond,
@@ -165,15 +167,14 @@ func runDNSDST(t *testing.T, seed uint64, steps int) dnsSimResult {
 			ResetRate:         0.50,
 			Direction:         wiretest.DirInbound,
 		})
-		defer sh.Close()
 
-		udpConn := hub.Bind(5300)
-		tcpLn := sh.Listen("dns-tcp")
+		udpConn := vnet.MustListenPacket("udp", "127.0.0.1:5300")
+		tcpLn := vnet.MustListen("tcp", "127.0.0.1:5300")
 		dualSrv := dnstest.NewUnstartedServer()
 		dualSrv.PacketConn = udpConn
 		dualSrv.Listener = tcpLn
 
-		tlsLn := sh.Listen("dns-dot")
+		tlsLn := vnet.MustListen("tcp", "127.0.0.1:5853")
 		dotSrv := dnstest.NewUnstartedServer()
 		dotSrv.Listener = tlsLn
 		dotSrv.TLS = &tls.Config{
@@ -205,13 +206,16 @@ func runDNSDST(t *testing.T, seed uint64, steps int) dnsSimResult {
 		dualSrv.Start()
 		dotSrv.Start()
 		udpAddr := udpConn.LocalAddr()
+		if dualSrv.Addr != "127.0.0.1:5300" || udpAddr.String() != dualSrv.Addr {
+			t.Fatalf("dualSrv UDP/TCP address mismatch: udp=%v tcp/addr=%s", udpAddr, dualSrv.Addr)
+		}
 
 		clients := make([]*dnsClientMachine, 4)
 		for i := range clients {
 			clients[i] = &dnsClientMachine{
 				id:     i,
 				useDoT: i%2 == 1,
-				ep:     hub.Bind(25000 + i),
+				ep:     vnet.MustListenPacket("udp", fmt.Sprintf("127.0.0.1:%d", 25000+i)),
 				rng:    rand.New(rand.NewPCG(seed, uint64(0x5300+i))),
 				nextID: uint16((i + 1) * 1000),
 			}
@@ -231,14 +235,14 @@ func runDNSDST(t *testing.T, seed uint64, steps int) dnsSimResult {
 
 			var conn net.Conn
 			if !c.useDoT {
-				raw, err := tcpLn.DialContext(context.Background(), "tcp", dualSrv.Addr)
+				raw, err := vnet.DialContext(context.Background(), "tcp", dualSrv.Addr)
 				if err != nil {
 					return false
 				}
 				_ = raw.SetDeadline(time.Now().Add(250 * time.Millisecond))
 				conn = raw
 			} else {
-				raw, err := tlsLn.DialContext(context.Background(), "tcp", dotSrv.Addr)
+				raw, err := vnet.DialContext(context.Background(), "tcp", dotSrv.Addr)
 				if err != nil {
 					return false
 				}
@@ -366,10 +370,10 @@ func runDNSDST(t *testing.T, seed uint64, steps int) dnsSimResult {
 
 			if ctrl.IntN(4) == 0 {
 				if ctrl.IntN(3) == 0 {
-					hub.HealAll()
+					vnet.HealAll()
 				} else {
 					victim := clients[ctrl.IntN(len(clients))]
-					hub.SetPartition(victim.ep.LocalAddr(), udpAddr, ctrl.IntN(2) == 0)
+					vnet.SetPartition(victim.ep.LocalAddr(), udpAddr, ctrl.IntN(2) == 0)
 				}
 			}
 
@@ -391,12 +395,12 @@ func runDNSDST(t *testing.T, seed uint64, steps int) dnsSimResult {
 			synctest.Wait()
 		}
 
-		hub.HealAll()
-		hub.SetConfig(dstnet.LinkConfig{
+		vnet.HealAll()
+		vnet.SetPacketConfig(wiretest.PacketConfig{
 			MinDelay: 2 * time.Millisecond,
 			MaxDelay: 4 * time.Millisecond,
 		})
-		sh.SetConfig(dstnet.StreamConfig{
+		vnet.SetStreamConfig(wiretest.StreamConfig{
 			MinDelay:       time.Millisecond,
 			MaxDelay:       2 * time.Millisecond,
 			MinSegment:     16,
@@ -448,15 +452,15 @@ func runDNSDST(t *testing.T, seed uint64, steps int) dnsSimResult {
 		}
 
 		res.queryCount = len(dualSrv.Queries()) + len(dotSrv.Queries())
-		res.pktStats = hub.Stats()
+		res.pktStats = vnet.PacketStats()
+		res.streamStats = vnet.StreamStats()
 		res.tcpStats = tcpLn.Stats()
 		res.tlsStats = tlsLn.Stats()
 
 		closeStart := time.Now()
 		dualSrv.Close()
 		dotSrv.Close()
-		_ = sh.Close()
-		_ = hub.Close()
+		_ = vnet.Close()
 		if d := time.Since(closeStart); d != 0 {
 			t.Fatalf("DNS Close waited %v virtual time, want 0", d)
 		}
@@ -469,10 +473,10 @@ func checkDNSChaosSeed(t *testing.T, seed uint64, steps int) {
 	t.Helper()
 	r1 := runDNSDST(t, seed, steps)
 	r2 := runDNSDST(t, seed, steps)
-	if r1.pktStats != r2.pktStats || r1.tcpStats != r2.tcpStats || r1.tlsStats != r2.tlsStats || r1.queryCount != r2.queryCount {
-		t.Fatalf("seed %d DNS stats diverged:\nrun1=(%d, %+v, %+v, %+v)\nrun2=(%d, %+v, %+v, %+v)",
-			seed, r1.queryCount, r1.pktStats, r1.tcpStats, r1.tlsStats,
-			r2.queryCount, r2.pktStats, r2.tcpStats, r2.tlsStats)
+	if r1.pktStats != r2.pktStats || r1.streamStats != r2.streamStats || r1.tcpStats != r2.tcpStats || r1.tlsStats != r2.tlsStats || r1.queryCount != r2.queryCount {
+		t.Fatalf("seed %d DNS stats diverged:\nrun1=(%d, %+v, %+v, %+v, %+v)\nrun2=(%d, %+v, %+v, %+v, %+v)",
+			seed, r1.queryCount, r1.pktStats, r1.streamStats, r1.tcpStats, r1.tlsStats,
+			r2.queryCount, r2.pktStats, r2.streamStats, r2.tcpStats, r2.tlsStats)
 	}
 	if !slices.Equal(r1.trace, r2.trace) {
 		t.Fatalf("seed %d DNS trace diverged (len %d vs %d)", seed, len(r1.trace), len(r2.trace))
@@ -492,7 +496,9 @@ func TestDSTDNSChaos(t *testing.T) {
 
 	t.Run("ConcurrentClientGoroutinesTC1Fallback", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			hub := dstnet.NewPacketHub(20261220, dstnet.LinkConfig{
+			vnet := wiretest.NewNet(20261220)
+			defer vnet.Close()
+			vnet.SetPacketConfig(wiretest.PacketConfig{
 				MinDelay:     2 * time.Millisecond,
 				MaxDelay:     20 * time.Millisecond,
 				DropRate:     0.15,
@@ -500,9 +506,7 @@ func TestDSTDNSChaos(t *testing.T) {
 				TruncateRate: 0.08,
 				CorruptRate:  0.08,
 			})
-			defer hub.Close()
-
-			tcpLn := dstnet.NewSeededStreamListener(20261220, dstnet.StreamConfig{
+			vnet.SetStreamConfig(wiretest.StreamConfig{
 				MinDelay:          time.Millisecond,
 				MaxDelay:          4 * time.Millisecond,
 				MinSegment:        1,
@@ -513,10 +517,12 @@ func TestDSTDNSChaos(t *testing.T) {
 				ResetRate:         0.50,
 				Direction:         wiretest.DirInbound,
 			})
-			defer tcpLn.Close()
+
+			udpConn := vnet.MustListenPacket("udp", "127.0.0.1:5300")
+			tcpLn := vnet.MustListen("tcp", "127.0.0.1:5300")
 
 			srv := dnstest.NewUnstartedServer()
-			srv.PacketConn = hub.Bind(5300)
+			srv.PacketConn = udpConn
 			srv.Listener = tcpLn
 			srv.SetRecords("txt.example.com",
 				dnstest.RecordTXT("txt.example.com", 60, "gen-a=77"),
@@ -528,9 +534,12 @@ func TestDSTDNSChaos(t *testing.T) {
 
 			var wg sync.WaitGroup
 			for cid := range 4 {
-				ep := hub.Connect(25100+cid, 5300)
+				ep, err := vnet.DialFromContext(context.Background(), "udp", fmt.Sprintf("127.0.0.1:%d", 25100+cid), srv.Addr)
+				if err != nil {
+					t.Fatalf("DialFromContext client %d: %v", cid, err)
+				}
 				wg.Add(1)
-				go func(cid int, ep *dstnet.PacketEndpoint) {
+				go func(cid int, ep net.Conn) {
 					defer wg.Done()
 					defer ep.Close()
 					buf := make([]byte, 1024)
@@ -545,8 +554,8 @@ func TestDSTDNSChaos(t *testing.T) {
 						resolved := false
 						for attempt := range 8 {
 							if attempt == 4 {
-								hub.SetConfig(dstnet.LinkConfig{MinDelay: 2 * time.Millisecond, MaxDelay: 4 * time.Millisecond})
-								tcpLn.SetConfig(dstnet.StreamConfig{
+								vnet.SetPacketConfig(wiretest.PacketConfig{MinDelay: 2 * time.Millisecond, MaxDelay: 4 * time.Millisecond})
+								vnet.SetStreamConfig(wiretest.StreamConfig{
 									MinDelay:   time.Millisecond,
 									MaxDelay:   2 * time.Millisecond,
 									MinSegment: 8,
@@ -565,7 +574,7 @@ func TestDSTDNSChaos(t *testing.T) {
 								continue
 							}
 
-							c, derr := tcpLn.DialContext(context.Background(), "tcp", srv.Addr)
+							c, derr := vnet.DialContext(context.Background(), "tcp", srv.Addr)
 							if derr != nil {
 								continue
 							}
@@ -595,6 +604,164 @@ func TestDSTDNSChaos(t *testing.T) {
 				}(cid, ep)
 			}
 			wg.Wait()
+		})
+	})
+
+	t.Run("StdlibResolverTC1FallbackAndHTTPKeepAliveIsolateFailover", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			vnet := wiretest.NewNet(20261221)
+			defer vnet.Close()
+			vnet.SetPacketConfig(wiretest.PacketConfig{
+				MinDelay: 2 * time.Millisecond,
+				MaxDelay: 4 * time.Millisecond,
+			})
+			vnet.SetStreamConfig(wiretest.StreamConfig{
+				MinDelay:   time.Millisecond,
+				MaxDelay:   2 * time.Millisecond,
+				MinSegment: 5,
+				MaxSegment: 24,
+				Direction:  wiretest.DirInbound,
+			})
+
+			dnsUDP := vnet.MustListenPacket("udp", "127.0.0.1:5300")
+			dnsTCP := vnet.MustListen("tcp", "127.0.0.1:5300")
+			dnsSrv := dnstest.NewUnstartedServer()
+			dnsSrv.PacketConn = dnsUDP
+			dnsSrv.Listener = dnsTCP
+			dnsSrv.SetUDPSizeLimit(36)
+			dnsSrv.SetRecords("restconf.internal.test", dnstest.RecordCNAME("restconf.internal.test", "vip.internal.test", 60))
+			dnsSrv.SetRecords("vip.internal.test", dnstest.RecordA("vip.internal.test", "127.0.0.1", 60))
+			dnsSrv.SetRecords("endpoints.internal.test",
+				dnstest.RecordTXT("endpoints.internal.test", 60, "primary=127.0.0.1:8001"),
+				dnstest.RecordTXT("endpoints.internal.test", 60, "backup=127.0.0.1:8002"),
+			)
+			dnsSrv.Start()
+
+			resolver := &net.Resolver{
+				PreferGo: true,
+				Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+					return vnet.DialContext(ctx, network, dnsSrv.Addr)
+				},
+			}
+
+			lookupCtx, cancelLookup := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancelLookup()
+			addrs, err := resolver.LookupHost(lookupCtx, "restconf.internal.test")
+			if err != nil || !slices.Contains(addrs, "127.0.0.1") {
+				t.Fatalf("LookupHost = (%v, %v), want 127.0.0.1", addrs, err)
+			}
+			txts, err := resolver.LookupTXT(lookupCtx, "endpoints.internal.test")
+			if err != nil || !slices.Contains(txts, "primary=127.0.0.1:8001") || !slices.Contains(txts, "backup=127.0.0.1:8002") {
+				t.Fatalf("LookupTXT = (%v, %v), want primary and backup endpoints", txts, err)
+			}
+
+			var sawUDPTrunc, sawTCPFull bool
+			for _, q := range dnsSrv.Queries() {
+				if q.Network == "udp" && q.Truncated {
+					sawUDPTrunc = true
+				}
+				if q.Network == "tcp" && !q.Truncated {
+					sawTCPFull = true
+				}
+			}
+			if !sawUDPTrunc || !sawTCPFull || dnsTCP.Stats().Accepted == 0 {
+				t.Fatalf("expected TC=1 UDP truncation and TCP fallback on %s: sawUDPTrunc=%v sawTCPFull=%v tcpAccepted=%d",
+					dnsSrv.Addr, sawUDPTrunc, sawTCPFull, dnsTCP.Stats().Accepted)
+			}
+
+			primaryLn := vnet.MustListen("tcp", "127.0.0.1:8001")
+			primarySrv := restconftest.NewUnstartedServer()
+			primarySrv.Listener = primaryLn
+			primarySrv.SetToken("failover-tok")
+			primarySrv.SetResource("ietf-system:system", []byte(`{"role":"primary"}`))
+			primarySrv.Start()
+
+			backupLn := vnet.MustListen("tcp", "127.0.0.1:8002")
+			backupSrv := restconftest.NewUnstartedServer()
+			backupSrv.Listener = backupLn
+			backupSrv.SetToken("failover-tok")
+			backupSrv.SetResource("ietf-system:system", []byte(`{"role":"backup"}`))
+			backupSrv.Start()
+
+			tr := &http.Transport{
+				DialContext:           vnet.DialContext,
+				MaxIdleConnsPerHost:   4,
+				ResponseHeaderTimeout: 150 * time.Millisecond,
+			}
+			httpCli := &http.Client{
+				Transport: tr,
+				Timeout:   300 * time.Millisecond,
+			}
+
+			fetchEndpoint := func(baseURL string) (string, error) {
+				req, err := http.NewRequest(http.MethodGet, baseURL+"/restconf/data/ietf-system:system", nil)
+				if err != nil {
+					return "", err
+				}
+				req.Header.Set("Authorization", "Bearer failover-tok")
+				req.Header.Set("Accept", restconftest.MediaTypeJSON)
+				resp, err := httpCli.Do(req)
+				if err != nil {
+					return "", err
+				}
+				defer resp.Body.Close()
+				body, err := io.ReadAll(resp.Body)
+				if err != nil {
+					return "", err
+				}
+				if resp.StatusCode != http.StatusOK {
+					return "", fmt.Errorf("unexpected status %d: %s", resp.StatusCode, string(body))
+				}
+				return string(body), nil
+			}
+			fetchWithFailover := func() (string, error) {
+				if body, err := fetchEndpoint(primarySrv.URL); err == nil {
+					return body, nil
+				}
+				return fetchEndpoint(backupSrv.URL)
+			}
+
+			for i := range 2 {
+				got, err := fetchWithFailover()
+				if err != nil || got != `{"role":"primary"}` {
+					t.Fatalf("warm keep-alive fetch[%d] = (%q, %v), want primary", i, got, err)
+				}
+				synctest.Wait()
+			}
+			if primaryLn.Stats().Accepted != 1 || len(primarySrv.Requests()) != 2 {
+				t.Fatalf("expected 2 requests on 1 pooled keep-alive conn, got accepted=%d reqs=%d",
+					primaryLn.Stats().Accepted, len(primarySrv.Requests()))
+			}
+
+			vnet.Isolate(primaryLn.Addr(), true)
+			failoverStart := time.Now()
+			gotFailover, err := fetchWithFailover()
+			if err != nil || gotFailover != `{"role":"backup"}` {
+				t.Fatalf("failover fetch = (%q, %v), want backup", gotFailover, err)
+			}
+			if elapsed := time.Since(failoverStart); elapsed < 150*time.Millisecond {
+				t.Fatalf("blackholed keep-alive connection failed too early (%v), want >= 150ms ResponseHeaderTimeout", elapsed)
+			}
+			if primaryLn.Stats().Accepted != 1 || backupLn.Stats().Accepted != 1 {
+				t.Fatalf("listener accepted counts during isolate = (primary=%d, backup=%d), want (1, 1)",
+					primaryLn.Stats().Accepted, backupLn.Stats().Accepted)
+			}
+
+			vnet.HealAll()
+			gotRecovered, err := fetchWithFailover()
+			if err != nil || gotRecovered != `{"role":"primary"}` {
+				t.Fatalf("recovered fetch = (%q, %v), want primary", gotRecovered, err)
+			}
+			if primaryLn.Stats().Accepted != 2 {
+				t.Fatalf("recovered primary Accepted = %d, want 2", primaryLn.Stats().Accepted)
+			}
+
+			tr.CloseIdleConnections()
+			primarySrv.Close()
+			backupSrv.Close()
+			dnsSrv.Close()
+			_ = vnet.Close()
+			synctest.Wait()
 		})
 	})
 }

@@ -35,7 +35,6 @@ import (
 	"github.com/amikai/testkit/smtptest"
 	"github.com/amikai/testkit/snmptest"
 	"github.com/amikai/testkit/syslogtest"
-	"github.com/amikai/testkit/test/internal/dstnet"
 	"github.com/amikai/testkit/wiretest"
 )
 
@@ -49,12 +48,12 @@ func silenceStdLog(t testing.TB) {
 type snmpSimResult struct {
 	trace      []string
 	mibSummary string
-	stats      dstnet.PacketStats
+	stats      wiretest.PacketStats
 }
 
 type snmpClientState struct {
 	id          int
-	ep          *dstnet.PacketEndpoint
+	ep          *wiretest.PacketEndpoint
 	v3          bool
 	priv        bool
 	user        snmptest.V3User
@@ -93,7 +92,9 @@ func runSNMPDST(t *testing.T, seed uint64, steps int) snmpSimResult {
 		epoch := time.Now()
 		ctrl := rand.New(rand.NewPCG(seed, 0x5161))
 
-		hub := dstnet.NewPacketHub(seed, dstnet.LinkConfig{
+		vnet := wiretest.NewNet(seed)
+		defer vnet.Close()
+		vnet.SetPacketConfig(wiretest.PacketConfig{
 			MinDelay:     2 * time.Millisecond,
 			MaxDelay:     35 * time.Millisecond,
 			DropRate:     0.14,
@@ -103,7 +104,6 @@ func runSNMPDST(t *testing.T, seed uint64, steps int) snmpSimResult {
 			MaxTruncate:  20,
 			QueueCap:     128,
 		})
-		defer hub.Close()
 
 		authUser := snmptest.V3User{
 			Name:         "ops-auth",
@@ -121,7 +121,7 @@ func runSNMPDST(t *testing.T, seed uint64, steps int) snmpSimResult {
 		oidSysDescr := "1.3.6.1.2.1.1.1.0"
 		oidReadOnly := "1.3.6.1.2.1.1.2.0"
 
-		agentConn := hub.Bind(16100)
+		agentConn := vnet.MustListenPacket("udp", "127.0.0.1:16100")
 		agent := snmptest.NewUnstartedAgent()
 		agent.Conn = agentConn
 		agent.Set(oidSysDescr, snmptest.OctetString("dst-router"))
@@ -129,7 +129,7 @@ func runSNMPDST(t *testing.T, seed uint64, steps int) snmpSimResult {
 		agent.SetUser(authUser)
 		agent.SetUser(privUser)
 
-		trapConn := hub.Bind(16200)
+		trapConn := vnet.MustListenPacket("udp", "127.0.0.1:16200")
 		trapRecv := snmptest.NewUnstartedTrapReceiver()
 		trapRecv.Conn = trapConn
 		trapRecv.SetUser(authUser)
@@ -150,7 +150,7 @@ func runSNMPDST(t *testing.T, seed uint64, steps int) snmpSimResult {
 
 			cs := &snmpClientState{
 				id:     i,
-				ep:     hub.Bind(20000 + i),
+				ep:     vnet.MustListenPacket("udp", fmt.Sprintf("127.0.0.1:%d", 20000+i)),
 				nextID: int32((i + 1) * 1000),
 				oidA:   snmptest.MustParseOID(oidAStr),
 				oidB:   snmptest.MustParseOID(oidBStr),
@@ -377,7 +377,7 @@ func runSNMPDST(t *testing.T, seed uint64, steps int) snmpSimResult {
 		for step := range steps {
 			if step == jumpStep && !jumpedClock {
 				jumpedClock = true
-				hub.HealAll()
+				vnet.HealAll()
 				for _, c := range clients {
 					if c.v3 && len(c.engineID) == 0 {
 						c.engineID = agent.EngineID()
@@ -399,13 +399,13 @@ func runSNMPDST(t *testing.T, seed uint64, steps int) snmpSimResult {
 
 			if ctrl.IntN(4) == 0 {
 				if ctrl.IntN(3) == 0 {
-					hub.HealAll()
+					vnet.HealAll()
 				} else {
 					victim := clients[ctrl.IntN(len(clients))]
 					if ctrl.IntN(2) == 0 {
-						hub.SetPartition(victim.ep.LocalAddr(), agentAddr, true)
+						vnet.SetPartition(victim.ep.LocalAddr(), agentAddr, true)
 					} else {
-						hub.SetPartition(agentAddr, victim.ep.LocalAddr(), true)
+						vnet.SetPartition(agentAddr, victim.ep.LocalAddr(), true)
 					}
 				}
 			}
@@ -456,8 +456,8 @@ func runSNMPDST(t *testing.T, seed uint64, steps int) snmpSimResult {
 			}
 		}
 
-		hub.HealAll()
-		hub.SetConfig(dstnet.LinkConfig{
+		vnet.HealAll()
+		vnet.SetPacketConfig(wiretest.PacketConfig{
 			MinDelay: 2 * time.Millisecond,
 			MaxDelay: 5 * time.Millisecond,
 		})
@@ -555,12 +555,12 @@ func runSNMPDST(t *testing.T, seed uint64, steps int) snmpSimResult {
 			mibParts = append(mibParts, fmt.Sprintf("c%d=%s/%s(tw=%d)", c.id, vA.String(), vB.String(), c.timeWinHits))
 		}
 		res.mibSummary = strings.Join(mibParts, ";")
-		res.stats = hub.Stats()
+		res.stats = vnet.PacketStats()
 
 		closeStart := time.Now()
 		agent.Close()
 		trapRecv.Close()
-		_ = hub.Close()
+		_ = vnet.Close()
 		if d := time.Since(closeStart); d != 0 {
 			t.Fatalf("SNMP Close waited %v virtual time, want 0", d)
 		}
@@ -597,7 +597,9 @@ func TestDSTSNMPChaos(t *testing.T) {
 
 	t.Run("ConcurrentClientGoroutines", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			hub := dstnet.NewPacketHub(9001, dstnet.LinkConfig{
+			vnet := wiretest.NewNet(9001)
+			defer vnet.Close()
+			vnet.SetPacketConfig(wiretest.PacketConfig{
 				MinDelay:     2 * time.Millisecond,
 				MaxDelay:     25 * time.Millisecond,
 				DropRate:     0.15,
@@ -605,22 +607,25 @@ func TestDSTSNMPChaos(t *testing.T) {
 				TruncateRate: 0.08,
 				CorruptRate:  0.10,
 			})
-			defer hub.Close()
 
 			agent := snmptest.NewUnstartedAgent()
-			agent.Conn = hub.Bind(16100)
+			agent.Conn = vnet.MustListenPacket("udp", "127.0.0.1:16100")
 			agent.Set("1.3.6.1.2.1.1.1.0", snmptest.OctetString("concurrent-snmp"))
 			agent.Start()
 			defer agent.Close()
 
 			var wg sync.WaitGroup
 			for cid := range 4 {
-				ep := hub.Connect(20100+cid, 16100)
+				ep, err := vnet.DialFromContext(context.Background(), "udp", fmt.Sprintf("127.0.0.1:%d", 20100+cid), "127.0.0.1:16100")
+				if err != nil {
+					t.Fatalf("DialFromContext client %d: %v", cid, err)
+				}
 				oid := fmt.Sprintf("1.3.6.1.4.1.55555.99.%d.%d.0", 1000+cid*7777, 2000+cid*9999)
 				agent.Set(oid, snmptest.Integer(0))
 				wg.Add(1)
-				go func(cid int, ep *dstnet.PacketEndpoint, oidStr string) {
+				go func(cid int, ep net.Conn, oidStr string) {
 					defer wg.Done()
+					defer ep.Close()
 					parsedOID := snmptest.MustParseOID(oidStr)
 					buf := make([]byte, 2048)
 					for iter := 1; iter <= 5; iter++ {
@@ -638,7 +643,7 @@ func TestDSTSNMPChaos(t *testing.T) {
 							n, err := ep.Read(buf)
 							if err != nil {
 								if attempt == 4 {
-									hub.SetConfig(dstnet.LinkConfig{MinDelay: 2 * time.Millisecond, MaxDelay: 5 * time.Millisecond})
+									vnet.SetPacketConfig(wiretest.PacketConfig{MinDelay: 2 * time.Millisecond, MaxDelay: 5 * time.Millisecond})
 								}
 								continue
 							}
@@ -685,7 +690,7 @@ type radiusSentReq struct {
 type radiusClientMachine struct {
 	id         int
 	kind       string
-	ep         *dstnet.PacketEndpoint
+	ep         *wiretest.PacketEndpoint
 	rng        *rand.Rand
 	nextID     uint8
 	inFlight   map[uint8]*radiusSentReq
@@ -698,7 +703,7 @@ type radiusClientMachine struct {
 
 type radiusSimResult struct {
 	trace []string
-	stats dstnet.PacketStats
+	stats wiretest.PacketStats
 }
 
 func runRADIUSDST(t *testing.T, seed uint64, steps int) radiusSimResult {
@@ -710,7 +715,9 @@ func runRADIUSDST(t *testing.T, seed uint64, steps int) radiusSimResult {
 		ctrl := rand.New(rand.NewPCG(seed, 0x1812))
 		const secret = "dst-radius-shared-secret"
 
-		hub := dstnet.NewPacketHub(seed, dstnet.LinkConfig{
+		vnet := wiretest.NewNet(seed)
+		defer vnet.Close()
+		vnet.SetPacketConfig(wiretest.PacketConfig{
 			MinDelay:     2 * time.Millisecond,
 			MaxDelay:     35 * time.Millisecond,
 			DropRate:     0.14,
@@ -720,9 +727,8 @@ func runRADIUSDST(t *testing.T, seed uint64, steps int) radiusSimResult {
 			MaxTruncate:  24,
 			QueueCap:     128,
 		})
-		defer hub.Close()
 
-		srvConn := hub.Bind(18120)
+		srvConn := vnet.MustListenPacket("udp", "127.0.0.1:18120")
 		srv := radiustest.NewUnstartedServer(secret)
 		srv.Conn = srvConn
 		srv.SetUser("pap-alice", "pap-s3cret", radiustest.StringAttr(radiustest.AttrFilterID, "pap-ok"))
@@ -752,7 +758,7 @@ func runRADIUSDST(t *testing.T, seed uint64, steps int) radiusSimResult {
 			clients[i] = &radiusClientMachine{
 				id:       i,
 				kind:     k,
-				ep:       hub.Bind(21000 + i),
+				ep:       vnet.MustListenPacket("udp", fmt.Sprintf("127.0.0.1:%d", 21000+i)),
 				rng:      rand.New(rand.NewPCG(seed, uint64(0x900+i))),
 				inFlight: make(map[uint8]*radiusSentReq),
 			}
@@ -941,10 +947,10 @@ func runRADIUSDST(t *testing.T, seed uint64, steps int) radiusSimResult {
 			}
 			if ctrl.IntN(4) == 0 {
 				if ctrl.IntN(3) == 0 {
-					hub.HealAll()
+					vnet.HealAll()
 				} else {
 					v := clients[ctrl.IntN(len(clients))]
-					hub.SetPartition(v.ep.LocalAddr(), srvAddr, ctrl.IntN(2) == 0)
+					vnet.SetPartition(v.ep.LocalAddr(), srvAddr, ctrl.IntN(2) == 0)
 				}
 			}
 
@@ -966,8 +972,8 @@ func runRADIUSDST(t *testing.T, seed uint64, steps int) radiusSimResult {
 			synctest.Wait()
 		}
 
-		hub.HealAll()
-		hub.SetConfig(dstnet.LinkConfig{
+		vnet.HealAll()
+		vnet.SetPacketConfig(wiretest.PacketConfig{
 			MinDelay: 2 * time.Millisecond,
 			MaxDelay: 5 * time.Millisecond,
 		})
@@ -999,10 +1005,10 @@ func runRADIUSDST(t *testing.T, seed uint64, steps int) radiusSimResult {
 			}
 		}
 
-		res.stats = hub.Stats()
+		res.stats = vnet.PacketStats()
 		closeStart := time.Now()
 		srv.Close()
-		_ = hub.Close()
+		_ = vnet.Close()
 		if d := time.Since(closeStart); d != 0 {
 			t.Fatalf("RADIUS Close waited %v, want 0", d)
 		}
@@ -1046,7 +1052,7 @@ func FuzzDSTRADIUSChaos(f *testing.F) {
 type ntpSyslogSimResult struct {
 	trace       []string
 	syslogCount int
-	stats       dstnet.PacketStats
+	stats       wiretest.PacketStats
 }
 
 func runNTPAndSyslogUDPDST(t *testing.T, seed uint64, steps int) ntpSyslogSimResult {
@@ -1057,7 +1063,9 @@ func runNTPAndSyslogUDPDST(t *testing.T, seed uint64, steps int) ntpSyslogSimRes
 		epoch := time.Now()
 		ctrl := rand.New(rand.NewPCG(seed, 0x01230514))
 
-		hub := dstnet.NewPacketHub(seed, dstnet.LinkConfig{
+		vnet := wiretest.NewNet(seed)
+		defer vnet.Close()
+		vnet.SetPacketConfig(wiretest.PacketConfig{
 			MinDelay:     2 * time.Millisecond,
 			MaxDelay:     40 * time.Millisecond,
 			DropRate:     0.12,
@@ -1067,9 +1075,8 @@ func runNTPAndSyslogUDPDST(t *testing.T, seed uint64, steps int) ntpSyslogSimRes
 			MaxTruncate:  30,
 			QueueCap:     128,
 		})
-		defer hub.Close()
 
-		ntpConn := hub.Bind(12300)
+		ntpConn := vnet.MustListenPacket("udp", "127.0.0.1:12300")
 		ntpSrv := ntptest.NewUnstartedServer()
 		ntpSrv.Conn = ntpConn
 		activeOffset := 3 * time.Second
@@ -1082,7 +1089,7 @@ func runNTPAndSyslogUDPDST(t *testing.T, seed uint64, steps int) ntpSyslogSimRes
 		ntpSrv.Start()
 		ntpAddr := ntpConn.LocalAddr()
 
-		sysConn := hub.Bind(51400)
+		sysConn := vnet.MustListenPacket("udp", "127.0.0.1:51400")
 		sysSrv := syslogtest.NewUnstartedServer()
 		sysSrv.PacketConn = sysConn
 		sysSrv.Start()
@@ -1090,7 +1097,7 @@ func runNTPAndSyslogUDPDST(t *testing.T, seed uint64, steps int) ntpSyslogSimRes
 
 		type ntpClient struct {
 			id      int
-			ep      *dstnet.PacketEndpoint
+			ep      *wiretest.PacketEndpoint
 			pending ntptest.Timestamp
 			wire    []byte
 			dl      time.Time
@@ -1102,12 +1109,12 @@ func runNTPAndSyslogUDPDST(t *testing.T, seed uint64, steps int) ntpSyslogSimRes
 		for i := range ntpClients {
 			ntpClients[i] = &ntpClient{
 				id: i,
-				ep: hub.Bind(22000 + i),
+				ep: vnet.MustListenPacket("udp", fmt.Sprintf("127.0.0.1:%d", 22000+i)),
 			}
 		}
-		sysEmitters := []*dstnet.PacketEndpoint{
-			hub.Bind(22100),
-			hub.Bind(22101),
+		sysEmitters := []*wiretest.PacketEndpoint{
+			vnet.MustListenPacket("udp", "127.0.0.1:22100"),
+			vnet.MustListenPacket("udp", "127.0.0.1:22101"),
 		}
 
 		sendNTP := func(c *ntpClient, nonce int) {
@@ -1137,11 +1144,11 @@ func runNTPAndSyslogUDPDST(t *testing.T, seed uint64, steps int) ntpSyslogSimRes
 			}
 			if ctrl.IntN(4) == 0 {
 				if ctrl.IntN(3) == 0 {
-					hub.HealAll()
+					vnet.HealAll()
 				} else {
 					c := ntpClients[ctrl.IntN(len(ntpClients))]
-					hub.SetPartition(c.ep.LocalAddr(), ntpAddr, true)
-					hub.SetPartition(sysEmitters[0].LocalAddr(), sysAddr, ctrl.IntN(2) == 0)
+					vnet.SetPartition(c.ep.LocalAddr(), ntpAddr, true)
+					vnet.SetPartition(sysEmitters[0].LocalAddr(), sysAddr, ctrl.IntN(2) == 0)
 				}
 			}
 
@@ -1184,8 +1191,8 @@ func runNTPAndSyslogUDPDST(t *testing.T, seed uint64, steps int) ntpSyslogSimRes
 			synctest.Wait()
 		}
 
-		hub.HealAll()
-		hub.SetConfig(dstnet.LinkConfig{
+		vnet.HealAll()
+		vnet.SetPacketConfig(wiretest.PacketConfig{
 			MinDelay: 3 * time.Millisecond,
 			MaxDelay: 3 * time.Millisecond,
 		})
@@ -1240,12 +1247,12 @@ func runNTPAndSyslogUDPDST(t *testing.T, seed uint64, steps int) ntpSyslogSimRes
 		}
 
 		res.syslogCount = len(msgs)
-		res.stats = hub.Stats()
+		res.stats = vnet.PacketStats()
 
 		closeStart := time.Now()
 		ntpSrv.Close()
 		sysSrv.Close()
-		_ = hub.Close()
+		_ = vnet.Close()
 		if d := time.Since(closeStart); d != 0 {
 			t.Fatalf("NTP/Syslog Close waited %v, want 0", d)
 		}
@@ -1444,9 +1451,9 @@ func (s *dstNCSession) callRPC(opXML string) (ok bool, data string, rpcErr bool,
 	}
 }
 
-func openDSTNetconf(ln *dstnet.SeededStreamListener, srv *netconftest.Server, capURI string, rng *rand.Rand) (*dstNCSession, error) {
+func openDSTNetconf(vnet *wiretest.Net, srv *netconftest.Server, capURI string, rng *rand.Rand) (*dstNCSession, error) {
 	const ncNS = "urn:ietf:params:xml:ns:netconf:base:1.0"
-	rawConn, err := ln.DialContext(context.Background(), "tcp", srv.Addr)
+	rawConn, err := vnet.DialContext(context.Background(), "tcp", srv.Addr)
 	if err != nil {
 		return nil, err
 	}
@@ -1497,9 +1504,10 @@ func openDSTNetconf(ln *dstnet.SeededStreamListener, srv *netconftest.Server, ca
 
 type streamSimResult struct {
 	trace      []string
-	smtpStats  [2]dstnet.StreamStats
-	sysStats   dstnet.StreamStats
-	ncStats    dstnet.StreamStats
+	netStats   wiretest.StreamStats
+	smtpStats  [2]wiretest.StreamStats
+	sysStats   wiretest.StreamStats
+	ncStats    wiretest.StreamStats
 	finalNCXML string
 }
 
@@ -1511,7 +1519,9 @@ func runStreamProtocolsDST(t *testing.T, seed uint64, rounds int) streamSimResul
 	synctest.Test(t, func(t *testing.T) {
 		ctrl := rand.New(rand.NewPCG(seed, 0x7C9))
 
-		sh := dstnet.NewStreamHub(seed, dstnet.StreamConfig{
+		vnet := wiretest.NewNet(seed)
+		defer vnet.Close()
+		vnet.SetStreamConfig(wiretest.StreamConfig{
 			MinDelay:          time.Millisecond,
 			MaxDelay:          5 * time.Millisecond,
 			MaxJitter:         3 * time.Millisecond,
@@ -1523,9 +1533,8 @@ func runStreamProtocolsDST(t *testing.T, seed uint64, rounds int) streamSimResul
 			ResetRate:         0.50,
 			Direction:         wiretest.DirInbound,
 		})
-		defer sh.Close()
 
-		smtpChaosCfg := dstnet.StreamConfig{
+		smtpChaosCfg := wiretest.StreamConfig{
 			MinDelay:          time.Millisecond,
 			MaxDelay:          4 * time.Millisecond,
 			MaxJitter:         2 * time.Millisecond,
@@ -1537,14 +1546,14 @@ func runStreamProtocolsDST(t *testing.T, seed uint64, rounds int) streamSimResul
 			ResetRate:         0.50,
 			Direction:         wiretest.DirInbound,
 		}
-		lnSMTPPlain := sh.Listen("smtp-plain")
+		lnSMTPPlain := vnet.MustListen("tcp", "127.0.0.1:2525")
 		lnSMTPPlain.SetConfig(smtpChaosCfg)
 		smtpPlain := smtptest.NewUnstartedServer()
 		smtpPlain.Listener = lnSMTPPlain
 		smtpPlain.Start()
 		defer smtpPlain.Close()
 
-		lnSMTPTLS := sh.Listen("smtp-starttls")
+		lnSMTPTLS := vnet.MustListen("tcp", "127.0.0.1:2587")
 		lnSMTPTLS.SetConfig(smtpChaosCfg)
 		smtpTLS := smtptest.NewUnstartedServer()
 		smtpTLS.Listener = lnSMTPTLS
@@ -1559,14 +1568,14 @@ func runStreamProtocolsDST(t *testing.T, seed uint64, rounds int) streamSimResul
 		smtpTLS.Start()
 		defer smtpTLS.Close()
 
-		lnSysTCP := sh.Listen("syslog-tcp")
+		lnSysTCP := vnet.MustListen("tcp", "127.0.0.1:6514")
 		sysTCP := syslogtest.NewUnstartedServer()
 		sysTCP.Listener = lnSysTCP
 		sysTCP.Start()
 		defer sysTCP.Close()
 
-		lnNC := sh.Listen("netconf-ssh")
-		lnNC.SetConfig(dstnet.StreamConfig{
+		lnNC := vnet.MustListen("tcp", "127.0.0.1:8300")
+		lnNC.SetConfig(wiretest.StreamConfig{
 			MinDelay:          time.Millisecond,
 			MaxDelay:          2 * time.Millisecond,
 			MaxJitter:         time.Millisecond,
@@ -1588,13 +1597,11 @@ func runStreamProtocolsDST(t *testing.T, seed uint64, rounds int) streamSimResul
 		var openNCSessions []*dstNCSession
 
 		attemptSMTP := func(useTLS bool, tag string) bool {
-			ln := lnSMTPPlain
 			srv := smtpPlain
 			if useTLS {
-				ln = lnSMTPTLS
 				srv = smtpTLS
 			}
-			conn, err := ln.DialContext(context.Background(), "tcp", srv.Addr)
+			conn, err := vnet.DialContext(context.Background(), "tcp", srv.Addr)
 			if err != nil {
 				return false
 			}
@@ -1644,7 +1651,7 @@ func runStreamProtocolsDST(t *testing.T, seed uint64, rounds int) streamSimResul
 		}
 
 		attemptSyslogStream := func(round int) int {
-			conn, err := lnSysTCP.DialContext(context.Background(), "tcp", sysTCP.Addr)
+			conn, err := vnet.DialContext(context.Background(), "tcp", sysTCP.Addr)
 			if err != nil {
 				return 0
 			}
@@ -1693,7 +1700,7 @@ func runStreamProtocolsDST(t *testing.T, seed uint64, rounds int) streamSimResul
 				capURI = netconftest.CapBase10
 			}
 			ncStatus := "dial-fail"
-			if sess, err := openDSTNetconf(lnNC, ncSrv, capURI, ctrl); err == nil {
+			if sess, err := openDSTNetconf(vnet, ncSrv, capURI, ctrl); err == nil {
 				openNCSessions = append(openNCSessions, sess)
 				ncStatus = "opened"
 				_, _, _, _ = sess.callRPC(`<create-subscription xmlns="urn:ietf:params:xml:ns:netconf:notification:1.0"/>`)
@@ -1752,7 +1759,7 @@ func runStreamProtocolsDST(t *testing.T, seed uint64, rounds int) streamSimResul
 		checkSMTPAtomicity("Plaintext", smtpPlain, ackPlain, false)
 		checkSMTPAtomicity("STARTTLS", smtpTLS, ackTLS, true)
 
-		healedCfg := dstnet.StreamConfig{
+		healedCfg := wiretest.StreamConfig{
 			MinDelay:       time.Millisecond,
 			MaxDelay:       2 * time.Millisecond,
 			MinSegment:     24,
@@ -1760,7 +1767,7 @@ func runStreamProtocolsDST(t *testing.T, seed uint64, rounds int) streamSimResul
 			DisconnectRate: 0,
 			Direction:      wiretest.DirInbound,
 		}
-		sh.SetConfig(healedCfg)
+		vnet.SetStreamConfig(healedCfg)
 
 		if !attemptSMTP(false, "plain-healed") || !attemptSMTP(true, "tls-healed") {
 			t.Fatal("healed SMTP deliveries failed")
@@ -1775,7 +1782,7 @@ func runStreamProtocolsDST(t *testing.T, seed uint64, rounds int) streamSimResul
 			t.Fatalf("dirty candidate leaked after chaotic session disconnects: cand=%q run=%q",
 				ncSrv.Config(netconftest.Candidate), ncSrv.Config(netconftest.Running))
 		}
-		healthyNC, err := openDSTNetconf(lnNC, ncSrv, netconftest.CapBase11, ctrl)
+		healthyNC, err := openDSTNetconf(vnet, ncSrv, netconftest.CapBase11, ctrl)
 		if err != nil {
 			t.Fatalf("open healthy NETCONF session: %v", err)
 		}
@@ -1799,7 +1806,7 @@ func runStreamProtocolsDST(t *testing.T, seed uint64, rounds int) streamSimResul
 		synctest.Wait()
 		res.finalNCXML = gotXML
 
-		sysVerifyConn, err := lnSysTCP.DialContext(context.Background(), "tcp", sysTCP.Addr)
+		sysVerifyConn, err := vnet.DialContext(context.Background(), "tcp", sysTCP.Addr)
 		if err != nil {
 			t.Fatalf("dial healed syslog TCP: %v", err)
 		}
@@ -1829,7 +1836,8 @@ func runStreamProtocolsDST(t *testing.T, seed uint64, rounds int) streamSimResul
 			t.Fatalf("healed Syslog TCP mixed framing missing frames: sawOctet=%v sawDelim=%v", sawOctet, sawDelim)
 		}
 
-		res.smtpStats = [2]dstnet.StreamStats{lnSMTPPlain.Stats(), lnSMTPTLS.Stats()}
+		res.netStats = vnet.StreamStats()
+		res.smtpStats = [2]wiretest.StreamStats{lnSMTPPlain.Stats(), lnSMTPTLS.Stats()}
 		res.sysStats = lnSysTCP.Stats()
 		res.ncStats = lnNC.Stats()
 
@@ -1838,7 +1846,7 @@ func runStreamProtocolsDST(t *testing.T, seed uint64, rounds int) streamSimResul
 		smtpTLS.Close()
 		sysTCP.Close()
 		ncSrv.Close()
-		_ = sh.Close()
+		_ = vnet.Close()
 		if d := time.Since(closeStart); d != 0 {
 			t.Fatalf("Stream servers Close waited %v, want 0", d)
 		}
@@ -1851,7 +1859,7 @@ func checkStreamChaosSeed(t *testing.T, seed uint64, rounds int) {
 	t.Helper()
 	r1 := runStreamProtocolsDST(t, seed, rounds)
 	r2 := runStreamProtocolsDST(t, seed, rounds)
-	if r1.smtpStats != r2.smtpStats || r1.sysStats != r2.sysStats || r1.ncStats != r2.ncStats {
+	if r1.netStats != r2.netStats || r1.smtpStats != r2.smtpStats || r1.sysStats != r2.sysStats || r1.ncStats != r2.ncStats {
 		t.Fatalf("seed %d StreamStats diverged:\nrun1=%+v\nrun2=%+v", seed, r1, r2)
 	}
 	if r1.finalNCXML != r2.finalNCXML || !slices.Equal(r1.trace, r2.trace) {
@@ -1883,12 +1891,12 @@ func FuzzDSTStreamProtocolsChaos(f *testing.F) {
 func TestDSTSMTPOutboundDisconnectAtLeastOnce(t *testing.T) {
 	silenceStdLog(t)
 
-	runOnce := func(seed uint64, resetRate float64) ([]string, int, dstnet.StreamStats) {
+	runOnce := func(seed uint64, resetRate float64) ([]string, int, wiretest.StreamStats) {
 		var acked []string
 		var committedCount int
-		var st dstnet.StreamStats
+		var st wiretest.StreamStats
 		synctest.Test(t, func(t *testing.T) {
-			ln := dstnet.NewSeededStreamListener(seed, dstnet.StreamConfig{
+			ln := wiretest.NewStreamListener(seed, wiretest.StreamConfig{
 				MinDelay:          time.Millisecond,
 				MaxDelay:          3 * time.Millisecond,
 				MaxJitter:         time.Millisecond,
