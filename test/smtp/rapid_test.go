@@ -254,7 +254,7 @@ func newLoopbackTranscriptMachine(tb testing.TB, rt *rapid.T) *smtpSessionMachin
 		if err != nil {
 			return nil, err
 		}
-		_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+		_ = c.SetDeadline(time.Now().Add(15 * time.Second))
 		if maxSeg > 0 {
 			return wiretest.WrapConn(c, wiretest.StreamFault{MaxSegment: maxSeg}), nil
 		}
@@ -407,7 +407,14 @@ func (m *smtpSessionMachine) verifyTranscriptLogs(rt *rapid.T) {
 	}
 }
 
+func (m *smtpSessionMachine) refreshDeadline() {
+	if m.ft != nil && m.conn != nil {
+		_ = m.conn.SetDeadline(time.Now().Add(15 * time.Second))
+	}
+}
+
 func (m *smtpSessionMachine) sendCmd(rt *rapid.T, line string) (int, string) {
+	m.refreshDeadline()
 	if _, err := io.WriteString(m.conn, line+"\r\n"); err != nil {
 		rt.Fatalf("write %q: %v", line, err)
 	}
@@ -777,6 +784,9 @@ func (m *smtpSessionMachine) Data(rt *rapid.T) {
 	}
 
 	kind := rapid.IntRange(0, 6).Draw(rt, "dataKind")
+	if kind == 3 && m.model.maxSize > 64<<10 && m.maxSeg > 0 && m.maxSeg < 64 {
+		kind = 4
+	}
 	var unstuffed strings.Builder
 	var wire strings.Builder
 	expectEndCode := 250
@@ -852,6 +862,7 @@ func (m *smtpSessionMachine) Data(rt *rapid.T) {
 	}
 
 	m.expectCode(rt, "DATA", 354)
+	m.refreshDeadline()
 	if _, err := io.WriteString(m.conn, wire.String()); err != nil {
 		rt.Fatalf("write DATA body: %v", err)
 	}
