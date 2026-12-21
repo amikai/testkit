@@ -18,6 +18,7 @@ func TestSansIOCoreHasNoIOOrClockDependencies(t *testing.T) {
 	t.Parallel()
 
 	coreFiles := []string{
+		"auth.go",
 		"packet.go",
 		"server_core.go",
 	}

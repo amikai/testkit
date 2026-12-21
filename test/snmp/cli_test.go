@@ -202,6 +202,58 @@ func TestNetSNMPGetInterop(t *testing.T) {
 		assert.Equal(t, 0, res.ExitCode, res.Output)
 		assert.Contains(t, res.Output, "testkit-snmp-agent")
 	})
+
+	t.Run("v3_aes192_aes256", func(t *testing.T) {
+		helpRes := runSNMPCmd(t, bin, "-h")
+		if !strings.Contains(helpRes.Output, "AES-256") {
+			verRes := runSNMPCmd(t, bin, "-V")
+			clitest.SkipOrFailInCI(t, "snmpget does not support AES-192/AES-256 (%s)", strings.TrimSpace(verRes.Output))
+		}
+
+		agent := newPopulatedAgent(t)
+		agent.SetUser(snmptest.V3User{
+			Name:         "cli-sha-aes192",
+			AuthProtocol: snmptest.AuthSHA1,
+			AuthPass:     testAuthPass,
+			PrivProtocol: snmptest.PrivAES192,
+			PrivPass:     testPrivPass,
+		})
+		agent.SetUser(snmptest.V3User{
+			Name:         "cli-sha-aes256",
+			AuthProtocol: snmptest.AuthSHA1,
+			AuthPass:     testAuthPass,
+			PrivProtocol: snmptest.PrivAES256,
+			PrivPass:     testPrivPass,
+		})
+		agent.SetUser(snmptest.V3User{
+			Name:         "cli-sha256-aes256",
+			AuthProtocol: snmptest.AuthSHA256,
+			AuthPass:     testAuthPass,
+			PrivProtocol: snmptest.PrivAES256,
+			PrivPass:     testPrivPass,
+		})
+
+		for _, tc := range []struct {
+			user string
+			auth string
+			priv string
+		}{
+			{"cli-sha-aes192", "SHA", "AES-192"},
+			{"cli-sha-aes256", "SHA", "AES-256"},
+			{"cli-sha256-aes256", "SHA-256", "AES-256"},
+		} {
+			res := runSNMPCmd(t, bin,
+				"-v", "3", "-l", "authPriv", "-u", tc.user,
+				"-a", tc.auth, "-A", testAuthPass,
+				"-x", tc.priv, "-X", testPrivPass,
+				"-On", "-r", "0", "-t", "1",
+				snmpTarget(agent.Addr),
+				dotOID(oidSysDescr),
+			)
+			assert.Equal(t, 0, res.ExitCode, res.Output)
+			assert.Contains(t, res.Output, "testkit-snmp-agent")
+		}
+	})
 }
 
 func assertTableWalkOutput(t *testing.T, output string) {

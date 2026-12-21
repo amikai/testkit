@@ -54,13 +54,22 @@ func (p AuthProtocol) String() string {
 	}
 }
 
-// PrivProtocol identifies an SNMPv3 USM privacy protocol (RFC 3414, RFC 3826).
+// PrivProtocol identifies an SNMPv3 USM privacy protocol (RFC 3414, RFC 3826,
+// draft-blumenthal-aes-usm-04, and Cisco/Reeder draft-reeder-snmpv3-usm-3desede-00).
 type PrivProtocol uint8
 
 const (
 	PrivNone PrivProtocol = iota
 	PrivDES
 	PrivAES128
+	// PrivAES192 is CFB128-AES-192 using Blumenthal localized key extension.
+	PrivAES192
+	// PrivAES256 is CFB128-AES-256 using Blumenthal localized key extension.
+	PrivAES256
+	// PrivAES192C is CFB128-AES-192 using Reeder/Cisco localized key chaining.
+	PrivAES192C
+	// PrivAES256C is CFB128-AES-256 using Reeder/Cisco localized key chaining.
+	PrivAES256C
 )
 
 // String returns the human-readable name of p.
@@ -72,8 +81,29 @@ func (p PrivProtocol) String() string {
 		return "DES"
 	case PrivAES128:
 		return "AES128"
+	case PrivAES192:
+		return "AES192"
+	case PrivAES256:
+		return "AES256"
+	case PrivAES192C:
+		return "AES192C"
+	case PrivAES256C:
+		return "AES256C"
 	default:
 		return fmt.Sprintf("PrivProtocol(%d)", uint8(p))
+	}
+}
+
+func privKeyLen(priv PrivProtocol) (int, error) {
+	switch priv {
+	case PrivDES, PrivAES128:
+		return 16, nil
+	case PrivAES192, PrivAES192C:
+		return 24, nil
+	case PrivAES256, PrivAES256C:
+		return 32, nil
+	default:
+		return 0, ErrUnsupportedSecurityLevel
 	}
 }
 
@@ -119,7 +149,7 @@ func (u V3User) Validate() error {
 	if u.AuthProtocol > AuthSHA512 {
 		return fmt.Errorf("%w: unsupported auth protocol %v", ErrInvalidUser, u.AuthProtocol)
 	}
-	if u.PrivProtocol > PrivAES128 {
+	if u.PrivProtocol > PrivAES256C {
 		return fmt.Errorf("%w: unsupported priv protocol %v", ErrInvalidUser, u.PrivProtocol)
 	}
 	if u.PrivProtocol != PrivNone && u.AuthProtocol == AuthNone {
@@ -229,17 +259,26 @@ type kulCacheKey struct {
 	engineID string
 }
 
+type privCacheKey struct {
+	authProto AuthProtocol
+	privProto PrivProtocol
+	pass      string
+	engineID  string
+}
+
 type usmProcessor struct {
-	mu       sync.RWMutex
-	kuCache  map[kuCacheKey][]byte
-	kulCache map[kulCacheKey][]byte
-	salt     atomic.Uint64
+	mu        sync.RWMutex
+	kuCache   map[kuCacheKey][]byte
+	kulCache  map[kulCacheKey][]byte
+	privCache map[privCacheKey][]byte
+	salt      atomic.Uint64
 }
 
 func newUSMProcessorWithSeed(seed uint64) *usmProcessor {
 	p := &usmProcessor{
-		kuCache:  make(map[kuCacheKey][]byte),
-		kulCache: make(map[kulCacheKey][]byte),
+		kuCache:   make(map[kuCacheKey][]byte),
+		kulCache:  make(map[kulCacheKey][]byte),
+		privCache: make(map[privCacheKey][]byte),
 	}
 	p.salt.Store(seed)
 	return p
@@ -274,6 +313,90 @@ func (p *usmProcessor) localizedKey(proto AuthProtocol, pass string, engineID []
 	p.kulCache[kulKey] = kul
 	p.mu.Unlock()
 	return kul, nil
+}
+
+func extendPrivKeyBlumenthal(authProto AuthProtocol, baseKul []byte, minLen int) ([]byte, error) {
+	if len(baseKul) >= minLen {
+		return bytes.Clone(baseKul), nil
+	}
+	newHash, err := authHashFunc(authProto)
+	if err != nil {
+		return nil, err
+	}
+	ext := bytes.Clone(baseKul)
+	for len(ext) < minLen {
+		h := newHash()
+		h.Write(ext)
+		ext = append(ext, h.Sum(nil)...)
+	}
+	return ext, nil
+}
+
+func extendPrivKeyReeder(authProto AuthProtocol, baseKul, engineID []byte, minLen int) ([]byte, error) {
+	if len(baseKul) >= minLen {
+		return bytes.Clone(baseKul), nil
+	}
+	ext := bytes.Clone(baseKul)
+	prev := baseKul
+	for len(ext) < minLen {
+		ku, err := passwordToKey(authProto, string(prev))
+		if err != nil {
+			return nil, err
+		}
+		next, err := localizeKey(authProto, ku, engineID)
+		if err != nil {
+			return nil, err
+		}
+		ext = append(ext, next...)
+		prev = next
+	}
+	return ext, nil
+}
+
+func (p *usmProcessor) localizedPrivKey(authProto AuthProtocol, privProto PrivProtocol, pass string, engineID []byte) ([]byte, error) {
+	keyLen, err := privKeyLen(privProto)
+	if err != nil {
+		return nil, err
+	}
+	baseKul, err := p.localizedKey(authProto, pass, engineID)
+	if err != nil {
+		return nil, err
+	}
+	if len(baseKul) >= keyLen {
+		return baseKul[:keyLen], nil
+	}
+
+	pKey := privCacheKey{
+		authProto: authProto,
+		privProto: privProto,
+		pass:      pass,
+		engineID:  string(engineID),
+	}
+	p.mu.RLock()
+	if cached, ok := p.privCache[pKey]; ok {
+		p.mu.RUnlock()
+		return cached, nil
+	}
+	p.mu.RUnlock()
+
+	var ext []byte
+	switch privProto {
+	case PrivAES192, PrivAES256:
+		ext, err = extendPrivKeyBlumenthal(authProto, baseKul, keyLen)
+	case PrivAES192C, PrivAES256C:
+		ext, err = extendPrivKeyReeder(authProto, baseKul, engineID, keyLen)
+	default:
+		return nil, ErrUnsupportedSecurityLevel
+	}
+	if err != nil {
+		return nil, err
+	}
+	derived := bytes.Clone(ext[:keyLen])
+
+	p.mu.Lock()
+	p.privCache[pKey] = derived
+	p.mu.Unlock()
+	return derived, nil
 }
 
 func (p *usmProcessor) nextPrivParams(priv PrivProtocol, engineBoots int32) []byte {
@@ -368,14 +491,14 @@ func aesCFB128IV(engineBoots, engineTime int32, salt []byte) [16]byte {
 	return iv
 }
 
-func encryptAES128(privKul []byte, engineBoots, engineTime int32, salt []byte, plaintext []byte) ([]byte, error) {
-	if len(privKul) < 16 {
-		return nil, fmt.Errorf("%w: AES-128 key too short", ErrDecryptionFailure)
+func encryptAES(privKey []byte, keyLen int, engineBoots, engineTime int32, salt []byte, plaintext []byte) ([]byte, error) {
+	if len(privKey) < keyLen {
+		return nil, fmt.Errorf("%w: AES-%d key too short", ErrDecryptionFailure, keyLen*8)
 	}
 	if len(salt) != 8 {
 		return nil, fmt.Errorf("%w: AES privParams must be 8 bytes", ErrDecryptionFailure)
 	}
-	block, err := aes.NewCipher(privKul[:16])
+	block, err := aes.NewCipher(privKey[:keyLen])
 	if err != nil {
 		return nil, err
 	}
@@ -385,9 +508,9 @@ func encryptAES128(privKul []byte, engineBoots, engineTime int32, salt []byte, p
 	return out, nil
 }
 
-func decryptAES128(privKul []byte, engineBoots, engineTime int32, salt []byte, ciphertext []byte) ([]byte, error) {
-	if len(privKul) < 16 {
-		return nil, fmt.Errorf("%w: AES-128 key too short", ErrDecryptionFailure)
+func decryptAES(privKey []byte, keyLen int, engineBoots, engineTime int32, salt []byte, ciphertext []byte) ([]byte, error) {
+	if len(privKey) < keyLen {
+		return nil, fmt.Errorf("%w: AES-%d key too short", ErrDecryptionFailure, keyLen*8)
 	}
 	if len(salt) != 8 {
 		return nil, fmt.Errorf("%w: AES privParams must be 8 bytes", ErrDecryptionFailure)
@@ -395,7 +518,7 @@ func decryptAES128(privKul []byte, engineBoots, engineTime int32, salt []byte, c
 	if len(ciphertext) == 0 {
 		return nil, fmt.Errorf("%w: empty AES ciphertext", ErrDecryptionFailure)
 	}
-	block, err := aes.NewCipher(privKul[:16])
+	block, err := aes.NewCipher(privKey[:keyLen])
 	if err != nil {
 		return nil, err
 	}
@@ -403,6 +526,54 @@ func decryptAES128(privKul []byte, engineBoots, engineTime int32, salt []byte, c
 	out := make([]byte, len(ciphertext))
 	cfb128Crypt(block, iv[:], out, ciphertext, true)
 	return out, nil
+}
+
+func encryptAES128(privKul []byte, engineBoots, engineTime int32, salt []byte, plaintext []byte) ([]byte, error) {
+	return encryptAES(privKul, 16, engineBoots, engineTime, salt, plaintext)
+}
+
+func decryptAES128(privKul []byte, engineBoots, engineTime int32, salt []byte, ciphertext []byte) ([]byte, error) {
+	return decryptAES(privKul, 16, engineBoots, engineTime, salt, ciphertext)
+}
+
+func (p *usmProcessor) encryptScopedPDU(user V3User, engineID []byte, engineBoots, engineTime int32, privParams, scopedPDU []byte) ([]byte, error) {
+	keyLen, err := privKeyLen(user.PrivProtocol)
+	if err != nil {
+		return nil, err
+	}
+	privKey, err := p.localizedPrivKey(user.AuthProtocol, user.PrivProtocol, user.PrivPass, engineID)
+	if err != nil {
+		return nil, err
+	}
+	switch user.PrivProtocol {
+	case PrivDES:
+		return encryptDES(privKey, privParams, scopedPDU)
+	case PrivAES128, PrivAES192, PrivAES256, PrivAES192C, PrivAES256C:
+		return encryptAES(privKey, keyLen, engineBoots, engineTime, privParams, scopedPDU)
+	default:
+		return nil, ErrUnsupportedSecurityLevel
+	}
+}
+
+func (p *usmProcessor) decryptScopedPDU(user V3User, engineID []byte, engineBoots, engineTime int32, privParams, ciphertext []byte) (scopedBytes []byte, allowPadding bool, err error) {
+	keyLen, err := privKeyLen(user.PrivProtocol)
+	if err != nil {
+		return nil, false, err
+	}
+	privKey, err := p.localizedPrivKey(user.AuthProtocol, user.PrivProtocol, user.PrivPass, engineID)
+	if err != nil {
+		return nil, false, fmt.Errorf("%w: %v", ErrDecryptionFailure, err)
+	}
+	switch user.PrivProtocol {
+	case PrivDES:
+		scopedBytes, err = decryptDES(privKey, privParams, ciphertext)
+		return scopedBytes, true, err
+	case PrivAES128, PrivAES192, PrivAES256, PrivAES192C, PrivAES256C:
+		scopedBytes, err = decryptAES(privKey, keyLen, engineBoots, engineTime, privParams, ciphertext)
+		return scopedBytes, false, err
+	default:
+		return nil, false, ErrUnsupportedSecurityLevel
+	}
 }
 
 func cfb128Crypt(block cipher.Block, iv []byte, dst, src []byte, decrypt bool) {
@@ -513,19 +684,7 @@ func (p *usmProcessor) decodeV3MessageWithUser(raw []byte, lookup v3UserLookup, 
 		if !parsed.encrypted {
 			return Packet{}, nil, ErrDecryptionFailure
 		}
-		privKul, err := p.localizedKey(user.AuthProtocol, user.PrivPass, h.EngineID)
-		if err != nil {
-			return Packet{}, nil, err
-		}
-		switch user.PrivProtocol {
-		case PrivDES:
-			scopedBytes, err = decryptDES(privKul, h.PrivParams, parsed.msgDataContent)
-			allowPadding = true
-		case PrivAES128:
-			scopedBytes, err = decryptAES128(privKul, h.EngineBoots, h.EngineTime, h.PrivParams, parsed.msgDataContent)
-		default:
-			return Packet{}, nil, ErrUnsupportedSecurityLevel
-		}
+		scopedBytes, allowPadding, err = p.decryptScopedPDU(user, h.EngineID, h.EngineBoots, h.EngineTime, h.PrivParams, parsed.msgDataContent)
 		if err != nil {
 			return Packet{}, nil, err
 		}
@@ -608,19 +767,7 @@ func (p *usmProcessor) encodeV3Message(pkt Packet, user *V3User) ([]byte, error)
 		} else if len(h.PrivParams) != 8 {
 			return nil, fmt.Errorf("snmptest: PrivParams must be 8 bytes, got %d", len(h.PrivParams))
 		}
-		privKul, err := p.localizedKey(user.AuthProtocol, user.PrivPass, h.EngineID)
-		if err != nil {
-			return nil, err
-		}
-		var ciphertext []byte
-		switch user.PrivProtocol {
-		case PrivDES:
-			ciphertext, err = encryptDES(privKul, h.PrivParams, scopedPDU)
-		case PrivAES128:
-			ciphertext, err = encryptAES128(privKul, h.EngineBoots, h.EngineTime, h.PrivParams, scopedPDU)
-		default:
-			return nil, ErrUnsupportedSecurityLevel
-		}
+		ciphertext, err := p.encryptScopedPDU(*user, h.EngineID, h.EngineBoots, h.EngineTime, h.PrivParams, scopedPDU)
 		if err != nil {
 			return nil, err
 		}

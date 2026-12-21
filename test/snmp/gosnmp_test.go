@@ -406,6 +406,23 @@ func TestGoSNMPAgentV3(t *testing.T) {
 		{"sha1_aes", snmptest.AuthSHA1, gosnmp.SHA, snmptest.PrivAES128, gosnmp.AES},
 		{"sha256_aes", snmptest.AuthSHA256, gosnmp.SHA256, snmptest.PrivAES128, gosnmp.AES},
 		{"sha512_aes", snmptest.AuthSHA512, gosnmp.SHA512, snmptest.PrivAES128, gosnmp.AES},
+		{"md5_aes192_blumenthal", snmptest.AuthMD5, gosnmp.MD5, snmptest.PrivAES192, gosnmp.AES192},
+		{"sha1_aes192_blumenthal", snmptest.AuthSHA1, gosnmp.SHA, snmptest.PrivAES192, gosnmp.AES192},
+		{"sha224_aes192_blumenthal", snmptest.AuthSHA224, gosnmp.SHA224, snmptest.PrivAES192, gosnmp.AES192},
+		{"sha256_aes192_blumenthal", snmptest.AuthSHA256, gosnmp.SHA256, snmptest.PrivAES192, gosnmp.AES192},
+		{"md5_aes256_blumenthal", snmptest.AuthMD5, gosnmp.MD5, snmptest.PrivAES256, gosnmp.AES256},
+		{"sha1_aes256_blumenthal", snmptest.AuthSHA1, gosnmp.SHA, snmptest.PrivAES256, gosnmp.AES256},
+		{"sha224_aes256_blumenthal", snmptest.AuthSHA224, gosnmp.SHA224, snmptest.PrivAES256, gosnmp.AES256},
+		{"sha256_aes256_blumenthal", snmptest.AuthSHA256, gosnmp.SHA256, snmptest.PrivAES256, gosnmp.AES256},
+		{"sha384_aes256_blumenthal", snmptest.AuthSHA384, gosnmp.SHA384, snmptest.PrivAES256, gosnmp.AES256},
+		{"sha512_aes256_blumenthal", snmptest.AuthSHA512, gosnmp.SHA512, snmptest.PrivAES256, gosnmp.AES256},
+		{"md5_aes192c_reeder", snmptest.AuthMD5, gosnmp.MD5, snmptest.PrivAES192C, gosnmp.AES192C},
+		{"sha1_aes192c_reeder", snmptest.AuthSHA1, gosnmp.SHA, snmptest.PrivAES192C, gosnmp.AES192C},
+		{"md5_aes256c_reeder", snmptest.AuthMD5, gosnmp.MD5, snmptest.PrivAES256C, gosnmp.AES256C},
+		{"sha1_aes256c_reeder", snmptest.AuthSHA1, gosnmp.SHA, snmptest.PrivAES256C, gosnmp.AES256C},
+		{"sha224_aes256c_reeder", snmptest.AuthSHA224, gosnmp.SHA224, snmptest.PrivAES256C, gosnmp.AES256C},
+		{"sha256_aes256c_reeder", snmptest.AuthSHA256, gosnmp.SHA256, snmptest.PrivAES256C, gosnmp.AES256C},
+		{"sha512_aes256c_reeder", snmptest.AuthSHA512, gosnmp.SHA512, snmptest.PrivAES256C, gosnmp.AES256C},
 	}
 	for _, tc := range privCases {
 		t.Run("auth_priv_"+tc.name, func(t *testing.T) {

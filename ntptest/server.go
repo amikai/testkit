@@ -20,6 +20,7 @@ type exchangeAction uint8
 const (
 	actionReply exchangeAction = iota
 	actionKiss
+	actionCryptoNAK
 	actionDrop
 	actionRaw
 )
@@ -30,28 +31,39 @@ const (
 // Hooks run concurrently across per-packet goroutines. Do not block, do not
 // call [Server.Close], and do not retain [*Exchange] after the hook returns.
 type Exchange struct {
-	Seq        int            // 1-based datagram sequence (counts discarded datagrams)
-	RemoteAddr netip.AddrPort // unmapped client address and port
-	Request    Packet         // decoded 48-byte NTP client header
-	RequestRaw []byte         // fresh copy of the full received datagram
+	Seq           int            // 1-based datagram sequence (counts discarded datagrams)
+	RemoteAddr    netip.AddrPort // unmapped client address and port
+	Request       Packet         // decoded 48-byte NTP client header
+	RequestRaw    []byte         // fresh copy of the full received datagram
+	KeyID         uint32         // verified symmetric key ID (0 if unauthenticated)
+	Authenticated bool           // true if request carried a valid symmetric MAC
 
 	// Response is pre-filled with an RFC 5905 Mode 4 reply. Mutate fields freely.
 	// Changing Response.TransmitTime without ProcessingDelay skips the wait and
 	// only tests client subtraction formulas (RTT may shrink or go negative).
 	Response Packet
 
+	// ResponseKeyID selects the registered symmetric key ID used to sign
+	// Response. Defaults to KeyID when Authenticated is true, or 0 for an
+	// unsigned 48-byte reply.
+	ResponseKeyID uint32
+
 	// ProcessingDelay adds a close-aware wait before replying. When Response.TransmitTime
 	// is untouched on a normal reply, it advances by ProcessingDelay after the wait.
 	ProcessingDelay time.Duration
 
-	origReq Packet
-	action  exchangeAction
-	rawResp []byte
+	origReq       Packet
+	defaultResp   Packet
+	origKeyID     uint32
+	respDigestLen int
+	kissed        bool
+	action        exchangeAction
+	rawResp       []byte
 }
 
 // Drop discards the request and skips ProcessingDelay and the toClient delay
 // set by [Server.SetNetworkDelay]. The last call among Drop, [Exchange.Kiss],
-// and [Exchange.SendRaw] wins.
+// [Exchange.CryptoNAK], and [Exchange.SendRaw] wins.
 func (e *Exchange) Drop() {
 	e.action = actionDrop
 	e.rawResp = nil
@@ -61,7 +73,7 @@ func (e *Exchange) Drop() {
 // the original request (Stratum 0, [LeapAlarm], echoing original TransmitTime
 // into OriginTime, ReceiveTime, and TransmitTime). Panics unless code is 1 to 4
 // printable ASCII bytes (0x21..0x7e). The last call among [Exchange.Drop],
-// Kiss, and [Exchange.SendRaw] wins.
+// Kiss, [Exchange.CryptoNAK], and [Exchange.SendRaw] wins.
 func (e *Exchange) Kiss(code string) {
 	if len(code) < 1 || len(code) > 4 {
 		panic(fmt.Sprintf("ntptest: invalid kiss code %q: must be 1 to 4 printable ASCII bytes", code))
@@ -83,12 +95,28 @@ func (e *Exchange) Kiss(code string) {
 		ReceiveTime:  e.origReq.TransmitTime,
 		TransmitTime: e.origReq.TransmitTime,
 	}
+	e.kissed = true
 	e.action = actionKiss
 	e.rawResp = nil
 }
 
+// CryptoNAK appends an RFC 5905 §7.3 4-byte zero KeyID (crypto-NAK) to Response
+// instead of signing with ResponseKeyID. If [Exchange.Kiss] was previously
+// called on this Exchange, Response is restored to its default Mode 4 header.
+// The last call among [Exchange.Drop], [Exchange.Kiss], CryptoNAK, and
+// [Exchange.SendRaw] wins.
+func (e *Exchange) CryptoNAK() {
+	if e.kissed {
+		e.Response = e.defaultResp
+		e.kissed = false
+	}
+	e.action = actionCryptoNAK
+	e.rawResp = nil
+}
+
 // SendRaw transmits a copy of b verbatim instead of marshaling Response.
-// The last call among [Exchange.Drop], [Exchange.Kiss], and SendRaw wins.
+// The last call among [Exchange.Drop], [Exchange.Kiss], [Exchange.CryptoNAK],
+// and SendRaw wins.
 func (e *Exchange) SendRaw(b []byte) {
 	e.action = actionRaw
 	e.rawResp = append([]byte(nil), b...)
@@ -235,6 +263,38 @@ func (s *Server) SetNetworkDelay(toServer, toClient time.Duration) {
 	s.mu.Unlock()
 }
 
+// SetKey registers or replaces a symmetric authentication key (RFC 5905 §7.3,
+// RFC 8573). Panics if keyID is 0, algo is invalid, secret is empty, or secret
+// does not match the required AES key size (16 bytes for [AuthAES128], 32 bytes
+// for [AuthAES256]).
+func (s *Server) SetKey(keyID uint32, algo AuthAlgorithm, secret []byte) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.core.setKey(keyID, algo, secret)
+}
+
+// DeleteKey removes keyID from the server's symmetric key table.
+func (s *Server) DeleteKey(keyID uint32) {
+	s.mu.Lock()
+	delete(s.core.keys, keyID)
+	s.mu.Unlock()
+}
+
+// ClearKeys removes all symmetric keys from the server.
+func (s *Server) ClearKeys() {
+	s.mu.Lock()
+	s.core.keys = nil
+	s.mu.Unlock()
+}
+
+// SetRequireAuth configures whether unauthenticated client requests (without a
+// valid symmetric MAC) are discarded.
+func (s *Server) SetRequireAuth(require bool) {
+	s.mu.Lock()
+	s.core.requireAuth = require
+	s.mu.Unlock()
+}
+
 // SetOnPacket sets a per-packet hook called concurrently across goroutines for
 // each valid client request. Pass nil to restore default replies. Hooks must
 // not block or call [Server.Close].
@@ -245,7 +305,7 @@ func (s *Server) SetOnPacket(fn func(*Exchange)) {
 }
 
 // RequestCount returns the total number of received datagrams, including
-// discarded malformed datagrams.
+// discarded malformed or unverified datagrams.
 func (s *Server) RequestCount() int { return int(s.reqCount.Load()) }
 
 func (s *Server) serve(ctx context.Context, conn net.PacketConn) {
@@ -274,26 +334,32 @@ func (s *Server) dispatch(ctx context.Context, conn net.PacketConn, data []byte,
 		return
 	}
 
-	raw := make([]byte, len(data))
-	copy(raw, data)
-
 	s.mu.Lock()
 	snap := s.core.snapshot()
 	s.mu.Unlock()
 
+	keyID, authed, digestLen, macDiscard := verifyIncomingMAC(data, req.Version, snap.keys, snap.requireAuth)
+	if macDiscard != "" {
+		s.logDiscard("seq=%d from=%v: %s", seq, addr, macDiscard)
+		return
+	}
+
+	raw := make([]byte, len(data))
+	copy(raw, data)
+
 	remoteAP, _ := addrToAddrPort(addr)
 	s.wg.Add(1)
-	go s.handlePacket(ctx, conn, addr, remoteAP, seq, req, raw, snap)
+	go s.handlePacket(ctx, conn, addr, remoteAP, seq, req, raw, keyID, authed, digestLen, snap)
 }
 
-func (s *Server) handlePacket(ctx context.Context, conn net.PacketConn, addr net.Addr, remoteAP netip.AddrPort, seq int, req Packet, raw []byte, snap ntpSnapshot) {
+func (s *Server) handlePacket(ctx context.Context, conn net.PacketConn, addr net.Addr, remoteAP netip.AddrPort, seq int, req Packet, raw []byte, keyID uint32, authed bool, digestLen int, snap ntpSnapshot) {
 	defer s.wg.Done()
 
 	if !sleepContext(ctx, snap.toServerDelay) {
 		return
 	}
 
-	ex, t2, defaultT3 := buildNTPExchange(seq, remoteAP, req, raw, time.Now(), snap.offset)
+	ex, t2, defaultT3 := buildNTPExchange(seq, remoteAP, req, raw, time.Now(), snap.offset, keyID, authed, digestLen)
 	if snap.onPacket != nil && !s.invokeOnPacket(snap.onPacket, ex) {
 		return
 	}
@@ -310,7 +376,7 @@ func (s *Server) handlePacket(ctx context.Context, conn net.PacketConn, addr net
 		return
 	}
 
-	wire, send, err := encodeNTPExchange(ex)
+	wire, send, err := encodeNTPExchange(ex, snap.keys)
 	if err != nil {
 		if ctx.Err() == nil {
 			s.reportError("ntptest: marshal response failed: %v", err)

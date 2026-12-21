@@ -3,9 +3,11 @@
 package ntp_test
 
 import (
+	"encoding/hex"
 	"fmt"
 	"net"
 	"net/netip"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -42,7 +44,7 @@ func dropLocale(key string) bool {
 	return key == "LANG" || key == "LANGUAGE" || strings.HasPrefix(key, "LC_")
 }
 
-func (c chronyClient) query(t *testing.T, addr string, timeoutSec, maxSamples int) (clitest.ExecResult, float64, bool) {
+func (c chronyClient) queryWithDirectives(t *testing.T, addr string, timeoutSec, maxSamples int, serverSuffix string, extraDirectives ...string) (clitest.ExecResult, float64, bool) {
 	t.Helper()
 	host, port, err := net.SplitHostPort(addr)
 	require.NoError(t, err)
@@ -54,6 +56,11 @@ func (c chronyClient) query(t *testing.T, addr string, timeoutSec, maxSamples in
 		ipFlag = "-6"
 	}
 
+	serverLine := fmt.Sprintf("server %s port %s iburst maxsamples %d", host, port, maxSamples)
+	if serverSuffix != "" {
+		serverLine += " " + serverSuffix
+	}
+
 	args := []string{
 		ipFlag,
 		"-Q",
@@ -62,10 +69,13 @@ func (c chronyClient) query(t *testing.T, addr string, timeoutSec, maxSamples in
 		"-d",
 		"-f", "/dev/null",
 		"-t", strconv.Itoa(timeoutSec),
-		fmt.Sprintf("server %s port %s iburst maxsamples %d", host, port, maxSamples),
+	}
+	args = append(args, extraDirectives...)
+	args = append(args,
+		serverLine,
 		fmt.Sprintf("pidfile %s", filepath.Join(t.TempDir(), "chronyd.pid")),
 		"cmdport 0",
-	}
+	)
 
 	res := (clitest.Cmd{
 		Timeout: time.Duration(timeoutSec+10) * time.Second,
@@ -78,6 +88,11 @@ func (c chronyClient) query(t *testing.T, addr string, timeoutSec, maxSamples in
 		return res, offset, true
 	}
 	return res, 0, false
+}
+
+func (c chronyClient) query(t *testing.T, addr string, timeoutSec, maxSamples int) (clitest.ExecResult, float64, bool) {
+	t.Helper()
+	return c.queryWithDirectives(t, addr, timeoutSec, maxSamples, "")
 }
 
 func TestChronyInterop(t *testing.T) {
@@ -265,4 +280,43 @@ func TestChronyInterop(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("symmetric_key_auth", func(t *testing.T) {
+		sha1Secret := []byte("chrony-sha1-key-1234")
+		aes128Secret := []byte("0123456789abcdef")
+
+		keysPath := filepath.Join(t.TempDir(), "chrony.keys")
+		keysContent := fmt.Sprintf(
+			"1 SHA1 HEX:%s\n2 AES128 HEX:%s\n3 SHA1 HEX:%s\n",
+			strings.ToUpper(hex.EncodeToString(sha1Secret)),
+			strings.ToUpper(hex.EncodeToString(aes128Secret)),
+			strings.ToUpper(hex.EncodeToString([]byte("wrong-chrony-secret!"))),
+		)
+		require.NoError(t, os.WriteFile(keysPath, []byte(keysContent), 0o600))
+
+		srv := ntptest.NewTestServer(t)
+		srv.SetOffset(4 * time.Second)
+		srv.SetRequireAuth(true)
+		srv.SetKey(1, ntptest.AuthSHA1, sha1Secret)
+		srv.SetKey(2, ntptest.AuthAES128, aes128Secret)
+		srv.SetKey(3, ntptest.AuthSHA1, sha1Secret)
+
+		for _, keyID := range []int{1, 2} {
+			res, offset, hasOffset := client.queryWithDirectives(
+				t, srv.Addr, 4, 1,
+				fmt.Sprintf("key %d", keyID),
+				"keyfile "+keysPath,
+			)
+			require.Equal(t, 0, res.ExitCode, "key %d output:\n%s", keyID, res.Output)
+			require.True(t, hasOffset, "key %d missing offset:\n%s", keyID, res.Output)
+			assert.InDelta(t, 4.0, offset, 0.5)
+		}
+
+		res, _, hasOffset := client.queryWithDirectives(
+			t, srv.Addr, 2, 1,
+			"key 3",
+			"keyfile "+keysPath,
+		)
+		assert.False(t, hasOffset, "expected chronyd to reject mismatched key 3:\n%s", res.Output)
+	})
 }

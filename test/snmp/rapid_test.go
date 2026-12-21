@@ -739,7 +739,17 @@ type testKulKey struct {
 	engineID string
 }
 
-var testKulCache sync.Map
+type testPrivKulKey struct {
+	authProto snmptest.AuthProtocol
+	privProto snmptest.PrivProtocol
+	pass      string
+	engineID  string
+}
+
+var (
+	testKulCache     sync.Map
+	testPrivKulCache sync.Map
+)
 
 func refHashSpec(proto snmptest.AuthProtocol) (func() hash.Hash, int) {
 	switch proto {
@@ -790,6 +800,48 @@ func refLocalizedKey(proto snmptest.AuthProtocol, pass string, engineID []byte) 
 	kul := lh.Sum(nil)
 	testKulCache.Store(key, kul)
 	return kul
+}
+
+func refPrivKey(authProto snmptest.AuthProtocol, privProto snmptest.PrivProtocol, pass string, engineID []byte) []byte {
+	var keyLen int
+	switch privProto {
+	case snmptest.PrivDES, snmptest.PrivAES128:
+		keyLen = 16
+	case snmptest.PrivAES192, snmptest.PrivAES192C:
+		keyLen = 24
+	case snmptest.PrivAES256, snmptest.PrivAES256C:
+		keyLen = 32
+	default:
+		return nil
+	}
+	base := refLocalizedKey(authProto, pass, engineID)
+	if len(base) >= keyLen {
+		return bytes.Clone(base[:keyLen])
+	}
+	ck := testPrivKulKey{authProto: authProto, privProto: privProto, pass: pass, engineID: string(engineID)}
+	if v, ok := testPrivKulCache.Load(ck); ok {
+		return v.([]byte)
+	}
+	ext := bytes.Clone(base)
+	switch privProto {
+	case snmptest.PrivAES192, snmptest.PrivAES256:
+		newH, _ := refHashSpec(authProto)
+		for len(ext) < keyLen {
+			h := newH()
+			h.Write(ext)
+			ext = append(ext, h.Sum(nil)...)
+		}
+	case snmptest.PrivAES192C, snmptest.PrivAES256C:
+		prev := base
+		for len(ext) < keyLen {
+			next := refLocalizedKey(authProto, string(prev), engineID)
+			ext = append(ext, next...)
+			prev = next
+		}
+	}
+	out := bytes.Clone(ext[:keyLen])
+	testPrivKulCache.Store(ck, out)
+	return out
 }
 
 func berLen(n int) []byte {
@@ -895,7 +947,7 @@ func buildRawV3Message(spec rawV3Spec) []byte {
 
 		var ciphertext []byte
 		if spec.privProto != snmptest.PrivNone && spec.authProto != snmptest.AuthNone && len(spec.engineID) > 0 {
-			privKul := refLocalizedKey(spec.authProto, spec.privPass, spec.engineID)
+			privKul := refPrivKey(spec.authProto, spec.privProto, spec.privPass, spec.engineID)
 			switch spec.privProto {
 			case snmptest.PrivDES:
 				block, _ := des.NewCipher(privKul[:8])
@@ -911,8 +963,8 @@ func buildRawV3Message(spec rawV3Spec) []byte {
 				copy(padded, spec.scopedPDU)
 				ciphertext = make([]byte, padLen)
 				cipher.NewCBCEncrypter(block, iv[:]).CryptBlocks(ciphertext, padded)
-			case snmptest.PrivAES128:
-				block, _ := aes.NewCipher(privKul[:16])
+			case snmptest.PrivAES128, snmptest.PrivAES192, snmptest.PrivAES256, snmptest.PrivAES192C, snmptest.PrivAES256C:
+				block, _ := aes.NewCipher(privKul)
 				var iv [16]byte
 				binary.BigEndian.PutUint32(iv[0:4], uint32(spec.boots))
 				binary.BigEndian.PutUint32(iv[4:8], uint32(spec.engTime))
@@ -1071,7 +1123,7 @@ func verifyAndDecodeRawV3Reply(rt *rapid.T, raw []byte, user *snmptest.V3User) s
 
 	boots := decodeBERInt32Test(bootsB)
 	engTime := decodeBERInt32Test(timeB)
-	privKul := refLocalizedKey(user.AuthProtocol, user.PrivPass, engID)
+	privKul := refPrivKey(user.AuthProtocol, user.PrivProtocol, user.PrivPass, engID)
 	var decrypted []byte
 	switch user.PrivProtocol {
 	case snmptest.PrivDES:
@@ -1085,8 +1137,8 @@ func verifyAndDecodeRawV3Reply(rt *rapid.T, raw []byte, user *snmptest.V3User) s
 		_, scopedContent, scopedEnd := readTLVField(decrypted, 0)
 		_ = scopedContent
 		decrypted = decrypted[:scopedEnd]
-	case snmptest.PrivAES128:
-		block, _ := aes.NewCipher(privKul[:16])
+	case snmptest.PrivAES128, snmptest.PrivAES192, snmptest.PrivAES256, snmptest.PrivAES192C, snmptest.PrivAES256C:
+		block, _ := aes.NewCipher(privKul)
 		var iv [16]byte
 		binary.BigEndian.PutUint32(iv[0:4], uint32(boots))
 		binary.BigEndian.PutUint32(iv[4:8], uint32(engTime))
@@ -1162,6 +1214,10 @@ func runV3USMInvariantsProp(rt *rapid.T) {
 			snmptest.PrivNone,
 			snmptest.PrivDES,
 			snmptest.PrivAES128,
+			snmptest.PrivAES192,
+			snmptest.PrivAES256,
+			snmptest.PrivAES192C,
+			snmptest.PrivAES256C,
 		}
 
 		ap := rapid.SampledFrom(authProtos).Draw(rt, "authProto")
@@ -1732,6 +1788,40 @@ func TestRapidGosnmpInterop(t *testing.T) {
 					AuthenticationProtocol:   gosnmp.SHA512,
 					AuthenticationPassphrase: testAuthPass,
 					PrivacyProtocol:          gosnmp.AES,
+					PrivacyPassphrase:        testPrivPass,
+				},
+			},
+			{
+				user: snmptest.V3User{
+					Name:         "rapid-sha1-aes256",
+					AuthProtocol: snmptest.AuthSHA1,
+					AuthPass:     testAuthPass,
+					PrivProtocol: snmptest.PrivAES256,
+					PrivPass:     testPrivPass,
+				},
+				flags: gosnmp.AuthPriv,
+				usm: &gosnmp.UsmSecurityParameters{
+					UserName:                 "rapid-sha1-aes256",
+					AuthenticationProtocol:   gosnmp.SHA,
+					AuthenticationPassphrase: testAuthPass,
+					PrivacyProtocol:          gosnmp.AES256,
+					PrivacyPassphrase:        testPrivPass,
+				},
+			},
+			{
+				user: snmptest.V3User{
+					Name:         "rapid-sha1-aes256c",
+					AuthProtocol: snmptest.AuthSHA1,
+					AuthPass:     testAuthPass,
+					PrivProtocol: snmptest.PrivAES256C,
+					PrivPass:     testPrivPass,
+				},
+				flags: gosnmp.AuthPriv,
+				usm: &gosnmp.UsmSecurityParameters{
+					UserName:                 "rapid-sha1-aes256c",
+					AuthenticationProtocol:   gosnmp.SHA,
+					AuthenticationPassphrase: testAuthPass,
+					PrivacyProtocol:          gosnmp.AES256C,
 					PrivacyPassphrase:        testPrivPass,
 				},
 			},

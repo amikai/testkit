@@ -29,7 +29,7 @@ func TestUSMEnumStringsAndValidation(t *testing.T) {
 	if AuthProtocol(99).String() != "AuthProtocol(99)" {
 		t.Fatalf("AuthProtocol(99).String() = %q", AuthProtocol(99).String())
 	}
-	for _, p := range []PrivProtocol{PrivNone, PrivDES, PrivAES128} {
+	for _, p := range []PrivProtocol{PrivNone, PrivDES, PrivAES128, PrivAES192, PrivAES256, PrivAES192C, PrivAES256C} {
 		if p.String() == "" {
 			t.Errorf("empty PrivProtocol.String() for %d", p)
 		}
@@ -44,15 +44,17 @@ func TestUSMEnumStringsAndValidation(t *testing.T) {
 	if got := (V3User{Name: "u", AuthProtocol: AuthSHA1, AuthPass: "p"}).SecurityLevel(); got != SecAuthNoPriv {
 		t.Errorf("SecurityLevel = %v, want authNoPriv", got)
 	}
-	if got := (V3User{Name: "u", AuthProtocol: AuthSHA1, AuthPass: "p", PrivProtocol: PrivAES128, PrivPass: "q"}).SecurityLevel(); got != SecAuthPriv {
-		t.Errorf("SecurityLevel = %v, want authPriv", got)
+	for _, priv := range []PrivProtocol{PrivDES, PrivAES128, PrivAES192, PrivAES256, PrivAES192C, PrivAES256C} {
+		if got := (V3User{Name: "u", AuthProtocol: AuthSHA1, AuthPass: "p", PrivProtocol: priv, PrivPass: "q"}).SecurityLevel(); got != SecAuthPriv {
+			t.Errorf("%v SecurityLevel = %v, want authPriv", priv, got)
+		}
 	}
 
 	badUsers := []V3User{
 		{},
 		{Name: "u", PrivProtocol: PrivAES128, PrivPass: "secret"},
 		{Name: "u", AuthProtocol: AuthSHA256},
-		{Name: "u", AuthProtocol: AuthSHA256, AuthPass: "secret", PrivProtocol: PrivAES128},
+		{Name: "u", AuthProtocol: AuthSHA256, AuthPass: "secret", PrivProtocol: PrivAES256},
 		{Name: "u", AuthProtocol: AuthProtocol(99), AuthPass: "secret"},
 		{Name: "u", AuthProtocol: AuthSHA256, AuthPass: "secret", PrivProtocol: PrivProtocol(99), PrivPass: "secret"},
 	}
@@ -64,7 +66,9 @@ func TestUSMEnumStringsAndValidation(t *testing.T) {
 }
 
 // RFC 3414 Appendix A.3.1 (MD5) & A.3.2 (SHA-1) official key localization vectors,
-// plus RFC 7860 §9.3 SHA-2 key derivation verification.
+// RFC 7860 §9.3 SHA-2 key derivation verification,
+// draft-blumenthal-aes-usm Appendix A.4 Blumenthal key-extension vector, and
+// draft-reeder-snmpv3-usm-3desede-00 Appendix B.1 & B.2 Reeder key-chaining vectors.
 func TestUSMKeyLocalizationVectors(t *testing.T) {
 	engineID := mustHex(t, "000000000000000000000002")
 
@@ -104,6 +108,58 @@ func TestUSMKeyLocalizationVectors(t *testing.T) {
 		t.Errorf("SHA1 Kul = %x, want %x", sha1Kul, wantSHA1Kul)
 	}
 
+	// draft-blumenthal-aes-usm Appendix A.4: SHA-1 localized key extension to 32+ bytes.
+	proc := newUSMProcessor()
+	wantBlumenthalSHA1Full := mustHex(t, "6695febc9288e36282235fc7151f128497b38f3f505e07eb9af25568fa1f5dbe1bf2e6a0e36ea40a")
+	blum192, err := proc.localizedPrivKey(AuthSHA1, PrivAES192, "maplesyrup", engineID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(blum192, wantBlumenthalSHA1Full[:24]) {
+		t.Errorf("Blumenthal SHA1 AES-192 key = %x, want %x", blum192, wantBlumenthalSHA1Full[:24])
+	}
+	blum256, err := proc.localizedPrivKey(AuthSHA1, PrivAES256, "maplesyrup", engineID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(blum256, wantBlumenthalSHA1Full[:32]) {
+		t.Errorf("Blumenthal SHA1 AES-256 key = %x, want %x", blum256, wantBlumenthalSHA1Full[:32])
+	}
+
+	// draft-reeder-snmpv3-usm-3desede-00 Appendix B.1: MD5 Reeder key chaining (32 octets).
+	wantReederMD5 := mustHex(t, "526f5eed9fcce26f8964c2930787d82b79eff44a90650ee0a3a40abfac5acc12")
+	reederMD5_192, err := proc.localizedPrivKey(AuthMD5, PrivAES192C, "maplesyrup", engineID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(reederMD5_192, wantReederMD5[:24]) {
+		t.Errorf("Reeder MD5 AES-192C key = %x, want %x", reederMD5_192, wantReederMD5[:24])
+	}
+	reederMD5_256, err := proc.localizedPrivKey(AuthMD5, PrivAES256C, "maplesyrup", engineID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(reederMD5_256, wantReederMD5) {
+		t.Errorf("Reeder MD5 AES-256C key = %x, want %x", reederMD5_256, wantReederMD5)
+	}
+
+	// draft-reeder-snmpv3-usm-3desede-00 Appendix B.2: SHA-1 Reeder key chaining (40 octets).
+	wantReederSHA1 := mustHex(t, "6695febc9288e36282235fc7151f128497b38f3f9b8b6d78936ba6e7d19dfd9cd2d5065547743fb5")
+	reederSHA1_192, err := proc.localizedPrivKey(AuthSHA1, PrivAES192C, "maplesyrup", engineID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(reederSHA1_192, wantReederSHA1[:24]) {
+		t.Errorf("Reeder SHA1 AES-192C key = %x, want %x", reederSHA1_192, wantReederSHA1[:24])
+	}
+	reederSHA1_256, err := proc.localizedPrivKey(AuthSHA1, PrivAES256C, "maplesyrup", engineID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(reederSHA1_256, wantReederSHA1[:32]) {
+		t.Errorf("Reeder SHA1 AES-256C key = %x, want %x", reederSHA1_256, wantReederSHA1[:32])
+	}
+
 	// RFC 7860 §9.3: SHA-256 reference cross-check against direct 1 MiB expansion.
 	expanded := make([]byte, 1<<20)
 	pw := []byte("maplesyrup")
@@ -132,6 +188,19 @@ func TestUSMKeyLocalizationVectors(t *testing.T) {
 		t.Errorf("SHA256 Kul = %x, want %x", sha256Kul, refKul)
 	}
 
+	// Under SHA-256 (>= 32 bytes), no extension is required so Blumenthal and Reeder match.
+	sha256Blum, err := proc.localizedPrivKey(AuthSHA256, PrivAES256, "maplesyrup", engineID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sha256Reeder, err := proc.localizedPrivKey(AuthSHA256, PrivAES256C, "maplesyrup", engineID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(sha256Blum, refKul) || !bytes.Equal(sha256Reeder, refKul) {
+		t.Errorf("SHA256 32-byte key mismatch: blum=%x reeder=%x ref=%x", sha256Blum, sha256Reeder, refKul)
+	}
+
 	// Verify key lengths for all SHA-2 variants.
 	expectedLen := map[AuthProtocol]int{
 		AuthSHA224: 28,
@@ -152,32 +221,39 @@ func TestUSMKeyLocalizationVectors(t *testing.T) {
 }
 
 func TestCFB128MatchesStdlib(t *testing.T) {
-	key := mustHex(t, "00112233445566778899aabbccddeeff")
-	iv := mustHex(t, "0102030405060708090a0b0c0d0e0f10")
-	block, err := aes.NewCipher(key)
-	if err != nil {
-		t.Fatal(err)
+	keys := [][]byte{
+		mustHex(t, "00112233445566778899aabbccddeeff"),
+		mustHex(t, "00112233445566778899aabbccddeeff0011223344556677"),
+		mustHex(t, "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"),
 	}
+	iv := mustHex(t, "0102030405060708090a0b0c0d0e0f10")
 
-	for _, n := range []int{1, 7, 15, 16, 17, 31, 32, 33, 100} {
-		plain := make([]byte, n)
-		for i := range plain {
-			plain[i] = byte(i*7 + 3)
+	for _, key := range keys {
+		block, err := aes.NewCipher(key)
+		if err != nil {
+			t.Fatal(err)
 		}
 
-		gotCT := make([]byte, n)
-		cfb128Crypt(block, iv, gotCT, plain, false)
+		for _, n := range []int{1, 7, 15, 16, 17, 31, 32, 33, 100} {
+			plain := make([]byte, n)
+			for i := range plain {
+				plain[i] = byte(i*7 + 3)
+			}
 
-		wantCT := make([]byte, n)
-		cipher.NewCFBEncrypter(block, iv).XORKeyStream(wantCT, plain)
-		if !bytes.Equal(gotCT, wantCT) {
-			t.Fatalf("len=%d encrypt mismatch:\n got  %x\n want %x", n, gotCT, wantCT)
-		}
+			gotCT := make([]byte, n)
+			cfb128Crypt(block, iv, gotCT, plain, false)
 
-		gotPT := make([]byte, n)
-		cfb128Crypt(block, iv, gotPT, gotCT, true)
-		if !bytes.Equal(gotPT, plain) {
-			t.Fatalf("len=%d decrypt mismatch", n)
+			wantCT := make([]byte, n)
+			cipher.NewCFBEncrypter(block, iv).XORKeyStream(wantCT, plain)
+			if !bytes.Equal(gotCT, wantCT) {
+				t.Fatalf("keyLen=%d len=%d encrypt mismatch:\n got  %x\n want %x", len(key), n, gotCT, wantCT)
+			}
+
+			gotPT := make([]byte, n)
+			cfb128Crypt(block, iv, gotPT, gotCT, true)
+			if !bytes.Equal(gotPT, plain) {
+				t.Fatalf("keyLen=%d len=%d decrypt mismatch", len(key), n)
+			}
 		}
 	}
 }
@@ -260,10 +336,10 @@ func TestUSMRoundTripAllAuthAndPrivCombinations(t *testing.T) {
 		}
 	})
 
-	// 3. All 6 auth protocols x all 3 priv protocols (None, DES, AES128),
+	// 3. All 6 auth protocols x all 7 priv protocols (None, DES, AES128, AES192, AES256, AES192C, AES256C),
 	// with both short payload and >128-byte payload (exercises multi-byte BER length offsets).
 	authProtos := []AuthProtocol{AuthMD5, AuthSHA1, AuthSHA224, AuthSHA256, AuthSHA384, AuthSHA512}
-	privProtos := []PrivProtocol{PrivNone, PrivDES, PrivAES128}
+	privProtos := []PrivProtocol{PrivNone, PrivDES, PrivAES128, PrivAES192, PrivAES256, PrivAES192C, PrivAES256C}
 	payloads := []string{"short", string(bytes.Repeat([]byte("X"), 180))}
 
 	for _, auth := range authProtos {
@@ -315,6 +391,42 @@ func TestUSMRoundTripAllAuthAndPrivCombinations(t *testing.T) {
 			})
 		}
 	}
+
+	// 4. Short-hash Blumenthal vs Reeder cross-variant incompatibility check:
+	// SHA-1 (20 bytes) + AES-256 vs AES-256C must fail decryption when mismatched,
+	// whereas SHA-224 (28 bytes) + AES-192 (24 bytes) requires no extension so both match,
+	// and SHA-224 (28 bytes) + AES-256 (32 bytes) requires extension so they diverge.
+	t.Run("blumenthal_vs_reeder_divergence", func(t *testing.T) {
+		pkt := basePkt("cross-variant-check")
+		for _, tc := range []struct {
+			name      string
+			auth      AuthProtocol
+			p1, p2    PrivProtocol
+			wantMatch bool
+		}{
+			{"sha1_aes192_diverges", AuthSHA1, PrivAES192, PrivAES192C, false},
+			{"sha1_aes256_diverges", AuthSHA1, PrivAES256, PrivAES256C, false},
+			{"sha224_aes192_matches", AuthSHA224, PrivAES192, PrivAES192C, true},
+			{"sha224_aes256_diverges", AuthSHA224, PrivAES256, PrivAES256C, false},
+			{"sha256_aes256_matches", AuthSHA256, PrivAES256, PrivAES256C, true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				u1 := V3User{Name: "u", AuthProtocol: tc.auth, AuthPass: "authpass1234", PrivProtocol: tc.p1, PrivPass: "privpass5678"}
+				u2 := V3User{Name: "u", AuthProtocol: tc.auth, AuthPass: "authpass1234", PrivProtocol: tc.p2, PrivPass: "privpass5678"}
+				raw, err := proc.encodeV3Message(pkt, &u1)
+				if err != nil {
+					t.Fatalf("encode: %v", err)
+				}
+				_, err = proc.decodeV3Message(raw, func(string, []byte) (V3User, bool) { return u2, true })
+				if tc.wantMatch && err != nil {
+					t.Fatalf("expected match, got err = %v", err)
+				}
+				if !tc.wantMatch && !errors.Is(err, ErrDecryptionFailure) {
+					t.Fatalf("expected ErrDecryptionFailure across Blumenthal/Reeder, got %v", err)
+				}
+			})
+		}
+	})
 }
 
 func TestUSMSecurityRejections(t *testing.T) {
@@ -519,29 +631,50 @@ func TestUSMSecurityRejections(t *testing.T) {
 	if _, err := decryptDES(key[:16], make([]byte, 8), make([]byte, 7)); !errors.Is(err, ErrDecryptionFailure) {
 		t.Errorf("decryptDES 7-byte ciphertext = %v, want ErrDecryptionFailure", err)
 	}
+	if _, err := decryptAES(key[:16], 24, 1, 1, make([]byte, 8), []byte{1}); !errors.Is(err, ErrDecryptionFailure) {
+		t.Errorf("decryptAES short key = %v, want ErrDecryptionFailure", err)
+	}
 }
 
 func TestUSMConcurrentKeyCache(t *testing.T) {
 	proc := newUSMProcessor()
 	engineID := []byte{0x80, 0x00, 0x1f, 0x88, 0x01, 0x02}
-	user := V3User{
-		Name:         "concurrent",
-		AuthProtocol: AuthSHA256,
-		AuthPass:     "authpass",
-		PrivProtocol: PrivAES128,
-		PrivPass:     "privpass",
+	users := []V3User{
+		{
+			Name:         "concurrent-sha256-aes128",
+			AuthProtocol: AuthSHA256,
+			AuthPass:     "authpass",
+			PrivProtocol: PrivAES128,
+			PrivPass:     "privpass",
+		},
+		{
+			Name:         "concurrent-sha1-aes256",
+			AuthProtocol: AuthSHA1,
+			AuthPass:     "authpass",
+			PrivProtocol: PrivAES256,
+			PrivPass:     "privpass",
+		},
+		{
+			Name:         "concurrent-sha1-aes256c",
+			AuthProtocol: AuthSHA1,
+			AuthPass:     "authpass",
+			PrivProtocol: PrivAES256C,
+			PrivPass:     "privpass",
+		},
 	}
 	lookup := func(name string, _ []byte) (V3User, bool) {
-		if name == user.Name {
-			return user, true
+		for _, u := range users {
+			if name == u.Name {
+				return u, true
+			}
 		}
 		return V3User{}, false
 	}
 
 	var wg sync.WaitGroup
-	for i := 0; i < 8; i++ {
+	for i := 0; i < 12; i++ {
 		wg.Add(1)
-		go func(id int32) {
+		go func(id int32, u V3User) {
 			defer wg.Done()
 			pkt := Packet{
 				Version:   Version3,
@@ -559,7 +692,7 @@ func TestUSMConcurrentKeyCache(t *testing.T) {
 					ContextEngineID: engineID,
 				},
 			}
-			raw, err := proc.encodeV3Message(pkt, &user)
+			raw, err := proc.encodeV3Message(pkt, &u)
 			if err != nil {
 				t.Errorf("encode(%d): %v", id, err)
 				return
@@ -572,7 +705,7 @@ func TestUSMConcurrentKeyCache(t *testing.T) {
 			if got.RequestID != id {
 				t.Errorf("RequestID = %d, want %d", got.RequestID, id)
 			}
-		}(int32(i + 1))
+		}(int32(i+1), users[i%len(users)])
 	}
 	wg.Wait()
 }

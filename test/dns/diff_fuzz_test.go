@@ -72,7 +72,7 @@ func (c *dnsFuzzCursor) safeTXT(maxLen int) string {
 func (c *dnsFuzzCursor) drawRecord() dnstest.Record {
 	owner := c.pickName(true)
 	ttl := c.u32() & 0x7fffffff
-	switch c.u8() % 9 {
+	switch c.u8() % 12 {
 	case 0:
 		ip := net.IPv4(192, 0, 2, 1+(c.u8()%250)).String()
 		return dnstest.RecordA(owner, ip, ttl)
@@ -101,6 +101,28 @@ func (c *dnsFuzzCursor) drawRecord() dnstest.Record {
 		return dnstest.RecordMX(owner, c.pickName(true), c.u16(), ttl)
 	case 7:
 		return dnstest.RecordSRV(owner, c.pickName(false), c.u16(), c.u16(), c.u16(), ttl)
+	case 8:
+		tags := []string{"issue", "issuewild", "iodef"}
+		flag := uint8(0)
+		if c.u8()&1 != 0 {
+			flag = dnstest.CAAFlagIssuerCritical
+		}
+		return dnstest.RecordCAA(owner, flag, tags[int(c.u8())%len(tags)], c.safeTXT(24), ttl)
+	case 9:
+		if c.u8()&1 == 0 {
+			return dnstest.RecordSVCB(owner, 0, c.pickName(true), ttl)
+		}
+		return dnstest.RecordSVCB(owner, 1+uint16(c.u8()%10), c.pickName(false), ttl,
+			dnstest.SvcALPN("h2"),
+			dnstest.SvcPort(443+uint16(c.u8())),
+		)
+	case 10:
+		ip := net.IPv4(192, 0, 2, 1+(c.u8()%250)).String()
+		return dnstest.RecordHTTPS(owner, 1, c.pickName(false), ttl,
+			dnstest.SvcMandatory(dnstest.SvcParamALPN),
+			dnstest.SvcALPN("h3", "h2"),
+			dnstest.SvcIPv4Hint(ip),
+		)
 	default:
 		return dnstest.RecordSOA(
 			owner,
@@ -121,7 +143,8 @@ func synthesizeStructuredMessage(cur *dnsFuzzCursor) dnstest.Message {
 	qTypes := []dnstest.Type{
 		dnstest.TypeA, dnstest.TypeAAAA, dnstest.TypeCNAME, dnstest.TypeNS,
 		dnstest.TypePTR, dnstest.TypeTXT, dnstest.TypeMX, dnstest.TypeSRV,
-		dnstest.TypeSOA, dnstest.TypeANY,
+		dnstest.TypeSOA, dnstest.TypeCAA, dnstest.TypeSVCB, dnstest.TypeHTTPS,
+		dnstest.TypeANY,
 	}
 	qClasses := []dnstest.Class{dnstest.ClassIN, dnstest.ClassCH, dnstest.ClassANY}
 
@@ -267,6 +290,65 @@ func assertRecordAgreesWithMiekg(t *testing.T, label string, rec dnstest.Record,
 		normSOA := append(append(mName, rName...), rec.Data[n1+n2:]...)
 		if n1+n2+20 != len(rec.Data) || !bytes.Equal(normSOA, want.Data) {
 			t.Fatalf("%s: SOA RDATA = %x vs %+v", label, rec.Data, v)
+		}
+	case *dns.CAA:
+		want := dnstest.RecordCAA(rec.Name, v.Flag, v.Tag, v.Value, rec.TTL)
+		if !bytes.Equal(rec.Data, want.Data) {
+			t.Fatalf("%s: CAA RDATA = %x vs %+v (%x)", label, rec.Data, v, want.Data)
+		}
+	case *dns.SVCB:
+		m := &dns.Msg{Answer: []dns.RR{&dns.SVCB{
+			Hdr:      dns.RR_Header{Name: ".", Rrtype: dns.TypeSVCB, Class: dns.ClassINET},
+			Priority: v.Priority,
+			Target:   strings.ToLower(v.Target),
+			Value:    v.Value,
+		}}}
+		packed, err := m.Pack()
+		if err != nil {
+			t.Fatalf("%s: pack reference SVCB: %v", label, err)
+		}
+		if len(packed) < 23 {
+			t.Fatalf("%s: short packed reference SVCB (%d bytes)", label, len(packed))
+		}
+		rdLen := int(binary.BigEndian.Uint16(packed[21:23]))
+		if 23+rdLen != len(packed) {
+			t.Fatalf("%s: unexpected packed reference SVCB length %d (rdLen=%d)", label, len(packed), rdLen)
+		}
+		wantData := packed[23:]
+		if len(rec.Data) < 3 {
+			t.Fatalf("%s: short SVCB rec.Data (%x), want %x", label, rec.Data, wantData)
+		}
+		gotTarget, n := asciiLowerWireName(rec.Data[2:])
+		normGot := append(append(bytes.Clone(rec.Data[:2]), gotTarget...), rec.Data[2+n:]...)
+		if !bytes.Equal(normGot, wantData) {
+			t.Fatalf("%s: SVCB RDATA = %x vs %x", label, normGot, wantData)
+		}
+	case *dns.HTTPS:
+		m := &dns.Msg{Answer: []dns.RR{&dns.HTTPS{SVCB: dns.SVCB{
+			Hdr:      dns.RR_Header{Name: ".", Rrtype: dns.TypeHTTPS, Class: dns.ClassINET},
+			Priority: v.Priority,
+			Target:   strings.ToLower(v.Target),
+			Value:    v.Value,
+		}}}}
+		packed, err := m.Pack()
+		if err != nil {
+			t.Fatalf("%s: pack reference HTTPS: %v", label, err)
+		}
+		if len(packed) < 23 {
+			t.Fatalf("%s: short packed reference HTTPS (%d bytes)", label, len(packed))
+		}
+		rdLen := int(binary.BigEndian.Uint16(packed[21:23]))
+		if 23+rdLen != len(packed) {
+			t.Fatalf("%s: unexpected packed reference HTTPS length %d (rdLen=%d)", label, len(packed), rdLen)
+		}
+		wantData := packed[23:]
+		if len(rec.Data) < 3 {
+			t.Fatalf("%s: short HTTPS rec.Data (%x), want %x", label, rec.Data, wantData)
+		}
+		gotTarget, n := asciiLowerWireName(rec.Data[2:])
+		normGot := append(append(bytes.Clone(rec.Data[:2]), gotTarget...), rec.Data[2+n:]...)
+		if !bytes.Equal(normGot, wantData) {
+			t.Fatalf("%s: HTTPS RDATA = %x vs %x", label, normGot, wantData)
 		}
 	case *dns.OPT:
 		if uint16(rec.Class) != v.UDPSize() {

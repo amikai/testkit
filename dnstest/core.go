@@ -19,7 +19,7 @@ type RecordedQuery struct {
 	Seq           int
 	ReceivedAt    time.Time
 	RemoteAddr    string
-	Network       string // "udp", "tcp", or "tls"
+	Network       string // "udp", "tcp", "tls", or "doh"
 	Message       Message
 	ResponseRCode RCode
 	Truncated     bool
@@ -47,8 +47,8 @@ type Exchange struct {
 	rawWire  []byte
 }
 
-// Drop suppresses the response and skips any configured delay. On TCP/DoT
-// connections, the connection is closed.
+// Drop suppresses the response and skips any configured delay. On TCP, DoT,
+// and DoH connections, the connection or stream is aborted.
 func (e *Exchange) Drop() {
 	e.dropConn = true
 	e.rawSet = false
@@ -71,7 +71,7 @@ func (e *Exchange) SetRCode(rc RCode) {
 type coreQuery struct {
 	Wire       []byte
 	RemoteAddr string
-	Network    string // "udp", "tcp", "tls"
+	Network    string // "udp", "tcp", "tls", or "doh"
 }
 
 type coreReply struct {

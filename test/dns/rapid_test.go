@@ -89,7 +89,7 @@ func scrambleRapidCase(s string, mask uint64) string {
 
 func drawRapidDNSRecord(rt *rapid.T, owner string) dnstest.Record {
 	ttl := rapid.SampledFrom([]uint32{0, 30, 60, 300}).Draw(rt, "ttl")
-	switch rapid.IntRange(0, 6).Draw(rt, "recKind") {
+	switch rapid.IntRange(0, 8).Draw(rt, "recKind") {
 	case 0:
 		ip := rapid.SampledFrom([]string{"192.0.2.1", "192.0.2.10", "192.0.2.42", "192.0.2.99"}).Draw(rt, "ip4")
 		return dnstest.RecordA(owner, ip, ttl)
@@ -106,6 +106,10 @@ func drawRapidDNSRecord(rt *rapid.T, owner string) dnstest.Record {
 		return dnstest.RecordMX(owner, "mail.example.com", 10, ttl)
 	case 5:
 		return dnstest.RecordSRV(owner, "web.example.com", 10, 20, 443, ttl)
+	case 6:
+		return dnstest.RecordCAA(owner, 0, "issue", "letsencrypt.org", ttl)
+	case 7:
+		return dnstest.RecordHTTPS(owner, 1, ".", ttl, dnstest.SvcALPN("h3", "h2"), dnstest.SvcPort(443))
 	default:
 		return dnstest.RecordSOA(owner, "ns1.example.com", "admin.example.com", 1, 3600, 600, 86400, 60, ttl)
 	}
@@ -319,7 +323,8 @@ func (m *dnsStateMachine) QueryUDPWithTCPFallback(rt *rapid.T) {
 	qname = scrambleRapidCase(qname, rapid.Uint64().Draw(rt, "qMask"))
 	qtype := rapid.SampledFrom([]dnstest.Type{
 		dnstest.TypeA, dnstest.TypeAAAA, dnstest.TypeCNAME,
-		dnstest.TypeTXT, dnstest.TypeMX, dnstest.TypeSRV, dnstest.TypeANY,
+		dnstest.TypeTXT, dnstest.TypeMX, dnstest.TypeSRV,
+		dnstest.TypeCAA, dnstest.TypeHTTPS, dnstest.TypeANY,
 	}).Draw(rt, "qtype")
 	withEDNS := rapid.Bool().Draw(rt, "withEDNS")
 

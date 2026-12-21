@@ -12,16 +12,17 @@
 // [Agent] serves Get, GetNext, GetBulk, and atomic two-phase Set over UDP for
 // SNMPv1 (RFC 1157), SNMPv2c (RFC 3416), and SNMPv3 USM (RFC 3412, RFC 3414,
 // RFC 3826, RFC 7860) with MD5, SHA-1, SHA-224, SHA-256, SHA-384, and SHA-512
-// authentication and DES and AES-128 privacy. [Agent] handles SNMPv3 engineID
-// discovery and timeliness Report PDUs automatically.
+// authentication and DES, AES-128, AES-192, and AES-256 privacy (both
+// Blumenthal and Reeder/Cisco key-extension variants). [Agent] handles SNMPv3
+// engineID discovery and timeliness Report PDUs automatically.
 //
 // [TrapReceiver] captures SNMPv1 traps (mapping [Trap.TrapOID] per RFC 3584),
 // SNMPv2c traps and informs, and SNMPv3 traps and informs, and acknowledges
 // informs automatically. Malformed datagrams and failed SNMPv3 trap
 // authentications are recorded with [Trap.Raw] and [Trap.ParseErr] populated.
 //
-// MIB file parsing, VACM view-based access control, AES-192 and AES-256
-// (Blumenthal), and SNMP over TCP or DTLS are out of scope.
+// MIB file parsing, VACM view-based access control, and SNMP over TCP or DTLS
+// are out of scope.
 //
 // # testing/synctest
 //

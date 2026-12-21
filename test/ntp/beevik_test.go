@@ -325,4 +325,106 @@ func TestBeevikNTPInterop(t *testing.T) {
 		assert.Nil(t, resp)
 		assert.Equal(t, 1, srv.RequestCount())
 	})
+
+	t.Run("symmetric_key_authentication_all_algorithms_and_faults", func(t *testing.T) {
+		t.Parallel()
+
+		const (
+			hexAES128 = "68663033736f77706568707164304049"
+			hexAES256 = "47cb76a9a507cf26dc00eb0935f082f390f10308c3e0d58716273a63259a758a"
+		)
+		rawAES128 := []byte("hf03sowpehpqd0@I")
+		rawAES256 := []byte{
+			0x47, 0xcb, 0x76, 0xa9, 0xa5, 0x07, 0xcf, 0x26,
+			0xdc, 0x00, 0xeb, 0x09, 0x35, 0xf0, 0x82, 0xf3,
+			0x90, 0xf1, 0x03, 0x08, 0xc3, 0xe0, 0xd5, 0x87,
+			0x16, 0x27, 0x3a, 0x63, 0x25, 0x9a, 0x75, 0x8a,
+		}
+
+		srv := ntptest.NewTestServer(t)
+		srv.SetOffset(3 * time.Second)
+		srv.SetRequireAuth(true)
+		srv.SetKey(1, ntptest.AuthMD5, []byte("cvuZyN4C8HX8hNcAWDWp"))
+		srv.SetKey(2, ntptest.AuthSHA1, []byte("i1VKJZPEvlU5k0elvf1l"))
+		srv.SetKey(3, ntptest.AuthSHA256, []byte("sha256-shared-secret-key"))
+		srv.SetKey(4, ntptest.AuthSHA512, []byte("sha512-shared-secret-key"))
+		srv.SetKey(5, ntptest.AuthAES128, rawAES128)
+		srv.SetKey(6, ntptest.AuthAES256, rawAES256)
+
+		authCases := []struct {
+			name string
+			ver  int
+			ext  bool
+			auth ntp.AuthOptions
+		}{
+			{"v4_md5", 4, false, ntp.AuthOptions{Type: ntp.AuthMD5, KeyID: 1, Key: "ASCII:cvuZyN4C8HX8hNcAWDWp"}},
+			{"v4_sha1_with_rfc7822_ext", 4, true, ntp.AuthOptions{Type: ntp.AuthSHA1, KeyID: 2, Key: "ASCII:i1VKJZPEvlU5k0elvf1l"}},
+			{"v4_sha256_truncated", 4, false, ntp.AuthOptions{Type: ntp.AuthSHA256, KeyID: 3, Key: "ASCII:sha256-shared-secret-key"}},
+			{"v3_sha256_full", 3, false, ntp.AuthOptions{Type: ntp.AuthSHA256, KeyID: 3, Key: "ASCII:sha256-shared-secret-key"}},
+			{"v4_sha512_truncated", 4, false, ntp.AuthOptions{Type: ntp.AuthSHA512, KeyID: 4, Key: "ASCII:sha512-shared-secret-key"}},
+			{"v3_sha512_full", 3, false, ntp.AuthOptions{Type: ntp.AuthSHA512, KeyID: 4, Key: "ASCII:sha512-shared-secret-key"}},
+			{"v4_aes128_cmac", 4, false, ntp.AuthOptions{Type: ntp.AuthAES128, KeyID: 5, Key: "HEX:" + hexAES128}},
+			{"v4_aes128_cmac_with_ext", 4, true, ntp.AuthOptions{Type: ntp.AuthAES128, KeyID: 5, Key: "HEX:" + hexAES128}},
+			{"v4_aes256_cmac", 4, false, ntp.AuthOptions{Type: ntp.AuthAES256, KeyID: 6, Key: "HEX:" + hexAES256}},
+		}
+
+		for _, tc := range authCases {
+			t.Run(tc.name, func(t *testing.T) {
+				var exts []ntp.Extension
+				if tc.ext {
+					exts = []ntp.Extension{&rawNTPExtension{payload: ntpExtensionField(ntpExtUniqueID, 28, "auth-ext-test")}}
+				}
+				resp, err := ntp.QueryWithOptions(srv.Addr, ntp.QueryOptions{
+					Version:    tc.ver,
+					Timeout:    2 * time.Second,
+					Extensions: exts,
+					Auth:       tc.auth,
+				})
+				require.NoError(t, err)
+				require.NoError(t, resp.Validate())
+				assert.InDelta(t, 3.0, resp.ClockOffset.Seconds(), 0.5)
+			})
+		}
+
+		// Negative 1: wrong client secret is discarded by server -> timeout.
+		_, err := ntp.QueryWithOptions(srv.Addr, ntp.QueryOptions{
+			Version: 4,
+			Timeout: 150 * time.Millisecond,
+			Auth:    ntp.AuthOptions{Type: ntp.AuthMD5, KeyID: 1, Key: "ASCII:wrong-secret-key-123"},
+		})
+		require.Error(t, err)
+
+		// Negative 2: server strips MAC (ResponseKeyID = 0) -> beevik rejects with ErrAuthFailed.
+		srv.SetOnPacket(func(ex *ntptest.Exchange) {
+			ex.ResponseKeyID = 0
+		})
+		_, err = ntp.QueryWithOptions(srv.Addr, ntp.QueryOptions{
+			Version: 4,
+			Timeout: 2 * time.Second,
+			Auth:    ntp.AuthOptions{Type: ntp.AuthAES128, KeyID: 5, Key: "HEX:" + hexAES128},
+		})
+		assert.ErrorIs(t, err, ntp.ErrAuthFailed)
+
+		// Negative 3: server signs with mismatched key (ResponseKeyID = 1 instead of 5) -> ErrAuthFailed.
+		srv.SetOnPacket(func(ex *ntptest.Exchange) {
+			ex.ResponseKeyID = 1
+		})
+		_, err = ntp.QueryWithOptions(srv.Addr, ntp.QueryOptions{
+			Version: 4,
+			Timeout: 2 * time.Second,
+			Auth:    ntp.AuthOptions{Type: ntp.AuthAES128, KeyID: 5, Key: "HEX:" + hexAES128},
+		})
+		assert.ErrorIs(t, err, ntp.ErrAuthFailed)
+
+		// Negative 4: server responds with RFC 5905 Crypto-NAK -> beevik returns ErrAuthNAK!
+		srv.SetOnPacket(func(ex *ntptest.Exchange) {
+			ex.CryptoNAK()
+		})
+		_, err = ntp.QueryWithOptions(srv.Addr, ntp.QueryOptions{
+			Version: 4,
+			Timeout: 2 * time.Second,
+			Auth:    ntp.AuthOptions{Type: ntp.AuthAES128, KeyID: 5, Key: "HEX:" + hexAES128},
+		})
+		assert.ErrorIs(t, err, ntp.ErrAuthNAK)
+	})
 }

@@ -10,6 +10,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"net/http"
 	"strings"
 	"sync"
 	"syscall"
@@ -24,34 +25,50 @@ const (
 	modeUDP
 	modeTCP
 	modeTLS
+	modeDoH
 )
 
-// Server is an in-process DNS server supporting UDP, TCP, and DNS-over-TLS
-// (DoT, RFC 7858).
+// Server is an in-process DNS server supporting UDP, TCP, DNS-over-TLS (DoT,
+// RFC 7858), and DNS-over-HTTPS (DoH, RFC 8484).
 //
 // [NewServer], [NewTestServer], [NewUDPServer], [NewTestUDPServer],
-// [NewTCPServer], [NewTestTCPServer], [NewTLSServer], [NewTestTLSServer], and
-// [Server.Start] with nil [Server.PacketConn] and [Server.Listener] bind real
-// OS sockets and must not be used inside a [testing/synctest] bubble.
+// [NewTCPServer], [NewTestTCPServer], [NewTLSServer], [NewTestTLSServer],
+// [NewDoHServer], [NewTestDoHServer], and [Server.Start] with nil
+// [Server.PacketConn] and [Server.Listener] bind real OS sockets and must not
+// be used inside a [testing/synctest] bubble.
 type Server struct {
 	// Addr is the dialable host:port populated by [Server.Start].
 	Addr string
 
+	// URL is the DNS-over-HTTPS endpoint URL (scheme + "://" + Addr + DoHPath)
+	// populated by [Server.Start] when [Server.DoH] is enabled.
+	URL string
+
 	// PacketConn is an optional UDP endpoint configured before [Server.Start].
 	PacketConn net.PacketConn
 
-	// Listener is an optional TCP/DoT stream endpoint configured before
+	// Listener is an optional TCP/DoT/DoH stream endpoint configured before
 	// [Server.Start].
 	Listener net.Listener
 
-	// TLS enables DNS-over-TLS on [Server.Listener] when non-nil. If
-	// Certificates, GetCertificate, and GetConfigForClient are all empty,
-	// [Server.Start] generates an ephemeral self-signed loopback certificate
-	// and disables TLS session tickets on a cloned config without mutating TLS.
+	// TLS enables DNS-over-TLS (or HTTPS when [Server.DoH] is true) on
+	// [Server.Listener] when non-nil. If Certificates, GetCertificate, and
+	// GetConfigForClient are all empty, [Server.Start] generates an ephemeral
+	// self-signed loopback certificate and disables TLS session tickets on a
+	// cloned config without mutating TLS.
 	TLS *tls.Config
 
-	mode transportMode
-	t    testing.TB
+	// DoH serves RFC 8484 DNS-over-HTTPS on [Server.Listener] instead of
+	// 2-byte length-prefixed DNS-over-TCP/DoT when true.
+	DoH bool
+
+	// DoHPath is the HTTP path served when [Server.DoH] is true (defaults to
+	// "/dns-query").
+	DoHPath string
+
+	mode    transportMode
+	dohPath string
+	t       testing.TB
 
 	mu        sync.Mutex
 	started   bool
@@ -63,9 +80,11 @@ type Server struct {
 	notify    chan struct{}
 	wg        sync.WaitGroup
 
-	streamLn net.Listener
-	conns    map[net.Conn]struct{}
-	certDER  []byte
+	streamLn   net.Listener
+	httpSrv    *http.Server
+	conns      map[net.Conn]struct{}
+	transports []*http.Transport
+	certDER    []byte
 
 	core serverCore
 }
@@ -149,6 +168,32 @@ func NewTestTLSServer(t testing.TB) *Server {
 	return s
 }
 
+// NewDoHServer starts and returns a DNS-over-HTTPS (DoH, RFC 8484) [Server]
+// over HTTPS (HTTP/2 and HTTP/1.1) with an ephemeral self-signed loopback
+// certificate at "/dns-query".
+func NewDoHServer() *Server {
+	s := NewUnstartedServer()
+	s.mode = modeDoH
+	s.DoH = true
+	s.TLS = &tls.Config{}
+	s.Start()
+	return s
+}
+
+// NewTestDoHServer starts a DNS-over-HTTPS (DoH, RFC 8484) [Server] bound to t
+// and registers [Server.Close] with t.Cleanup.
+func NewTestDoHServer(t testing.TB) *Server {
+	t.Helper()
+	s := NewUnstartedServer()
+	s.mode = modeDoH
+	s.DoH = true
+	s.t = t
+	s.TLS = &tls.Config{}
+	s.Start()
+	t.Cleanup(s.Close)
+	return s
+}
+
 // NewUnstartedServer returns an unstarted [Server].
 func NewUnstartedServer() *Server {
 	return &Server{
@@ -177,15 +222,18 @@ func (s *Server) Start() {
 	if s.conns == nil {
 		s.conns = make(map[net.Conn]struct{})
 	}
+	if s.mode == modeDoH {
+		s.DoH = true
+	}
 
 	if s.PacketConn == nil && s.Listener == nil {
 		switch s.mode {
 		case modeUDP:
 			s.PacketConn = listenLoopbackUDP()
-		case modeTCP, modeTLS:
+		case modeTCP, modeTLS, modeDoH:
 			s.Listener = listenLoopbackTCP()
 		default:
-			if s.TLS != nil {
+			if s.TLS != nil || s.DoH {
 				s.Listener = listenLoopbackTCP()
 			} else {
 				s.PacketConn, s.Listener = listenLoopbackDual()
@@ -210,6 +258,9 @@ func (s *Server) Start() {
 		if s.TLS != nil {
 			streamNet = "tls"
 			cfg := s.TLS.Clone()
+			if s.DoH && len(cfg.NextProtos) == 0 {
+				cfg.NextProtos = []string{"h2", "http/1.1"}
+			}
 			if len(cfg.Certificates) == 0 && cfg.GetCertificate == nil && cfg.GetConfigForClient == nil {
 				tlsCert, leaf, err := generateLoopbackCert()
 				if err != nil {
@@ -225,13 +276,47 @@ func (s *Server) Start() {
 	}
 
 	s.ctx, s.cancel = context.WithCancel(context.Background())
+	if s.DoH && s.streamLn != nil {
+		s.dohPath = normalizeDoHPath(s.DoHPath)
+		s.DoHPath = s.dohPath
+		scheme := "http"
+		if s.TLS != nil {
+			scheme = "https"
+		}
+		s.URL = scheme + "://" + s.Addr + s.dohPath
+		protocols := new(http.Protocols)
+		protocols.SetHTTP1(true)
+		if s.TLS != nil {
+			protocols.SetHTTP2(true)
+		} else {
+			protocols.SetUnencryptedHTTP2(true)
+		}
+		s.httpSrv = &http.Server{
+			Handler:     http.HandlerFunc(s.serveDoH),
+			BaseContext: func(net.Listener) context.Context { return s.ctx },
+			ConnState:   s.onDoHConnState,
+			Protocols:   protocols,
+			ErrorLog:    log.New(io.Discard, "", 0),
+		}
+	}
 	s.started = true
 
 	if s.PacketConn != nil {
 		s.wg.Add(1)
 		go s.serveUDP(s.ctx, s.PacketConn)
 	}
-	if s.streamLn != nil {
+	if s.httpSrv != nil {
+		ln := s.streamLn
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			err := s.httpSrv.Serve(ln)
+			if err != nil && !errors.Is(err, http.ErrServerClosed) && s.ctx.Err() == nil {
+				s.failServe(err)
+				s.reportError("dnstest: DoH server exited with error: %v", err)
+			}
+		}()
+	} else if s.streamLn != nil {
 		s.wg.Add(1)
 		go s.serveStream(s.ctx, s.streamLn, streamNet)
 	}
@@ -255,10 +340,13 @@ func (s *Server) Close() {
 	s.closeDone = done
 	cancel := s.cancel
 	pc := s.PacketConn
+	httpSrv := s.httpSrv
 	ln := s.streamLn
 	if ln == nil {
 		ln = s.Listener
 	}
+	transports := s.transports
+	s.transports = nil
 	activeConns := make([]net.Conn, 0, len(s.conns))
 	for c := range s.conns {
 		activeConns = append(activeConns, c)
@@ -273,11 +361,16 @@ func (s *Server) Close() {
 	if pc != nil {
 		_ = pc.Close()
 	}
-	if ln != nil {
+	if httpSrv != nil {
+		_ = httpSrv.Close()
+	} else if ln != nil {
 		_ = ln.Close()
 	}
 	for _, c := range activeConns {
 		_ = c.Close()
+	}
+	for _, tr := range transports {
+		tr.CloseIdleConnections()
 	}
 	if wasStarted {
 		s.wg.Wait()
@@ -319,6 +412,45 @@ type contextDialer interface {
 	DialContext(ctx context.Context, network, address string) (net.Conn, error)
 }
 
+// HTTPClient returns an [*http.Client] configured for DNS-over-HTTPS requests
+// against [Server.URL], trusting [Server.ClientTLSConfig] (with HTTP/2 enabled
+// when TLS is active) and dialing through [Server.Listener] when it implements
+// DialContext (such as a [github.com/amikai/testkit/wiretest] virtual listener).
+func (s *Server) HTTPClient() *http.Client {
+	tlsCfg := s.ClientTLSConfig()
+	s.mu.Lock()
+	ln := s.Listener
+	hasTLS := s.TLS != nil
+	s.mu.Unlock()
+	dialer, hasDial := ln.(contextDialer)
+
+	var tr *http.Transport
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok && dt != nil {
+		tr = dt.Clone()
+	} else {
+		tr = &http.Transport{}
+	}
+	if tlsCfg != nil {
+		tr.TLSClientConfig = tlsCfg
+	}
+	if hasTLS {
+		tr.ForceAttemptHTTP2 = true
+	}
+	if hasDial {
+		tr.Proxy = nil
+		tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			conn, err := dialer.DialContext(ctx, network, addr)
+			if errors.Is(err, errors.ErrUnsupported) {
+				var d net.Dialer
+				return d.DialContext(ctx, network, addr)
+			}
+			return conn, err
+		}
+	}
+	s.registerTransport(tr)
+	return &http.Client{Transport: tr}
+}
+
 // Resolver returns a [*net.Resolver] configured to send all DNS queries to this
 // server. When [Server.PacketConn] or [Server.Listener] implements DialContext
 // (such as in-memory wiretest endpoints), queries dial over that transport
@@ -326,13 +458,16 @@ type contextDialer interface {
 // stream framing. For DNS-over-TLS, Resolver trusts the certificate generated
 // by [Server.Start] ([Server.Certificate]); when caller-supplied TLS
 // certificates are configured on [Server.TLS], configure a custom
-// [net.Resolver] Dial function with the matching root CA instead.
+// [net.Resolver] Dial function with the matching root CA instead. DoH-only
+// servers are not supported by [net.Resolver]; use [Server.HTTPClient] with
+// [Server.URL].
 func (s *Server) Resolver() *net.Resolver {
 	s.mu.Lock()
 	addr := s.Addr
 	pc := s.PacketConn
 	ln := s.Listener
 	hasTLS := s.TLS != nil
+	isDoH := s.DoH
 	s.mu.Unlock()
 
 	udpAddr := addr
@@ -364,6 +499,13 @@ func (s *Server) Resolver() *net.Resolver {
 		streamNet := "tcp"
 		if strings.HasPrefix(network, "tcp") {
 			streamNet = network
+		}
+		if isDoH {
+			return nil, &net.OpError{
+				Op:  "dial",
+				Net: streamNet,
+				Err: errors.New("dnstest: Server.Resolver does not support DoH stream transport; use Server.HTTPClient with Server.URL"),
+			}
 		}
 		if hasTLS && tlsCfg == nil {
 			return nil, &net.OpError{

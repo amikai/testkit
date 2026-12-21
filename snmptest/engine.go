@@ -154,23 +154,7 @@ func (p *usmProcessor) verifyAuthoritativeV3(
 			count := stats.decryptionErrors.Add(1)
 			return makeReport(oidUsmStatsDecryptionErrors, count, ErrDecryptionFailure, nil)
 		}
-		privKul, kerr := p.localizedKey(user.AuthProtocol, user.PrivPass, engineID)
-		if kerr != nil {
-			count := stats.decryptionErrors.Add(1)
-			return makeReport(oidUsmStatsDecryptionErrors, count, ErrDecryptionFailure, nil)
-		}
-		var scopedBytes []byte
-		allowPadding := false
-		var derr error
-		switch user.PrivProtocol {
-		case PrivDES:
-			scopedBytes, derr = decryptDES(privKul, h.PrivParams, parsed.msgDataContent)
-			allowPadding = true
-		case PrivAES128:
-			scopedBytes, derr = decryptAES128(privKul, h.EngineBoots, h.EngineTime, h.PrivParams, parsed.msgDataContent)
-		default:
-			derr = ErrUnsupportedSecurityLevel
-		}
+		scopedBytes, allowPadding, derr := p.decryptScopedPDU(user, engineID, h.EngineBoots, h.EngineTime, h.PrivParams, parsed.msgDataContent)
 		if derr != nil {
 			count := stats.decryptionErrors.Add(1)
 			return makeReport(oidUsmStatsDecryptionErrors, count, derr, nil)

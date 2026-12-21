@@ -10,6 +10,8 @@ type serverCore struct {
 	offset        time.Duration
 	toServerDelay time.Duration
 	toClientDelay time.Duration
+	requireAuth   bool
+	keys          map[uint32]symKey
 	onPacket      func(*Exchange)
 	reqCount      int
 }
@@ -18,6 +20,8 @@ type ntpSnapshot struct {
 	offset        time.Duration
 	toServerDelay time.Duration
 	toClientDelay time.Duration
+	requireAuth   bool
+	keys          map[uint32]symKey
 	onPacket      func(*Exchange)
 }
 
@@ -26,8 +30,22 @@ func (c *serverCore) snapshot() ntpSnapshot {
 		offset:        c.offset,
 		toServerDelay: c.toServerDelay,
 		toClientDelay: c.toClientDelay,
+		requireAuth:   c.requireAuth,
+		keys:          cloneKeyTable(c.keys),
 		onPacket:      c.onPacket,
 	}
+}
+
+func (c *serverCore) setKey(keyID uint32, algo AuthAlgorithm, secret []byte) {
+	if err := validateSymKey(keyID, algo, secret); err != nil {
+		panic(err.Error())
+	}
+	if c.keys == nil {
+		c.keys = make(map[uint32]symKey)
+	}
+	cp := make([]byte, len(secret))
+	copy(cp, secret)
+	c.keys[keyID] = symKey{algo: algo, secret: cp}
 }
 
 func parseNTPDatagram(data []byte) (Packet, string) {
@@ -44,40 +62,47 @@ func parseNTPDatagram(data []byte) (Packet, string) {
 	return req, ""
 }
 
-func buildNTPExchange(seq int, remoteAP netip.AddrPort, req Packet, raw []byte, receiveNow time.Time, offset time.Duration) (ex *Exchange, t2 time.Time, defaultT3 Timestamp) {
+func buildNTPExchange(seq int, remoteAP netip.AddrPort, req Packet, raw []byte, receiveNow time.Time, offset time.Duration, keyID uint32, authed bool, respDigestLen int) (ex *Exchange, t2 time.Time, defaultT3 Timestamp) {
 	t2 = receiveNow.UTC().Add(offset)
 	defaultT3 = nonZeroWireTimestamp(t2)
+	defaultResp := Packet{
+		Leap:           LeapNoWarning,
+		Version:        req.Version,
+		Mode:           ModeServer,
+		Stratum:        1,
+		Poll:           req.Poll,
+		Precision:      defaultPrecision,
+		RootDispersion: ShortFormatFromDuration(time.Millisecond),
+		ReferenceID:    defaultRefID,
+		ReferenceTime:  nonZeroWireTimestamp(t2.Add(-64 * time.Second)),
+		OriginTime:     req.TransmitTime,
+		ReceiveTime:    defaultT3,
+		TransmitTime:   defaultT3,
+	}
 	ex = &Exchange{
-		Seq:        seq,
-		RemoteAddr: remoteAP,
-		Request:    req,
-		RequestRaw: raw,
-		origReq:    req,
-		Response: Packet{
-			Leap:           LeapNoWarning,
-			Version:        req.Version,
-			Mode:           ModeServer,
-			Stratum:        1,
-			Poll:           req.Poll,
-			Precision:      defaultPrecision,
-			RootDispersion: ShortFormatFromDuration(time.Millisecond),
-			ReferenceID:    defaultRefID,
-			ReferenceTime:  nonZeroWireTimestamp(t2.Add(-64 * time.Second)),
-			OriginTime:     req.TransmitTime,
-			ReceiveTime:    defaultT3,
-			TransmitTime:   defaultT3,
-		},
+		Seq:           seq,
+		RemoteAddr:    remoteAP,
+		Request:       req,
+		RequestRaw:    raw,
+		KeyID:         keyID,
+		Authenticated: authed,
+		ResponseKeyID: keyID,
+		Response:      defaultResp,
+		origReq:       req,
+		defaultResp:   defaultResp,
+		origKeyID:     keyID,
+		respDigestLen: respDigestLen,
 	}
 	return ex, t2, defaultT3
 }
 
 func applyNTPProcessingDelay(ex *Exchange, t2 time.Time, defaultT3 Timestamp) {
-	if ex.ProcessingDelay > 0 && ex.action == actionReply && ex.Response.TransmitTime == defaultT3 {
+	if ex.ProcessingDelay > 0 && (ex.action == actionReply || ex.action == actionCryptoNAK) && ex.Response.TransmitTime == defaultT3 {
 		ex.Response.TransmitTime = nonZeroWireTimestamp(t2.Add(ex.ProcessingDelay))
 	}
 }
 
-func encodeNTPExchange(ex *Exchange) (wire []byte, send bool, err error) {
+func encodeNTPExchange(ex *Exchange, keys map[uint32]symKey) (wire []byte, send bool, err error) {
 	if ex.action == actionDrop {
 		return nil, false, nil
 	}
@@ -87,6 +112,25 @@ func encodeNTPExchange(ex *Exchange) (wire []byte, send bool, err error) {
 	wire, err = ex.Response.MarshalBinary()
 	if err != nil {
 		return nil, false, err
+	}
+	if ex.action == actionCryptoNAK {
+		nak := make([]byte, len(wire)+4)
+		copy(nak, wire)
+		return nak, true, nil
+	}
+	if ex.ResponseKeyID != 0 {
+		k, ok := keys[ex.ResponseKeyID]
+		if !ok {
+			return nil, false, fmt.Errorf("%w: unknown ResponseKeyID %d", ErrInvalidAuthKey, ex.ResponseKeyID)
+		}
+		dLen := 0
+		if ex.ResponseKeyID == ex.origKeyID && ex.respDigestLen > 0 {
+			dLen = ex.respDigestLen
+		}
+		wire, err = appendMACWithLen(wire, ex.ResponseKeyID, k.algo, k.secret, dLen)
+		if err != nil {
+			return nil, false, err
+		}
 	}
 	return wire, true, nil
 }
@@ -119,12 +163,17 @@ func (c *serverCore) step(arrivalNow time.Time, remoteAP netip.AddrPort, raw []b
 		return ntpStepResult{seq: seq, discardReason: discard}
 	}
 
+	snap := c.snapshot()
+	keyID, authed, digestLen, macDiscard := verifyIncomingMAC(raw, req.Version, snap.keys, snap.requireAuth)
+	if macDiscard != "" {
+		return ntpStepResult{seq: seq, discardReason: macDiscard}
+	}
+
 	rawCopy := make([]byte, len(raw))
 	copy(rawCopy, raw)
 
-	snap := c.snapshot()
 	receiveNow := arrivalNow.Add(snap.toServerDelay)
-	ex, t2, defaultT3 := buildNTPExchange(seq, remoteAP, req, rawCopy, receiveNow, snap.offset)
+	ex, t2, defaultT3 := buildNTPExchange(seq, remoteAP, req, rawCopy, receiveNow, snap.offset, keyID, authed, digestLen)
 	if snap.onPacket != nil {
 		snap.onPacket(ex)
 	}
@@ -137,7 +186,7 @@ func (c *serverCore) step(arrivalNow time.Time, remoteAP netip.AddrPort, raw []b
 	}
 
 	applyNTPProcessingDelay(ex, t2, defaultT3)
-	wire, send, err := encodeNTPExchange(ex)
+	wire, send, err := encodeNTPExchange(ex, snap.keys)
 	return ntpStepResult{
 		seq:             seq,
 		exchange:        ex,

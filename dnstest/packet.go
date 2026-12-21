@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -25,7 +26,10 @@ const (
 	TypeAAAA  Type = 28
 	TypeSRV   Type = 33
 	TypeOPT   Type = 41
+	TypeSVCB  Type = 64
+	TypeHTTPS Type = 65
 	TypeANY   Type = 255
+	TypeCAA   Type = 257
 )
 
 // Class is a DNS class (RFC 1035 §3.2.4).
@@ -324,6 +328,213 @@ func RecordSOA(name, mname, rname string, serial, refresh, retry, expire, minTTL
 	}
 }
 
+// CAAFlagIssuerCritical is the RFC 8659 §4.1 issuer-critical flag bit.
+const CAAFlagIssuerCritical uint8 = 0x80
+
+// RecordCAA constructs a CAA resource record (RFC 8659). Panics if tag is not
+// 1..255 ASCII letters or digits.
+func RecordCAA(name string, flags uint8, tag, value string, ttl uint32) Record {
+	if len(tag) == 0 || len(tag) > 255 {
+		panic(fmt.Sprintf("dnstest: invalid CAA tag length %d", len(tag)))
+	}
+	for i := 0; i < len(tag); i++ {
+		c := tag[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
+			panic(fmt.Sprintf("dnstest: invalid CAA tag %q", tag))
+		}
+	}
+	buf := make([]byte, 2+len(tag)+len(value))
+	buf[0] = flags
+	buf[1] = byte(len(tag))
+	copy(buf[2:], tag)
+	copy(buf[2+len(tag):], value)
+	return Record{
+		Name:  NormalizeName(name),
+		Type:  TypeCAA,
+		Class: ClassIN,
+		TTL:   ttl,
+		Data:  buf,
+	}
+}
+
+// SvcParamKey identifies an RFC 9460 SVCB/HTTPS service parameter key.
+type SvcParamKey uint16
+
+const (
+	SvcParamMandatory     SvcParamKey = 0
+	SvcParamALPN          SvcParamKey = 1
+	SvcParamNoDefaultALPN SvcParamKey = 2
+	SvcParamPort          SvcParamKey = 3
+	SvcParamIPv4Hint      SvcParamKey = 4
+	SvcParamECH           SvcParamKey = 5
+	SvcParamIPv6Hint      SvcParamKey = 6
+)
+
+// SvcParam represents one RFC 9460 service parameter key-value pair.
+type SvcParam struct {
+	Key   SvcParamKey
+	Value []byte
+}
+
+// SvcMandatory constructs a "mandatory" SvcParam (key 0, RFC 9460 §8).
+// Keys are sorted into strictly ascending wire order; panics on empty keys,
+// key 0, or duplicates.
+func SvcMandatory(keys ...SvcParamKey) SvcParam {
+	if len(keys) == 0 {
+		panic("dnstest: SvcMandatory requires at least one key")
+	}
+	sorted := slices.Clone(keys)
+	slices.Sort(sorted)
+	buf := make([]byte, 2*len(sorted))
+	for i, k := range sorted {
+		if k == SvcParamMandatory {
+			panic("dnstest: SvcMandatory cannot include key 0")
+		}
+		if i > 0 && k == sorted[i-1] {
+			panic(fmt.Sprintf("dnstest: duplicate SvcMandatory key %d", k))
+		}
+		binary.BigEndian.PutUint16(buf[2*i:2*i+2], uint16(k))
+	}
+	return SvcParam{Key: SvcParamMandatory, Value: buf}
+}
+
+// SvcALPN constructs an "alpn" SvcParam (key 1, RFC 9460 §7.1.1). Panics if
+// protos is empty or any protocol ID is empty or exceeds 255 bytes.
+func SvcALPN(protos ...string) SvcParam {
+	if len(protos) == 0 {
+		panic("dnstest: SvcALPN requires at least one protocol")
+	}
+	var buf []byte
+	for _, p := range protos {
+		if len(p) == 0 || len(p) > 255 {
+			panic(fmt.Sprintf("dnstest: invalid ALPN protocol length %d", len(p)))
+		}
+		buf = append(buf, byte(len(p)))
+		buf = append(buf, p...)
+	}
+	return SvcParam{Key: SvcParamALPN, Value: buf}
+}
+
+// SvcNoDefaultALPN constructs a "no-default-alpn" SvcParam (key 2, RFC 9460 §7.1.2).
+func SvcNoDefaultALPN() SvcParam {
+	return SvcParam{Key: SvcParamNoDefaultALPN}
+}
+
+// SvcPort constructs a "port" SvcParam (key 3, RFC 9460 §7.2).
+func SvcPort(port uint16) SvcParam {
+	var buf [2]byte
+	binary.BigEndian.PutUint16(buf[:], port)
+	return SvcParam{Key: SvcParamPort, Value: buf[:]}
+}
+
+// SvcIPv4Hint constructs an "ipv4hint" SvcParam (key 4, RFC 9460 §7.3).
+// Panics if ips is empty or contains a non-IPv4 address.
+func SvcIPv4Hint(ips ...string) SvcParam {
+	if len(ips) == 0 {
+		panic("dnstest: SvcIPv4Hint requires at least one IPv4 address")
+	}
+	buf := make([]byte, 0, 4*len(ips))
+	for _, s := range ips {
+		addr, err := netip.ParseAddr(s)
+		if err != nil || !addr.Is4() {
+			panic(fmt.Sprintf("dnstest: invalid IPv4 hint %q", s))
+		}
+		a4 := addr.As4()
+		buf = append(buf, a4[:]...)
+	}
+	return SvcParam{Key: SvcParamIPv4Hint, Value: buf}
+}
+
+// SvcECH constructs an "ech" SvcParam (key 5, RFC 9460 §9).
+func SvcECH(config []byte) SvcParam {
+	return SvcParam{Key: SvcParamECH, Value: bytes.Clone(config)}
+}
+
+// SvcIPv6Hint constructs an "ipv6hint" SvcParam (key 6, RFC 9460 §7.3).
+// Panics if ips is empty or contains a non-IPv6 address.
+func SvcIPv6Hint(ips ...string) SvcParam {
+	if len(ips) == 0 {
+		panic("dnstest: SvcIPv6Hint requires at least one IPv6 address")
+	}
+	buf := make([]byte, 0, 16*len(ips))
+	for _, s := range ips {
+		addr, err := netip.ParseAddr(s)
+		if err != nil || !addr.Is6() {
+			panic(fmt.Sprintf("dnstest: invalid IPv6 hint %q", s))
+		}
+		a16 := addr.As16()
+		buf = append(buf, a16[:]...)
+	}
+	return SvcParam{Key: SvcParamIPv6Hint, Value: buf}
+}
+
+func buildSVCBRData(priority uint16, target string, params []SvcParam) []byte {
+	if priority == 0 && len(params) > 0 {
+		panic("dnstest: AliasMode SVCB/HTTPS record (priority 0) must not carry SvcParams")
+	}
+	encTarget := mustEncodeName(target)
+	sorted := slices.Clone(params)
+	slices.SortFunc(sorted, func(a, b SvcParam) int {
+		return int(a.Key) - int(b.Key)
+	})
+	total := 2 + len(encTarget)
+	present := make(map[SvcParamKey]bool, len(sorted))
+	var mandatoryVal []byte
+	for i, p := range sorted {
+		if i > 0 && p.Key == sorted[i-1].Key {
+			panic(fmt.Sprintf("dnstest: duplicate SvcParamKey %d", p.Key))
+		}
+		if len(p.Value) > 0xFFFF {
+			panic(fmt.Sprintf("dnstest: SvcParamKey %d value exceeds 65535 bytes", p.Key))
+		}
+		present[p.Key] = true
+		if p.Key == SvcParamMandatory {
+			mandatoryVal = p.Value
+		}
+		total += 4 + len(p.Value)
+	}
+	for off := 0; off+2 <= len(mandatoryVal); off += 2 {
+		mk := SvcParamKey(binary.BigEndian.Uint16(mandatoryVal[off : off+2]))
+		if !present[mk] {
+			panic(fmt.Sprintf("dnstest: mandatory SvcParamKey %d is missing from params", mk))
+		}
+	}
+	buf := make([]byte, 0, total)
+	buf = binary.BigEndian.AppendUint16(buf, priority)
+	buf = append(buf, encTarget...)
+	for _, p := range sorted {
+		buf = binary.BigEndian.AppendUint16(buf, uint16(p.Key))
+		buf = binary.BigEndian.AppendUint16(buf, uint16(len(p.Value)))
+		buf = append(buf, p.Value...)
+	}
+	return buf
+}
+
+// RecordSVCB constructs an SVCB resource record (RFC 9460). Parameters are
+// automatically sorted by SvcParamKey into strictly ascending wire order.
+func RecordSVCB(name string, priority uint16, target string, ttl uint32, params ...SvcParam) Record {
+	return Record{
+		Name:  NormalizeName(name),
+		Type:  TypeSVCB,
+		Class: ClassIN,
+		TTL:   ttl,
+		Data:  buildSVCBRData(priority, target, params),
+	}
+}
+
+// RecordHTTPS constructs an HTTPS service-binding resource record (RFC 9460).
+// Parameters are automatically sorted by SvcParamKey into strictly ascending
+// wire order.
+func RecordHTTPS(name string, priority uint16, target string, ttl uint32, params ...SvcParam) Record {
+	return Record{
+		Name:  NormalizeName(name),
+		Type:  TypeHTTPS,
+		Class: ClassIN,
+		TTL:   ttl,
+		Data:  buildSVCBRData(priority, target, params),
+	}
+}
+
 func makeOPTRecord(udpSize uint16) Record {
 	if udpSize < defaultUDPSize {
 		udpSize = defaultUDPSize
@@ -524,6 +735,47 @@ func decodeNameBounded(wire []byte, off, bound int) (string, int, error) {
 	}
 }
 
+func decodeUncompressedNameBounded(wire []byte, off, bound int) (string, int, error) {
+	if bound > len(wire) {
+		bound = len(wire)
+	}
+	if off < 0 || off >= bound {
+		return "", 0, ErrTruncatedPacket
+	}
+	var labels []string
+	cur := off
+	totalWire := 0
+	for {
+		if cur >= bound {
+			return "", 0, ErrTruncatedPacket
+		}
+		b := wire[cur]
+		if b&0xC0 != 0 {
+			return "", 0, ErrInvalidName
+		}
+		if b == 0 {
+			totalWire++
+			if totalWire > maxNameWireLen {
+				return "", 0, ErrInvalidName
+			}
+			if len(labels) == 0 {
+				return ".", cur + 1, nil
+			}
+			return strings.Join(labels, ".") + ".", cur + 1, nil
+		}
+		l := int(b)
+		if cur+1+l > bound {
+			return "", 0, ErrTruncatedPacket
+		}
+		totalWire += 1 + l
+		if totalWire > maxNameWireLen {
+			return "", 0, ErrInvalidName
+		}
+		labels = append(labels, escapeLabel(wire[cur+1:cur+1+l]))
+		cur += 1 + l
+	}
+}
+
 // ParseMessage decodes a DNS wire message (without TCP 2-byte length prefix).
 func ParseMessage(wire []byte) (Message, error) {
 	if len(wire) < dnsHeaderSize {
@@ -657,6 +909,48 @@ func expandRData(wire []byte, rrType Type, dataStart, dataEnd int) ([]byte, erro
 		pos += copy(out[pos:], encR)
 		copy(out[pos:], wire[off2:dataEnd])
 		return out, nil
+
+	case TypeCAA:
+		if dataEnd-dataStart < 2 {
+			return nil, ErrTruncatedPacket
+		}
+		tagLen := int(wire[dataStart+1])
+		if tagLen == 0 {
+			return nil, errors.New("dnstest: empty CAA tag")
+		}
+		if dataStart+2+tagLen > dataEnd {
+			return nil, ErrTruncatedPacket
+		}
+		return bytes.Clone(wire[dataStart:dataEnd]), nil
+
+	case TypeSVCB, TypeHTTPS:
+		if dataEnd-dataStart < 3 {
+			return nil, ErrTruncatedPacket
+		}
+		// RFC 9460 §2.2: TargetName is an uncompressed domain name.
+		_, nextOff, err := decodeUncompressedNameBounded(wire, dataStart+2, dataEnd)
+		if err != nil {
+			return nil, err
+		}
+		pos := nextOff
+		prevKey := -1
+		for pos < dataEnd {
+			if pos+4 > dataEnd {
+				return nil, ErrTruncatedPacket
+			}
+			key := int(binary.BigEndian.Uint16(wire[pos : pos+2]))
+			if key <= prevKey {
+				return nil, errors.New("dnstest: SvcParamKeys not in strictly increasing order")
+			}
+			prevKey = key
+			vLen := int(binary.BigEndian.Uint16(wire[pos+2 : pos+4]))
+			pos += 4
+			if pos+vLen > dataEnd {
+				return nil, ErrTruncatedPacket
+			}
+			pos += vLen
+		}
+		return bytes.Clone(wire[dataStart:dataEnd]), nil
 
 	default:
 		return bytes.Clone(wire[dataStart:dataEnd]), nil
