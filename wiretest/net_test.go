@@ -1537,3 +1537,246 @@ func FuzzNetDeterminism(f *testing.F) {
 		}
 	})
 }
+
+func buildHostDNSReply(query []byte) ([]byte, bool) {
+	if len(query) < 12 || binary.BigEndian.Uint16(query[4:6]) != 1 {
+		return nil, false
+	}
+	pos := 12
+	var labels []string
+	for pos < len(query) && query[pos] != 0 {
+		l := int(query[pos])
+		if l >= 64 || pos+1+l >= len(query) {
+			return nil, false
+		}
+		labels = append(labels, strings.ToLower(string(query[pos+1:pos+1+l])))
+		pos += 1 + l
+	}
+	if pos+5 > len(query) {
+		return nil, false
+	}
+	qEnd := pos + 5
+	qType := binary.BigEndian.Uint16(query[pos+1 : pos+3])
+	name := strings.Join(labels, ".")
+
+	flags := uint16(0x8080) | (uint16(query[2]&0x01) << 8)
+	var rdata []byte
+	switch name {
+	case "dual.internal.test":
+		switch qType {
+		case 1:
+			rdata = []byte{10, 0, 0, 10}
+		case 28:
+			rdata = net.ParseIP("2001:db8::10").To16()
+		}
+	case "v4only.internal.test":
+		if qType == 1 {
+			rdata = []byte{10, 0, 0, 20}
+		}
+	case "v6only.internal.test":
+		if qType == 28 {
+			rdata = net.ParseIP("2001:db8::20").To16()
+		}
+	default:
+		flags |= 0x0003
+	}
+
+	var anCount uint16
+	if len(rdata) > 0 {
+		anCount = 1
+	}
+	var resp []byte
+	resp = append(resp, query[0], query[1])
+	resp = binary.BigEndian.AppendUint16(resp, flags)
+	resp = binary.BigEndian.AppendUint16(resp, 1)
+	resp = binary.BigEndian.AppendUint16(resp, anCount)
+	resp = binary.BigEndian.AppendUint16(resp, 0)
+	resp = binary.BigEndian.AppendUint16(resp, 0)
+	resp = append(resp, query[12:qEnd]...)
+	if anCount == 1 {
+		resp = append(resp, 0xc0, 0x0c)
+		resp = binary.BigEndian.AppendUint16(resp, qType)
+		resp = binary.BigEndian.AppendUint16(resp, 1)
+		resp = binary.BigEndian.AppendUint32(resp, 60)
+		resp = binary.BigEndian.AppendUint16(resp, uint16(len(rdata)))
+		resp = append(resp, rdata...)
+	}
+	return resp, true
+}
+
+func TestNetVirtualHostnameResolutionAndEndpointDialers(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		vnet := wiretest.NewNet(20261221)
+		defer vnet.Close()
+
+		if vnet.Resolver() != nil {
+			t.Fatalf("initial Resolver() = %v, want nil", vnet.Resolver())
+		}
+		if _, err := vnet.Dial("tcp", "dual.internal.test:8080"); err == nil {
+			t.Fatal("expected hostname Dial without SetResolver to fail")
+		}
+
+		dnsUDP := vnet.MustListenPacket("udp", "127.0.0.1:5300")
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			buf := make([]byte, 512)
+			for {
+				n, from, err := dnsUDP.ReadFrom(buf)
+				if err != nil {
+					return
+				}
+				if reply, ok := buildHostDNSReply(buf[:n]); ok {
+					_, _ = dnsUDP.WriteTo(reply, from)
+				}
+			}
+		})
+
+		faultyDNS := wiretest.WrapPacketConn(dnsUDP, wiretest.PacketFault{})
+		res := &net.Resolver{
+			PreferGo: true,
+			Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+				return faultyDNS.DialContext(ctx, network, "127.0.0.1:5300")
+			},
+		}
+		vnet.SetResolver(res)
+		if vnet.Resolver() != res {
+			t.Fatal("Resolver() did not return configured resolver")
+		}
+
+		pairA, pairB := wiretest.NewPacketPair(54001, 54002)
+		defer pairA.Close()
+		defer pairB.Close()
+		if _, err := wiretest.WrapPacketConn(pairA, wiretest.PacketFault{}).DialContext(t.Context(), "udp", "127.0.0.1:5300"); !errors.Is(err, errors.ErrUnsupported) {
+			t.Fatalf("FaultPacketConn on PacketPair DialContext err = %v, want ErrUnsupported", err)
+		}
+
+		serveEcho := func(ln *wiretest.StreamListener) {
+			wg.Go(func() {
+				for {
+					sc, err := ln.Accept()
+					if err != nil {
+						return
+					}
+					wg.Go(func() {
+						defer sc.Close()
+						_, _ = io.WriteString(sc, sc.RemoteAddr().String())
+					})
+				}
+			})
+		}
+		ln4 := vnet.MustListen("tcp", "10.0.0.10:8080")
+		serveEcho(ln4)
+		ln6 := vnet.MustListen("tcp6", "[2001:db8::20]:8080")
+		serveEcho(ln6)
+
+		// Dual AAAA+A record falls back past unbound [2001:db8::10]:8080 to IPv4 10.0.0.10:8080.
+		c1, err := vnet.Dial("tcp", "dual.internal.test.:8080")
+		if err != nil {
+			t.Fatalf("Dial dual.internal.test.:8080 fallback: %v", err)
+		}
+		got1, _ := io.ReadAll(c1)
+		_ = c1.Close()
+		if len(got1) == 0 {
+			t.Fatal("empty echo from dual.internal.test.:8080")
+		}
+
+		// Explicit localAddr filters candidate IPs by address family.
+		c2, err := vnet.DialFromContext(t.Context(), "tcp", "10.0.0.1:0", "dual.internal.test.:8080")
+		if err != nil {
+			t.Fatalf("DialFromContext 10.0.0.1:0 -> dual.internal.test.:8080: %v", err)
+		}
+		got2, _ := io.ReadAll(c2)
+		_ = c2.Close()
+		if !strings.HasPrefix(string(got2), "10.0.0.1:") {
+			t.Fatalf("DialFromContext remote = %q, want prefix 10.0.0.1:", got2)
+		}
+
+		// Family-agnostic localAddr (":0", "localhost:0") and IPv6 wildcard ("[::]:0") reach IPv6-only hosts.
+		for _, loc := range []string{":0", "localhost:0", "[::]:0"} {
+			c6, err := vnet.DialFromContext(t.Context(), "tcp", loc, "v6only.internal.test.:8080")
+			if err != nil {
+				t.Fatalf("DialFromContext %q -> v6only.internal.test.:8080: %v", loc, err)
+			}
+			got6, _ := io.ReadAll(c6)
+			_ = c6.Close()
+			if !strings.HasPrefix(string(got6), "[::1]:") {
+				t.Fatalf("DialFromContext %q remote = %q, want prefix [::1]:", loc, got6)
+			}
+		}
+		if _, err := vnet.DialFromContext(t.Context(), "tcp", "0.0.0.0:0", "v6only.internal.test.:8080"); err == nil {
+			t.Fatal("expected IPv4 wildcard localAddr 0.0.0.0:0 to reject IPv6-only host")
+		}
+		if _, err := vnet.DialFromContext(t.Context(), "tcp", "0.0.0.0:0", "[2001:db8::20]:8080"); err == nil {
+			t.Fatal("expected IPv4 wildcard localAddr 0.0.0.0:0 to reject IPv6 literal remoteAddr")
+		}
+		if _, err := vnet.DialFromContext(t.Context(), "tcp", "[::]:0", "v4only.internal.test.:8080"); err == nil {
+			t.Fatal("expected IPv6 wildcard localAddr [::]:0 to reject IPv4-only host")
+		}
+		if _, err := vnet.DialFromContext(t.Context(), "tcp", "[::]:0", "10.0.0.10:8080"); err == nil {
+			t.Fatal("expected IPv6 wildcard localAddr [::]:0 to reject IPv4 literal remoteAddr")
+		}
+
+		// StreamListener.DialContext validates network, rejects closed listeners, and routes target addresses.
+		for _, netName := range []string{"", "pipe", "tcp"} {
+			c3, err := ln4.DialContext(t.Context(), netName, "dual.internal.test.:8080")
+			if err != nil {
+				t.Fatalf("StreamListener.DialContext(%q) hostname: %v", netName, err)
+			}
+			_, _ = io.ReadAll(c3)
+			_ = c3.Close()
+		}
+		var unkNet net.UnknownNetworkError
+		if _, err := ln4.DialContext(t.Context(), "udp", "10.0.0.20:9000"); !errors.As(err, &unkNet) || string(unkNet) != "udp" {
+			t.Fatalf("StreamListener.DialContext(udp) err = %v, want UnknownNetworkError(udp)", err)
+		}
+		auxLn := vnet.MustListen("tcp", "10.0.0.99:8080")
+		_ = auxLn.Close()
+		if _, err := auxLn.DialContext(t.Context(), "tcp", "10.0.0.10:8080"); !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("closed StreamListener.DialContext to open peer err = %v, want net.ErrClosed", err)
+		}
+
+		// tcp6 rejects IPv4-only resolved hosts.
+		if _, err := vnet.Dial("tcp6", "v4only.internal.test.:8080"); err == nil {
+			t.Fatal("expected tcp6 Dial to IPv4-only host to fail")
+		}
+
+		// NXDOMAIN propagates DNS lookup error wrapped in *net.OpError.
+		var dnsErr *net.DNSError
+		if _, err := vnet.Dial("tcp", "missing.internal.test.:8080"); !errors.As(err, &dnsErr) {
+			t.Fatalf("NXDOMAIN Dial err = %v, want *net.DNSError", err)
+		}
+
+		// UDP Dial by hostname and PacketEndpoint.DialContext (including closed endpoint guard).
+		udpEcho := vnet.MustListenPacket("udp", "10.0.0.20:9000")
+		uCli, err := dnsUDP.DialContext(t.Context(), "udp", "v4only.internal.test:9000")
+		if err != nil {
+			t.Fatalf("PacketEndpoint.DialContext UDP hostname: %v", err)
+		}
+		defer uCli.Close()
+		if _, err := uCli.Write([]byte("hello-udp-dns")); err != nil {
+			t.Fatal(err)
+		}
+		var ubuf [32]byte
+		un, _, err := udpEcho.ReadFrom(ubuf[:])
+		if err != nil || string(ubuf[:un]) != "hello-udp-dns" {
+			t.Fatalf("udpEcho.ReadFrom = (%q, %v)", ubuf[:un], err)
+		}
+		auxUDP := vnet.MustListenPacket("udp", "10.0.0.99:9000")
+		_ = auxUDP.Close()
+		if _, err := auxUDP.DialContext(t.Context(), "udp", "10.0.0.20:9000"); !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("closed PacketEndpoint.DialContext on open Net err = %v, want net.ErrClosed", err)
+		}
+
+		vnet.SetResolver(nil)
+		if vnet.Resolver() != nil {
+			t.Fatal("SetResolver(nil) did not clear resolver")
+		}
+
+		_ = vnet.Close()
+		wg.Wait()
+
+		if _, err := dnsUDP.DialContext(t.Context(), "udp", "10.0.0.20:9000"); !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("closed PacketEndpoint.DialContext err = %v, want net.ErrClosed", err)
+		}
+	})
+}

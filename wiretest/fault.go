@@ -709,6 +709,19 @@ func (f *FaultPacketConn) Close() error {
 
 func (f *FaultPacketConn) LocalAddr() net.Addr { return f.pc.LocalAddr() }
 
+// DialContext forwards to the underlying [net.PacketConn]'s DialContext method
+// if it implements one, such as [PacketEndpoint]. The returned client-side
+// connection is unwrapped; faults apply to the server-side [FaultPacketConn].
+// If the underlying connection does not implement DialContext, DialContext
+// returns an error wrapping [errors.ErrUnsupported].
+func (f *FaultPacketConn) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	d, ok := f.pc.(contextDialer)
+	if !ok {
+		return nil, fmt.Errorf("wiretest: underlying packet conn does not support DialContext: %w", errors.ErrUnsupported)
+	}
+	return d.DialContext(ctx, network, address)
+}
+
 // SetDeadline forwards t to the underlying [net.PacketConn] and, on success,
 // updates the wrapper's read and write deadlines. Concurrent deadline updates
 // are not serialized across the underlying connection and the wrapper.

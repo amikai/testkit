@@ -4,6 +4,7 @@ import (
 	"container/heap"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"math"
 	"math/rand/v2"
@@ -208,6 +209,7 @@ type Net struct {
 	seed         uint64
 	pktCfg       PacketConfig
 	streamCfg    StreamConfig
+	resolver     *net.Resolver
 	closed       bool
 	closedCh     chan struct{}
 	schedWake    chan struct{}
@@ -293,6 +295,25 @@ func (n *Net) StreamConfig() StreamConfig {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	return n.streamCfg
+}
+
+// SetResolver configures an optional [*net.Resolver] used by [Net.Dial],
+// [Net.DialContext], and [Net.DialFromContext] to resolve non-literal host
+// names (other than "localhost") before dialing across n. Pass nil to disable
+// name resolution. Lookups run without holding n's mutex so a DNS server hosted
+// on n can serve queries over n's virtual UDP and TCP links.
+func (n *Net) SetResolver(r *net.Resolver) {
+	n.mu.Lock()
+	n.resolver = r
+	n.mu.Unlock()
+}
+
+// Resolver returns the [*net.Resolver] configured by [Net.SetResolver], or nil
+// if none is set.
+func (n *Net) Resolver() *net.Resolver {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.resolver
 }
 
 // Listen binds a TCP [StreamListener] at address on n. Supported network values
@@ -390,19 +411,121 @@ func (n *Net) DialContext(ctx context.Context, network, address string) (net.Con
 
 // DialFromContext connects from localAddr to remoteAddr on network. Supported
 // network values are "tcp", "tcp4", "tcp6", "udp", "udp4", and "udp6". When
-// localAddr is empty, it defaults to 127.0.0.1:0 for IPv4 destinations and
-// [::1]:0 for IPv6 destinations.
+// localAddr is empty or uses an empty or "localhost" host, the local loopback
+// address matches the remote address family; an explicit IPv4 or IPv6 localAddr
+// restricts name resolution and dialing to that family. When [Net.SetResolver]
+// is configured and remoteAddr contains a non-literal host name other than
+// "localhost", DialFromContext resolves the host name first.
 func (n *Net) DialFromContext(ctx context.Context, network, localAddr, remoteAddr string) (net.Conn, error) {
 	if ctx == nil {
 		panic("wiretest: nil Context")
 	}
 	if fam, ok := parseNetFamily(network, "tcp"); ok {
-		return n.dialTCP(ctx, fam, localAddr, remoteAddr)
+		targets, resolved, err := n.resolveDialTargets(ctx, "tcp", fam, localAddr, remoteAddr)
+		if err != nil {
+			return nil, err
+		}
+		if !resolved {
+			return n.dialTCP(ctx, fam, localAddr, remoteAddr)
+		}
+		var firstErr error
+		for _, target := range targets {
+			conn, dialErr := n.dialTCP(ctx, fam, localAddr, target)
+			if dialErr == nil {
+				return conn, nil
+			}
+			if firstErr == nil {
+				firstErr = dialErr
+			}
+			if ctx.Err() != nil || errors.Is(dialErr, net.ErrClosed) {
+				return nil, dialErr
+			}
+		}
+		return nil, firstErr
 	}
 	if fam, ok := parseNetFamily(network, "udp"); ok {
-		return n.dialUDP(ctx, fam, localAddr, remoteAddr)
+		targets, resolved, err := n.resolveDialTargets(ctx, "udp", fam, localAddr, remoteAddr)
+		if err != nil {
+			return nil, err
+		}
+		if !resolved {
+			return n.dialUDP(ctx, fam, localAddr, remoteAddr)
+		}
+		return n.dialUDP(ctx, fam, localAddr, targets[0])
 	}
 	return nil, &net.OpError{Op: "dial", Net: network, Err: net.UnknownNetworkError(network)}
+}
+
+func (n *Net) resolveDialTargets(ctx context.Context, proto string, fam addrFamily, localAddr, remoteAddr string) ([]string, bool, error) {
+	if _, _, err := parseVirtualHostPort(remoteAddr, fam, false, false); err == nil {
+		return nil, false, nil
+	}
+	host, portStr, err := net.SplitHostPort(remoteAddr)
+	if err != nil || host == "" || strings.EqualFold(host, "localhost") {
+		return nil, false, nil
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port <= 0 || port > 65535 {
+		return nil, false, nil
+	}
+	if _, ipErr := netip.ParseAddr(host); ipErr == nil {
+		return nil, false, nil
+	}
+
+	n.mu.Lock()
+	closed := n.closed
+	res := n.resolver
+	n.mu.Unlock()
+	if closed {
+		return nil, false, &net.OpError{Op: "dial", Net: proto, Err: net.ErrClosed}
+	}
+	if res == nil {
+		return nil, false, nil
+	}
+
+	effFam := fam
+	if localAddr != "" {
+		_, _, locFam, locErr := parseLocalDialAddr(localAddr, fam, false)
+		if locErr != nil {
+			return nil, false, &net.OpError{Op: "dial", Net: proto, Err: locErr}
+		}
+		effFam = locFam
+	}
+	lookupNet := "ip"
+	switch effFam {
+	case fam4:
+		lookupNet = "ip4"
+	case fam6:
+		lookupNet = "ip6"
+	}
+
+	ips, err := res.LookupNetIP(ctx, lookupNet, host)
+	if err != nil {
+		return nil, false, &net.OpError{Op: "dial", Net: proto, Err: err}
+	}
+	portText := strconv.Itoa(port)
+	targets := make([]string, 0, len(ips))
+	for _, ip := range ips {
+		ip = ip.WithZone("").Unmap()
+		if !ip.IsValid() {
+			continue
+		}
+		if lookupNet == "ip4" && !ip.Is4() {
+			continue
+		}
+		if lookupNet == "ip6" && !ip.Is6() {
+			continue
+		}
+		targets = append(targets, net.JoinHostPort(ip.String(), portText))
+	}
+	if len(targets) == 0 {
+		return nil, false, &net.OpError{
+			Op:  "dial",
+			Net: proto,
+			Err: &net.DNSError{Err: "no suitable address found", Name: host, IsNotFound: true},
+		}
+	}
+	return targets, true, nil
 }
 
 func (n *Net) dialUDP(ctx context.Context, fam addrFamily, localAddr, remoteAddr string) (net.Conn, error) {
@@ -418,7 +541,7 @@ func (n *Net) dialUDP(ctx context.Context, fam addrFamily, localAddr, remoteAddr
 	if localAddr == "" {
 		locIP = defaultLoopbackFor(remIP)
 	} else {
-		locIP, locPort, err = parseVirtualHostPort(localAddr, fam, true, remIP.Is6())
+		locIP, locPort, _, err = parseLocalDialAddr(localAddr, fam, remIP.Is6())
 		if err != nil {
 			return nil, &net.OpError{Op: "dial", Net: "udp", Addr: cloneUDPAddr(remoteUDP), Err: err}
 		}
@@ -457,7 +580,7 @@ func (n *Net) dialTCP(ctx context.Context, fam addrFamily, localAddr, remoteAddr
 	if localAddr == "" {
 		locIP = defaultLoopbackFor(remIP)
 	} else {
-		locIP, locPort, err = parseVirtualHostPort(localAddr, fam, true, remIP.Is6())
+		locIP, locPort, _, err = parseLocalDialAddr(localAddr, fam, remIP.Is6())
 		if err != nil {
 			return nil, &net.OpError{Op: "dial", Net: "tcp", Addr: cloneTCPAddr(remoteTCP), Err: err}
 		}
@@ -1074,6 +1197,35 @@ func (e *PacketEndpoint) RemoteAddr() net.Addr {
 	return cloneUDPAddr(e.remoteAddr)
 }
 
+// DialContext allocates an ephemeral local UDP port on the parent [Net] and
+// returns a connected [PacketEndpoint] targeting address (or e's bound address
+// when address is empty). It returns [net.ErrClosed] once e or its parent [Net]
+// is closed.
+func (e *PacketEndpoint) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	if ctx == nil {
+		panic("wiretest: nil Context")
+	}
+	dialNet := "udp"
+	switch network {
+	case "":
+	case "udp", "udp4", "udp6":
+		dialNet = network
+	default:
+		return nil, &net.OpError{Op: "dial", Net: network, Err: net.UnknownNetworkError(network)}
+	}
+	e.net.mu.Lock()
+	closed := e.closed || e.net.closed
+	e.net.mu.Unlock()
+	if closed {
+		return nil, &net.OpError{Op: "dial", Net: dialNet, Err: net.ErrClosed}
+	}
+	target := e.localAddr.String()
+	if address != "" {
+		target = address
+	}
+	return e.net.DialContext(ctx, dialNet, target)
+}
+
 // Read receives the next delivered datagram into b.
 func (e *PacketEndpoint) Read(b []byte) (int, error) {
 	n, _, err := e.ReadFrom(b)
@@ -1454,13 +1606,34 @@ func (l *StreamListener) Faults() []StreamFault {
 	return out
 }
 
-// DialContext connects to l. When l is bound on a [Net], DialContext routes
-// through [Net.DialContext] so virtual addresses and partition rules apply.
-// When l is standalone, DialContext pairs directly over the underlying
-// [PipeListener].
+// DialContext connects to l, or to address across l's parent [Net] when l is
+// bound on a [Net] and address is non-empty. When l is bound on a [Net],
+// supported network values are "", "pipe", "tcp", "tcp4", and "tcp6";
+// DialContext routes through [Net.DialContext] so virtual addresses, name
+// resolution, and partition rules apply, and it returns [net.ErrClosed] once l
+// is closed. When l is standalone, DialContext pairs directly over the
+// underlying [PipeListener].
 func (l *StreamListener) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
 	if l.net != nil {
-		return l.net.DialContext(ctx, "tcp", l.tcpAddr.String())
+		if ctx == nil {
+			panic("wiretest: nil Context")
+		}
+		dialNet := "tcp"
+		switch network {
+		case "", "pipe":
+		case "tcp", "tcp4", "tcp6":
+			dialNet = network
+		default:
+			return nil, &net.OpError{Op: "dial", Net: network, Err: net.UnknownNetworkError(network)}
+		}
+		if l.isClosed() {
+			return nil, &net.OpError{Op: "dial", Net: dialNet, Err: net.ErrClosed}
+		}
+		target := l.tcpAddr.String()
+		if address != "" {
+			target = address
+		}
+		return l.net.DialContext(ctx, dialNet, target)
 	}
 	c, err := l.pipe.DialContext(ctx, network, address)
 	if err != nil {
@@ -1671,6 +1844,50 @@ func parseVirtualHostPort(address string, fam addrFamily, allowZeroPort, preferV
 		return ipv4Loopback, port, nil
 	}
 	return ip, port, nil
+}
+
+func parseLocalDialAddr(address string, fam addrFamily, preferV6Default bool) (netip.Addr, int, addrFamily, error) {
+	host, portStr, err := net.SplitHostPort(address)
+	if err != nil {
+		return netip.Addr{}, 0, fam, err
+	}
+	var port int
+	if portStr != "" {
+		port, err = strconv.Atoi(portStr)
+		if err != nil || port < 0 || port > 65535 {
+			return netip.Addr{}, 0, fam, net.InvalidAddrError("invalid port")
+		}
+	}
+
+	useV6Default := fam == fam6 || (fam == famAny && preferV6Default)
+	if host == "" || strings.EqualFold(host, "localhost") {
+		if useV6Default {
+			return ipv6Loopback, port, fam, nil
+		}
+		return ipv4Loopback, port, fam, nil
+	}
+
+	ip, err := netip.ParseAddr(host)
+	if err != nil {
+		return netip.Addr{}, 0, fam, err
+	}
+	ip = ip.WithZone("").Unmap()
+	if fam == fam4 && ip.Is6() {
+		return netip.Addr{}, 0, fam, net.InvalidAddrError("non-IPv4 address")
+	}
+	if fam == fam6 && ip.Is4() {
+		return netip.Addr{}, 0, fam, net.InvalidAddrError("non-IPv6 address")
+	}
+	if ip.Is6() {
+		if ip.IsUnspecified() {
+			return ipv6Loopback, port, fam6, nil
+		}
+		return ip, port, fam6, nil
+	}
+	if ip.IsUnspecified() {
+		return ipv4Loopback, port, fam4, nil
+	}
+	return ip, port, fam4, nil
 }
 
 func resolvePacketDestAddrPort(addr net.Addr, senderIs6 bool) (netip.AddrPort, bool) {

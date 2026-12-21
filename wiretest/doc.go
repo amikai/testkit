@@ -27,9 +27,11 @@
 // models latency, packet reordering, loss, duplication, truncation, and
 // single-bit corruption. [Net.Dial], [Net.DialContext], and
 // [Net.DialFromContext] connect standard library and third-party dialers over
-// the same virtual address table. [Net.SetPartition], [Net.Isolate], and
-// [Net.HealAll] apply and clear directional or host-wide blackhole partitions
-// across UDP packets, pending TCP dials, and established TCP streams.
+// the same virtual address table, and [Net.SetResolver] resolves non-literal
+// host names (for example through a virtual DNS server hosted on the same
+// [Net]) before dialing. [Net.SetPartition], [Net.Isolate], and [Net.HealAll]
+// apply and clear directional or host-wide blackhole partitions across UDP
+// packets, pending TCP dials, and established TCP streams.
 //
 // # Bubble creation rules
 //
