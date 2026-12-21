@@ -10,7 +10,9 @@ import (
 	"io"
 	"log"
 	"net"
+	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -45,7 +47,7 @@ type Server struct {
 	// TLS enables DNS-over-TLS on [Server.Listener] when non-nil. If
 	// Certificates, GetCertificate, and GetConfigForClient are all empty,
 	// [Server.Start] generates an ephemeral self-signed loopback certificate
-	// without mutating TLS.
+	// and disables TLS session tickets on a cloned config without mutating TLS.
 	TLS *tls.Config
 
 	mode transportMode
@@ -214,6 +216,7 @@ func (s *Server) Start() {
 					panic(err)
 				}
 				cfg.Certificates = []tls.Certificate{tlsCert}
+				cfg.SessionTicketsDisabled = true
 				s.certDER = bytes.Clone(leaf.Raw)
 			}
 			ln = tls.NewListener(s.Listener, cfg)
@@ -312,15 +315,100 @@ func (s *Server) ClientTLSConfig() *tls.Config {
 	}
 }
 
+type contextDialer interface {
+	DialContext(ctx context.Context, network, address string) (net.Conn, error)
+}
+
 // Resolver returns a [*net.Resolver] configured to send all DNS queries to this
-// server's address.
+// server. When [Server.PacketConn] or [Server.Listener] implements DialContext
+// (such as in-memory wiretest endpoints), queries dial over that transport
+// instead of OS sockets. TCP-only and DNS-over-TLS servers automatically use
+// stream framing. For DNS-over-TLS, Resolver trusts the certificate generated
+// by [Server.Start] ([Server.Certificate]); when caller-supplied TLS
+// certificates are configured on [Server.TLS], configure a custom
+// [net.Resolver] Dial function with the matching root CA instead.
 func (s *Server) Resolver() *net.Resolver {
+	s.mu.Lock()
 	addr := s.Addr
+	pc := s.PacketConn
+	ln := s.Listener
+	hasTLS := s.TLS != nil
+	s.mu.Unlock()
+
+	udpAddr := addr
+	if pc != nil && pc.LocalAddr() != nil {
+		udpAddr = dialableAddr(pc.LocalAddr())
+	}
+	tcpAddr := addr
+	if ln != nil && ln.Addr() != nil {
+		tcpAddr = dialableAddr(ln.Addr())
+	}
+
+	tlsCfg := s.ClientTLSConfig()
+	udpDialer, hasUDPDial := pc.(contextDialer)
+	tcpDialer, hasTCPDial := ln.(contextDialer)
+
+	wrapTLS := func(ctx context.Context, conn net.Conn) (net.Conn, error) {
+		if !hasTLS {
+			return conn, nil
+		}
+		tlsConn := tls.Client(conn, tlsCfg.Clone())
+		if err := tlsConn.HandshakeContext(ctx); err != nil {
+			_ = conn.Close()
+			return nil, err
+		}
+		return tlsConn, nil
+	}
+
+	dialStream := func(ctx context.Context, network string) (net.Conn, error) {
+		streamNet := "tcp"
+		if strings.HasPrefix(network, "tcp") {
+			streamNet = network
+		}
+		if hasTLS && tlsCfg == nil {
+			return nil, &net.OpError{
+				Op:  "dial",
+				Net: streamNet,
+				Err: errors.New("dnstest: Server.Resolver requires generated certificate; configure custom tls.Client Dial for caller-supplied Server.TLS"),
+			}
+		}
+		if hasTCPDial {
+			conn, err := tcpDialer.DialContext(ctx, streamNet, tcpAddr)
+			if !errors.Is(err, errors.ErrUnsupported) {
+				if err != nil {
+					return nil, err
+				}
+				return wrapTLS(ctx, conn)
+			}
+		}
+		if hasUDPDial && ln == nil {
+			return nil, &net.OpError{Op: "dial", Net: streamNet, Err: syscall.ECONNREFUSED}
+		}
+		var d net.Dialer
+		conn, err := d.DialContext(ctx, streamNet, tcpAddr)
+		if err != nil {
+			return nil, err
+		}
+		return wrapTLS(ctx, conn)
+	}
+
 	return &net.Resolver{
 		PreferGo: true,
 		Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			if pc == nil && ln != nil {
+				return dialStream(ctx, network)
+			}
+			if strings.HasPrefix(network, "tcp") {
+				return dialStream(ctx, network)
+			}
+			if hasUDPDial {
+				conn, err := udpDialer.DialContext(ctx, network, udpAddr)
+				if !errors.Is(err, errors.ErrUnsupported) {
+					return conn, err
+				}
+			}
 			var d net.Dialer
-			return d.DialContext(ctx, network, addr)
+			return d.DialContext(ctx, network, udpAddr)
 		},
 	}
 }
@@ -604,17 +692,13 @@ func (s *Server) processQuery(ctx context.Context, req coreQuery) (coreReply, bo
 }
 
 func (s *Server) invokeOnQuery(fn func(*Exchange), ex *Exchange) (ok bool) {
-	if s.t == nil {
-		fn(ex)
-		return true
-	}
 	normalReturn := false
 	defer func() {
 		if rec := recover(); rec != nil {
-			s.t.Errorf("dnstest: panic in OnQuery: %v", rec)
+			s.reportError("dnstest: panic in OnQuery: %v", rec)
 			ok = false
 		} else if !normalReturn {
-			s.t.Errorf("dnstest: OnQuery exited via runtime.Goexit")
+			s.reportError("dnstest: OnQuery exited via runtime.Goexit")
 			ok = false
 		}
 	}()

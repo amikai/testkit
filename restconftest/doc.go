@@ -28,6 +28,9 @@
 //
 // Inside a [testing/synctest] bubble, use the in-memory transports from
 // [github.com/amikai/testkit/wiretest]. Construct a [Server] with
-// [NewUnstartedServer], assign a wiretest.PipeListener to [Server.Listener]
-// before calling [Server.Start], and dial through its DialContext method.
+// [NewUnstartedServer] and assign a listener from wiretest.NewNet (via
+// MustListen) or wiretest.NewPipeListener (optionally wrapped with
+// wiretest.WrapListener) to [Server.Listener] before calling [Server.Start].
+// [Server.Client] automatically dials through virtual listeners that implement
+// DialContext and closes idle keep-alive connections on [Server.Close].
 package restconftest

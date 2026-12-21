@@ -26,7 +26,11 @@
 //
 // Inside a [testing/synctest] bubble, use the in-memory transports from
 // [github.com/amikai/testkit/wiretest]. Construct a [Server] with
-// [NewUnstartedServer], assign a wiretest PacketConn to [Server.PacketConn]
-// and/or a wiretest.PipeListener to [Server.Listener] before calling
-// [Server.Start].
+// [NewUnstartedServer], bind endpoints from wiretest.NewNet (via MustListenPacket
+// and MustListen) or point-to-point endpoints (wiretest.NewPacketPair,
+// wiretest.NewPipeListener, wiretest.WrapPacketConn, wiretest.WrapListener) to
+// [Server.PacketConn] and [Server.Listener], and call [Server.Start].
+// [Server.Resolver] automatically routes queries over virtual transports that
+// implement DialContext, and can be wired into wiretest.Net.SetResolver for
+// end-to-end virtual name resolution.
 package dnstest

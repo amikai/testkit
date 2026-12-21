@@ -258,22 +258,41 @@ func (s *Server) ClientTLSConfig() *tls.Config {
 	}
 }
 
+type contextDialer interface {
+	DialContext(ctx context.Context, network, address string) (net.Conn, error)
+}
+
 // Client returns an [*http.Client] configured to trust this server's TLS
-// certificate when TLS is enabled.
+// certificate when TLS is enabled, and to dial through [Server.Listener] when
+// it implements DialContext (such as a [github.com/amikai/testkit/wiretest]
+// virtual listener).
 func (s *Server) Client() *http.Client {
 	tlsCfg := s.ClientTLSConfig()
+	s.mu.Lock()
+	ln := s.Listener
+	s.mu.Unlock()
+	dialer, hasDial := ln.(contextDialer)
+
+	var tr *http.Transport
 	if dt, ok := http.DefaultTransport.(*http.Transport); ok && dt != nil {
-		tr := dt.Clone()
-		if tlsCfg != nil {
-			tr.TLSClientConfig = tlsCfg
+		tr = dt.Clone()
+	} else {
+		tr = &http.Transport{}
+	}
+	if tlsCfg != nil {
+		tr.TLSClientConfig = tlsCfg
+	}
+	if hasDial {
+		tr.Proxy = nil
+		tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			conn, err := dialer.DialContext(ctx, network, addr)
+			if errors.Is(err, errors.ErrUnsupported) {
+				var d net.Dialer
+				return d.DialContext(ctx, network, addr)
+			}
+			return conn, err
 		}
-		s.registerTransport(tr)
-		return &http.Client{Transport: tr}
 	}
-	if tlsCfg == nil {
-		return &http.Client{Transport: http.DefaultTransport}
-	}
-	tr := &http.Transport{TLSClientConfig: tlsCfg}
 	s.registerTransport(tr)
 	return &http.Client{Transport: tr}
 }

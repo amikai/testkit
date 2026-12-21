@@ -1,14 +1,17 @@
 package dnstest
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -400,5 +403,214 @@ func TestOnQueryPanicGoexitAndLifecycleGuards(t *testing.T) {
 	assertPanics("wait_nil_predicate", func() {
 		s := NewUnstartedServer()
 		_, _ = s.WaitForQuery(t.Context(), nil)
+	})
+}
+
+type dnsSyncBuf struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *dnsSyncBuf) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *dnsSyncBuf) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestServerResolverModesTLSAndStandaloneHookGuards(t *testing.T) {
+	t.Run("tcp_only_and_dot_resolver_and_session_tickets_disabled", func(t *testing.T) {
+		tcpSrv := NewTestTCPServer(t)
+		tcpSrv.AddRecord(RecordA("tcp.only.test", "192.0.2.88", 60))
+		addrs, err := tcpSrv.Resolver().LookupHost(t.Context(), "tcp.only.test")
+		if err != nil || len(addrs) != 1 || addrs[0] != "192.0.2.88" {
+			t.Fatalf("TCP-only Resolver().LookupHost = (%v, %v)", addrs, err)
+		}
+
+		dotSrv := NewTestTLSServer(t)
+		dotSrv.AddRecord(RecordA("dot.only.test", "192.0.2.77", 60))
+		addrs, err = dotSrv.Resolver().LookupHost(t.Context(), "dot.only.test")
+		if err != nil || len(addrs) != 1 || addrs[0] != "192.0.2.77" {
+			t.Fatalf("DoT Resolver().LookupHost = (%v, %v)", addrs, err)
+		}
+
+		synctest.Test(t, func(t *testing.T) {
+			ln := wiretest.NewPipeListener()
+			srv := NewUnstartedServer()
+			srv.Listener = ln
+			srv.TLS = &tls.Config{}
+			srv.AddRecord(RecordA("bubble.dot.test", "192.0.2.66", 60))
+			srv.Start()
+			defer srv.Close()
+
+			got, err := srv.Resolver().LookupHost(t.Context(), "bubble.dot.test")
+			if err != nil || len(got) != 1 || got[0] != "192.0.2.66" {
+				t.Fatalf("synctest DoT Resolver().LookupHost = (%v, %v)", got, err)
+			}
+
+			cliCfg := srv.ClientTLSConfig()
+			cliCfg.ClientSessionCache = tls.NewLRUClientSessionCache(4)
+			for i := range 2 {
+				raw, err := ln.DialContext(t.Context(), "tcp", srv.Addr)
+				if err != nil {
+					t.Fatal(err)
+				}
+				tc := tls.Client(raw, cliCfg)
+				if err := tc.HandshakeContext(t.Context()); err != nil {
+					_ = tc.Close()
+					t.Fatalf("handshake %d: %v", i, err)
+				}
+				if tc.ConnectionState().DidResume {
+					_ = tc.Close()
+					t.Fatal("expected SessionTicketsDisabled on generated TLS config")
+				}
+				_ = tc.Close()
+			}
+
+			customCert, _, err := generateLoopbackCert()
+			if err != nil {
+				t.Fatal(err)
+			}
+			customLn := wiretest.NewPipeListener()
+			customSrv := NewUnstartedServer()
+			customSrv.Listener = customLn
+			customSrv.TLS = &tls.Config{Certificates: []tls.Certificate{customCert}}
+			customSrv.AddRecord(RecordA("custom.dot.test", "192.0.2.67", 60))
+			customSrv.Start()
+			defer customSrv.Close()
+
+			if customSrv.ClientTLSConfig() != nil {
+				t.Fatal("expected nil ClientTLSConfig for caller-supplied certificate")
+			}
+			if _, err := customSrv.Resolver().LookupHost(t.Context(), "custom.dot.test."); err == nil || !strings.Contains(err.Error(), "caller-supplied Server.TLS") {
+				t.Fatalf("caller-supplied DoT Resolver().LookupHost err = %v, want caller-supplied Server.TLS error", err)
+			}
+		})
+	})
+
+	t.Run("wiretest_net_resolver_truncation_and_wrapped_os_fallback", func(t *testing.T) {
+		realUDP, err := net.ListenPacket("udp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		osWrappedSrv := NewUnstartedServer()
+		osWrappedSrv.PacketConn = wiretest.WrapPacketConn(realUDP, wiretest.PacketFault{})
+		osWrappedSrv.AddRecord(RecordA("wrapped.os.test", "192.0.2.33", 60))
+		osWrappedSrv.Start()
+		defer osWrappedSrv.Close()
+
+		gotOS, err := osWrappedSrv.Resolver().LookupHost(t.Context(), "wrapped.os.test")
+		if err != nil || len(gotOS) != 1 || gotOS[0] != "192.0.2.33" {
+			t.Fatalf("wrapped real UDP Resolver() = (%v, %v)", gotOS, err)
+		}
+
+		synctest.Test(t, func(t *testing.T) {
+			vnet := wiretest.NewNet(99)
+			defer vnet.Close()
+
+			dual := NewUnstartedServer()
+			dual.PacketConn = wiretest.WrapPacketConn(vnet.MustListenPacket("udp", "10.0.0.53:53"), wiretest.PacketFault{
+				Delay: 2 * time.Millisecond,
+			})
+			dual.Listener = vnet.MustListen("tcp", "10.0.0.53:53")
+			dual.SetUDPSizeLimit(32)
+			dual.AddRecord(RecordTXT("big.virtual.test", 60, "virtual-tc-fallback-over-wiretest-net"))
+			dual.Start()
+			defer dual.Close()
+
+			txts, err := dual.Resolver().LookupTXT(t.Context(), "big.virtual.test.")
+			if err != nil || len(txts) != 1 || txts[0] != "virtual-tc-fallback-over-wiretest-net" {
+				t.Fatalf("virtual TC=1 LookupTXT = (%v, %v)", txts, err)
+			}
+
+			splitDual := NewUnstartedServer()
+			splitDual.PacketConn = vnet.MustListenPacket("udp", "10.0.0.55:5353")
+			splitDual.Listener = vnet.MustListen("tcp", "10.0.0.55:5354")
+			splitDual.AddRecord(RecordA("split.virtual.test", "192.0.2.55", 60))
+			splitDual.AddRecord(RecordTXT("split.virtual.test", 60, "split-port-udp-to-tcp-fallback-ok"))
+			splitDual.Start()
+			defer splitDual.Close()
+
+			splitRes := splitDual.Resolver()
+			splitHosts, err := splitRes.LookupHost(t.Context(), "split.virtual.test.")
+			if err != nil || len(splitHosts) != 1 || splitHosts[0] != "192.0.2.55" {
+				t.Fatalf("split-port UDP LookupHost = (%v, %v)", splitHosts, err)
+			}
+			splitDual.SetUDPSizeLimit(32)
+			splitTXTs, err := splitRes.LookupTXT(t.Context(), "split.virtual.test.")
+			if err != nil || len(splitTXTs) != 1 || splitTXTs[0] != "split-port-udp-to-tcp-fallback-ok" {
+				t.Fatalf("split-port TC=1 TCP fallback LookupTXT = (%v, %v)", splitTXTs, err)
+			}
+
+			udpOnly := NewUnstartedServer()
+			udpOnly.PacketConn = vnet.MustListenPacket("udp", "10.0.0.54:53")
+			udpOnly.SetUDPSizeLimit(32)
+			udpOnly.AddRecord(RecordTXT("trunc.virtual.test", 60, "no-tcp-listener-bound-on-this-virtual-ip"))
+			udpOnly.Start()
+			defer udpOnly.Close()
+
+			if _, err := udpOnly.Resolver().LookupTXT(t.Context(), "trunc.virtual.test"); err == nil {
+				t.Fatal("expected virtual UDP-only TC=1 fallback to fail without TCP listener")
+			} else if !strings.Contains(err.Error(), syscall.ECONNREFUSED.Error()) {
+				t.Fatalf("virtual UDP-only TC=1 err = %v, want virtual ECONNREFUSED", err)
+			}
+		})
+	})
+
+	t.Run("standalone_nil_tb_onquery_panic_and_goexit", func(t *testing.T) {
+		origOut := log.Writer()
+		var logBuf dnsSyncBuf
+		log.SetOutput(&logBuf)
+		defer log.SetOutput(origOut)
+
+		synctest.Test(t, func(t *testing.T) {
+			srvUDP, cliUDP := wiretest.NewPacketPair(53060, 53061)
+			defer cliUDP.Close()
+
+			srv := NewUnstartedServer()
+			srv.PacketConn = srvUDP
+			srv.AddRecord(RecordA("standalone.test", "192.0.2.123", 60))
+			srv.SetOnQuery(func(ex *Exchange) {
+				switch ex.Seq {
+				case 1:
+					panic("standalone-dns-panic")
+				case 2:
+					runtime.Goexit()
+				}
+			})
+			srv.Start()
+
+			qWire, _ := MarshalMessage(Message{
+				Header:    Header{ID: 0x44, Opcode: OpcodeQuery},
+				Questions: []Question{{Name: "standalone.test.", Type: TypeA, Class: ClassIN}},
+			})
+			for range 3 {
+				if _, err := cliUDP.WriteTo(qWire, srvUDP.LocalAddr()); err != nil {
+					t.Fatal(err)
+				}
+				synctest.Wait()
+			}
+
+			buf := make([]byte, 512)
+			n, _, err := cliUDP.ReadFrom(buf)
+			if err != nil {
+				t.Fatalf("seq 3 ReadFrom: %v", err)
+			}
+			resp, err := ParseMessage(buf[:n])
+			if err != nil || len(resp.Answers) != 1 {
+				t.Fatalf("seq 3 reply = (%+v, %v)", resp, err)
+			}
+			srv.Close()
+		})
+
+		logged := logBuf.String()
+		if !strings.Contains(logged, "panic in OnQuery: standalone-dns-panic") || !strings.Contains(logged, "OnQuery exited via runtime.Goexit") {
+			t.Fatalf("missing standalone panic/Goexit logs: %q", logged)
+		}
 	})
 }

@@ -20,6 +20,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/amikai/testkit/dnstest"
 	"github.com/amikai/testkit/wiretest"
 )
 
@@ -806,5 +807,121 @@ func TestServerLifecyclePanicGuards(t *testing.T) {
 	assertPanics("wait_for_request_nil", func() {
 		s := NewUnstartedServer()
 		_, _ = s.WaitForRequest(context.Background(), nil)
+	})
+}
+
+func TestClientVirtualDialingAndStandaloneGoexit(t *testing.T) {
+	t.Run("synctest_pipe_and_wiretest_net_with_dnstest", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			pipeSrv := NewUnstartedServer()
+			pipeSrv.Listener = wiretest.NewPipeListener()
+			pipeSrv.TLS = &tls.Config{}
+			pipeSrv.SetResource("example:pipe", []byte(`{"ok":true}`))
+			pipeSrv.Start()
+
+			resp, err := pipeSrv.Client().Get(pipeSrv.URL + "/restconf/data/example:pipe")
+			if err != nil {
+				t.Fatalf("PipeListener srv.Client().Get: %v", err)
+			}
+			body, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if resp.StatusCode != 200 || string(body) != `{"ok":true}` {
+				t.Fatalf("PipeListener GET = (%d, %q)", resp.StatusCode, body)
+			}
+			pipeSrv.Close()
+
+			vnet := wiretest.NewNet(42)
+			defer vnet.Close()
+
+			dns := dnstest.NewUnstartedServer()
+			dns.PacketConn = vnet.MustListenPacket("udp", "10.0.0.53:53")
+			dns.Listener = vnet.MustListen("tcp", "10.0.0.53:53")
+			dns.AddRecord(dnstest.RecordA("router.internal.test", "10.0.0.10", 60))
+			dns.Start()
+			defer dns.Close()
+			vnet.SetResolver(dns.Resolver())
+
+			rc := NewUnstartedServer()
+			rc.Listener = vnet.MustListen("tcp", "10.0.0.10:8443")
+			rc.TLS = &tls.Config{}
+			rc.SetResource("ietf-system:system", []byte(`{"hostname":"edge-01"}`))
+			rc.Start()
+			defer rc.Close()
+
+			hResp, err := rc.Client().Get("https://router.internal.test:8443/restconf/data/ietf-system:system")
+			if err != nil {
+				t.Fatalf("virtual hostname HTTPS GET: %v", err)
+			}
+			hBody, _ := io.ReadAll(hResp.Body)
+			hResp.Body.Close()
+			if hResp.StatusCode != 200 || string(hBody) != `{"hostname":"edge-01"}` {
+				t.Fatalf("virtual hostname GET = (%d, %q)", hResp.StatusCode, hBody)
+			}
+		})
+	})
+
+	t.Run("wrapped_os_listener_fallback_and_standalone_goexit", func(t *testing.T) {
+		realLn, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		wrappedSrv := NewUnstartedServer()
+		wrappedSrv.Listener = wiretest.WrapListener(realLn, wiretest.StreamFault{})
+		wrappedSrv.Start()
+		defer wrappedSrv.Close()
+
+		resp, err := wrappedSrv.Client().Get(wrappedSrv.URL + "/restconf/yang-library-version")
+		if err != nil {
+			t.Fatalf("wrapped real listener Client().Get: %v", err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != 200 {
+			t.Fatalf("status = %d, want 200", resp.StatusCode)
+		}
+
+		origLogOut := log.Writer()
+		var logBuf syncBuffer
+		log.SetOutput(&logBuf)
+		defer log.SetOutput(origLogOut)
+
+		synctest.Test(t, func(t *testing.T) {
+			srv := NewUnstartedServer()
+			srv.Listener = wiretest.NewPipeListener()
+			srv.SetOnRequest(func(ex *Exchange) {
+				if firstHeader(ex.Headers, "X-Goexit") == "1" {
+					runtime.Goexit()
+				}
+			})
+			srv.SetOperation("example:exit", func([]byte) ([]byte, int, *Error) {
+				runtime.Goexit()
+				return nil, 200, nil
+			})
+			srv.Start()
+			defer srv.Close()
+
+			cli := srv.Client()
+			req, _ := http.NewRequest("GET", srv.URL+"/restconf/data", nil)
+			req.Header.Set("X-Goexit", "1")
+			if r, err := cli.Do(req); err == nil {
+				r.Body.Close()
+				t.Fatalf("standalone OnRequest Goexit unexpectedly returned HTTP %d", r.StatusCode)
+			}
+			if r, err := cli.Post(srv.URL+"/restconf/operations/example:exit", MediaTypeJSON, nil); err == nil {
+				r.Body.Close()
+				t.Fatalf("standalone Operation Goexit unexpectedly returned HTTP %d", r.StatusCode)
+			}
+			okResp, err := cli.Get(srv.URL + "/restconf/yang-library-version")
+			if err != nil {
+				t.Fatalf("healthy GET after Goexit failed: %v", err)
+			}
+			_, _ = io.Copy(io.Discard, okResp.Body)
+			okResp.Body.Close()
+		})
+
+		logged := logBuf.String()
+		if !strings.Contains(logged, "OnRequest exited via runtime.Goexit") || !strings.Contains(logged, "Operation exited via runtime.Goexit") {
+			t.Fatalf("missing standalone Goexit logs: %q", logged)
+		}
 	})
 }
