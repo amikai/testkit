@@ -9,6 +9,7 @@ import (
 	"flag"
 	"fmt"
 	"go/ast"
+	"go/format"
 	"go/parser"
 	"go/token"
 	"io"
@@ -49,6 +50,8 @@ type extractedFacts struct {
 	CommitChecksRunningAndCandidateLocks bool
 	CancelCommitChecksLocks              bool
 	TeardownRollsBackConfirmed           bool
+	RespondRecordsUnderSrvMu             bool
+	TeardownReleasesLocks                bool
 }
 
 func (f extractedFacts) renderTLA() string {
@@ -68,6 +71,8 @@ LockRejectsDirtyCandidate == %s
 CommitChecksRunningAndCandidateLocks == %s
 CancelCommitChecksLocks == %s
 TeardownRollsBackConfirmed == %s
+RespondRecordsUnderSrvMu == %s
+TeardownReleasesLocks == %s
 ====
 `,
 		b(f.WmuIsChannelMutex),
@@ -79,6 +84,8 @@ TeardownRollsBackConfirmed == %s
 		b(f.CommitChecksRunningAndCandidateLocks),
 		b(f.CancelCommitChecksLocks),
 		b(f.TeardownRollsBackConfirmed),
+		b(f.RespondRecordsUnderSrvMu),
+		b(f.TeardownReleasesLocks),
 	)
 }
 
@@ -117,6 +124,8 @@ func run() int {
 	fmt.Printf("  CommitChecksRunningAndCandidateLocks = %v\n", facts.CommitChecksRunningAndCandidateLocks)
 	fmt.Printf("  CancelCommitChecksLocks              = %v\n", facts.CancelCommitChecksLocks)
 	fmt.Printf("  TeardownRollsBackConfirmed           = %v\n", facts.TeardownRollsBackConfirmed)
+	fmt.Printf("  RespondRecordsUnderSrvMu             = %v\n", facts.RespondRecordsUnderSrvMu)
+	fmt.Printf("  TeardownReleasesLocks                = %v\n", facts.TeardownReleasesLocks)
 
 	stageDir := *exportDir
 	cleanup := func() {}
@@ -388,67 +397,93 @@ func extractCodeFacts(repoRoot string) (extractedFacts, error) {
 		return extractedFacts{}, err
 	}
 
+	serverFile, err := parser.ParseFile(fset, filepath.Join(repoRoot, "netconftest", "server.go"), nil, 0)
+	if err != nil {
+		return extractedFacts{}, err
+	}
+
 	var facts extractedFacts
 	facts.WmuIsChannelMutex = checkWmuChannelMutex(sessFile)
-	facts.RespondLockOrder, facts.RespondChecksCtxUnderSrvMu = checkRespondMethod(sessFile)
+	facts.RespondLockOrder, facts.RespondChecksCtxUnderSrvMu, facts.RespondRecordsUnderSrvMu = checkRespondMethod(sessFile)
 	facts.ParseErrLocksWmuAndChecksCtx = checkHandleParseError(sessFile)
 	facts.UnlockCandidateClearsDirty = checkUnlockLocked(sessFile)
-	facts.TeardownRollsBackConfirmed = checkTeardownConfirmed(sessFile)
+	facts.TeardownRollsBackConfirmed = checkTeardownConfirmed(sessFile, serverFile)
+	facts.TeardownReleasesLocks = checkTeardownLocks(sessFile)
 	facts.LockRejectsDirtyCandidate, facts.CommitChecksRunningAndCandidateLocks, facts.CancelCommitChecksLocks = checkBuiltinOps(opsFile)
+	if !checkForeignLockGuard(opsFile) {
+		facts.CommitChecksRunningAndCandidateLocks = false
+		facts.CancelCommitChecksLocks = false
+	}
 	return facts, nil
 }
 
-func checkWmuChannelMutex(file *ast.File) bool {
-	var wmuType string
-	var chanLockHasSend bool
-	var chanLockUsesSyncMu bool
+// Match small AST fragments without relying on source layout or comments.
+// These are deliberately conservative checks of the current implementation.
+func syntax(node ast.Node) string {
+	var buf bytes.Buffer
+	if node == nil || format.Node(&buf, token.NewFileSet(), node) != nil {
+		return ""
+	}
+	return buf.String()
+}
 
+func body(file *ast.File, recv, name string) []ast.Stmt {
+	fn := findMethod(file, recv, name)
+	if fn == nil || fn.Body == nil {
+		return nil
+	}
+	return fn.Body.List
+}
+
+func checkWmuChannelMutex(file *ast.File) bool {
+	lock, unlock := body(file, "chanMutex", "Lock"), body(file, "chanMutex", "Unlock")
+	if len(lock) != 1 || syntax(lock[0]) != "m <- struct{}{}" || len(unlock) != 1 || syntax(unlock[0]) != "<-m" {
+		return false
+	}
+	var channel, field, initialized bool
 	for _, decl := range file.Decls {
-		switch d := decl.(type) {
-		case *ast.GenDecl:
-			if d.Tok != token.TYPE {
-				continue
-			}
-			for _, spec := range d.Specs {
-				ts, ok := spec.(*ast.TypeSpec)
-				if !ok || ts.Name.Name != "session" {
-					continue
-				}
-				st, ok := ts.Type.(*ast.StructType)
-				if !ok {
-					continue
-				}
-				for _, field := range st.Fields.List {
-					for _, name := range field.Names {
-						if name.Name == "wmu" {
-							wmuType = exprString(field.Type)
+		d, ok := decl.(*ast.GenDecl)
+		if !ok || d.Tok != token.TYPE {
+			continue
+		}
+		for _, spec := range d.Specs {
+			ts := spec.(*ast.TypeSpec)
+			switch ts.Name.Name {
+			case "chanMutex":
+				channel = syntax(ts.Type) == "chan struct{}"
+			case "session":
+				if st, ok := ts.Type.(*ast.StructType); ok {
+					for _, f := range st.Fields.List {
+						for _, name := range f.Names {
+							if name.Name == "wmu" {
+								field = syntax(f.Type) == "chanMutex"
+							}
 						}
 					}
 				}
-			}
-		case *ast.FuncDecl:
-			if recvTypeName(d.Recv) == "chanMutex" && d.Name.Name == "Lock" && d.Body != nil {
-				ast.Inspect(d.Body, func(n ast.Node) bool {
-					if _, ok := n.(*ast.SendStmt); ok {
-						chanLockHasSend = true
-					}
-					if call, ok := n.(*ast.CallExpr); ok {
-						if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "Lock" {
-							chanLockUsesSyncMu = true
-						}
-					}
-					return true
-				})
 			}
 		}
 	}
-	return wmuType == "chanMutex" && chanLockHasSend && !chanLockUsesSyncMu
+	for _, stmt := range body(file, "Server", "runSession") {
+		ast.Inspect(stmt, func(node ast.Node) bool {
+			lit, ok := node.(*ast.CompositeLit)
+			if ok && syntax(lit.Type) == "session" {
+				for _, elem := range lit.Elts {
+					if kv, ok := elem.(*ast.KeyValueExpr); ok && syntax(kv.Key) == "wmu" {
+						initialized = syntax(kv.Value) == "make(chanMutex, 1)"
+					}
+				}
+			}
+			return true
+		})
+	}
+	return channel && field && initialized
 }
 
-func checkRespondMethod(file *ast.File) (lockOrder string, checksCtx bool) {
+func checkRespondMethod(file *ast.File) (lockOrder string, checksCtx, records bool) {
 	fn := findMethod(file, "session", "respond")
 	if fn == nil || fn.Body == nil {
-		return "write_only", false
+		return "write_only", false, false
 	}
 
 	wmuLockIdx := -1
@@ -457,25 +492,28 @@ func checkRespondMethod(file *ast.File) (lockOrder string, checksCtx bool) {
 	srvMuLockIdx := -1
 	srvMuUnlockIdx := -1
 	writeIdx := -1
-	effectIdx := -1
+	effectIdx, recordIdx := -1, -1
 
 	for i, stmt := range fn.Body.List {
 		if isDeferSelectorCall(stmt, "wmu", "Unlock") {
 			wmuDeferUnlock = true
 		}
-		if wmuLockIdx < 0 && stmtCallsSelector(stmt, "wmu", "Lock") {
+		if wmuLockIdx < 0 && isTopLevelSelectorCall(stmt, "wmu", "Lock") {
 			wmuLockIdx = i
 		}
 		if stmtCallsSelector(stmt, "wmu", "Unlock") {
 			wmuUnlockIdx = i
 		}
-		if srvMuLockIdx < 0 && stmtCallsSelector(stmt, "mu", "Lock") {
+		if srvMuLockIdx < 0 && isTopLevelSelectorCall(stmt, "mu", "Lock") {
 			srvMuLockIdx = i
 		}
 		if srvMuLockIdx >= 0 && srvMuUnlockIdx < 0 && isTopLevelSelectorCall(stmt, "mu", "Unlock") {
 			srvMuUnlockIdx = i
 		}
-		if effectIdx < 0 && (stmtCallsMethod(stmt, "builtinLocked") || stmtCallsMethod(stmt, "recordLocked")) {
+		if syntax(stmt) == "s.recordLocked(rec)" && recordIdx < 0 {
+			recordIdx = i
+		}
+		if effectIdx < 0 && stmtCallsMethod(stmt, "builtinLocked") {
 			effectIdx = i
 		}
 		if writeIdx < 0 && (stmtCallsMethod(stmt, "writeLocked") || stmtCallsMethod(stmt, "write")) {
@@ -508,7 +546,28 @@ func checkRespondMethod(file *ast.File) (lockOrder string, checksCtx bool) {
 	default:
 		lockOrder = "write_only"
 	}
-	return lockOrder, checksCtx
+	record := body(file, "Server", "recordLocked")
+	records = srvMuLockIdx >= 0 && srvMuLockIdx < effectIdx && effectIdx < recordIdx && recordIdx < srvMuUnlockIdx &&
+		len(record) > 0 && syntax(record[0]) == "s.rpcs = append(s.rpcs, rec)" &&
+		checkAbortWithRecordsUnderSrvMu(file)
+	return lockOrder, checksCtx, records
+}
+
+func checkAbortWithRecordsUnderSrvMu(file *ast.File) bool {
+	stmts := body(file, "session", "abortWith")
+	lockIdx, unlockIdx, recordIdx := -1, -1, -1
+	for i, stmt := range stmts {
+		if lockIdx < 0 && isTopLevelSelectorCall(stmt, "mu", "Lock") {
+			lockIdx = i
+		}
+		if lockIdx >= 0 && unlockIdx < 0 && isTopLevelSelectorCall(stmt, "mu", "Unlock") {
+			unlockIdx = i
+		}
+		if ifs, ok := stmt.(*ast.IfStmt); ok && syntax(ifs.Cond) == "alive" && len(ifs.Body.List) == 1 && syntax(ifs.Body.List[0]) == "s.recordLocked(rec)" {
+			recordIdx = i
+		}
+	}
+	return lockIdx >= 0 && lockIdx < recordIdx && recordIdx < unlockIdx
 }
 
 func checkHandleParseError(file *ast.File) bool {
@@ -528,13 +587,13 @@ func checkHandleParseError(file *ast.File) bool {
 		if isDeferSelectorCall(stmt, "wmu", "Unlock") {
 			wmuDeferUnlock = true
 		}
-		if wmuLockIdx < 0 && stmtCallsSelector(stmt, "wmu", "Lock") {
+		if wmuLockIdx < 0 && isTopLevelSelectorCall(stmt, "wmu", "Lock") {
 			wmuLockIdx = i
 		}
 		if stmtCallsSelector(stmt, "wmu", "Unlock") {
 			wmuUnlockIdx = i
 		}
-		if srvMuLockIdx < 0 && stmtCallsSelector(stmt, "mu", "Lock") {
+		if srvMuLockIdx < 0 && isTopLevelSelectorCall(stmt, "mu", "Lock") {
 			srvMuLockIdx = i
 		}
 		if srvMuLockIdx >= 0 && srvMuUnlockIdx < 0 && isTopLevelSelectorCall(stmt, "mu", "Unlock") {
@@ -574,29 +633,65 @@ func checkUnlockLocked(file *ast.File) bool {
 	return clearsCandidate
 }
 
-func checkTeardownConfirmed(file *ast.File) bool {
-	fn := findMethod(file, "session", "teardownLocked")
-	if fn == nil || fn.Body == nil {
+func checkTeardownLocks(file *ast.File) bool {
+	release := body(file, "Server", "releaseLocksLocked")
+	unlock := body(file, "Server", "unlockLocked")
+	if len(release) != 1 || len(unlock) == 0 || syntax(unlock[0]) != "delete(s.locks, ds)" {
 		return false
 	}
-	var checksConfirmed, checksPersist, callsRollback bool
-	ast.Inspect(fn.Body, func(n ast.Node) bool {
-		switch v := n.(type) {
-		case *ast.SelectorExpr:
-			if v.Sel.Name == "confirmed" {
-				checksConfirmed = true
-			}
-			if v.Sel.Name == "hasPersist" {
-				checksPersist = true
-			}
-		case *ast.CallExpr:
-			if sel, ok := v.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "rollbackConfirmedLocked" {
-				callsRollback = true
-			}
+	loop, ok := release[0].(*ast.RangeStmt)
+	if !ok || syntax(loop.Key) != "ds" || syntax(loop.Value) != "owner" || syntax(loop.X) != "s.locks" || len(loop.Body.List) != 1 {
+		return false
+	}
+	guard, ok := loop.Body.List[0].(*ast.IfStmt)
+	if !ok || syntax(guard.Cond) != "owner == id" || len(guard.Body.List) != 1 || syntax(guard.Body.List[0]) != "s.unlockLocked(ds)" {
+		return false
+	}
+	for _, stmt := range body(file, "session", "teardownLocked") {
+		if syntax(stmt) == "se.srv.releaseLocksLocked(se.id)" {
+			return true
 		}
-		return true
-	})
-	return checksConfirmed && checksPersist && callsRollback
+	}
+	return false
+}
+
+func checkTeardownConfirmed(file, server *ast.File) bool {
+	rollback := body(server, "Server", "rollbackConfirmedLocked")
+	if len(rollback) == 0 || syntax(rollback[0]) != "cc := s.confirmed" {
+		return false
+	}
+	cleared, restored := false, false
+	for _, stmt := range rollback {
+		switch syntax(stmt) {
+		case "s.confirmed = nil":
+			cleared = true
+		case "s.running = cc.rollbackRunning":
+			restored = true
+		}
+	}
+	for _, stmt := range body(file, "session", "teardownLocked") {
+		guard, ok := stmt.(*ast.IfStmt)
+		if !ok || syntax(guard.Init) != "cc := se.srv.confirmed" || syntax(guard.Cond) != "cc != nil && cc.sessionID == se.id" || len(guard.Body.List) != 1 {
+			continue
+		}
+		persist, ok := guard.Body.List[0].(*ast.IfStmt)
+		if !ok || syntax(persist.Cond) != "cc.hasPersist" || len(persist.Body.List) != 1 || syntax(persist.Body.List[0]) != "cc.sessionID = 0" {
+			return false
+		}
+		ephemeral, ok := persist.Else.(*ast.BlockStmt)
+		return cleared && restored && ok && len(ephemeral.List) == 1 && syntax(ephemeral.List[0]) == "se.srv.rollbackConfirmedLocked()"
+	}
+	return false
+}
+
+func checkForeignLockGuard(file *ast.File) bool {
+	stmts := body(file, "session", "notLockedByOtherLocked")
+	if len(stmts) != 2 || syntax(stmts[1]) != "return nil" {
+		return false
+	}
+	guard, ok := stmts[0].(*ast.IfStmt)
+	return ok && syntax(guard.Init) == "owner, held := se.srv.locks[ds]" && syntax(guard.Cond) == "held && owner != se.id" &&
+		len(guard.Body.List) == 1 && strings.HasPrefix(syntax(guard.Body.List[0]), "return &RPCError{")
 }
 
 func checkBuiltinOps(file *ast.File) (lockRejectsDirty, commitChecksBoth, cancelChecksBoth bool) {

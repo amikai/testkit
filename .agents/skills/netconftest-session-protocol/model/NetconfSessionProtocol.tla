@@ -68,15 +68,15 @@ OtherSession(s) ==
 
 \* Server.releaseLocksLocked + Server.unlockLocked (netconftest/session.go).
 ReleaseLocksFor(lks, sid) ==
-    [ds \in Datastores |-> IF lks[ds] = sid THEN "none" ELSE lks[ds]]
+    [ds \in Datastores |-> IF TeardownReleasesLocks /\ lks[ds] = sid THEN "none" ELSE lks[ds]]
 
 CandDirtyAfterRelease(lks, sid, dirty) ==
-    IF lks["candidate"] = sid /\ UnlockCandidateClearsDirty
+    IF TeardownReleasesLocks /\ lks["candidate"] = sid /\ UnlockCandidateClearsDirty
     THEN FALSE
     ELSE dirty
 
 CandValAfterRelease(lks, sid, dirty, cval, runVal) ==
-    IF lks["candidate"] = sid /\ UnlockCandidateClearsDirty
+    IF TeardownReleasesLocks /\ lks["candidate"] = sid /\ UnlockCandidateClearsDirty
     THEN runVal
     ELSE IF dirty THEN cval ELSE runVal
 
@@ -114,7 +114,7 @@ CandUnownedAfterTeardown(lks, sid, unowned) ==
     LET postLocks == ReleaseLocksFor(lks, sid) IN
     IF EphemeralRollbackFires(sid)
     THEN RollbackCandUnowned(postLocks, unowned)
-    ELSE IF lks["candidate"] = sid /\ UnlockCandidateClearsDirty THEN FALSE ELSE unowned
+    ELSE IF TeardownReleasesLocks /\ lks["candidate"] = sid /\ UnlockCandidateClearsDirty THEN FALSE ELSE unowned
 
 CCModeAfterTeardown(sid) ==
     IF EphemeralRollbackFires(sid) THEN "none" ELSE ccMode
@@ -218,7 +218,7 @@ AbortSendRawTearDown(s) ==
     /\ rpcPC[s] = "in_delay"
     /\ curOp[s] = "handler_raw"
     /\ IF ~ctxDone[s]
-       THEN /\ rpcs' = Append(rpcs, [sess |-> s, op |-> "handler_raw"])
+       THEN /\ rpcs' = IF RespondRecordsUnderSrvMu THEN Append(rpcs, [sess |-> s, op |-> "handler_raw"]) ELSE rpcs
             /\ appliedEffects' = appliedEffects + 1
             /\ rpcPC' = [rpcPC EXCEPT ![s] = "abort_raw_wait_wmu"]
             /\ sessPhase' = sessPhase
@@ -547,7 +547,7 @@ RespondCommitCriticalSection(s) ==
                     ctxDone, subscribed, notifQ, wmu, pendingReply, pendingClose
                >>
        ELSE /\ ApplyBuiltin(s, curOp[s])
-            /\ rpcs' = Append(rpcs, [sess |-> s, op |-> curOp[s]])
+            /\ rpcs' = IF RespondRecordsUnderSrvMu THEN Append(rpcs, [sess |-> s, op |-> curOp[s]]) ELSE rpcs
             /\ appliedEffects' = appliedEffects + 1
             /\ killedActed' = (killedActed \/ ctxDone[s])
             /\ IF RespondLockOrder = "write_only"

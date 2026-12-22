@@ -1,18 +1,19 @@
 ---
 name: wiretest-synchronization
-description: Formally verifies wiretest PipeConn, FaultConn, PacketEndpoint, and Net lock ordering, lazy UDP packet scheduling, timer preemption, blackhole partition isolation, half-close and reset semantics, waiter wakeups, and testing/synctest progress with TLA+ and TLC. Run whenever editing or reviewing wiretest/pipe.go, wiretest/fault.go, or wiretest/net.go.
+description: Formally verifies wiretest PipeConn, FaultConn, PacketEndpoint, and Net lock ordering, lazy UDP packet scheduling, timer preemption, blackhole partition isolation, half-close and reset semantics, waiter wakeups, and testing/synctest progress with TLA+ and TLC. Run whenever editing or reviewing wiretest/packet.go, wiretest/pipe.go, wiretest/fault.go, or wiretest/net.go.
 ---
 
 # Wiretest synchronization, packet scheduler, and synctest progress verification
 
-This skill checks the concurrent synchronization and virtual-clock packet scheduling protocols of `wiretest` with TLA+ and `TLC` `v1.7.4`. It runs two orthogonal models, `WiretestSync.tla` and `WiretestScheduler.tla`, over synchronization facts extracted directly from the Go AST of `wiretest/pipe.go`, `wiretest/fault.go`, and `wiretest/net.go`.
+This skill checks the concurrent synchronization and virtual-clock packet scheduling protocols of `wiretest` with TLA+ and `TLC` `v1.7.4`. It runs two orthogonal models, `WiretestSync.tla` and `WiretestScheduler.tla`, over synchronization facts extracted directly from the Go AST of `wiretest/packet.go`, `wiretest/pipe.go`, `wiretest/fault.go`, and `wiretest/net.go`.
 
 ## Coverage and sync record
 
-The last confirmed sync commit is `958aa2e`. Advance the sync commit and pinned digests only after `WiretestSync.tla` and `WiretestScheduler.tla` match the updated Go critical sections and pass `--thorough`. When covered files change without a recheck, run `/maintain-formal-verification-skill`.
+The last confirmed sync commit is `d97288e`. Advance the sync commit and pinned digests only after `WiretestSync.tla` and `WiretestScheduler.tla` match the updated Go critical sections and pass `--thorough`. When covered files change without a recheck, run `/maintain-formal-verification-skill`.
 
 CI enforces these LF-normalized SHA-256 digests with `--strict-drift`:
 
+- `wiretest/packet.go` has digest `01effbb2d3a3c535bd27fcaae98644f080ace0ddedee9ee1821a5ab6bf0a1fdc`. Covered functions are `notifyChan` and the blocking select in `waitDeadline`.
 - `wiretest/pipe.go` has digest `18024f0934a93e439ac219224391f15197fa0b97919bfb440ad94f76cf03ae31`. Covered functions are `newAddressedPipePair`, `newPairCloseTracker`, `(*PipeConn).lockHalves`, `(*PipeConn).Reset`, `(*PipeConn).SetDeadline`, `(*pipeHalf).setBlocked`, `(*pipeHalf).localReadErrLocked`, `(*pipeHalf).writeErrLocked`, `(*pipeHalf).acquireWrite`, `(*pipeHalf).read`, `(*pipeHalf).write`, `(*pipeHalf).closeRead`, `(*pipeHalf).closeWrite`, `(*pipeHalf).resetReadLocked`, and `(*pipeHalf).resetWriteLocked`.
 - `wiretest/fault.go` has digest `dd17365b27c77a9094f5e9c0f1241c14804b1739a7f697232be39f20b9f4ca1c`. Covered functions are `(*faultGate).closeLocked`, `(*faultGate).closeReadLocked`, `(*faultGate).closeWriteLocked`, `(*faultGate).disconnectLocked`, `(*faultGate).acquireDir`, `(*faultGate).waitUntil`, `(*FaultPacketConn).Close`, `(*FaultConn).Close`, and `(*FaultConn).Reset`.
 - `wiretest/net.go` has digest `d7401f4d61563a607e6eb09e118bded71a461204a39ea7c17f39094db6695723`. Covered functions are `(*Net).dialTCP`, `(*Net).removeStream`, `(*Net).SetPartition`, `(*Net).Isolate`, `(*Net).HealAll`, `(*Net).syncActiveStreamsLocked`, `(*Net).Close`, `(*Net).runScheduler`, `(*Net).flushDueLocked`, `(*Net).deliverLocked`, `(*PacketEndpoint).TryReadFrom`, `(*PacketEndpoint).ReadFrom`, `(*PacketEndpoint).WriteTo`, `(*PacketEndpoint).Close`, `(*PacketEndpoint).closeLocked`, `(*PacketEndpoint).SetDeadline`, and `(*PacketEndpoint).SetReadDeadline`.
@@ -37,7 +38,7 @@ Before you commit edits to covered files, run the thorough sweep for both models
 go run ./.agents/skills/wiretest-synchronization/scripts/check.go --thorough --strict-drift
 ```
 
-The `scripts/check.go` runner parses `wiretest/pipe.go`, `wiretest/fault.go`, and `wiretest/net.go` with `go/parser` and `go/ast` and writes `CodeFacts.tla` into a temporary directory outside the repository. It verifies `tla2tools.jar` `v1.7.4` against SHA-256 `936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88` and runs TLC on both specifications with deadlock detection enabled.
+The `scripts/check.go` runner parses `wiretest/packet.go`, `wiretest/pipe.go`, `wiretest/fault.go`, and `wiretest/net.go` with `go/parser` and `go/ast` and writes `CodeFacts.tla` into a temporary directory outside the repository. It verifies `tla2tools.jar` `v1.7.4` against SHA-256 `936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88` and runs TLC on both specifications with deadlock detection enabled.
 
 To inspect a counterexample or render a lifecycle diagram, stage the model files and `CodeFacts.tla` in a scratch directory outside the repository:
 
@@ -46,6 +47,8 @@ go run ./.agents/skills/wiretest-synchronization/scripts/check.go --export-dir /
 ```
 
 Read every TLA+ result with `/statechart` on the staged files in `/tmp/wiretest-tla-stage`. Use `WiretestSync.tla`, `WiretestChart.cfg`, and `WiretestView.mjs` for the TCP stream, partition, and half-close lifecycle. Use `WiretestScheduler.tla`, `WiretestSchedulerChart.cfg`, and `WiretestSchedulerView.mjs` for the lazy UDP packet scheduler, timer preemption, and switch shutdown lifecycle.
+
+See the [verification matrix](../../verification/README.md) for each invariant's Go code, extracted facts, regression tests, and mutation command.
 
 ## Verified properties and harms
 

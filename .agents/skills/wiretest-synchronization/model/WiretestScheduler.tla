@@ -137,14 +137,14 @@ PacketWriteTo(delay) ==
                    pushed == InsertSorted(inflight, now + delay)
                    due == IF SchedulerFlushesBeforeLazyStart THEN DueCount(pushed, now) ELSE 0
                    afterFlush == IF SchedulerFlushesBeforeLazyStart THEN DropDue(pushed, now) ELSE pushed
-                   effCap == IF DeliverEnforcesQueueCapAndNotifiesReadable THEN QueueCap ELSE (QueueCap + MaxSends + 1)
+                   effCap == IF DeliverEnforcesQueueCap THEN QueueCap ELSE (QueueCap + MaxSends + 1)
                    avail == IF effCap > Len(epQueue) THEN effCap - Len(epQueue) ELSE 0
                    enq == Min(due, avail)
                    dropped == due - enq
                IN /\ inflight' = afterFlush
                   /\ epQueue' = epQueue \o RepeatOnes(enq)
                   /\ queueDropped' = queueDropped + dropped
-                  /\ readWoken' = IF enq > 0 /\ DeliverEnforcesQueueCapAndNotifiesReadable /\ readPC = "waiting" /\ readSnapshottedUnderMu
+                  /\ readWoken' = IF enq > 0 /\ DeliverNotifiesReadable /\ NotifyChanClosesBeforeReplace /\ readPC = "waiting" /\ readSnapshottedUnderMu
                                   THEN TRUE
                                   ELSE readWoken
                   /\ IF Len(afterFlush) > 0
@@ -153,7 +153,7 @@ PacketWriteTo(delay) ==
                                /\ wgCount' = wgCount + 1
                                /\ schedPC' = "runnable"
                                /\ UNCHANGED <<schedTimerDue, schedWoken, schedWatchesClose>>
-                          ELSE /\ IF SchedulerWakesOnEmptyOrEarlierHead /\ (~hadHead \/ Head(afterFlush) < prevHead)
+                          ELSE /\ IF NotifyChanClosesBeforeReplace /\ SchedulerWakesOnEmptyOrEarlierHead /\ (~hadHead \/ Head(afterFlush) < prevHead)
                                   THEN schedWoken' = IF schedPC \in {"wait_idle", "wait_timer"} THEN TRUE ELSE schedWoken
                                   ELSE schedWoken' = schedWoken
                                /\ UNCHANGED <<schedStarted, wgCount, schedPC, schedTimerDue, schedWatchesClose>>
@@ -176,15 +176,15 @@ SchedulerLockAndStep ==
             /\ UNCHANGED <<inflight, epQueue, readWoken, queueDropped>>
        ELSE LET due == DueCount(inflight, now)
                 rem == DropDue(inflight, now)
-                effCap == IF DeliverEnforcesQueueCapAndNotifiesReadable THEN QueueCap ELSE (QueueCap + MaxSends + 1)
-                canDeliver == ~epClosed \/ ~DeliverEnforcesQueueCapAndNotifiesReadable
+                effCap == IF DeliverEnforcesQueueCap THEN QueueCap ELSE (QueueCap + MaxSends + 1)
+                canDeliver == ~epClosed
                 avail == IF canDeliver /\ effCap > Len(epQueue) THEN effCap - Len(epQueue) ELSE 0
                 enq == IF canDeliver THEN Min(due, avail) ELSE 0
                 dropped == IF canDeliver THEN due - enq ELSE 0
             IN /\ inflight' = rem
                /\ epQueue' = epQueue \o RepeatOnes(enq)
                /\ queueDropped' = queueDropped + dropped
-               /\ readWoken' = IF enq > 0 /\ DeliverEnforcesQueueCapAndNotifiesReadable /\ readPC = "waiting" /\ readSnapshottedUnderMu
+               /\ readWoken' = IF enq > 0 /\ DeliverNotifiesReadable /\ NotifyChanClosesBeforeReplace /\ readPC = "waiting" /\ readSnapshottedUnderMu
                                THEN TRUE
                                ELSE readWoken
                /\ wgCount' = wgCount
@@ -254,7 +254,7 @@ PacketReadFromStep ==
             /\ UNCHANGED <<inflight, epQueue, queueDropped, deliveredCount>>
        ELSE LET due == IF PacketReadFromSnapshotsUnderMuAndFlushesDue THEN DueCount(inflight, now) ELSE 0
                 rem == IF PacketReadFromSnapshotsUnderMuAndFlushesDue THEN DropDue(inflight, now) ELSE inflight
-                effCap == IF DeliverEnforcesQueueCapAndNotifiesReadable THEN QueueCap ELSE (QueueCap + MaxSends + 1)
+                effCap == IF DeliverEnforcesQueueCap THEN QueueCap ELSE (QueueCap + MaxSends + 1)
                 avail == IF effCap > Len(epQueue) THEN effCap - Len(epQueue) ELSE 0
                 enq == Min(due, avail)
                 dropped == due - enq
@@ -292,7 +292,7 @@ PacketSetReadDeadline(delta) ==
     /\ deadlineCount' = deadlineCount + 1
     /\ readDeadlineSet' = TRUE
     /\ readDeadline' = now + delta
-    /\ readWoken' = IF readPC = "waiting" /\ readSnapshottedUnderMu /\ PacketReadFromSnapshotsUnderMuAndFlushesDue
+    /\ readWoken' = IF NotifyChanClosesBeforeReplace /\ readPC = "waiting" /\ readSnapshottedUnderMu /\ PacketReadFromSnapshotsUnderMuAndFlushesDue
                     THEN TRUE
                     ELSE readWoken
     /\ UNCHANGED <<

@@ -20,6 +20,7 @@ Endpoints == {"srv", "cli"}
 ReadHalf(e) == IF e = "srv" THEN 1 ELSE 0
 WriteHalf(e) == IF e = "srv" THEN 0 ELSE 1
 
+HealNotifiesWaiters == UnblockNotifiesReadAndWriteWake /\ NotifyChanClosesBeforeReplace
 FirstHalf(e) == IF LockHalvesOrdersByHalfOrder THEN 0 ELSE ReadHalf(e)
 SecondHalf(e) == IF LockHalvesOrdersByHalfOrder THEN 1 ELSE WriteHalf(e)
 
@@ -278,7 +279,7 @@ NetHealAllBegin ==
             /\ dialWoken' = dialWoken
        ELSE /\ netMu' = "free"
             /\ partPC' = "idle"
-            /\ dialWoken' = IF dialPC = "wait_part" /\ UnblockNotifiesReadAndWriteWake
+            /\ dialWoken' = IF dialPC = "wait_part" /\ HealNotifiesWaiters
                             THEN TRUE
                             ELSE dialWoken
     /\ UNCHANGED <<
@@ -295,11 +296,11 @@ NetPartitionSyncHalf0 ==
        IN /\ halfBlocked' = [halfBlocked EXCEPT ![0] = v]
           /\ deadBytes' = [deadBytes EXCEPT ![0] = IF ~v THEN 0 ELSE @]
           /\ readWoken' = [readWoken EXCEPT ![0] =
-                IF ~v /\ readPC[0] = "waiting" /\ UnblockNotifiesReadAndWriteWake THEN TRUE ELSE @]
+                IF ~v /\ readPC[0] = "waiting" /\ HealNotifiesWaiters THEN TRUE ELSE @]
           /\ writeWoken' = [writeWoken EXCEPT ![0] =
-                IF ~v /\ writePC[0] = "wait_space" /\ UnblockNotifiesReadAndWriteWake THEN TRUE ELSE @]
+                IF ~v /\ writePC[0] = "wait_space" /\ HealNotifiesWaiters THEN TRUE ELSE @]
           /\ write2Woken' = [write2Woken EXCEPT ![0] =
-                IF ~v /\ write2PC[0] = "wait_slot" /\ UnblockNotifiesReadAndWriteWake THEN TRUE ELSE @]
+                IF ~v /\ write2PC[0] = "wait_slot" /\ HealNotifiesWaiters THEN TRUE ELSE @]
     /\ partPC' = "sync_h1"
     /\ UNCHANGED <<
             lockVars, netClosed, netCloseCleaning, netPartition, partWasUnblock, partOps,
@@ -321,12 +322,12 @@ NetPartitionSyncHalf1AndUnlock ==
        IN /\ halfBlocked' = [halfBlocked EXCEPT ![1] = v]
           /\ deadBytes' = [deadBytes EXCEPT ![1] = IF ~v THEN 0 ELSE @]
           /\ readWoken' = [readWoken EXCEPT ![1] =
-                IF ~v /\ readPC[1] = "waiting" /\ UnblockNotifiesReadAndWriteWake THEN TRUE ELSE @]
+                IF ~v /\ readPC[1] = "waiting" /\ HealNotifiesWaiters THEN TRUE ELSE @]
           /\ writeWoken' = [writeWoken EXCEPT ![1] =
-                IF ~v /\ writePC[1] = "wait_space" /\ UnblockNotifiesReadAndWriteWake THEN TRUE ELSE @]
+                IF ~v /\ writePC[1] = "wait_space" /\ HealNotifiesWaiters THEN TRUE ELSE @]
           /\ write2Woken' = [write2Woken EXCEPT ![1] =
-                IF ~v /\ write2PC[1] = "wait_slot" /\ UnblockNotifiesReadAndWriteWake THEN TRUE ELSE @]
-    /\ dialWoken' = IF partWasUnblock /\ dialPC = "wait_part" /\ UnblockNotifiesReadAndWriteWake
+                IF ~v /\ write2PC[1] = "wait_slot" /\ HealNotifiesWaiters THEN TRUE ELSE @]
+    /\ dialWoken' = IF partWasUnblock /\ dialPC = "wait_part" /\ HealNotifiesWaiters
                     THEN TRUE
                     ELSE dialWoken
     /\ netMu' = "free"

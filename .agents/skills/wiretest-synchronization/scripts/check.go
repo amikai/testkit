@@ -9,6 +9,7 @@ import (
 	"flag"
 	"fmt"
 	"go/ast"
+	"go/format"
 	"go/parser"
 	"go/token"
 	"io"
@@ -34,12 +35,15 @@ type coveredFile struct {
 }
 
 var coveredFiles = []coveredFile{
+	{path: "wiretest/packet.go", sha256: "01effbb2d3a3c535bd27fcaae98644f080ace0ddedee9ee1821a5ab6bf0a1fdc"},
 	{path: "wiretest/pipe.go", sha256: "18024f0934a93e439ac219224391f15197fa0b97919bfb440ad94f76cf03ae31"},
 	{path: "wiretest/fault.go", sha256: "dd17365b27c77a9094f5e9c0f1241c14804b1739a7f697232be39f20b9f4ca1c"},
 	{path: "wiretest/net.go", sha256: "d7401f4d61563a607e6eb09e118bded71a461204a39ea7c17f39094db6695723"},
 }
 
 type extractedFacts struct {
+	NotifyChanClosesBeforeReplace               bool
+	DeliverNotifiesReadable                     bool
 	LockHalvesOrdersByHalfOrder                 bool
 	CloseTrackerFiresOutsideHalfMu              bool
 	BlockedWaitOmitsPeerCloseAndReadable        bool
@@ -50,7 +54,7 @@ type extractedFacts struct {
 	StreamTeardownUnregistersFromNet            bool
 	SchedulerFlushesBeforeLazyStart             bool
 	SchedulerWakesOnEmptyOrEarlierHead          bool
-	DeliverEnforcesQueueCapAndNotifiesReadable  bool
+	DeliverEnforcesQueueCap                     bool
 	SchedulerSelectsWithoutDefaultSpin          bool
 	NetCloseAndSchedulerExitCleanly             bool
 	PacketReadFromSnapshotsUnderMuAndFlushesDue bool
@@ -64,6 +68,8 @@ func (f extractedFacts) renderTLA() string {
 		return "FALSE"
 	}
 	return fmt.Sprintf(`---- MODULE CodeFacts ----
+NotifyChanClosesBeforeReplace == %s
+DeliverNotifiesReadable == %s
 LockHalvesOrdersByHalfOrder == %s
 CloseTrackerFiresOutsideHalfMu == %s
 BlockedWaitOmitsPeerCloseAndReadable == %s
@@ -74,12 +80,14 @@ PartitionGatesPeerObservations == %s
 StreamTeardownUnregistersFromNet == %s
 SchedulerFlushesBeforeLazyStart == %s
 SchedulerWakesOnEmptyOrEarlierHead == %s
-DeliverEnforcesQueueCapAndNotifiesReadable == %s
+DeliverEnforcesQueueCap == %s
 SchedulerSelectsWithoutDefaultSpin == %s
 NetCloseAndSchedulerExitCleanly == %s
 PacketReadFromSnapshotsUnderMuAndFlushesDue == %s
 ====
 `,
+		b(f.NotifyChanClosesBeforeReplace),
+		b(f.DeliverNotifiesReadable),
 		b(f.LockHalvesOrdersByHalfOrder),
 		b(f.CloseTrackerFiresOutsideHalfMu),
 		b(f.BlockedWaitOmitsPeerCloseAndReadable),
@@ -90,7 +98,7 @@ PacketReadFromSnapshotsUnderMuAndFlushesDue == %s
 		b(f.StreamTeardownUnregistersFromNet),
 		b(f.SchedulerFlushesBeforeLazyStart),
 		b(f.SchedulerWakesOnEmptyOrEarlierHead),
-		b(f.DeliverEnforcesQueueCapAndNotifiesReadable),
+		b(f.DeliverEnforcesQueueCap),
 		b(f.SchedulerSelectsWithoutDefaultSpin),
 		b(f.NetCloseAndSchedulerExitCleanly),
 		b(f.PacketReadFromSnapshotsUnderMuAndFlushesDue),
@@ -133,7 +141,9 @@ func run() int {
 	fmt.Printf("  StreamTeardownUnregistersFromNet              = %v\n", facts.StreamTeardownUnregistersFromNet)
 	fmt.Printf("  SchedulerFlushesBeforeLazyStart               = %v\n", facts.SchedulerFlushesBeforeLazyStart)
 	fmt.Printf("  SchedulerWakesOnEmptyOrEarlierHead            = %v\n", facts.SchedulerWakesOnEmptyOrEarlierHead)
-	fmt.Printf("  DeliverEnforcesQueueCapAndNotifiesReadable    = %v\n", facts.DeliverEnforcesQueueCapAndNotifiesReadable)
+	fmt.Printf("  DeliverEnforcesQueueCap                       = %v\n", facts.DeliverEnforcesQueueCap)
+	fmt.Printf("  DeliverNotifiesReadable                       = %v\n", facts.DeliverNotifiesReadable)
+	fmt.Printf("  NotifyChanClosesBeforeReplace                 = %v\n", facts.NotifyChanClosesBeforeReplace)
 	fmt.Printf("  SchedulerSelectsWithoutDefaultSpin            = %v\n", facts.SchedulerSelectsWithoutDefaultSpin)
 	fmt.Printf("  NetCloseAndSchedulerExitCleanly               = %v\n", facts.NetCloseAndSchedulerExitCleanly)
 	fmt.Printf("  PacketReadFromSnapshotsUnderMuAndFlushesDue   = %v\n", facts.PacketReadFromSnapshotsUnderMuAndFlushesDue)
@@ -440,6 +450,17 @@ func extractCodeFacts(repoRoot string) (extractedFacts, error) {
 		return extractedFacts{}, err
 	}
 
+	packetFile, err := parser.ParseFile(fset, filepath.Join(repoRoot, "wiretest", "packet.go"), nil, 0)
+	if err != nil {
+		return extractedFacts{}, err
+	}
+	if !checkWaitDeadline(packetFile) {
+		return extractedFacts{}, fmt.Errorf("waitDeadline must block on all four wake channels and timerC")
+	}
+	queueCap, readable, skipsClosed := checkDelivery(netFile)
+	if !skipsClosed {
+		return extractedFacts{}, fmt.Errorf("deliverLocked must reject missing or closed endpoints before enqueue")
+	}
 	return extractedFacts{
 		LockHalvesOrdersByHalfOrder:                 checkLockHalvesOrder(pipeFile),
 		CloseTrackerFiresOutsideHalfMu:              checkCloseTrackerOutsideHalfMu(pipeFile, netFile),
@@ -451,11 +472,56 @@ func extractCodeFacts(repoRoot string) (extractedFacts, error) {
 		StreamTeardownUnregistersFromNet:            checkStreamTeardownRegistry(pipeFile, netFile),
 		SchedulerFlushesBeforeLazyStart:             checkSchedulerFlushesBeforeLazyStart(netFile),
 		SchedulerWakesOnEmptyOrEarlierHead:          checkSchedulerWakesOnEmptyOrEarlierHead(netFile),
-		DeliverEnforcesQueueCapAndNotifiesReadable:  checkDeliverEnforcesQueueCapAndReadable(netFile),
+		DeliverEnforcesQueueCap:                     queueCap,
+		DeliverNotifiesReadable:                     readable,
+		NotifyChanClosesBeforeReplace:               checkNotifyChan(packetFile),
 		SchedulerSelectsWithoutDefaultSpin:          checkSchedulerSelectsWithoutDefaultSpin(netFile),
 		NetCloseAndSchedulerExitCleanly:             checkNetCloseAndSchedulerExitCleanly(netFile),
 		PacketReadFromSnapshotsUnderMuAndFlushesDue: checkPacketReadFromSnapshotsAndFlushes(netFile),
 	}, nil
+}
+
+// Match both top-level statements. A deferred close or closing the new
+// channel after replacement cannot wake waiters holding the old channel.
+func checkNotifyChan(file *ast.File) bool {
+	fn := findMethod(file, "", "notifyChan")
+	if fn == nil || fn.Body == nil || len(fn.Body.List) != 2 ||
+		len(fn.Type.Params.List) != 1 || len(fn.Type.Params.List[0].Names) != 1 {
+		return false
+	}
+	param := fn.Type.Params.List[0].Names[0].Name
+	for i, want := range []string{"close(*" + param + ")", "*" + param + " = make(chan struct{})"} {
+		var buf bytes.Buffer
+		if err := format.Node(&buf, token.NewFileSet(), fn.Body.List[i]); err != nil || buf.String() != want {
+			return false
+		}
+	}
+	return true
+}
+
+// The models assume a blocking select. Reject an unfamiliar wait primitive
+// rather than modeling a missing arm as a different lock or wakeup defect.
+func checkWaitDeadline(file *ast.File) bool {
+	fn := findMethod(file, "", "waitDeadline")
+	if fn == nil || fn.Body == nil || len(fn.Body.List) < 2 {
+		return false
+	}
+	sel, ok := fn.Body.List[len(fn.Body.List)-2].(*ast.SelectStmt)
+	if !ok || len(sel.Body.List) != 5 {
+		return false
+	}
+	for _, arm := range []string{"ch1", "ch2", "ch3", "ch4", "timerC"} {
+		found := false
+		for _, stmt := range sel.Body.List {
+			if cc, ok := stmt.(*ast.CommClause); ok && isRecvIdentStmt(cc.Comm, arm) {
+				found = true
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
 }
 
 func checkLockHalvesOrder(pipeFile *ast.File) bool {
@@ -1791,14 +1857,10 @@ func checkLazySchedulerWakeOnly(b *ast.BlockStmt) bool {
 	return false
 }
 
-func checkDeliverEnforcesQueueCapAndReadable(netFile *ast.File) bool {
-	deliverFn := findMethod(netFile, "Net", "deliverLocked")
-	return checkDeliverLockedBoundsAndReadable(deliverFn)
-}
-
-func checkDeliverLockedBoundsAndReadable(fn *ast.FuncDecl) bool {
+func checkDelivery(netFile *ast.File) (queueCap, readable, skipsClosed bool) {
+	fn := findMethod(netFile, "Net", "deliverLocked")
 	if fn == nil || fn.Body == nil {
-		return false
+		return false, false, false
 	}
 	closedIfIdx := -1
 	capIfIdx := -1
@@ -1815,14 +1877,14 @@ func checkDeliverLockedBoundsAndReadable(fn *ast.FuncDecl) bool {
 				continue
 			}
 		}
-		if capIfIdx >= 0 && appendIdx < 0 && stmtAppendsField(stmt, "queue") {
+		if appendIdx < 0 && stmtAppendsField(stmt, "queue") {
 			appendIdx = i
 		}
 		if appendIdx >= 0 && notifyIdx < 0 && stmtNotifiesChanField(stmt, "readable") {
 			notifyIdx = i
 		}
 	}
-	return closedIfIdx >= 0 && capIfIdx > closedIfIdx && appendIdx > capIfIdx && notifyIdx > appendIdx
+	return capIfIdx >= 0 && appendIdx > capIfIdx, appendIdx >= 0 && notifyIdx > appendIdx, closedIfIdx >= 0 && appendIdx > closedIfIdx
 }
 
 func checkSchedulerSelectsWithoutDefaultSpin(netFile *ast.File) bool {

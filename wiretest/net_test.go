@@ -124,6 +124,36 @@ func TestNetMultiClientUDPRoutingAndDial(t *testing.T) {
 	})
 }
 
+func TestNetEarlierPacketPreemptsSchedulerTimer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		vnet := wiretest.NewNet(42)
+		defer vnet.Close()
+		sender := vnet.MustListenPacket("udp", "127.0.0.1:10001")
+		receiver := vnet.MustListenPacket("udp", "127.0.0.1:10002")
+		start := time.Now()
+		if err := receiver.SetReadDeadline(start.Add(200 * time.Millisecond)); err != nil {
+			t.Fatal(err)
+		}
+		for _, ms := range []byte{100, 10} {
+			delay := time.Duration(ms) * time.Millisecond
+			vnet.SetPacketConfig(wiretest.PacketConfig{MinDelay: delay, MaxDelay: delay})
+			if _, err := sender.WriteTo([]byte{ms}, receiver.LocalAddr()); err != nil {
+				t.Fatal(err)
+			}
+			// Let the scheduler arm its timer before inserting the earlier packet.
+			synctest.Wait()
+		}
+		for _, ms := range []byte{10, 100} {
+			var b [1]byte
+			n, _, err := receiver.ReadFrom(b[:])
+			elapsed := time.Since(start)
+			if err != nil || n != 1 || b[0] != ms || elapsed != time.Duration(ms)*time.Millisecond {
+				t.Fatalf("ReadFrom = (%d, %v, %v) at %v, want packet %d at %dms", n, b, err, elapsed, ms, ms)
+			}
+		}
+	})
+}
+
 func TestNetGenuinePacketReordering(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		vnet := wiretest.NewNet(20261218)

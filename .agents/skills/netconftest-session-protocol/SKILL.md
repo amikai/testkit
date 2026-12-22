@@ -11,7 +11,7 @@ Checks the concurrent session and datastore protocol of `netconftest` with TLA+ 
 
 - **Pinned covered-file SHA-256 digests (LF-normalized, enforced in CI via `--strict-drift`):**
   - `netconftest/server.go`: `c5b5b2e4b4dd433727f27280b5c1ff2be3364e33a8bf64368b1f8e00cde45676` (`(*Server).Close`, `(*Server).SetConfig`, `(*Server).Config`, `(*Server).stopConfirmedLocked`, `(*Server).rollbackConfirmedLocked`, `(*Server).startConfirmTimerLocked`, `(*Server).Notify`, `(*Server).RPCs`, `(*Server).ResetRPCs`, `(*Server).WaitRPC`)
-  - `netconftest/session.go`: `624cd53c7e68728f275c1cc06bbe43cda6b45466312888fc69b488cf1dcb7b6b` (`type session`, `type chanMutex`, `(*Server).runSession`, `(*Server).endSession`, `(*session).teardownLocked`, `(*Server).releaseLocksLocked`, `(*Server).unlockLocked`, `(*session).handleMessage`, `(*session).handleParseError`, `(*session).respond`, `(*session).abortWith`, `(*session).queueNotificationLocked`, `(*session).deliverNotifications`, `(*session).sleep`)
+  - `netconftest/session.go`: `624cd53c7e68728f275c1cc06bbe43cda6b45466312888fc69b488cf1dcb7b6b` (`type session`, `type chanMutex`, `(*Server).runSession`, `(*Server).endSession`, `(*session).teardownLocked`, `(*Server).releaseLocksLocked`, `(*Server).unlockLocked`, `(*session).handleMessage`, `(*session).handleParseError`, `(*session).respond`, `(*Server).recordLocked`, `(*session).abortWith`, `(*session).queueNotificationLocked`, `(*session).deliverNotifications`, `(*session).sleep`)
   - `netconftest/ops.go`: `b5523dbfdabd32b09568679fff3b5f89c35d14bbdc645761475bb24324eed3bd` (`(*session).builtinLocked`, `(*Server).parseCommitParamsLocked`, `(*session).commitLocked`, `(*session).cancelCommitLocked`, `(*session).killSessionLocked`, `(*session).writableLocked`, `(*session).notLockedByOtherLocked`)
 
 Check whether covered files drifted from the pinned model digests (CI runs `--thorough --strict-drift`):
@@ -34,7 +34,7 @@ For the full 3-RPC, 6.95M-state multi-session sweep, pass `--thorough`:
 go run ./.agents/skills/netconftest-session-protocol/scripts/check.go --thorough
 ```
 
-`check.go` parses `netconftest/session.go` and `netconftest/ops.go` with `go/ast`, writes `CodeFacts.tla` into a temporary directory outside the repository, resolves pinned `tla2tools.jar` `v1.7.4` (SHA-256 `936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88`), and runs TLC.
+`check.go` parses `netconftest/server.go`, `netconftest/session.go`, and `netconftest/ops.go` with `go/ast`, writes `CodeFacts.tla` into a temporary directory outside the repository, resolves pinned `tla2tools.jar` `v1.7.4` (SHA-256 `936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88`), and runs TLC.
 
 To stage the TLA+ model, `CodeFacts.tla`, `NetconfChart.cfg`, and `NetconfView.mjs` in an external scratch folder and inspect the result or state diagram, export to a new folder outside the checkout and read every TLA+ result with the pstack `/statechart` skill:
 
@@ -43,6 +43,8 @@ go run ./.agents/skills/netconftest-session-protocol/scripts/check.go --export-d
 ```
 
 Then run `/statechart` on `/tmp/netconf-tla-stage/NetconfSessionProtocol.tla` (using `NetconfSessionProtocol.cfg` for counterexample shortest paths, or `NetconfChart.cfg` and `NetconfView.mjs` to draw the `<500`-state lifecycle chart).
+
+See the [verification matrix](../../verification/README.md) for each invariant's Go code, extracted facts, regression tests, and mutation command.
 
 ## Verified Properties and Harms
 

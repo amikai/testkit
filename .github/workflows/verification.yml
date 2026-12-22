@@ -1,0 +1,44 @@
+name: Verification mutations
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 3 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  mutations:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - uses: actions/cache@v6
+        with:
+          path: ~/.cache/testkit-tla
+          key: tla2tools-v1.7.4
+
+      - name: Check Go mutations against TLC
+        shell: bash
+        run: |
+          set -o pipefail
+          go test -v -count=1 -timeout=15m ./.agents/verification 2>&1 | tee mutations.log
+
+      - name: Summarize detections and failures
+        if: always() && hashFiles('mutations.log') != ''
+        run: |
+          {
+            echo '## Verification mutations'
+            awk '/: DETECTED / { detected++ }
+                 /: SURVIVED / { survived++ }
+                 /: AST REJECTED / { rejected++ }
+                 /^[[:space:]]+(mutations|matrix)_test\.go:[0-9]+: / && !/: (DETECTED|SURVIVED|AST REJECTED) / { errors++ }
+                 END { printf "Detected %d · Survived %d · AST rejections %d · Errors %d\n", detected, survived, rejected, errors }' mutations.log
+            echo '```text'
+            awk '/: (DETECTED|SURVIVED|AST REJECTED) |^[[:space:]]*--- FAIL: |^FAIL|^ok[[:space:]]/ || /^[[:space:]]+(mutations|matrix)_test\.go:[0-9]+: /' mutations.log
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
