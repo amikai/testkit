@@ -2,6 +2,7 @@ package radiustest
 
 import (
 	"bytes"
+	"context"
 	"crypto/hmac"
 	"crypto/md5"
 	"crypto/tls"
@@ -1205,6 +1206,411 @@ func TestSynctestRadSecSegmentedStreamAndCoA(t *testing.T) {
 		}
 		if gotCodes[10] != CodeAccessAccept || gotCodes[11] != CodeCoAACK {
 			t.Fatalf("gotCodes = %v", gotCodes)
+		}
+	})
+}
+
+type failingAcceptListener struct {
+	err error
+}
+
+func (l *failingAcceptListener) Accept() (net.Conn, error) { return nil, l.err }
+func (l *failingAcceptListener) Close() error              { return nil }
+func (l *failingAcceptListener) Addr() net.Addr {
+	return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 18198}
+}
+
+func TestRequestsResetAndWaitForRequest(t *testing.T) {
+	t.Run("nil_predicate_panics", func(t *testing.T) {
+		srv := NewUnstartedServer("secret")
+		defer func() {
+			if recover() == nil {
+				t.Fatal("WaitForRequest(ctx, nil) did not panic")
+			}
+		}()
+		_, _ = srv.WaitForRequest(t.Context(), nil)
+	})
+
+	t.Run("udp_tcp_tls_networks_hooks_discards_and_deep_copy", func(t *testing.T) {
+		const secret = "obs-secret"
+		recTB := &recordingTB{TB: t}
+
+		// Dual UDP + RadSec TLS server, plus a separate plaintext TCP server.
+		srv := NewUnstartedServer(secret)
+		srv.t = recTB
+		srv.Conn = listenLoopbackUDP()
+		srv.Listener = listenLoopbackTCP()
+		srv.TLS = &tls.Config{MinVersion: tls.VersionTLS12}
+		srv.SetUser("alice", "pw")
+		srv.Start()
+		t.Cleanup(srv.Close)
+
+		if got := srv.Requests(); got != nil {
+			t.Fatalf("initial Requests() = %v, want nil", got)
+		}
+
+		reqAuth := [16]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
+		validRespWire, err := (Packet{
+			Code:       CodeAccessChallenge,
+			Identifier: 99,
+		}).SignResponse(reqAuth, secret, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var hookNets sync.Map
+		srv.SetOnPacket(func(ex *Exchange) {
+			id := ex.Request.Identifier
+			hookNets.Store(id, ex.Network)
+			// Mutate every pre-hook request field on ex in-place to verify RecordedRequest preserves wire inputs.
+			ex.Seq = 999
+			ex.RemoteAddr = netip.AddrPort{}
+			ex.Network = "mutated-net"
+			ex.AuthMethod = AuthMSCHAPv2
+			ex.UserName = "mutated-user"
+			ex.Authenticated = false
+			if len(ex.Request.Attributes) > 0 && len(ex.Request.Attributes[0].Value) > 0 {
+				ex.Request.Attributes[0].Value[0] ^= 0xff
+			}
+			if len(ex.RequestRaw) > 0 {
+				ex.RequestRaw[0] ^= 0xff
+			}
+
+			switch id {
+			case 2:
+				panic("radius-hook-panic-not-recorded")
+			case 3:
+				ex.Drop()
+			case 4:
+				ex.Challenge([]byte("st-1"))
+			case 5:
+				ex.SendRaw(validRespWire)
+			case 6:
+				ex.SendRaw([]byte("not-radius"))
+			}
+		})
+
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+
+		udpConn, err := net.DialTimeout("udp", srv.Addr, time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer udpConn.Close()
+
+		// Seq 1: malformed short UDP packet (discarded, not recorded).
+		if _, err := udpConn.Write([]byte{0x01, 0x02}); err != nil {
+			t.Fatal(err)
+		}
+		// Identifier 2: panics in hook (not recorded).
+		if _, err := udpConn.Write(buildPAPWire(t, 2, reqAuth, secret, "alice", "pw")); err != nil {
+			t.Fatal(err)
+		}
+		// Identifier 3: UDP Drop. Wait for ID 3 before opening new UDP sockets via exchangeUDP.
+		if _, err := udpConn.Write(buildPAPWire(t, 3, reqAuth, secret, "alice", "pw")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := srv.WaitForRequest(ctx, func(r RecordedRequest) bool {
+			return r.Packet.Identifier == 3
+		}); err != nil {
+			t.Fatalf("WaitForRequest(id=3): %v", err)
+		}
+
+		// Identifier 4: UDP Challenge.
+		_ = exchangeUDP(t, srv.Addr, buildPAPWire(t, 4, reqAuth, secret, "alice", "pw"))
+		// Identifier 5: UDP SendRaw(valid RADIUS packet -> ResponseCode=CodeAccessChallenge).
+		_ = exchangeUDP(t, srv.Addr, buildPAPWire(t, 5, reqAuth, secret, "alice", "pw"))
+		// Identifier 6: UDP SendRaw(unparseable -> ResponseCode=0).
+		_ = exchangeUDP(t, srv.Addr, buildPAPWire(t, 6, reqAuth, secret, "alice", "pw"))
+
+		// Identifier 7: RadSec TLS CoA-Request -> Network="tls", ResponseCode=CodeCoAACK.
+		tlsConn, err := srv.DialTLS(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tlsConn.Close()
+		coaWire, err := (Packet{
+			Code:       CodeCoARequest,
+			Identifier: 7,
+			Attributes: []Attribute{StringAttr(AttrUserName, "alice")},
+		}).SignRequest(secret, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tlsConn.Write(coaWire); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ReadPacketStream(tlsConn); err != nil {
+			t.Fatal(err)
+		}
+
+		for _, wantID := range []uint8{3, 4, 5, 6, 7} {
+			if _, err := srv.WaitForRequest(ctx, func(r RecordedRequest) bool {
+				// Re-enter Server mutex via Requests() to verify predicate runs outside s.mu.
+				_ = srv.Requests()
+				_ = srv.RequestCount()
+				return r.Packet.Identifier == wantID
+			}); err != nil {
+				t.Fatalf("WaitForRequest(id=%d): %v", wantID, err)
+			}
+		}
+		gotTLS, err := srv.WaitForRequest(ctx, func(r RecordedRequest) bool {
+			return r.Network == "tls"
+		})
+		if err != nil {
+			t.Fatalf("WaitForRequest(tls): %v", err)
+		}
+		if gotTLS.Seq != 7 || gotTLS.ResponseCode != CodeCoAACK || gotTLS.UserName != "alice" || !gotTLS.RemoteAddr.IsValid() {
+			t.Fatalf("gotTLS = %+v", gotTLS)
+		}
+		if v, ok := hookNets.Load(uint8(7)); !ok || v != "tls" {
+			t.Fatalf("Exchange.Network for TLS = %v, want tls", v)
+		}
+
+		// Mutate returned RecordedRequest to verify deep-copy isolation of Attributes and Raw.
+		gotTLS.Raw[0] ^= 0xaa
+		gotTLS.Packet.Attributes[0].Value[0] ^= 0xaa
+
+		reqs := srv.Requests()
+		if len(reqs) != 5 {
+			t.Fatalf("len(Requests()) = %d, want 5 (ids 3..7)", len(reqs))
+		}
+		byID := make(map[uint8]RecordedRequest, len(reqs))
+		for _, r := range reqs {
+			if !r.RemoteAddr.IsValid() || r.UserName != "alice" {
+				t.Fatalf("pre-hook metadata corrupted on id=%d: %+v", r.Packet.Identifier, r)
+			}
+			byID[r.Packet.Identifier] = r
+		}
+		if r := byID[3]; r.Seq != 3 || r.Network != "udp" || !r.Dropped || r.ResponseCode != 0 || !r.Authenticated || r.AuthMethod != AuthPAP {
+			t.Fatalf("id 3 = %+v", r)
+		}
+		if u, _ := byID[3].Packet.GetString(AttrUserName); u != "alice" {
+			t.Fatalf("id 3 Packet User-Name mutated by hook: %q", u)
+		}
+		if r := byID[4]; r.Seq != 4 || r.Network != "udp" || r.Dropped || r.ResponseCode != CodeAccessChallenge || !r.Authenticated || r.AuthMethod != AuthPAP {
+			t.Fatalf("id 4 = %+v", r)
+		}
+		if r := byID[5]; r.Seq != 5 || r.ResponseCode != CodeAccessChallenge {
+			t.Fatalf("id 5 = %+v", r)
+		}
+		if r := byID[6]; r.Seq != 6 || r.ResponseCode != 0 || r.Dropped {
+			t.Fatalf("id 6 = %+v", r)
+		}
+		if u, _ := byID[7].Packet.GetString(AttrUserName); u != "alice" {
+			t.Fatalf("id 7 deep-copy isolation failed: User-Name = %q", u)
+		}
+
+		// Plaintext TCP server records Network="tcp".
+		tcpSrv := NewTestTCPServer(t, secret)
+		tcpSrv.SetUser("bob", "pw2")
+		tcpConn, err := tcpSrv.Dial(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tcpConn.Close()
+		if _, err := tcpConn.Write(buildPAPWire(t, 1, reqAuth, secret, "bob", "pw2")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ReadPacketStream(tcpConn); err != nil {
+			t.Fatal(err)
+		}
+		gotTCP, err := tcpSrv.WaitForRequest(ctx, func(r RecordedRequest) bool {
+			return r.UserName == "bob"
+		})
+		if err != nil || gotTCP.Network != "tcp" || gotTCP.ResponseCode != CodeAccessAccept {
+			t.Fatalf("gotTCP = (%+v, %v)", gotTCP, err)
+		}
+	})
+
+	t.Run("synctest_retransmit_delay_reset_and_close", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			const secret = "sync-obs-secret"
+			srv, cli := startMemServer(t, secret)
+			srv.SetUser("alice", "pw")
+			srv.SetDelay(5 * time.Second)
+			srv.SetOnPacket(func(ex *Exchange) {
+				if ex.Seq == 1 {
+					ex.Drop()
+				}
+			})
+
+			t0 := time.Now()
+			reqAuth := [16]byte{9, 9, 9, 9}
+			wire := buildPAPWire(t, 42, reqAuth, secret, "alice", "pw")
+
+			// Attempt 1 dropped by server hook.
+			if _, err := cli.Write(wire); err != nil {
+				t.Fatal(err)
+			}
+			r1, err := srv.WaitForRequest(t.Context(), func(r RecordedRequest) bool {
+				return r.Seq == 1
+			})
+			if err != nil || !r1.Dropped || r1.ResponseCode != 0 {
+				t.Fatalf("r1 = (%+v, %v)", r1, err)
+			}
+
+			// Client times out after 200ms and retransmits identical wire packet.
+			time.Sleep(200 * time.Millisecond)
+			if _, err := cli.Write(wire); err != nil {
+				t.Fatal(err)
+			}
+
+			// WaitForRequest must return immediately at t0+200ms before the 5s Server.SetDelay completes.
+			r2, err := srv.WaitForRequest(t.Context(), func(r RecordedRequest) bool {
+				return r.Seq == 2
+			})
+			if err != nil {
+				t.Fatalf("WaitForRequest(seq=2): %v", err)
+			}
+			if elapsed := time.Since(t0); elapsed != 200*time.Millisecond {
+				t.Fatalf("WaitForRequest woke at %v, want 200ms (before 5s SetDelay)", elapsed)
+			}
+			if r2.Dropped || r2.ResponseCode != CodeAccessAccept {
+				t.Fatalf("r2 = %+v", r2)
+			}
+			if r1.Packet.Identifier != r2.Packet.Identifier || r1.Packet.Authenticator != r2.Packet.Authenticator {
+				t.Fatal("expected identical Identifier and Authenticator on UDP retransmission")
+			}
+			if retryGap := r2.ReceivedAt.Sub(r1.ReceivedAt); retryGap != 200*time.Millisecond {
+				t.Fatalf("retryGap = %v, want 200ms", retryGap)
+			}
+
+			// Drain delayed reply 2 and clear delay.
+			buf := make([]byte, MaxPacketLength)
+			if _, err := cli.Read(buf); err != nil {
+				t.Fatal(err)
+			}
+			srv.SetDelay(0)
+			srv.SetOnPacket(nil)
+
+			// Verify ResetRequests resets reqGen while WaitForRequest is blocked.
+			matchCh := make(chan RecordedRequest, 1)
+			go func() {
+				r, err := srv.WaitForRequest(t.Context(), func(r RecordedRequest) bool {
+					return r.Packet.Identifier == 77
+				})
+				if err == nil {
+					matchCh <- r
+				}
+			}()
+			synctest.Wait()
+
+			srv.ResetRequests()
+			if srv.Requests() != nil {
+				t.Fatal("Requests() after ResetRequests() must be nil")
+			}
+			synctest.Wait()
+
+			wire77 := buildPAPWire(t, 77, reqAuth, secret, "alice", "pw")
+			if _, err := cli.Write(wire77); err != nil {
+				t.Fatal(err)
+			}
+			_, _ = cli.Read(buf)
+			synctest.Wait()
+
+			select {
+			case got := <-matchCh:
+				if got.Seq != 3 || got.Packet.Identifier != 77 {
+					t.Fatalf("after ResetRequests got %+v, want Seq=3 ID=77", got)
+				}
+			default:
+				t.Fatal("WaitForRequest missed index 0 request after ResetRequests")
+			}
+
+			// Context deadline exceeded.
+			shortCtx, cancel := context.WithTimeout(t.Context(), 25*time.Millisecond)
+			defer cancel()
+			if _, err := srv.WaitForRequest(shortCtx, func(RecordedRequest) bool { return false }); !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("timeout err = %v, want context.DeadlineExceeded", err)
+			}
+
+			// Close wakes blocked WaitForRequest with net.ErrClosed.
+			closeErrCh := make(chan error, 1)
+			go func() {
+				_, err := srv.WaitForRequest(t.Context(), func(RecordedRequest) bool { return false })
+				closeErrCh <- err
+			}()
+			synctest.Wait()
+			srv.Close()
+			if err := <-closeErrCh; !errors.Is(err, net.ErrClosed) {
+				t.Fatalf("Close err = %v, want net.ErrClosed", err)
+			}
+
+			// Calling WaitForRequest after Close still returns already-recorded matches
+			// and returns net.ErrClosed when no recorded request matches.
+			postHit, err := srv.WaitForRequest(t.Context(), func(r RecordedRequest) bool {
+				return r.Packet.Identifier == 77
+			})
+			if err != nil || postHit.Seq != 3 {
+				t.Fatalf("post-Close hit = (%+v, %v), want Seq=3 nil", postHit, err)
+			}
+			if _, err := srv.WaitForRequest(t.Context(), func(r RecordedRequest) bool {
+				return r.Packet.Identifier == 88
+			}); !errors.Is(err, net.ErrClosed) {
+				t.Fatalf("post-Close miss err = %v, want net.ErrClosed", err)
+			}
+
+			// External closure of an injected Server.Listener without calling Server.Close
+			// must wake blocked WaitForRequest callers immediately instead of hanging.
+			pipeLn := wiretest.NewPipeListener()
+			streamSrv := NewUnstartedServer(secret)
+			streamSrv.t = t
+			streamSrv.Listener = pipeLn
+			streamSrv.Start()
+			defer streamSrv.Close()
+
+			extCloseCh := make(chan error, 1)
+			go func() {
+				_, err := streamSrv.WaitForRequest(t.Context(), func(RecordedRequest) bool { return true })
+				extCloseCh <- err
+			}()
+			synctest.Wait()
+			_ = pipeLn.Close()
+			if err := <-extCloseCh; !errors.Is(err, net.ErrClosed) {
+				t.Fatalf("external Listener.Close WaitForRequest err = %v, want net.ErrClosed", err)
+			}
+
+			// Zero-value unstarted Server Close wakes blocked WaitForRequest.
+			var zeroSrv Server
+			zeroErrCh := make(chan error, 1)
+			go func() {
+				_, err := zeroSrv.WaitForRequest(t.Context(), func(RecordedRequest) bool { return true })
+				zeroErrCh <- err
+			}()
+			synctest.Wait()
+			zeroSrv.Close()
+			if err := <-zeroErrCh; !errors.Is(err, net.ErrClosed) {
+				t.Fatalf("zero-value Close err = %v, want net.ErrClosed", err)
+			}
+		})
+	})
+
+	t.Run("transport_failures_wake_waiters", func(t *testing.T) {
+		origOut := log.Writer()
+		log.SetOutput(&radiusSyncBuf{})
+		defer log.SetOutput(origOut)
+
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+
+		udpBoom := errors.New("radius udp read failure")
+		udpSrv := NewUnstartedServer("secret")
+		udpSrv.Conn = &failingReadConn{err: udpBoom}
+		udpSrv.Start()
+		defer udpSrv.Close()
+		if _, err := udpSrv.WaitForRequest(ctx, func(RecordedRequest) bool { return true }); !errors.Is(err, udpBoom) {
+			t.Fatalf("UDP failure WaitForRequest = %v, want %v", err, udpBoom)
+		}
+
+		acceptBoom := errors.New("radius stream accept failure")
+		tcpSrv := NewUnstartedServer("secret")
+		tcpSrv.Listener = &failingAcceptListener{err: acceptBoom}
+		tcpSrv.Start()
+		defer tcpSrv.Close()
+		if _, err := tcpSrv.WaitForRequest(ctx, func(RecordedRequest) bool { return true }); !errors.Is(err, acceptBoom) {
+			t.Fatalf("TCP failure WaitForRequest = %v, want %v", err, acceptBoom)
 		}
 	})
 }

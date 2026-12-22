@@ -1,11 +1,54 @@
 package radiustest
 
 import (
+	"bytes"
 	"fmt"
 	"math"
 	"net/netip"
 	"time"
 )
+
+// RecordedRequest captures a verified RADIUS request handled by [Server] over
+// UDP, TCP, or RadSec TLS. Malformed frames and packets failing authenticator
+// checks increment [Server.RequestCount] without producing a RecordedRequest.
+type RecordedRequest struct {
+	Seq           int            // 1-based monotonic sequence matching [Exchange.Seq]
+	ReceivedAt    time.Time      // UTC arrival time recorded by the server
+	RemoteAddr    netip.AddrPort // unmapped client address and port
+	Network       string         // "udp", "tcp", or "tls"
+	Packet        Packet         // decoded RADIUS request (deep-copied Attributes)
+	Raw           []byte         // full received RADIUS packet bytes
+	AuthMethod    AuthMethod     // detected authentication method for Access-Request
+	UserName      string         // User-Name attribute value, if present
+	Authenticated bool           // true if credentials matched a registered user
+	ResponseCode  Code           // final reply code (0 if Dropped or unparseable SendRaw)
+	Dropped       bool           // true if [Exchange.Drop] suppressed the reply
+}
+
+func clonePacket(p Packet) Packet {
+	p.Attributes = cloneAttrs(p.Attributes)
+	return p
+}
+
+func cloneRecordedRequest(r RecordedRequest) RecordedRequest {
+	r.Packet = clonePacket(r.Packet)
+	r.Raw = bytes.Clone(r.Raw)
+	return r
+}
+
+// radiusOrigRequest snapshots pre-hook request metadata and owns packet and raw
+// so later mutations to [*Exchange] inside OnPacket cannot corrupt RecordedRequest.
+type radiusOrigRequest struct {
+	seq           int
+	receivedAt    time.Time
+	remoteAddr    netip.AddrPort
+	network       string
+	packet        Packet
+	raw           []byte
+	authMethod    AuthMethod
+	userName      string
+	authenticated bool
+}
 
 type serverCore struct {
 	secret             string
@@ -14,6 +57,9 @@ type serverCore struct {
 	onPacket           func(*Exchange)
 	users              map[string]user
 	reqCount           int
+
+	reqGen   uint64
+	requests []RecordedRequest
 }
 
 func (c *serverCore) setUser(username, password string, reply []Attribute) {
@@ -24,6 +70,58 @@ func (c *serverCore) setUser(username, password string, reply []Attribute) {
 		Password: password,
 		Reply:    cloneAttrs(reply),
 	}
+}
+
+func (c *serverCore) requestsSnapshot() []RecordedRequest {
+	if len(c.requests) == 0 {
+		return nil
+	}
+	out := make([]RecordedRequest, len(c.requests))
+	for i, r := range c.requests {
+		out[i] = cloneRecordedRequest(r)
+	}
+	return out
+}
+
+func (c *serverCore) resetRequests() {
+	c.requests = nil
+	c.reqGen++
+}
+
+func finishRecordedRadiusRequest(orig radiusOrigRequest, ex *Exchange) RecordedRequest {
+	var recvAt time.Time
+	if !orig.receivedAt.IsZero() {
+		recvAt = orig.receivedAt.UTC()
+	}
+	rec := RecordedRequest{
+		Seq:           orig.seq,
+		ReceivedAt:    recvAt,
+		RemoteAddr:    orig.remoteAddr,
+		Network:       orig.network,
+		Packet:        orig.packet,
+		Raw:           orig.raw,
+		AuthMethod:    orig.authMethod,
+		UserName:      orig.userName,
+		Authenticated: orig.authenticated,
+	}
+	switch ex.action {
+	case actionDrop:
+		rec.Dropped = true
+	case actionRaw:
+		if parsed, err := ParsePacket(ex.rawResp); err == nil {
+			rec.ResponseCode = parsed.Code
+		}
+	default:
+		rec.ResponseCode = ex.Response.Code
+	}
+	return rec
+}
+
+func (c *serverCore) recordRequest(store bool, rec RecordedRequest) {
+	if !store {
+		return
+	}
+	c.requests = append(c.requests, rec)
 }
 
 type radiusSnapshot struct {
@@ -83,12 +181,15 @@ func parseRadiusDatagram(data []byte, secret string) (radiusParsedDatagram, stri
 	}, ""
 }
 
-func buildRadiusExchange(seq int, remoteAP netip.AddrPort, parsed radiusParsedDatagram, raw []byte, secret string, snap radiusSnapshot) (*Exchange, string) {
+func buildRadiusExchange(seq int, remoteAP netip.AddrPort, network string, parsed radiusParsedDatagram, raw []byte, secret string, snap radiusSnapshot) (*Exchange, string) {
 	if parsed.req.Code == CodeStatusServer && !parsed.hasMA {
 		return nil, "missing required Message-Authenticator on Status-Server"
 	}
 	if snap.requireMessageAuth && parsed.req.Code == CodeAccessRequest && !parsed.hasMA {
 		return nil, "missing required Message-Authenticator"
+	}
+	if network == "" {
+		network = "udp"
 	}
 
 	var proxyStates []Attribute
@@ -101,6 +202,7 @@ func buildRadiusExchange(seq int, remoteAP netip.AddrPort, parsed radiusParsedDa
 	ex := &Exchange{
 		Seq:             seq,
 		RemoteAddr:      remoteAP,
+		Network:         network,
 		Request:         parsed.req,
 		RequestRaw:      raw,
 		UserName:        parsed.userName,
@@ -174,6 +276,10 @@ type radiusStepResult struct {
 }
 
 func (c *serverCore) step(remoteAP netip.AddrPort, raw []byte) radiusStepResult {
+	return c.stepAt(time.Time{}, remoteAP, "udp", raw)
+}
+
+func (c *serverCore) stepAt(now time.Time, remoteAP netip.AddrPort, network string, raw []byte) radiusStepResult {
 	c.reqCount++
 	seq := c.reqCount
 
@@ -182,18 +288,28 @@ func (c *serverCore) step(remoteAP netip.AddrPort, raw []byte) radiusStepResult 
 		return radiusStepResult{seq: seq, discardReason: discard}
 	}
 
-	rawCopy := make([]byte, len(raw))
-	copy(rawCopy, raw)
-
 	snap := c.snapshotFor(parsed.userName)
-	ex, discard := buildRadiusExchange(seq, remoteAP, parsed, rawCopy, c.secret, snap)
+	origPkt := clonePacket(parsed.req)
+	ex, discard := buildRadiusExchange(seq, remoteAP, network, parsed, bytes.Clone(raw), c.secret, snap)
 	if discard != "" {
 		return radiusStepResult{seq: seq, discardReason: discard}
+	}
+	orig := radiusOrigRequest{
+		seq:           seq,
+		receivedAt:    now,
+		remoteAddr:    remoteAP,
+		network:       ex.Network,
+		packet:        origPkt,
+		raw:           bytes.Clone(raw),
+		authMethod:    ex.AuthMethod,
+		userName:      ex.UserName,
+		authenticated: ex.Authenticated,
 	}
 
 	if snap.onPacket != nil {
 		snap.onPacket(ex)
 	}
+	c.recordRequest(true, finishRecordedRadiusRequest(orig, ex))
 	if ex.action == actionDrop {
 		return radiusStepResult{seq: seq, exchange: ex}
 	}

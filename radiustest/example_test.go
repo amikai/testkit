@@ -1,6 +1,7 @@
 package radiustest_test
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -152,4 +153,51 @@ func ExampleServer_SetOnPacket() {
 	// seq1 timeout: true
 	// seq2: Access-Challenge otp-1
 	// seq3: Access-Accept
+}
+
+func ExampleServer_WaitForRequest() {
+	const secret = "testing123"
+	srv := radiustest.NewServer(secret)
+	defer srv.Close()
+
+	srv.SetUser("alice", "s3cr3t")
+
+	conn, err := srv.Dial(context.Background())
+	if err != nil {
+		panic(err)
+	}
+	defer conn.Close()
+
+	reqAuth := [16]byte{1, 2, 3, 4}
+	encPass, err := radiustest.EncryptUserPassword("s3cr3t", reqAuth, secret)
+	if err != nil {
+		panic(err)
+	}
+	wire, err := (radiustest.Packet{
+		Code:          radiustest.CodeAccessRequest,
+		Identifier:    7,
+		Authenticator: reqAuth,
+		Attributes: []radiustest.Attribute{
+			radiustest.StringAttr(radiustest.AttrUserName, "alice"),
+			{Type: radiustest.AttrUserPassword, Value: encPass},
+		},
+	}).MarshalBinary()
+	if err != nil {
+		panic(err)
+	}
+	if _, err := conn.Write(wire); err != nil {
+		panic(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	got, err := srv.WaitForRequest(ctx, func(r radiustest.RecordedRequest) bool {
+		return r.UserName == "alice"
+	})
+	if err != nil {
+		panic(err)
+	}
+	fmt.Println(got.Network, got.Authenticated, got.ResponseCode)
+	// Output:
+	// udp true Access-Accept
 }

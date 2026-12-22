@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"fmt"
 	"io"
 	"log"
 	"net"
@@ -36,6 +37,7 @@ type user struct {
 type Exchange struct {
 	Seq           int            // 1-based packet sequence (counts discarded packets)
 	RemoteAddr    netip.AddrPort // unmapped client address and port
+	Network       string         // transport network ("udp", "tcp", or "tls")
 	Request       Packet         // decoded RADIUS request
 	RequestRaw    []byte         // fresh copy of the full received packet
 	AuthMethod    AuthMethod     // detected authentication method for Access-Request
@@ -210,9 +212,11 @@ type Server struct {
 	mu          sync.Mutex
 	started     bool
 	closed      bool
+	serveErr    error
 	ctx         context.Context
 	cancel      context.CancelFunc
 	closeDone   chan struct{}
+	notify      chan struct{}
 	wg          sync.WaitGroup
 	streamLn    net.Listener
 	streamConns map[net.Conn]struct{}
@@ -294,7 +298,10 @@ func NewTestTLSServer(t testing.TB) *Server {
 // secret. Configure [Server.Conn], [Server.Listener], [Server.TLS], users, or
 // runtime controls before calling [Server.Start].
 func NewUnstartedServer(secret string) *Server {
-	return &Server{Secret: secret}
+	return &Server{
+		Secret: secret,
+		notify: make(chan struct{}),
+	}
 }
 
 // Start binds a loopback UDP socket or TCP listener when neither Conn nor
@@ -318,6 +325,9 @@ func (s *Server) Start() {
 	if s.Secret == "" {
 		panic("radiustest: Server.Secret must not be empty")
 	}
+	if s.notify == nil {
+		s.notify = make(chan struct{})
+	}
 
 	if s.Conn == nil && s.Listener == nil {
 		if s.TLS != nil || s.useTCP {
@@ -337,6 +347,7 @@ func (s *Server) Start() {
 	}
 
 	var streamLn net.Listener
+	streamNet := "tcp"
 	if s.Listener != nil {
 		lnAddr := s.Listener.Addr()
 		if lnAddr == nil {
@@ -347,6 +358,7 @@ func (s *Server) Start() {
 		}
 		streamLn = s.Listener
 		if s.TLS != nil {
+			streamNet = "tls"
 			cfg := s.TLS.Clone()
 			if cfg.MinVersion == 0 {
 				cfg.MinVersion = tls.VersionTLS12
@@ -377,13 +389,14 @@ func (s *Server) Start() {
 	}
 	if streamLn != nil {
 		s.wg.Add(1)
-		go s.serveStream(s.ctx, streamLn, secret)
+		go s.serveStream(s.ctx, streamLn, secret, streamNet)
 	}
 }
 
 // Close cancels active delays, closes Conn, Listener, and active stream
-// connections, and waits for all goroutines. Close is idempotent and safe on
-// unstarted servers and across goroutines.
+// connections, wakes blocked [Server.WaitForRequest] callers, and waits for all
+// goroutines. Close is idempotent and safe on unstarted servers and across
+// goroutines.
 func (s *Server) Close() {
 	s.mu.Lock()
 	if s.closed {
@@ -406,6 +419,7 @@ func (s *Server) Close() {
 			activeConns = append(activeConns, c)
 		}
 	}
+	s.broadcastLocked()
 	s.mu.Unlock()
 
 	defer close(done)
@@ -524,6 +538,117 @@ func (s *Server) SetOnPacket(fn func(*Exchange)) {
 // including discarded malformed or unverified packets.
 func (s *Server) RequestCount() int { return int(s.reqCount.Load()) }
 
+// Requests returns a deep-copied snapshot of all verified requests handled
+// since [Server.Start] or the last [Server.ResetRequests].
+func (s *Server) Requests() []RecordedRequest {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.core.requestsSnapshot()
+}
+
+// ResetRequests clears recorded requests while keeping [RecordedRequest.Seq]
+// and [Server.RequestCount] monotonically increasing. Active
+// [Server.WaitForRequest] callers are woken.
+func (s *Server) ResetRequests() {
+	s.mu.Lock()
+	s.core.resetRequests()
+	s.broadcastLocked()
+	s.mu.Unlock()
+}
+
+// WaitForRequest blocks until a recorded request satisfies pred, or until ctx
+// is canceled, the [Server] is closed, or a receive/accept loop fails.
+// Already-recorded requests are checked first in arrival order. pred is
+// evaluated outside the server mutex on detached copies. Calling
+// [Server.ResetRequests] concurrently with WaitForRequest may still return a
+// request snapshotted before the reset; call [Server.ResetRequests] before
+// starting the next WaitForRequest to separate test phases. Panics if pred is
+// nil.
+func (s *Server) WaitForRequest(ctx context.Context, pred func(RecordedRequest) bool) (RecordedRequest, error) {
+	if pred == nil {
+		panic("radiustest: WaitForRequest predicate is nil")
+	}
+
+	scannedIdx := 0
+	var gen uint64
+	haveGen := false
+
+	for {
+		s.mu.Lock()
+		if !haveGen {
+			gen = s.core.reqGen
+			haveGen = true
+		} else if s.core.reqGen != gen {
+			gen = s.core.reqGen
+			scannedIdx = 0
+		}
+
+		var batch []RecordedRequest
+		if scannedIdx < len(s.core.requests) {
+			batch = make([]RecordedRequest, len(s.core.requests)-scannedIdx)
+			for i, r := range s.core.requests[scannedIdx:] {
+				batch[i] = cloneRecordedRequest(r)
+			}
+			scannedIdx = len(s.core.requests)
+		}
+		closed := s.closed
+		serveErr := s.serveErr
+		ch := s.waitChanLocked()
+		s.mu.Unlock()
+
+		for _, r := range batch {
+			if pred(r) {
+				return r, nil
+			}
+		}
+
+		if closed {
+			return RecordedRequest{}, fmt.Errorf("radiustest: WaitForRequest aborted: %w", net.ErrClosed)
+		}
+		if serveErr != nil {
+			return RecordedRequest{}, fmt.Errorf("radiustest: WaitForRequest aborted: %w", serveErr)
+		}
+
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return RecordedRequest{}, fmt.Errorf("radiustest: WaitForRequest failed: %w", ctx.Err())
+		}
+	}
+}
+
+func (s *Server) waitChanLocked() <-chan struct{} {
+	if s.notify == nil {
+		s.notify = make(chan struct{})
+	}
+	return s.notify
+}
+
+func (s *Server) broadcastLocked() {
+	if s.notify != nil {
+		close(s.notify)
+		s.notify = make(chan struct{})
+	}
+}
+
+func (s *Server) failServe(err error) {
+	s.mu.Lock()
+	if !s.closed && s.serveErr == nil {
+		s.serveErr = err
+		s.broadcastLocked()
+	}
+	s.mu.Unlock()
+}
+
+func (s *Server) recordRequest(rec RecordedRequest) {
+	s.mu.Lock()
+	if !s.closed {
+		s.core.recordRequest(true, rec)
+		s.broadcastLocked()
+	}
+	s.mu.Unlock()
+}
+
 func (s *Server) serve(ctx context.Context, conn net.PacketConn, secret string) {
 	defer s.wg.Done()
 	buf := make([]byte, readBufferSize)
@@ -535,6 +660,7 @@ func (s *Server) serve(ctx context.Context, conn net.PacketConn, secret string) 
 		}
 		if err != nil {
 			if !wasClosing {
+				s.failServe(err)
 				s.reportError("radiustest: receive loop exited on ReadFrom error: %v", err)
 			}
 			return
@@ -591,15 +717,34 @@ type packetInput struct {
 func (s *Server) handlePacket(ctx context.Context, in packetInput) {
 	defer s.wg.Done()
 
-	ex, discard := buildRadiusExchange(in.seq, in.remoteAP, in.parsed, in.raw, in.secret, in.snap)
+	now := time.Now()
+	origReq := in.parsed.req
+	origRaw := in.raw
+	if in.snap.onPacket != nil {
+		origReq = clonePacket(in.parsed.req)
+		origRaw = bytes.Clone(in.raw)
+	}
+	ex, discard := buildRadiusExchange(in.seq, in.remoteAP, "udp", in.parsed, in.raw, in.secret, in.snap)
 	if discard != "" {
 		s.logDiscard("seq=%d from=%v: %s", in.seq, in.addr, discard)
 		return
+	}
+	orig := radiusOrigRequest{
+		seq:           in.seq,
+		receivedAt:    now,
+		remoteAddr:    in.remoteAP,
+		network:       ex.Network,
+		packet:        origReq,
+		raw:           origRaw,
+		authMethod:    ex.AuthMethod,
+		userName:      ex.UserName,
+		authenticated: ex.Authenticated,
 	}
 
 	if in.snap.onPacket != nil && !s.invokeOnPacket(in.snap.onPacket, ex) {
 		return
 	}
+	s.recordRequest(finishRecordedRadiusRequest(orig, ex))
 	if ex.action == actionDrop {
 		return
 	}

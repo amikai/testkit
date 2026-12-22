@@ -1,6 +1,7 @@
 package ntptest_test
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -133,4 +134,40 @@ func ExampleServer_SetOnPacket() {
 	// seq1 timeout: true
 	// seq2 kiss: 0 RATE
 	// seq3 stratum: 2
+}
+
+func ExampleServer_WaitForRequest() {
+	srv := ntptest.NewServer()
+	defer srv.Close()
+
+	conn, err := net.DialTimeout("udp", srv.Addr, time.Second)
+	if err != nil {
+		panic(err)
+	}
+	defer conn.Close()
+
+	wire, err := (ntptest.Packet{
+		Version:      4,
+		Mode:         ntptest.ModeClient,
+		Poll:         6,
+		TransmitTime: 0x1234,
+	}).MarshalBinary()
+	if err != nil {
+		panic(err)
+	}
+	if _, err := conn.Write(wire); err != nil {
+		panic(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	got, err := srv.WaitForRequest(ctx, func(r ntptest.RecordedRequest) bool {
+		return r.Packet.Poll == 6
+	})
+	if err != nil {
+		panic(err)
+	}
+	fmt.Println(got.Seq, got.Packet.Version, got.Response.Mode)
+	// Output:
+	// 1 4 4
 }

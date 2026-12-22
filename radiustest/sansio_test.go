@@ -290,6 +290,54 @@ func TestServerCoreSansIOStep(t *testing.T) {
 			t.Fatalf("radiusResponseDelay overflow = %v, want MaxInt64", got)
 		}
 	})
+
+	t.Run("stepAt_stream_and_requests_snapshot", func(t *testing.T) {
+		core := newCore()
+		core.onPacket = func(ex *Exchange) {
+			ex.Seq = 999
+			ex.RemoteAddr = netip.AddrPort{}
+			ex.Network = "mutated"
+			ex.AuthMethod = AuthCHAP
+			ex.UserName = "mutated"
+			ex.Authenticated = false
+		}
+		encOK, err := EncryptUserPassword("s3cr3t", reqAuth, secret)
+		if err != nil {
+			t.Fatal(err)
+		}
+		signed := makeSignedAccessRequest(t, Packet{
+			Code:          CodeAccessRequest,
+			Identifier:    11,
+			Authenticator: reqAuth,
+			Attributes: []Attribute{
+				StringAttr(AttrUserName, "alice"),
+				{Type: AttrUserPassword, Value: encOK},
+			},
+		}, secret, true)
+
+		cst := time.FixedZone("CST", 8*3600)
+		now := time.Date(2026, 7, 1, 9, 30, 0, 0, cst)
+		res := core.stepAt(now, peer, "tls", signed)
+		if !res.send || res.encodeErr != nil {
+			t.Fatalf("stepAt failed: %+v", res)
+		}
+
+		reqs := core.requestsSnapshot()
+		if len(reqs) != 1 {
+			t.Fatalf("len(requestsSnapshot) = %d, want 1", len(reqs))
+		}
+		got := reqs[0]
+		if got.Seq != 1 || !got.ReceivedAt.Equal(now.UTC()) || got.ReceivedAt.Location() != time.UTC ||
+			got.RemoteAddr != peer || got.Network != "tls" || got.AuthMethod != AuthPAP ||
+			got.UserName != "alice" || !got.Authenticated || got.ResponseCode != CodeAccessAccept {
+			t.Fatalf("stepAt RecordedRequest = %+v", got)
+		}
+
+		core.resetRequests()
+		if core.requestsSnapshot() != nil || core.reqGen != 1 {
+			t.Fatalf("resetRequests left snapshot=%v reqGen=%d", core.requestsSnapshot(), core.reqGen)
+		}
+	})
 }
 
 func TestSynctestCloseCancelsDelayedUnsignableReply(t *testing.T) {

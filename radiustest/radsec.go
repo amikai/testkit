@@ -1,6 +1,7 @@
 package radiustest
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/binary"
@@ -9,6 +10,7 @@ import (
 	"net"
 	"net/netip"
 	"sync"
+	"time"
 )
 
 // ReadPacketStream reads exactly one length-prefixed RADIUS packet frame
@@ -181,14 +183,17 @@ func (w *chanWriter) writePacket(ctx context.Context, wire []byte) error {
 	return nil
 }
 
-func (s *Server) serveStream(ctx context.Context, ln net.Listener, secret string) {
+func (s *Server) serveStream(ctx context.Context, ln net.Listener, secret, network string) {
 	defer s.wg.Done()
 	for {
 		conn, err := ln.Accept()
 		wasClosing := ctx.Err() != nil
 		if err != nil {
-			if !wasClosing && !errors.Is(err, net.ErrClosed) {
-				s.reportError("radiustest: stream accept loop exited with error: %v", err)
+			if !wasClosing {
+				s.failServe(err)
+				if !errors.Is(err, net.ErrClosed) {
+					s.reportError("radiustest: stream accept loop exited with error: %v", err)
+				}
 			}
 			return
 		}
@@ -197,7 +202,7 @@ func (s *Server) serveStream(ctx context.Context, ln net.Listener, secret string
 			return
 		}
 		s.wg.Add(1)
-		go s.serveStreamConn(ctx, conn, secret)
+		go s.serveStreamConn(ctx, conn, secret, network)
 	}
 }
 
@@ -222,7 +227,7 @@ func (s *Server) untrackStreamConn(c net.Conn) {
 	s.mu.Unlock()
 }
 
-func (s *Server) serveStreamConn(ctx context.Context, conn net.Conn, secret string) {
+func (s *Server) serveStreamConn(ctx context.Context, conn net.Conn, secret, network string) {
 	connCtx, connCancel := context.WithCancel(ctx)
 	var connWG sync.WaitGroup
 	cleanEOF := false
@@ -289,6 +294,7 @@ func (s *Server) serveStreamConn(ctx context.Context, conn net.Conn, secret stri
 			writer:     writer,
 			remoteAddr: remoteAddr,
 			remoteAP:   remoteAP,
+			network:    network,
 			seq:        seq,
 			parsed:     parsed,
 			raw:        raw,
@@ -308,6 +314,7 @@ type streamPacketInput struct {
 	writer     *chanWriter
 	remoteAddr net.Addr
 	remoteAP   netip.AddrPort
+	network    string
 	seq        int
 	parsed     radiusParsedDatagram
 	raw        []byte
@@ -318,15 +325,34 @@ type streamPacketInput struct {
 func (s *Server) handleStreamPacket(ctx context.Context, in streamPacketInput) {
 	defer s.wg.Done()
 
-	ex, discard := buildRadiusExchange(in.seq, in.remoteAP, in.parsed, in.raw, in.secret, in.snap)
+	now := time.Now()
+	origReq := in.parsed.req
+	origRaw := in.raw
+	if in.snap.onPacket != nil {
+		origReq = clonePacket(in.parsed.req)
+		origRaw = bytes.Clone(in.raw)
+	}
+	ex, discard := buildRadiusExchange(in.seq, in.remoteAP, in.network, in.parsed, in.raw, in.secret, in.snap)
 	if discard != "" {
 		s.logDiscard("seq=%d stream from=%v: %s", in.seq, in.remoteAddr, discard)
 		return
+	}
+	orig := radiusOrigRequest{
+		seq:           in.seq,
+		receivedAt:    now,
+		remoteAddr:    in.remoteAP,
+		network:       ex.Network,
+		packet:        origReq,
+		raw:           origRaw,
+		authMethod:    ex.AuthMethod,
+		userName:      ex.UserName,
+		authenticated: ex.Authenticated,
 	}
 
 	if in.snap.onPacket != nil && !s.invokeOnPacket(in.snap.onPacket, ex) {
 		return
 	}
+	s.recordRequest(finishRecordedRadiusRequest(orig, ex))
 	if ex.action == actionDrop {
 		return
 	}

@@ -2,6 +2,7 @@ package ntptest
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"log"
@@ -1073,4 +1074,305 @@ func TestStandaloneOnPacketPanicAndGoexitRecovery(t *testing.T) {
 	if !strings.Contains(logged, "panic in OnPacket: standalone-ntp-panic") || !strings.Contains(logged, "OnPacket exited via runtime.Goexit") {
 		t.Fatalf("missing standalone NTP panic/Goexit logs: %q", logged)
 	}
+}
+
+func TestRequestsResetAndWaitForRequest(t *testing.T) {
+	t.Run("nil_predicate_panics", func(t *testing.T) {
+		srv := NewUnstartedServer()
+		defer func() {
+			if recover() == nil {
+				t.Fatal("WaitForRequest(ctx, nil) did not panic")
+			}
+		}()
+		_, _ = srv.WaitForRequest(t.Context(), nil)
+	})
+
+	t.Run("hook_actions_discards_auth_and_deep_copy", func(t *testing.T) {
+		recTB := &recordingTB{TB: t}
+		srv := NewTestServer(recTB)
+		if got := srv.Requests(); got != nil {
+			t.Fatalf("initial Requests() = %v, want nil", got)
+		}
+
+		secretKey := []byte("0123456789abcdef")
+		srv.SetKey(7, AuthAES128, secretKey)
+		srv.SetRequireAuth(true)
+
+		conn, err := net.DialTimeout("udp", srv.Addr, time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+
+		// Seq 1: malformed short packet (discarded, not recorded).
+		if _, err := conn.Write([]byte{0x23, 0x00}); err != nil {
+			t.Fatal(err)
+		}
+		// Seq 2: unauthenticated packet while RequireAuth=true (discarded, not recorded).
+		unauthWire, _ := (Packet{Version: 4, Mode: ModeClient, Poll: 4, TransmitTime: 0x1111}).MarshalBinary()
+		if _, err := conn.Write(unauthWire); err != nil {
+			t.Fatal(err)
+		}
+
+		// Wait briefly or switch RequireAuth after ensuring UDP loopback ordering on same socket:
+		// keep RequireAuth=true so signed packets below are verified, guaranteeing seq 1 & 2 were discarded!
+		rawValidResp, _ := (Packet{
+			Version:     4,
+			Mode:        ModeServer,
+			Stratum:     3,
+			ReferenceID: kissCode("RAW1"),
+		}).MarshalBinary()
+
+		srv.SetOnPacket(func(ex *Exchange) {
+			seq := ex.Seq
+			// Mutate every pre-hook request field on ex in-place to verify RecordedRequest preserves wire inputs.
+			ex.Seq = 999
+			ex.RemoteAddr = netip.AddrPort{}
+			ex.Request.Poll = 99
+			if len(ex.RequestRaw) > 0 {
+				ex.RequestRaw[0] ^= 0xff
+			}
+			ex.KeyID = 999
+			ex.Authenticated = false
+
+			switch seq {
+			case 3:
+				panic("hook-panic-not-recorded")
+			case 4:
+				ex.Drop()
+			case 5:
+				ex.Kiss("RATE")
+			case 6:
+				ex.CryptoNAK()
+			case 7:
+				ex.SendRaw(rawValidResp)
+			case 8:
+				ex.SendRaw([]byte("short-raw"))
+			}
+		})
+
+		sendSigned := func(poll int8, xmt Timestamp) {
+			w, err := (Packet{Version: 4, Mode: ModeClient, Poll: poll, TransmitTime: xmt}).MarshalBinary()
+			if err != nil {
+				t.Fatal(err)
+			}
+			signed, err := AppendMAC(w, 7, AuthAES128, secretKey)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := conn.Write(signed); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// Seq 3 panics in hook (must not record).
+		sendSigned(5, 0x3333)
+		// Seq 4 dropped.
+		sendSigned(6, 0x4444)
+		// Seq 5 Kiss("RATE").
+		sendSigned(7, 0x5555)
+		// Seq 6 CryptoNAK.
+		sendSigned(8, 0x6666)
+		// Seq 7 SendRaw(valid 48B NTP packet).
+		sendSigned(9, 0x7777)
+		// Seq 8 SendRaw(short raw bytes).
+		sendSigned(10, 0x8888)
+
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+		for _, wantSeq := range []int{4, 5, 6, 7, 8} {
+			if _, err := srv.WaitForRequest(ctx, func(r RecordedRequest) bool {
+				// Re-enter Server mutex via Requests() to verify predicate runs outside s.mu.
+				_ = srv.Requests()
+				_ = srv.RequestCount()
+				return r.Seq == wantSeq
+			}); err != nil {
+				t.Fatalf("WaitForRequest(seq=%d): %v", wantSeq, err)
+			}
+		}
+
+		reqs := srv.Requests()
+		if len(reqs) != 5 {
+			t.Fatalf("len(Requests()) = %d, want 5 (seqs 4..8)", len(reqs))
+		}
+		// Mutate returned slice to verify deep-copy isolation.
+		origFirstByte := reqs[0].Raw[0]
+		reqs[0].Raw[0] ^= 0x55
+		reqsAgain := srv.Requests()
+		if reqsAgain[0].Raw[0] != origFirstByte {
+			t.Fatal("Requests() did not return a detached Raw copy")
+		}
+
+		bySeq := make(map[int]RecordedRequest, len(reqsAgain))
+		for _, r := range reqsAgain {
+			if !r.RemoteAddr.IsValid() || !r.Authenticated || r.KeyID != 7 {
+				t.Fatalf("pre-hook metadata corrupted on seq=%d: %+v", r.Seq, r)
+			}
+			bySeq[r.Seq] = r
+		}
+		if r := bySeq[4]; !r.Dropped || r.CryptoNAK || r.Response != (Packet{}) || r.Packet.Poll != 6 {
+			t.Fatalf("seq 4 = %+v", r)
+		}
+		if r := bySeq[5]; r.Dropped || r.Response.Stratum != 0 || r.Response.ReferenceID.String() != "RATE" || r.Packet.Poll != 7 {
+			t.Fatalf("seq 5 = %+v", r)
+		}
+		if r := bySeq[6]; !r.CryptoNAK || r.Dropped || r.Response.Mode != ModeServer || r.Packet.Poll != 8 {
+			t.Fatalf("seq 6 = %+v", r)
+		}
+		if r := bySeq[7]; r.Response.Stratum != 3 || r.Response.ReferenceID.String() != "RAW1" || r.Packet.Poll != 9 {
+			t.Fatalf("seq 7 = %+v", r)
+		}
+		if r := bySeq[8]; r.Packet.Poll != 10 || r.Response != (Packet{}) || r.Dropped || r.CryptoNAK {
+			t.Fatalf("seq 8 = %+v", r)
+		}
+		if srv.RequestCount() != 8 {
+			t.Fatalf("RequestCount() = %d, want 8", srv.RequestCount())
+		}
+	})
+
+	t.Run("synctest_delay_timing_reset_and_close", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			srv, cli := startMemServer(t)
+			srv.SetNetworkDelay(30*time.Millisecond, 200*time.Millisecond)
+			srv.SetOnPacket(func(ex *Exchange) {
+				ex.ProcessingDelay = 5 * time.Second
+			})
+
+			t0 := time.Now()
+			wire1, _ := (Packet{Version: 4, Mode: ModeClient, Poll: 4, TransmitTime: 0x101}).MarshalBinary()
+			if _, err := cli.Write(wire1); err != nil {
+				t.Fatal(err)
+			}
+
+			// WaitForRequest must return right after toServerDelay (30ms) without waiting
+			// for ProcessingDelay (5s) or toClientDelay (200ms), while already capturing
+			// the +5s TransmitTime advance.
+			got1, err := srv.WaitForRequest(t.Context(), func(r RecordedRequest) bool {
+				return r.Packet.TransmitTime == 0x101
+			})
+			if err != nil {
+				t.Fatalf("WaitForRequest: %v", err)
+			}
+			if elapsed := time.Since(t0); elapsed != 30*time.Millisecond {
+				t.Fatalf("WaitForRequest woke at %v, want 30ms (before ProcessingDelay)", elapsed)
+			}
+			if !got1.ReceivedAt.Equal(t0.Add(30 * time.Millisecond).UTC()) {
+				t.Fatalf("ReceivedAt = %v, want %v", got1.ReceivedAt, t0.Add(30*time.Millisecond).UTC())
+			}
+			t2 := got1.Response.ReceiveTime.Time(t0)
+			t3 := got1.Response.TransmitTime.Time(t2)
+			if diff := t3.Sub(t2); (diff - 5*time.Second).Abs() > time.Microsecond {
+				t.Fatalf("recorded T3 - T2 = %v, want 5s", diff)
+			}
+
+			// Drain reply 1 and reset delays.
+			buf := make([]byte, 128)
+			if _, err := cli.Read(buf); err != nil {
+				t.Fatal(err)
+			}
+			srv.SetNetworkDelay(0, 0)
+			srv.SetOnPacket(nil)
+
+			// Start a blocked WaitForRequest that scans existing index 0, then call ResetRequests
+			// and verify reqGen resets scannedIdx to 0 so the next arrival at index 0 matches.
+			matchCh := make(chan RecordedRequest, 1)
+			go func() {
+				r, err := srv.WaitForRequest(t.Context(), func(r RecordedRequest) bool {
+					return r.Packet.Poll == 11
+				})
+				if err == nil {
+					matchCh <- r
+				}
+			}()
+			synctest.Wait()
+
+			srv.ResetRequests()
+			if srv.Requests() != nil {
+				t.Fatal("Requests() after ResetRequests() must be nil")
+			}
+			synctest.Wait()
+
+			wire2, _ := (Packet{Version: 4, Mode: ModeClient, Poll: 11, TransmitTime: 0x202}).MarshalBinary()
+			if _, err := cli.Write(wire2); err != nil {
+				t.Fatal(err)
+			}
+			_, _ = cli.Read(buf)
+			synctest.Wait()
+
+			select {
+			case got2 := <-matchCh:
+				if got2.Seq != 2 || got2.Packet.Poll != 11 {
+					t.Fatalf("after ResetRequests got %+v, want Seq=2 Poll=11", got2)
+				}
+			default:
+				t.Fatal("WaitForRequest missed index 0 request after ResetRequests")
+			}
+
+			// Context timeout returns context.DeadlineExceeded.
+			shortCtx, cancel := context.WithTimeout(t.Context(), 25*time.Millisecond)
+			defer cancel()
+			if _, err := srv.WaitForRequest(shortCtx, func(RecordedRequest) bool { return false }); !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("timeout err = %v, want context.DeadlineExceeded", err)
+			}
+
+			// Close wakes blocked WaitForRequest with net.ErrClosed.
+			closeErrCh := make(chan error, 1)
+			go func() {
+				_, err := srv.WaitForRequest(t.Context(), func(RecordedRequest) bool { return false })
+				closeErrCh <- err
+			}()
+			synctest.Wait()
+			srv.Close()
+			if err := <-closeErrCh; !errors.Is(err, net.ErrClosed) {
+				t.Fatalf("Close err = %v, want net.ErrClosed", err)
+			}
+
+			// Calling WaitForRequest after Close still returns already-recorded matches
+			// and returns net.ErrClosed when no recorded request matches.
+			postHit, err := srv.WaitForRequest(t.Context(), func(r RecordedRequest) bool {
+				return r.Packet.Poll == 11
+			})
+			if err != nil || postHit.Seq != 2 {
+				t.Fatalf("post-Close hit = (%+v, %v), want Seq=2 nil", postHit, err)
+			}
+			if _, err := srv.WaitForRequest(t.Context(), func(r RecordedRequest) bool {
+				return r.Packet.Poll == 12
+			}); !errors.Is(err, net.ErrClosed) {
+				t.Fatalf("post-Close miss err = %v, want net.ErrClosed", err)
+			}
+
+			// Zero-value unstarted Server Close also wakes blocked WaitForRequest.
+			var zeroSrv Server
+			zeroErrCh := make(chan error, 1)
+			go func() {
+				_, err := zeroSrv.WaitForRequest(t.Context(), func(RecordedRequest) bool { return true })
+				zeroErrCh <- err
+			}()
+			synctest.Wait()
+			zeroSrv.Close()
+			if err := <-zeroErrCh; !errors.Is(err, net.ErrClosed) {
+				t.Fatalf("zero-value Close err = %v, want net.ErrClosed", err)
+			}
+		})
+	})
+
+	t.Run("transport_failure_wakes_waiter", func(t *testing.T) {
+		origOut := log.Writer()
+		log.SetOutput(&ntpSyncBuf{})
+		defer log.SetOutput(origOut)
+
+		readBoom := errors.New("ntp socket read failure")
+		fc := &failingReadConn{err: readBoom, readCh: make(chan struct{})}
+		srv := NewUnstartedServer()
+		srv.Conn = fc
+		srv.Start()
+		defer srv.Close()
+
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		_, err := srv.WaitForRequest(ctx, func(RecordedRequest) bool { return true })
+		if !errors.Is(err, readBoom) {
+			t.Fatalf("WaitForRequest on ReadFrom error = %v, want %v", err, readBoom)
+		}
+	})
 }

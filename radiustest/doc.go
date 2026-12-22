@@ -5,9 +5,11 @@
 //
 // Use [NewTestServer], [NewTestTCPServer], or [NewTestTLSServer] in tests,
 // [NewServer], [NewTCPServer], or [NewTLSServer] without a [testing.TB], and
-// [NewUnstartedServer] to configure fields before [Server.Start]. [Server] does
-// not record requests. Inspect them in the hook set by [Server.SetOnPacket],
-// and use [Server.RequestCount] for totals.
+// [NewUnstartedServer] to configure fields before [Server.Start]. Verified
+// requests are recorded for inspection via [Server.Requests],
+// [Server.ResetRequests], and [Server.WaitForRequest], while
+// [Server.RequestCount] counts all received packets/frames (including discarded
+// packets). Use [Server.SetOnPacket] to inspect or mutate individual replies.
 //
 // # Scope
 //

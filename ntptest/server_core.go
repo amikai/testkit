@@ -1,10 +1,44 @@
 package ntptest
 
 import (
+	"bytes"
 	"fmt"
 	"net/netip"
 	"time"
 )
+
+// RecordedRequest captures a valid Mode 3 client request handled by [Server].
+// Malformed datagrams and requests discarded by authentication checks increment
+// [Server.RequestCount] without producing a RecordedRequest.
+type RecordedRequest struct {
+	Seq           int            // 1-based monotonic sequence matching [Exchange.Seq]
+	ReceivedAt    time.Time      // UTC arrival time (sampled after toServerDelay)
+	RemoteAddr    netip.AddrPort // unmapped sender address and port
+	Packet        Packet         // decoded 48-byte NTP client request header
+	Raw           []byte         // full received datagram bytes (including extensions/MAC)
+	KeyID         uint32         // verified symmetric key ID (0 if unauthenticated)
+	Authenticated bool           // true if request carried a valid symmetric MAC
+	Response      Packet         // final 48-byte response header (zero if Dropped or unparseable SendRaw)
+	Dropped       bool           // true if [Exchange.Drop] suppressed the reply
+	CryptoNAK     bool           // true if [Exchange.CryptoNAK] was sent
+}
+
+func cloneRecordedRequest(r RecordedRequest) RecordedRequest {
+	r.Raw = bytes.Clone(r.Raw)
+	return r
+}
+
+// ntpOrigRequest snapshots pre-hook request metadata and takes ownership of raw
+// so later mutations to [*Exchange] inside OnPacket cannot corrupt RecordedRequest.
+type ntpOrigRequest struct {
+	seq           int
+	receivedAt    time.Time
+	remoteAddr    netip.AddrPort
+	packet        Packet
+	raw           []byte
+	keyID         uint32
+	authenticated bool
+}
 
 type serverCore struct {
 	offset        time.Duration
@@ -14,6 +48,9 @@ type serverCore struct {
 	keys          map[uint32]symKey
 	onPacket      func(*Exchange)
 	reqCount      int
+
+	reqGen   uint64
+	requests []RecordedRequest
 }
 
 type ntpSnapshot struct {
@@ -34,6 +71,55 @@ func (c *serverCore) snapshot() ntpSnapshot {
 		keys:          cloneKeyTable(c.keys),
 		onPacket:      c.onPacket,
 	}
+}
+
+func (c *serverCore) requestsSnapshot() []RecordedRequest {
+	if len(c.requests) == 0 {
+		return nil
+	}
+	out := make([]RecordedRequest, len(c.requests))
+	for i, r := range c.requests {
+		out[i] = cloneRecordedRequest(r)
+	}
+	return out
+}
+
+func (c *serverCore) resetRequests() {
+	c.requests = nil
+	c.reqGen++
+}
+
+func finishRecordedNTPRequest(orig ntpOrigRequest, ex *Exchange) RecordedRequest {
+	rec := RecordedRequest{
+		Seq:           orig.seq,
+		ReceivedAt:    orig.receivedAt.UTC(),
+		RemoteAddr:    orig.remoteAddr,
+		Packet:        orig.packet,
+		Raw:           orig.raw,
+		KeyID:         orig.keyID,
+		Authenticated: orig.authenticated,
+	}
+	switch ex.action {
+	case actionDrop:
+		rec.Dropped = true
+	case actionRaw:
+		if parsed, err := ParsePacket(ex.rawResp); err == nil {
+			rec.Response = parsed
+		}
+	case actionCryptoNAK:
+		rec.CryptoNAK = true
+		rec.Response = ex.Response
+	default:
+		rec.Response = ex.Response
+	}
+	return rec
+}
+
+func (c *serverCore) recordRequest(store bool, rec RecordedRequest) {
+	if !store {
+		return
+	}
+	c.requests = append(c.requests, rec)
 }
 
 func (c *serverCore) setKey(keyID uint32, algo AuthAlgorithm, secret []byte) {
@@ -169,14 +255,22 @@ func (c *serverCore) step(arrivalNow time.Time, remoteAP netip.AddrPort, raw []b
 		return ntpStepResult{seq: seq, discardReason: macDiscard}
 	}
 
-	rawCopy := make([]byte, len(raw))
-	copy(rawCopy, raw)
-
 	receiveNow := arrivalNow.Add(snap.toServerDelay)
-	ex, t2, defaultT3 := buildNTPExchange(seq, remoteAP, req, rawCopy, receiveNow, snap.offset, keyID, authed, digestLen)
+	orig := ntpOrigRequest{
+		seq:           seq,
+		receivedAt:    receiveNow,
+		remoteAddr:    remoteAP,
+		packet:        req,
+		raw:           bytes.Clone(raw),
+		keyID:         keyID,
+		authenticated: authed,
+	}
+	ex, t2, defaultT3 := buildNTPExchange(seq, remoteAP, req, bytes.Clone(raw), receiveNow, snap.offset, keyID, authed, digestLen)
 	if snap.onPacket != nil {
 		snap.onPacket(ex)
 	}
+	applyNTPProcessingDelay(ex, t2, defaultT3)
+	c.recordRequest(true, finishRecordedNTPRequest(orig, ex))
 	if ex.action == actionDrop {
 		return ntpStepResult{
 			seq:           seq,
@@ -185,7 +279,6 @@ func (c *serverCore) step(arrivalNow time.Time, remoteAP netip.AddrPort, raw []b
 		}
 	}
 
-	applyNTPProcessingDelay(ex, t2, defaultT3)
 	wire, send, err := encodeNTPExchange(ex, snap.keys)
 	return ntpStepResult{
 		seq:             seq,

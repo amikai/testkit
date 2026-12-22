@@ -1,6 +1,7 @@
 package ntptest
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -143,9 +144,11 @@ type Server struct {
 	mu        sync.Mutex
 	started   bool
 	closed    bool
+	serveErr  error
 	ctx       context.Context
 	cancel    context.CancelFunc
 	closeDone chan struct{}
+	notify    chan struct{}
 	wg        sync.WaitGroup
 	core      serverCore
 
@@ -175,7 +178,11 @@ func NewTestServer(t testing.TB) *Server {
 
 // NewUnstartedServer returns an unstarted [Server]. Configure [Server.Conn] or
 // runtime controls before calling [Server.Start].
-func NewUnstartedServer() *Server { return &Server{} }
+func NewUnstartedServer() *Server {
+	return &Server{
+		notify: make(chan struct{}),
+	}
+}
 
 // Start binds a loopback UDP socket if Conn is nil and starts serving.
 // Start panics if already started, closed, or if Conn.LocalAddr returns nil.
@@ -188,6 +195,9 @@ func (s *Server) Start() {
 	}
 	if s.closed {
 		panic("ntptest: Server already closed")
+	}
+	if s.notify == nil {
+		s.notify = make(chan struct{})
 	}
 	if s.Conn == nil {
 		s.Conn = listenLoopbackUDP()
@@ -205,8 +215,9 @@ func (s *Server) Start() {
 	go s.serve(s.ctx, s.Conn)
 }
 
-// Close cancels active delays, closes Conn, and waits for all goroutines.
-// Close is idempotent and safe on unstarted servers and across goroutines.
+// Close cancels active delays, closes Conn, wakes blocked
+// [Server.WaitForRequest] callers, and waits for all goroutines. Close is
+// idempotent and safe on unstarted servers and across goroutines.
 func (s *Server) Close() {
 	s.mu.Lock()
 	if s.closed {
@@ -222,6 +233,7 @@ func (s *Server) Close() {
 	done := make(chan struct{})
 	s.closeDone = done
 	cancel, conn := s.cancel, s.Conn
+	s.broadcastLocked()
 	s.mu.Unlock()
 
 	defer close(done)
@@ -308,6 +320,117 @@ func (s *Server) SetOnPacket(fn func(*Exchange)) {
 // discarded malformed or unverified datagrams.
 func (s *Server) RequestCount() int { return int(s.reqCount.Load()) }
 
+// Requests returns a deep-copied snapshot of all valid client requests handled
+// since [Server.Start] or the last [Server.ResetRequests].
+func (s *Server) Requests() []RecordedRequest {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.core.requestsSnapshot()
+}
+
+// ResetRequests clears recorded requests while keeping [RecordedRequest.Seq]
+// and [Server.RequestCount] monotonically increasing. Active
+// [Server.WaitForRequest] callers are woken.
+func (s *Server) ResetRequests() {
+	s.mu.Lock()
+	s.core.resetRequests()
+	s.broadcastLocked()
+	s.mu.Unlock()
+}
+
+// WaitForRequest blocks until a recorded request satisfies pred, or until ctx
+// is canceled, the [Server] is closed, or the receive loop fails.
+// Already-recorded requests are checked first in arrival order. pred is
+// evaluated outside the server mutex on detached copies. Calling
+// [Server.ResetRequests] concurrently with WaitForRequest may still return a
+// request snapshotted before the reset; call [Server.ResetRequests] before
+// starting the next WaitForRequest to separate test phases. Panics if pred is
+// nil.
+func (s *Server) WaitForRequest(ctx context.Context, pred func(RecordedRequest) bool) (RecordedRequest, error) {
+	if pred == nil {
+		panic("ntptest: WaitForRequest predicate is nil")
+	}
+
+	scannedIdx := 0
+	var gen uint64
+	haveGen := false
+
+	for {
+		s.mu.Lock()
+		if !haveGen {
+			gen = s.core.reqGen
+			haveGen = true
+		} else if s.core.reqGen != gen {
+			gen = s.core.reqGen
+			scannedIdx = 0
+		}
+
+		var batch []RecordedRequest
+		if scannedIdx < len(s.core.requests) {
+			batch = make([]RecordedRequest, len(s.core.requests)-scannedIdx)
+			for i, r := range s.core.requests[scannedIdx:] {
+				batch[i] = cloneRecordedRequest(r)
+			}
+			scannedIdx = len(s.core.requests)
+		}
+		closed := s.closed
+		serveErr := s.serveErr
+		ch := s.waitChanLocked()
+		s.mu.Unlock()
+
+		for _, r := range batch {
+			if pred(r) {
+				return r, nil
+			}
+		}
+
+		if closed {
+			return RecordedRequest{}, fmt.Errorf("ntptest: WaitForRequest aborted: %w", net.ErrClosed)
+		}
+		if serveErr != nil {
+			return RecordedRequest{}, fmt.Errorf("ntptest: WaitForRequest aborted: %w", serveErr)
+		}
+
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return RecordedRequest{}, fmt.Errorf("ntptest: WaitForRequest failed: %w", ctx.Err())
+		}
+	}
+}
+
+func (s *Server) waitChanLocked() <-chan struct{} {
+	if s.notify == nil {
+		s.notify = make(chan struct{})
+	}
+	return s.notify
+}
+
+func (s *Server) broadcastLocked() {
+	if s.notify != nil {
+		close(s.notify)
+		s.notify = make(chan struct{})
+	}
+}
+
+func (s *Server) failServe(err error) {
+	s.mu.Lock()
+	if !s.closed && s.serveErr == nil {
+		s.serveErr = err
+		s.broadcastLocked()
+	}
+	s.mu.Unlock()
+}
+
+func (s *Server) recordRequest(rec RecordedRequest) {
+	s.mu.Lock()
+	if !s.closed {
+		s.core.recordRequest(true, rec)
+		s.broadcastLocked()
+	}
+	s.mu.Unlock()
+}
+
 func (s *Server) serve(ctx context.Context, conn net.PacketConn) {
 	defer s.wg.Done()
 	buf := make([]byte, readBufferSize)
@@ -319,6 +442,7 @@ func (s *Server) serve(ctx context.Context, conn net.PacketConn) {
 		}
 		if err != nil {
 			if !wasClosing {
+				s.failServe(err)
 				s.reportError("ntptest: receive loop exited on ReadFrom error: %v", err)
 			}
 			return
@@ -359,10 +483,27 @@ func (s *Server) handlePacket(ctx context.Context, conn net.PacketConn, addr net
 		return
 	}
 
-	ex, t2, defaultT3 := buildNTPExchange(seq, remoteAP, req, raw, time.Now(), snap.offset, keyID, authed, digestLen)
+	exRaw := raw
+	if snap.onPacket != nil {
+		exRaw = bytes.Clone(raw)
+	}
+
+	receiveNow := time.Now()
+	orig := ntpOrigRequest{
+		seq:           seq,
+		receivedAt:    receiveNow,
+		remoteAddr:    remoteAP,
+		packet:        req,
+		raw:           raw,
+		keyID:         keyID,
+		authenticated: authed,
+	}
+	ex, t2, defaultT3 := buildNTPExchange(seq, remoteAP, req, exRaw, receiveNow, snap.offset, keyID, authed, digestLen)
 	if snap.onPacket != nil && !s.invokeOnPacket(snap.onPacket, ex) {
 		return
 	}
+	applyNTPProcessingDelay(ex, t2, defaultT3)
+	s.recordRequest(finishRecordedNTPRequest(orig, ex))
 	if ex.action == actionDrop {
 		return
 	}
@@ -370,7 +511,6 @@ func (s *Server) handlePacket(ctx context.Context, conn net.PacketConn, addr net
 		if !sleepContext(ctx, ex.ProcessingDelay) {
 			return
 		}
-		applyNTPProcessingDelay(ex, t2, defaultT3)
 	}
 	if !sleepContext(ctx, snap.toClientDelay) {
 		return

@@ -164,6 +164,18 @@ func TestServerCoreSansIOStep(t *testing.T) {
 		if !rawRes.send || !bytes.Equal(rawRes.wire, []byte("ntp-raw")) {
 			t.Fatalf("expected SendRaw, got %+v", rawRes)
 		}
+
+		reqs := core.requestsSnapshot()
+		if len(reqs) != 3 {
+			t.Fatalf("len(requestsSnapshot) = %d, want 3 (seqs 2..4)", len(reqs))
+		}
+		if reqs[0].Seq != 2 || reqs[0].Response.ReferenceID != kissCode("RATE") || !reqs[1].Dropped || reqs[2].Response != (Packet{}) {
+			t.Fatalf("unexpected core recorded requests: %+v", reqs)
+		}
+		core.resetRequests()
+		if core.requestsSnapshot() != nil || core.reqGen != 1 {
+			t.Fatalf("resetRequests left snapshot=%v reqGen=%d", core.requestsSnapshot(), core.reqGen)
+		}
 	})
 }
 
