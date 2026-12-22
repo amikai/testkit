@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"encoding/xml"
 	"fmt"
-	"maps"
 	"math"
 	"slices"
 	"strings"
@@ -817,9 +816,9 @@ func (c *serverCore) prepareDatastoreOp(
 			setErrorResp(ex, 404, format, protocolError("data-missing", "resource not found"))
 			return
 		}
-		merged, ok := mergeJSONPatch(existing.data, req.Body)
+		merged, ok := mergePlainPatch(existing, ct, req.Body)
 		if !ok {
-			setErrorResp(ex, 400, format, protocolError("malformed-message", "PATCH requires valid JSON objects"))
+			setErrorResp(ex, 400, format, protocolError("malformed-message", "PATCH requires matching JSON objects or XML resources"))
 			return
 		}
 		ex.StatusCode = 204
@@ -828,7 +827,7 @@ func (c *serverCore) prepareDatastoreOp(
 			ds:     ds,
 			path:   resPath,
 			data:   merged,
-			format: formatJSON,
+			format: existing.format,
 			class:  existing.class,
 		}
 	}
@@ -986,17 +985,18 @@ func (c *serverCore) reprepareDatastoreWrite(now time.Time, req coreRequest, pre
 	}
 }
 
+func isXMLDataType(ct string) bool {
+	return ct == MediaTypeXML || ct == "application/xml" || ct == "text/xml"
+}
+
 func validateWritePayload(headers map[string][]string, body []byte) (wireFormat, bool) {
 	if len(bytes.TrimSpace(body)) == 0 {
 		return formatJSON, false
 	}
 	ct := parseContentMediaType(firstHeader(headers, "Content-Type"))
-	if ct == MediaTypeXML || ct == "application/xml" || ct == "text/xml" {
-		var probe struct{}
-		if err := xml.Unmarshal(body, &probe); err != nil {
-			return formatXML, false
-		}
-		return formatXML, true
+	if isXMLDataType(ct) {
+		_, ok := parseXMLTree(body)
+		return formatXML, ok
 	}
 	if !json.Valid(body) {
 		return formatJSON, false
@@ -1004,8 +1004,14 @@ func validateWritePayload(headers map[string][]string, body []byte) (wireFormat,
 	return formatJSON, true
 }
 
-func mergeJSONPatch(base, patch []byte) ([]byte, bool) {
-	baseMap, ok := unmarshalJSONObjectPreserveNumbers(base)
+func mergePlainPatch(existing storedResource, ct string, patch []byte) ([]byte, bool) {
+	if isXMLDataType(ct) != (existing.format == formatXML) {
+		return nil, false
+	}
+	if existing.format == formatXML {
+		return plainPatchMode.mergeXMLResourceBytes(existing.data, patch)
+	}
+	baseMap, ok := unmarshalJSONObjectPreserveNumbers(existing.data)
 	if !ok {
 		return nil, false
 	}
@@ -1013,8 +1019,7 @@ func mergeJSONPatch(base, patch []byte) ([]byte, bool) {
 	if !ok {
 		return nil, false
 	}
-	maps.Copy(baseMap, patchMap)
-	out, err := json.Marshal(baseMap)
+	out, err := json.Marshal(plainPatchMode.deepMergeJSONValues(baseMap, patchMap))
 	if err != nil {
 		return nil, false
 	}

@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"net/http"
 	"net/url"
 	"reflect"
@@ -375,22 +374,6 @@ func parseRefJSONErrors(raw []byte) ([]restconftest.Error, error) {
 	return out, nil
 }
 
-func refValidateXMLPayload(raw []byte) bool {
-	if len(bytes.TrimSpace(raw)) == 0 {
-		return false
-	}
-	dec := xml.NewDecoder(bytes.NewReader(raw))
-	for {
-		tok, err := dec.Token()
-		if err != nil {
-			return false
-		}
-		if _, ok := tok.(xml.StartElement); ok {
-			return dec.Skip() == nil
-		}
-	}
-}
-
 func refValidateJSONPayload(raw []byte) bool {
 	if len(bytes.TrimSpace(raw)) == 0 || !utf8.Valid(raw) {
 		return false
@@ -459,6 +442,60 @@ func refNormalizeJSONNumbers(v any) (any, bool) {
 	}
 }
 
+// The query generator requests either complete resources or depth=2.
+// Array entries occupy the same depth as their list.
+func refDepthTwoJSON(raw []byte) []byte {
+	d := json.NewDecoder(bytes.NewReader(raw))
+	d.UseNumber()
+	var root any
+	if err := d.Decode(&root); err != nil {
+		return raw
+	}
+	root, ok := refNormalizeJSONNumbers(root)
+	if !ok {
+		return raw
+	}
+	changed := false
+	var visit func(any, int)
+	visit = func(v any, depth int) {
+		switch node := v.(type) {
+		case map[string]any:
+			if depth == 2 && len(node) != 0 {
+				clear(node)
+				changed = true
+			}
+			for _, child := range node {
+				visit(child, depth+1)
+			}
+		case []any:
+			for _, entry := range node {
+				visit(entry, depth)
+			}
+		}
+	}
+	visit(root, 1)
+	if !changed {
+		return raw
+	}
+	out, err := json.Marshal(root)
+	if err != nil {
+		return raw
+	}
+	return out
+}
+
+func refMergeObjects(base, patch map[string]any) {
+	for k, v := range patch {
+		prev, prevObj := base[k].(map[string]any)
+		next, nextObj := v.(map[string]any)
+		if prevObj && nextObj {
+			refMergeObjects(prev, next)
+		} else {
+			base[k] = v
+		}
+	}
+}
+
 func refJSONMergePatch(existing, patch []byte) ([]byte, bool) {
 	decodeObj := func(b []byte) (map[string]any, bool) {
 		dec := json.NewDecoder(bytes.NewReader(b))
@@ -489,10 +526,8 @@ func refJSONMergePatch(existing, patch []byte) ([]byte, bool) {
 	if !ok {
 		return nil, false
 	}
-	merged := make(map[string]any, len(baseObj)+len(patchObj))
-	maps.Copy(merged, baseObj)
-	maps.Copy(merged, patchObj)
-	out, err := json.Marshal(merged)
+	refMergeObjects(baseObj, patchObj)
+	out, err := json.Marshal(baseObj)
 	if err != nil {
 		return nil, false
 	}
@@ -641,6 +676,7 @@ func refWeakETagMatch(header, current string) bool {
 }
 
 type refResourceEntry struct {
+	mergedXML *refXMLNode
 	payload   []byte
 	mediaType string
 	etag      string
@@ -681,15 +717,12 @@ func newRefOracle(rootPath string) *refOracle {
 	}
 }
 
-func (o *refOracle) putEntry(ds restconftest.Datastore, key string, data []byte, media string) string {
+func (o *refOracle) putEntry(ds restconftest.Datastore, key string, entry refResourceEntry) string {
 	o.etagSeq++
-	etag := fmt.Sprintf(`"%d"`, o.etagSeq)
-	o.store[ds][strings.Trim(key, "/")] = refResourceEntry{
-		payload:   bytes.Clone(data),
-		mediaType: media,
-		etag:      etag,
-	}
-	return etag
+	entry.etag = fmt.Sprintf(`"%d"`, o.etagSeq)
+	entry.payload = bytes.Clone(entry.payload)
+	o.store[ds][strings.Trim(key, "/")] = entry
+	return entry.etag
 }
 
 func (o *refOracle) seedResource(ds restconftest.Datastore, key string, data []byte) string {
@@ -697,10 +730,11 @@ func (o *refOracle) seedResource(ds restconftest.Datastore, key string, data []b
 	if trimmed := bytes.TrimSpace(data); len(trimmed) > 0 && trimmed[0] == '<' {
 		media = restconftest.MediaTypeXML
 	}
-	return o.putEntry(ds, key, data, media)
+	return o.putEntry(ds, key, refResourceEntry{payload: data, mediaType: media})
 }
 
 type refOutcome struct {
+	mergedXML       *refXMLNode
 	status          int
 	contentType     string
 	allow           string
@@ -881,8 +915,10 @@ func (o *refOracle) step(method, path, rawQuery string, hdr http.Header, body []
 		return errResp(http.StatusNotFound, outMedia, "invalid-value", "unknown RESTCONF resource")
 	}
 
+	var depthTwo bool
 	if rawQuery != "" {
 		q, err := url.ParseQuery(rawQuery)
+		depthTwo = q.Get("depth") == "2"
 		if err != nil {
 			return errResp(http.StatusBadRequest, outMedia, "invalid-value", "malformed query string")
 		}
@@ -943,6 +979,18 @@ func (o *refOracle) step(method, path, rawQuery string, hdr http.Header, body []
 		}
 		if method == "GET" {
 			res.body = bytes.Clone(existing.payload)
+			res.mergedXML = existing.mergedXML
+			if depthTwo {
+				if existing.mediaType == restconftest.MediaTypeXML {
+					tree := existing.mergedXML
+					if tree == nil {
+						tree = refParseXML(existing.payload)
+					}
+					res.mergedXML = tree.depthTwo()
+				} else {
+					res.body = refDepthTwoJSON(res.body)
+				}
+			}
 		}
 		return res
 
@@ -970,7 +1018,7 @@ func (o *refOracle) step(method, path, rawQuery string, hdr http.Header, body []
 		}
 		ct = strings.ToLower(ct)
 		if ct == restconftest.MediaTypeXML || ct == "application/xml" || ct == "text/xml" {
-			return restconftest.MediaTypeXML, refValidateXMLPayload(body)
+			return restconftest.MediaTypeXML, refParseXML(body) != nil
 		}
 		return restconftest.MediaTypeJSON, refValidateJSONPayload(body)
 	}
@@ -991,7 +1039,7 @@ func (o *refOracle) step(method, path, rawQuery string, hdr http.Header, body []
 		if !ok {
 			return errResp(http.StatusBadRequest, outMedia, "malformed-message", "invalid request payload")
 		}
-		etag := o.putEntry(ds, resKey, body, bodyMedia)
+		etag := o.putEntry(ds, resKey, refResourceEntry{payload: body, mediaType: bodyMedia})
 		return refOutcome{
 			status:   http.StatusCreated,
 			location: path,
@@ -1007,7 +1055,7 @@ func (o *refOracle) step(method, path, rawQuery string, hdr http.Header, body []
 		if exists {
 			status = http.StatusNoContent
 		}
-		etag := o.putEntry(ds, resKey, body, bodyMedia)
+		etag := o.putEntry(ds, resKey, refResourceEntry{payload: body, mediaType: bodyMedia})
 		return refOutcome{
 			status: status,
 			etag:   etag,
@@ -1017,11 +1065,27 @@ func (o *refOracle) step(method, path, rawQuery string, hdr http.Header, body []
 		if !exists {
 			return errResp(http.StatusNotFound, outMedia, "data-missing", "resource not found")
 		}
-		merged, ok := refJSONMergePatch(existing.payload, body)
-		if !ok {
-			return errResp(http.StatusBadRequest, outMedia, "malformed-message", "PATCH requires valid JSON objects")
+		media, valid := validatePayload()
+		merged := refResourceEntry{mediaType: media}
+		if valid && media == existing.mediaType {
+			if media == restconftest.MediaTypeXML {
+				base := existing.mergedXML
+				if base == nil {
+					base = refParseXML(existing.payload)
+				}
+				patch := refParseXML(body)
+				if base != nil && base.XMLName == patch.XMLName {
+					base.merge(*patch)
+					merged.mergedXML = base
+				}
+			} else {
+				merged.payload, _ = refJSONMergePatch(existing.payload, body)
+			}
 		}
-		etag := o.putEntry(ds, resKey, merged, restconftest.MediaTypeJSON)
+		if merged.payload == nil && merged.mergedXML == nil {
+			return errResp(http.StatusBadRequest, outMedia, "malformed-message", "PATCH requires matching JSON objects or XML resources")
+		}
+		etag := o.putEntry(ds, resKey, merged)
 		return refOutcome{
 			status: http.StatusNoContent,
 			etag:   etag,
@@ -1061,6 +1125,37 @@ func (c *restconfFuzzCursor) take(n int) []byte {
 }
 
 func FuzzRestconfDifferentialOracle(f *testing.F) {
+	// Seed PUT/PATCH pairs on the same resource. Payload kind 7 supplies
+	// literal bytes instead of selecting a generated document.
+	pair := func(media, put, patch byte, base, delta string) {
+		data := []byte{0, 0, 0}
+		for i, kind := range []byte{put, patch} {
+			data = append(data, 1, byte(4+i), 4, 0, 0, 1, 0, 0, 0, 0, media, kind)
+			if kind == 7 {
+				raw := []string{base, delta}[i]
+				data = append(data, byte(len(raw)))
+				data = append(data, raw...)
+			}
+		}
+		// Read the merged resource at full depth and with depth=2.
+		for _, query := range []byte{0, 5} {
+			data = append(data, 1, 0, 4, 0, query, 0, 0, 0, 0)
+		}
+		f.Add(data)
+	}
+	pair(0, 0, 1, "", "")
+	// A rejected array PATCH leaves the PUT's number spelling intact for GET.
+	// Only a depth query that prunes a child should re-encode the numbers.
+	pair(0, 7, 2, `{"n":1.0,"id":18446744073709551615,"nested":{"x":1}}`, "")
+	pair(0, 7, 2, `{"n":1.0,"id":18446744073709551615}`, "")
+	pair(2, 3, 3, "", "")
+	pair(2, 7, 7, "<a/>", "<a/>")
+	pair(2, 7, 7, `<a xmlns="u"><b>1</b><b>2</b></a>`, `<a xmlns="u"><s:b xmlns:s="u">2</s:b><b>3</b></a>`)
+	pair(2, 7, 7, `<a xmlns="u"/>`, `<x:a xmlns:x="u" xmlns:e="ext"><e:b xmlns="inner" e:id="7"><c>1</c></e:b></x:a>`)
+	pair(2, 7, 7, "<a><b>1</b><c>2</c></a>", "<a><b>3</b></a>")
+	pair(2, 7, 7, `<interface xmlns="urn:example:if"><step>9</step></interface>`, `<interface xmlns="urn:example:if"/>`)
+	pair(2, 3, 7, "", `<interface xmlns="urn:example:if"><step>1</step></interface>x`)
+	pair(2, 7, 7, "<a/>trailing", "<a/>")
 	f.Add([]byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15})
 	f.Add([]byte("restconf-crud-json-xml-preconditions-seed-alpha"))
 	f.Add([]byte{0xFF, 0x00, 0x7F, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99})
@@ -1270,13 +1365,17 @@ func FuzzRestconfDifferentialOracle(f *testing.F) {
 				}
 				switch cur.pick(8) {
 				case 0:
-					reqBody = []byte(fmt.Sprintf(`{"name":"eth0","step":%d,"enabled":true}`, step))
+					reqBody = fmt.Appendf(nil, `{"name":"eth0","step":%d,"config":{"enabled":true,"mtu":1500}}`, step)
 				case 1:
-					reqBody = []byte(fmt.Sprintf(`{"mtu":%d}`, 1400+step))
+					reqBody = fmt.Appendf(nil, `{"config":{"mtu":%d}}`, 1400+step)
 				case 2:
 					reqBody = []byte(`[1,2,3]`)
 				case 3:
-					reqBody = []byte(fmt.Sprintf(`<interface xmlns="urn:example:if"><name>eth0</name><step>%d</step></interface>`, step))
+					if method == "PATCH" {
+						reqBody = fmt.Appendf(nil, `<interface xmlns="urn:example:if"><step>%d</step></interface>`, step)
+					} else {
+						reqBody = fmt.Appendf(nil, `<interface xmlns="urn:example:if"><name>eth0</name><step>%d</step></interface>`, step)
+					}
 				case 4:
 					reqBody = []byte(`{"broken":`)
 				case 5:
@@ -1284,7 +1383,7 @@ func FuzzRestconfDifferentialOracle(f *testing.F) {
 				case 6:
 					reqBody = nil
 				default:
-					reqBody = cur.take(cur.pick(24))
+					reqBody = cur.take(cur.pick(128))
 				}
 			}
 
@@ -1384,8 +1483,8 @@ func FuzzRestconfDifferentialOracle(f *testing.F) {
 						t.Fatalf("step %d JSON empty /data = %q, want {}", step, gotBody)
 					}
 				default:
-					if !bytes.Equal(gotBody, want.body) {
-						t.Fatalf("step %d %s %s body = %q, want %q", step, method, fullURL, gotBody, want.body)
+					if err := refCheckBody(gotBody, want.body, want.mergedXML); err != nil {
+						t.Fatalf("step %d %s %s: %v", step, method, fullURL, err)
 					}
 				}
 			}
@@ -1397,8 +1496,10 @@ func FuzzRestconfDifferentialOracle(f *testing.F) {
 					if gotOK != wantOK {
 						t.Fatalf("step %d datastore %s key %q exists=%v, want %v", step, ds, rk, gotOK, wantOK)
 					}
-					if gotOK && !bytes.Equal(gotRes, wantEntry.payload) {
-						t.Fatalf("step %d datastore %s key %q data=%q, want %q", step, ds, rk, gotRes, wantEntry.payload)
+					if gotOK {
+						if err := refCheckBody(gotRes, wantEntry.payload, wantEntry.mergedXML); err != nil {
+							t.Fatalf("step %d datastore %s key %q: %v", step, ds, rk, err)
+						}
 					}
 				}
 			}

@@ -13,11 +13,14 @@
 //   - Discovery: GET /.well-known/host-meta (RFC 8040 §3.1 XRD),
 //     GET {root}/yang-library-version (RFC 8525), and stream discovery at
 //     GET {root}/data/ietf-restconf-monitoring:restconf-state/streams.
-//   - Unified datastore: GET, HEAD, OPTIONS, POST, PUT, PATCH (JSON merge
-//     patch and RFC 8072 YANG Patch in JSON/XML), and DELETE under {root}/data
-//     and {root}/data/{path}. Whole-resource YANG Patch edits support both JSON
-//     and XML stored resources; sub-resource YANG Patch target offsets operate
-//     on JSON-encoded stored resources.
+//   - Unified datastore: GET, HEAD, OPTIONS, POST, PUT, PATCH, and DELETE
+//     under {root}/data and {root}/data/{path}.
+//   - Plain PATCH uses the stored encoding. JSON objects merge recursively
+//     by exact member name and arrays are replaced. XML roots must match by
+//     namespace URI and local name. XML siblings merge by qualified name,
+//     without YANG schema or list-key resolution.
+//   - RFC 8072 YANG Patch in JSON/XML supports whole-resource edits for
+//     both encodings. Sub-resource targets operate on stored JSON resources.
 //   - Query parameters (RFC 8040 §4.8): content (config, nonconfig, all),
 //     depth (1..65535 or unbounded), and fields filtering on JSON and XML.
 //   - Event notifications (RFC 8040 §6.2–§6.4): Server-Sent Events (SSE) at

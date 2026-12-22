@@ -597,6 +597,8 @@ func parseXMLTree(raw []byte) (*xmlTreeNode, bool) {
 		case xml.CharData:
 			if len(stack) > 0 {
 				stack[len(stack)-1].textBuf.Write(t)
+			} else if len(bytes.TrimSpace(t)) != 0 {
+				return nil, false
 			}
 		}
 	}
@@ -608,68 +610,111 @@ func encodeXMLTree(root *xmlTreeNode) []byte {
 	return buf.Bytes()
 }
 
-func writeXMLTreeNode(buf *bytes.Buffer, n *xmlTreeNode, inheritedDefaultNS string, inheritedPrefixes map[string]string) {
+// Prefixes are scoped by their spelling, so a child can shadow a binding
+// without changing how its siblings are written.
+type xmlPrefixes map[string]string
+
+func (p xmlPrefixes) lookup(uri string) string {
+	if uri == xmlBuiltinNS {
+		return "xml"
+	}
+	var best string
+	for prefix, ns := range p {
+		if ns == uri && (best == "" || prefix < best) {
+			best = prefix
+		}
+	}
+	return best
+}
+
+func writeXMLAttr(buf *bytes.Buffer, name, value string) {
+	buf.WriteByte(' ')
+	buf.WriteString(name)
+	buf.WriteString(`="`)
+	_ = xml.EscapeText(buf, []byte(value))
+	buf.WriteByte('"')
+}
+
+func writeXMLTreeNode(buf *bytes.Buffer, n *xmlTreeNode, inheritedDefaultNS string, inheritedPrefixes xmlPrefixes) {
 	prefixes := inheritedPrefixes
 	copiedPrefixes := false
-	hasExplicitDefaultXMLNS := false
-	curDefaultNS := inheritedDefaultNS
+	bind := func(prefix, uri string) {
+		if !copiedPrefixes {
+			prefixes = make(xmlPrefixes, len(inheritedPrefixes)+1)
+			maps.Copy(prefixes, inheritedPrefixes)
+			copiedPrefixes = true
+		}
+		prefixes[prefix] = uri
+	}
 
+	curDefaultNS := inheritedDefaultNS
+	explicitDefault := false
 	for _, a := range n.start.Attr {
 		if a.Name.Space == "" && a.Name.Local == "xmlns" {
-			hasExplicitDefaultXMLNS = true
+			explicitDefault = true
 			curDefaultNS = a.Value
-		} else if a.Name.Space == "xmlns" && a.Name.Local != "" {
-			if !copiedPrefixes {
-				next := make(map[string]string, len(inheritedPrefixes)+2)
-				maps.Copy(next, inheritedPrefixes)
-				prefixes = next
-				copiedPrefixes = true
+		} else if a.Name.Space == "xmlns" {
+			bind(a.Name.Local, a.Value)
+		}
+	}
+
+	// A subtree moved by PATCH may have inherited bindings from ancestors
+	// that are no longer present. Declare any missing prefixes locally.
+	var generated []string
+	nextPrefix := 1
+	newPrefix := func(uri string) string {
+		for {
+			prefix := "ns" + strconv.Itoa(nextPrefix)
+			nextPrefix++
+			if _, taken := prefixes[prefix]; !taken {
+				bind(prefix, uri)
+				generated = append(generated, prefix)
+				return prefix
 			}
-			prefixes[a.Value] = a.Name.Local
 		}
 	}
 
 	tagName := n.start.Name.Local
-	needDefaultXMLNS := false
-	if n.start.Name.Space != "" && n.start.Name.Space != curDefaultNS {
-		if pfx, ok := prefixes[n.start.Name.Space]; ok && pfx != "" {
-			tagName = pfx + ":" + n.start.Name.Local
-		} else if !hasExplicitDefaultXMLNS {
-			needDefaultXMLNS = true
-			curDefaultNS = n.start.Name.Space
+	needDefault := false
+	if ns := n.start.Name.Space; ns != curDefaultNS {
+		prefix := prefixes.lookup(ns)
+		switch {
+		case ns != "" && prefix != "":
+			tagName = prefix + ":" + tagName
+		case !explicitDefault:
+			// This includes xmlns="" for unqualified children.
+			needDefault = true
+			curDefaultNS = ns
+		default:
+			tagName = newPrefix(ns) + ":" + tagName
 		}
 	}
 
 	buf.WriteByte('<')
 	buf.WriteString(tagName)
 	for _, a := range n.start.Attr {
-		buf.WriteByte(' ')
-		switch {
-		case a.Name.Space == "" && a.Name.Local == "xmlns":
-			buf.WriteString("xmlns")
-		case a.Name.Space == "xmlns":
-			buf.WriteString("xmlns:")
-			buf.WriteString(a.Name.Local)
-		case a.Name.Space == "xml" || a.Name.Space == xmlBuiltinNS:
-			buf.WriteString("xml:")
-			buf.WriteString(a.Name.Local)
-		case a.Name.Space != "":
-			if pfx, ok := prefixes[a.Name.Space]; ok && pfx != "" {
-				buf.WriteString(pfx)
-				buf.WriteByte(':')
-			}
-			buf.WriteString(a.Name.Local)
+		name := a.Name.Local
+		switch a.Name.Space {
+		case "":
+		case "xmlns":
+			name = "xmlns:" + name
+		case xmlBuiltinNS:
+			name = "xml:" + name
 		default:
-			buf.WriteString(a.Name.Local)
+			// Default namespaces never apply to attributes.
+			prefix := prefixes.lookup(a.Name.Space)
+			if prefix == "" {
+				prefix = newPrefix(a.Name.Space)
+			}
+			name = prefix + ":" + name
 		}
-		buf.WriteString(`="`)
-		_ = xml.EscapeText(buf, []byte(a.Value))
-		buf.WriteByte('"')
+		writeXMLAttr(buf, name, a.Value)
 	}
-	if needDefaultXMLNS {
-		buf.WriteString(` xmlns="`)
-		_ = xml.EscapeText(buf, []byte(n.start.Name.Space))
-		buf.WriteByte('"')
+	if needDefault {
+		writeXMLAttr(buf, "xmlns", curDefaultNS)
+	}
+	for _, prefix := range generated {
+		writeXMLAttr(buf, "xmlns:"+prefix, prefixes[prefix])
 	}
 	buf.WriteByte('>')
 	if len(n.children) > 0 {

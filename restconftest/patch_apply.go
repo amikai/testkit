@@ -3,6 +3,7 @@ package restconftest
 import (
 	"bytes"
 	"encoding/json"
+	"encoding/xml"
 	"fmt"
 	"maps"
 	"net/url"
@@ -381,7 +382,7 @@ func applyWholeResourceEdit(
 
 		// Existing resource is XML.
 		if len(ed.RawXML) > 0 {
-			mergedXML, ok := mergeXMLResourceBytes(cur.data, ed.RawXML)
+			mergedXML, ok := yangPatchMode.mergeXMLResourceBytes(cur.data, ed.RawXML)
 			if !ok {
 				mergedXML = bytes.Clone(ed.RawXML)
 			}
@@ -463,7 +464,7 @@ func mergeWholeJSONResource(curRaw []byte, key string, editVal any) ([]byte, boo
 		if !ok {
 			return nil, false
 		}
-		mergedInner := deepMergeJSONValues(curInnerMap, patchMap)
+		mergedInner := yangPatchMode.deepMergeJSONValues(curInnerMap, patchMap)
 		var outVal any
 		if isList {
 			outVal = map[string]any{wrapKey: []any{mergedInner}}
@@ -478,21 +479,31 @@ func mergeWholeJSONResource(curRaw []byte, key string, editVal any) ([]byte, boo
 	if !ok {
 		return nil, false
 	}
-	merged := deepMergeJSONValues(curMap, patchMap)
+	merged := yangPatchMode.deepMergeJSONValues(curMap, patchMap)
 	b, err := json.Marshal(merged)
 	return b, err == nil
 }
 
-func mergeXMLResourceBytes(baseRaw, patchRaw []byte) ([]byte, bool) {
+// Plain PATCH matches exact JSON keys and XML qualified names. YANG Patch
+// edits retain local-name matching for values inside the edit envelope.
+type patchMode uint8
+
+const (
+	plainPatchMode patchMode = iota
+	yangPatchMode
+)
+
+func (mode patchMode) mergeXMLResourceBytes(baseRaw, patchRaw []byte) ([]byte, bool) {
 	baseRoot, ok1 := parseXMLTree(baseRaw)
 	patchRoot, ok2 := parseXMLTree(patchRaw)
 	if !ok1 || !ok2 {
 		return nil, false
 	}
-	if baseRoot.start.Name.Local != patchRoot.start.Name.Local {
+	if baseRoot.start.Name.Local != patchRoot.start.Name.Local ||
+		(mode == plainPatchMode && baseRoot.start.Name.Space != patchRoot.start.Name.Space) {
 		return nil, false
 	}
-	mergeXMLTreeNodes(baseRoot, patchRoot)
+	mode.mergeXMLTreeNodes(baseRoot, patchRoot)
 	return encodeXMLTree(baseRoot), true
 }
 
@@ -500,51 +511,75 @@ func xmlNamespaceCompatible(a, b string) bool {
 	return a == "" || b == "" || a == b
 }
 
-func mergeXMLTreeNodes(dst, src *xmlTreeNode) {
+func (mode patchMode) mergeXMLTreeNodes(dst, src *xmlTreeNode) {
 	if len(src.children) == 0 {
+		// An empty container in a plain patch has no children to update.
+		if mode == plainPatchMode && len(dst.children) > 0 && strings.TrimSpace(src.text) == "" {
+			return
+		}
 		dst.children = nil
 		dst.text = src.text
 		return
 	}
 	dst.text = ""
 
-	srcCounts := make(map[string]int, len(src.children))
+	countKey := func(name xml.Name) xml.Name {
+		if mode == yangPatchMode {
+			name.Space = ""
+		}
+		return name
+	}
+	srcCounts := make(map[xml.Name]int, len(src.children))
 	for _, sch := range src.children {
-		srcCounts[sch.start.Name.Local]++
+		srcCounts[countKey(sch.start.Name)]++
 	}
 
 	for _, sch := range src.children {
 		matched := -1
 		dstCount := 0
 		for i, dch := range dst.children {
-			if dch.start.Name.Local == sch.start.Name.Local &&
-				xmlNamespaceCompatible(dch.start.Name.Space, sch.start.Name.Space) {
+			d, s := dch.start.Name, sch.start.Name
+			if d == s || (mode == yangPatchMode && d.Local == s.Local && xmlNamespaceCompatible(d.Space, s.Space)) {
 				matched = i
 				dstCount++
 			}
 		}
-		if srcCounts[sch.start.Name.Local] == 1 && dstCount == 1 {
-			mergeXMLTreeNodes(dst.children[matched], sch)
+		if srcCounts[countKey(sch.start.Name)] == 1 && dstCount == 1 {
+			mode.mergeXMLTreeNodes(dst.children[matched], sch)
 			continue
 		}
 		// Multi-element list / leaf-list siblings: preserve existing siblings and
 		// append distinct elements rather than overwriting the first sibling.
-		schEncoded := encodeXMLTree(sch)
-		duplicate := false
-		for _, dch := range dst.children {
-			if dch.start.Name.Local == sch.start.Name.Local &&
-				bytes.Equal(encodeXMLTree(dch), schEncoded) {
-				duplicate = true
-				break
-			}
-		}
-		if !duplicate {
+		if !slices.ContainsFunc(dst.children, func(child *xmlTreeNode) bool {
+			return equalXMLValue(child, sch)
+		}) {
 			dst.children = append(dst.children, sch)
 		}
 	}
 }
 
-func deepMergeJSONValues(dst, src any) any {
+// Prefix declarations can move or change spelling when a subtree is
+// reparented. Compare expanded element and attribute names instead.
+func equalXMLValue(a, b *xmlTreeNode) bool {
+	if a.start.Name != b.start.Name || len(a.children) != len(b.children) {
+		return false
+	}
+	if len(a.children) == 0 && a.text != b.text {
+		return false
+	}
+	attrs := func(n *xmlTreeNode) map[xml.Name]string {
+		values := make(map[xml.Name]string)
+		for _, attr := range n.start.Attr {
+			if attr.Name.Space != "xmlns" && attr.Name != (xml.Name{Local: "xmlns"}) {
+				values[attr.Name] = attr.Value
+			}
+		}
+		return values
+	}
+	return maps.Equal(attrs(a), attrs(b)) && slices.EqualFunc(a.children, b.children, equalXMLValue)
+}
+
+func (mode patchMode) deepMergeJSONValues(dst, src any) any {
 	dstMap, dstOK := dst.(map[string]any)
 	srcMap, srcOK := src.(map[string]any)
 	if !dstOK || !srcOK {
@@ -553,11 +588,13 @@ func deepMergeJSONValues(dst, src any) any {
 	out := make(map[string]any, len(dstMap)+len(srcMap))
 	maps.Copy(out, dstMap)
 	for k, sv := range srcMap {
-		if existingKey, dv, found := lookupObjectKey(out, k); found {
-			out[existingKey] = deepMergeJSONValues(dv, sv)
-		} else {
-			out[k] = sv
+		dv, found := out[k]
+		if !found && mode == yangPatchMode {
+			if key, value, ok := lookupObjectKey(out, k); ok {
+				k, dv = key, value
+			}
 		}
+		out[k] = mode.deepMergeJSONValues(dv, sv)
 	}
 	return out
 }
@@ -791,7 +828,7 @@ func applyObjectMemberEdit(parent map[string]any, memberName string, ed yangPatc
 
 	case "merge":
 		if exists {
-			parent[actualKey] = deepMergeJSONValues(existingVal, val)
+			parent[actualKey] = yangPatchMode.deepMergeJSONValues(existingVal, val)
 		} else {
 			parent[actualKey] = val
 		}
@@ -876,7 +913,7 @@ func applyListEntryEdit(
 
 	case "merge":
 		if idx >= 0 {
-			arr[idx] = deepMergeJSONValues(arr[idx], val)
+			arr[idx] = yangPatchMode.deepMergeJSONValues(arr[idx], val)
 			parent[actualKey] = arr
 		} else {
 			parent[actualKey] = append(arr, val)
