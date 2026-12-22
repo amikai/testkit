@@ -2,27 +2,31 @@ package radiustest
 
 import (
 	"bytes"
+	"crypto/tls"
 	"fmt"
 	"math"
 	"net/netip"
 	"time"
+
+	"github.com/amikai/testkit/internal/tlstest"
 )
 
 // RecordedRequest captures a verified RADIUS request handled by [Server] over
 // UDP, TCP, or RadSec TLS. Malformed frames and packets failing authenticator
 // checks increment [Server.RequestCount] without producing a RecordedRequest.
 type RecordedRequest struct {
-	Seq           int            // 1-based monotonic sequence matching [Exchange.Seq]
-	ReceivedAt    time.Time      // UTC arrival time recorded by the server
-	RemoteAddr    netip.AddrPort // unmapped client address and port
-	Network       string         // "udp", "tcp", or "tls"
-	Packet        Packet         // decoded RADIUS request (deep-copied Attributes)
-	Raw           []byte         // full received RADIUS packet bytes
-	AuthMethod    AuthMethod     // detected authentication method for Access-Request
-	UserName      string         // User-Name attribute value, if present
-	Authenticated bool           // true if credentials matched a registered user
-	ResponseCode  Code           // final reply code (0 if Dropped or unparseable SendRaw)
-	Dropped       bool           // true if [Exchange.Drop] suppressed the reply
+	Seq           int                  // 1-based monotonic sequence matching [Exchange.Seq]
+	ReceivedAt    time.Time            // UTC arrival time recorded by the server
+	RemoteAddr    netip.AddrPort       // unmapped client address and port
+	Network       string               // "udp", "tcp", or "tls"
+	TLS           *tls.ConnectionState // non-nil when Network is "tls"
+	Packet        Packet               // decoded RADIUS request (deep-copied Attributes)
+	Raw           []byte               // full received RADIUS packet bytes
+	AuthMethod    AuthMethod           // detected authentication method for Access-Request
+	UserName      string               // User-Name attribute value, if present
+	Authenticated bool                 // true if credentials matched a registered user
+	ResponseCode  Code                 // final reply code (0 if Dropped or unparseable SendRaw)
+	Dropped       bool                 // true if [Exchange.Drop] suppressed the reply
 }
 
 func clonePacket(p Packet) Packet {
@@ -31,6 +35,7 @@ func clonePacket(p Packet) Packet {
 }
 
 func cloneRecordedRequest(r RecordedRequest) RecordedRequest {
+	r.TLS = tlstest.CloneConnectionState(r.TLS)
 	r.Packet = clonePacket(r.Packet)
 	r.Raw = bytes.Clone(r.Raw)
 	return r
@@ -43,6 +48,7 @@ type radiusOrigRequest struct {
 	receivedAt    time.Time
 	remoteAddr    netip.AddrPort
 	network       string
+	tls           *tls.ConnectionState
 	packet        Packet
 	raw           []byte
 	authMethod    AuthMethod
@@ -98,6 +104,7 @@ func finishRecordedRadiusRequest(orig radiusOrigRequest, ex *Exchange) RecordedR
 		ReceivedAt:    recvAt,
 		RemoteAddr:    orig.remoteAddr,
 		Network:       orig.network,
+		TLS:           orig.tls,
 		Packet:        orig.packet,
 		Raw:           orig.raw,
 		AuthMethod:    orig.authMethod,

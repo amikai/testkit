@@ -14,6 +14,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/amikai/testkit/internal/tlstest"
 )
 
 type exchangeAction uint8
@@ -35,15 +37,16 @@ type user struct {
 // Hooks run concurrently across per-packet goroutines. Do not block, do not
 // call [Server.Close], and do not retain [*Exchange] after the hook returns.
 type Exchange struct {
-	Seq           int            // 1-based packet sequence (counts discarded packets)
-	RemoteAddr    netip.AddrPort // unmapped client address and port
-	Network       string         // transport network ("udp", "tcp", or "tls")
-	Request       Packet         // decoded RADIUS request
-	RequestRaw    []byte         // fresh copy of the full received packet
-	AuthMethod    AuthMethod     // detected authentication method for Access-Request
-	UserName      string         // User-Name attribute value, if present
-	Password      string         // decrypted PAP password; empty for other methods or on decrypt error
-	Authenticated bool           // true if credentials matched a registered user
+	Seq           int                  // 1-based packet sequence (counts discarded packets)
+	RemoteAddr    netip.AddrPort       // unmapped client address and port
+	Network       string               // transport network ("udp", "tcp", or "tls")
+	TLS           *tls.ConnectionState // non-nil when Network is "tls"
+	Request       Packet               // decoded RADIUS request
+	RequestRaw    []byte               // fresh copy of the full received packet
+	AuthMethod    AuthMethod           // detected authentication method for Access-Request
+	UserName      string               // User-Name attribute value, if present
+	Password      string               // decrypted PAP password; empty for other methods or on decrypt error
+	Authenticated bool                 // true if credentials matched a registered user
 
 	// Response is pre-filled with the default reply (Access-Accept, Access-Reject,
 	// Accounting-Response, Disconnect-ACK, or CoA-ACK) including echoed
@@ -174,10 +177,10 @@ func (e *Exchange) setResponse(code Code, attrs []Attribute) {
 // RFC 2866 / RFC 5176), TCP (RFC 6613), and RadSec TLS (RFC 6614).
 //
 // [NewServer], [NewTestServer], [NewTCPServer], [NewTestTCPServer],
-// [NewTLSServer], [NewTestTLSServer], and [Server.Start] with nil [Server.Conn]
-// and [Server.Listener] bind real OS sockets and must not be used inside a
-// [testing/synctest] bubble. See the package documentation for use inside a
-// bubble.
+// [NewTLSServer], [NewTestTLSServer], [NewMTLSServer], [NewTestMTLSServer], and
+// [Server.Start] with nil [Server.Conn] and [Server.Listener] bind real OS
+// sockets and must not be used inside a [testing/synctest] bubble. See the
+// package documentation for use inside a bubble.
 type Server struct {
 	// Addr is the dialable server address populated by [Server.Start]
 	// (read-only afterward). Unspecified addresses rewrite to 127.0.0.1:<port>
@@ -198,7 +201,12 @@ type Server struct {
 	// [Server.Start] defaults Secret to [DefaultRadSecSecret] ("radsec"). If
 	// Certificates, GetCertificate, and GetConfigForClient are all empty,
 	// [Server.Start] generates an ephemeral self-signed loopback certificate
-	// without mutating TLS.
+	// without mutating TLS. Independently, when ClientAuth verifies client
+	// certificates ([tls.VerifyClientCertIfGiven] or
+	// [tls.RequireAndVerifyClientCert]) and ClientCAs is nil, [Server.Start]
+	// generates an ephemeral client CA for [Server.IssueClientCert] (and
+	// populates a default client certificate on [Server.ClientTLSConfig] when
+	// the server certificate was also generated).
 	TLS *tls.Config
 
 	// Secret is the RADIUS shared secret. Must be non-empty before
@@ -220,7 +228,7 @@ type Server struct {
 	wg          sync.WaitGroup
 	streamLn    net.Listener
 	streamConns map[net.Conn]struct{}
-	certDER     []byte
+	pki         *tlstest.PKI
 	core        serverCore
 
 	reqCount atomic.Int64
@@ -289,6 +297,35 @@ func NewTestTLSServer(t testing.TB) *Server {
 	s := NewUnstartedServer(DefaultRadSecSecret)
 	s.t = t
 	s.TLS = &tls.Config{MinVersion: tls.VersionTLS12}
+	s.Start()
+	t.Cleanup(s.Close)
+	return s
+}
+
+// NewMTLSServer starts and returns a mutual-TLS RadSec (RFC 6614) [Server]
+// requiring and verifying client certificates against an ephemeral generated
+// client CA. Do not call inside a [testing/synctest] bubble.
+func NewMTLSServer() *Server {
+	s := NewUnstartedServer(DefaultRadSecSecret)
+	s.TLS = &tls.Config{
+		MinVersion: tls.VersionTLS12,
+		ClientAuth: tls.RequireAndVerifyClientCert,
+	}
+	s.Start()
+	return s
+}
+
+// NewTestMTLSServer starts a mutual-TLS RadSec (RFC 6614) [Server] bound to t
+// requiring and verifying client certificates.
+// Do not call inside a [testing/synctest] bubble.
+func NewTestMTLSServer(t testing.TB) *Server {
+	t.Helper()
+	s := NewUnstartedServer(DefaultRadSecSecret)
+	s.t = t
+	s.TLS = &tls.Config{
+		MinVersion: tls.VersionTLS12,
+		ClientAuth: tls.RequireAndVerifyClientCert,
+	}
 	s.Start()
 	t.Cleanup(s.Close)
 	return s
@@ -363,15 +400,11 @@ func (s *Server) Start() {
 			if cfg.MinVersion == 0 {
 				cfg.MinVersion = tls.VersionTLS12
 			}
-			if len(cfg.Certificates) == 0 && cfg.GetCertificate == nil && cfg.GetConfigForClient == nil {
-				tlsCert, leaf, err := generateLoopbackCert()
-				if err != nil {
-					panic(err)
-				}
-				cfg.Certificates = []tls.Certificate{tlsCert}
-				cfg.SessionTicketsDisabled = true
-				s.certDER = bytes.Clone(leaf.Raw)
+			pki, err := tlstest.SetupServer("radiustest", cfg)
+			if err != nil {
+				panic(err)
 			}
+			s.pki = pki
 			streamLn = tls.NewListener(s.Listener, cfg)
 		}
 		s.streamLn = streamLn
@@ -447,42 +480,42 @@ func (s *Server) Close() {
 // used.
 func (s *Server) Certificate() *x509.Certificate {
 	s.mu.Lock()
-	der := bytes.Clone(s.certDER)
+	pki := s.pki
 	s.mu.Unlock()
-	if len(der) == 0 {
-		return nil
-	}
-	cert, err := x509.ParseCertificate(der)
-	if err != nil {
-		return nil
-	}
-	return cert
+	return pki.Certificate()
 }
 
 // CertPool returns a fresh [*x509.CertPool] containing [Server.Certificate], or
 // nil if [Server.Certificate] returns nil.
 func (s *Server) CertPool() *x509.CertPool {
-	cert := s.Certificate()
-	if cert == nil {
-		return nil
-	}
-	pool := x509.NewCertPool()
-	pool.AddCert(cert)
-	return pool
+	s.mu.Lock()
+	pki := s.pki
+	s.mu.Unlock()
+	return pki.CertPool()
 }
 
 // ClientTLSConfig returns a fresh [*tls.Config] trusting the generated loopback
-// RadSec certificate, or nil if [Server.Certificate] returns nil.
+// RadSec certificate (and carrying a generated default client certificate when
+// mTLS was configured with generated ClientCAs), or nil if [Server.Certificate]
+// returns nil.
 func (s *Server) ClientTLSConfig() *tls.Config {
-	pool := s.CertPool()
-	if pool == nil {
-		return nil
-	}
-	return &tls.Config{
-		RootCAs:    pool,
-		ServerName: "localhost",
-		MinVersion: tls.VersionTLS12,
-	}
+	s.mu.Lock()
+	pki := s.pki
+	s.mu.Unlock()
+	return pki.ClientTLSConfig("localhost", tls.VersionTLS12)
+}
+
+// IssueClientCert mints a fresh client [tls.Certificate] with
+// Subject.CommonName set to commonName (which may be empty to test empty-CN
+// client certificates), signed by the server's generated client CA. Panics if
+// the server was not started with client certificate verification
+// ([tls.VerifyClientCertIfGiven] or [tls.RequireAndVerifyClientCert]) and
+// generated ClientCAs.
+func (s *Server) IssueClientCert(commonName string) tls.Certificate {
+	s.mu.Lock()
+	pki := s.pki
+	s.mu.Unlock()
+	return pki.IssueClientCert("radiustest", commonName)
 }
 
 // SetUser registers or replaces a user with password and optional Access-Accept

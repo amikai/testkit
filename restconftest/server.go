@@ -14,13 +14,16 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/amikai/testkit/internal/tlstest"
 )
 
 // Server is an in-process RESTCONF (RFC 8040 / RFC 8527) HTTP/HTTPS test double.
 //
-// [NewServer], [NewTestServer], [NewTLSServer], [NewTestTLSServer], and
-// [Server.Start] with a nil [Server.Listener] bind real OS sockets and must not
-// be used inside a [testing/synctest] bubble.
+// [NewServer], [NewTestServer], [NewTLSServer], [NewTestTLSServer],
+// [NewMTLSServer], [NewTestMTLSServer], and [Server.Start] with a nil
+// [Server.Listener] bind real OS sockets and must not be used inside a
+// [testing/synctest] bubble.
 type Server struct {
 	// URL is the base HTTP/HTTPS URL populated by [Server.Start] (e.g.
 	// "http://127.0.0.1:12345" or "https://127.0.0.1:12345").
@@ -35,7 +38,12 @@ type Server struct {
 
 	// TLS enables HTTPS when non-nil. If Certificates, GetCertificate, and
 	// GetConfigForClient are all empty, [Server.Start] generates an ephemeral
-	// self-signed loopback certificate without mutating TLS.
+	// self-signed loopback certificate without mutating TLS. Independently,
+	// when ClientAuth verifies client certificates
+	// ([tls.VerifyClientCertIfGiven] or [tls.RequireAndVerifyClientCert]) and
+	// ClientCAs is nil, [Server.Start] generates an ephemeral client CA for
+	// [Server.IssueClientCert] (and populates a default client certificate on
+	// [Server.ClientTLSConfig] when the server certificate was also generated).
 	TLS *tls.Config
 
 	// RootPath is the RESTCONF root path (defaults to "/restconf").
@@ -56,7 +64,7 @@ type Server struct {
 	httpSrv    *http.Server
 	conns      map[net.Conn]struct{}
 	transports []*http.Transport
-	certDER    []byte
+	pki        *tlstest.PKI
 	sseSubs    map[string]map[*sseSubscriber]struct{}
 
 	core serverCore
@@ -96,6 +104,28 @@ func NewTestTLSServer(t testing.TB) *Server {
 	s := NewUnstartedServer()
 	s.t = t
 	s.TLS = &tls.Config{}
+	s.Start()
+	t.Cleanup(s.Close)
+	return s
+}
+
+// NewMTLSServer starts and returns a mutual-TLS HTTPS RESTCONF [Server]
+// requiring and verifying client certificates against an ephemeral generated
+// client CA.
+func NewMTLSServer() *Server {
+	s := NewUnstartedServer()
+	s.TLS = &tls.Config{ClientAuth: tls.RequireAndVerifyClientCert}
+	s.Start()
+	return s
+}
+
+// NewTestMTLSServer starts a mutual-TLS HTTPS RESTCONF [Server] bound to t
+// requiring and verifying client certificates.
+func NewTestMTLSServer(t testing.TB) *Server {
+	t.Helper()
+	s := NewUnstartedServer()
+	s.t = t
+	s.TLS = &tls.Config{ClientAuth: tls.RequireAndVerifyClientCert}
 	s.Start()
 	t.Cleanup(s.Close)
 	return s
@@ -145,15 +175,11 @@ func (s *Server) Start() {
 	if s.TLS != nil {
 		scheme = "https"
 		cfg := s.TLS.Clone()
-		if len(cfg.Certificates) == 0 && cfg.GetCertificate == nil && cfg.GetConfigForClient == nil {
-			tlsCert, leaf, err := generateLoopbackCert()
-			if err != nil {
-				panic(err)
-			}
-			cfg.Certificates = []tls.Certificate{tlsCert}
-			cfg.SessionTicketsDisabled = true
-			s.certDER = bytes.Clone(leaf.Raw)
+		pki, err := tlstest.SetupServer("restconftest", cfg)
+		if err != nil {
+			panic(err)
 		}
+		s.pki = pki
 		ln = tls.NewListener(s.Listener, cfg)
 	}
 
@@ -232,31 +258,42 @@ func (s *Server) Close() {
 // nil if TLS is disabled or caller-supplied certificates are used.
 func (s *Server) Certificate() *x509.Certificate {
 	s.mu.Lock()
-	der := bytes.Clone(s.certDER)
+	pki := s.pki
 	s.mu.Unlock()
-	if len(der) == 0 {
-		return nil
-	}
-	cert, err := x509.ParseCertificate(der)
-	if err != nil {
-		return nil
-	}
-	return cert
+	return pki.Certificate()
 }
 
-// ClientTLSConfig returns a fresh [tls.Config] trusting the generated loopback
-// certificate, or nil if [Server.Certificate] returns nil.
+// CertPool returns a fresh [*x509.CertPool] containing [Server.Certificate], or
+// nil if [Server.Certificate] returns nil.
+func (s *Server) CertPool() *x509.CertPool {
+	s.mu.Lock()
+	pki := s.pki
+	s.mu.Unlock()
+	return pki.CertPool()
+}
+
+// ClientTLSConfig returns a fresh [*tls.Config] trusting the generated loopback
+// certificate (and carrying a generated default client certificate when mTLS
+// was configured with generated ClientCAs), or nil if [Server.Certificate]
+// returns nil.
 func (s *Server) ClientTLSConfig() *tls.Config {
-	cert := s.Certificate()
-	if cert == nil {
-		return nil
-	}
-	pool := x509.NewCertPool()
-	pool.AddCert(cert)
-	return &tls.Config{
-		RootCAs:    pool,
-		ServerName: "localhost",
-	}
+	s.mu.Lock()
+	pki := s.pki
+	s.mu.Unlock()
+	return pki.ClientTLSConfig("localhost", 0)
+}
+
+// IssueClientCert mints a fresh client [tls.Certificate] with
+// Subject.CommonName set to commonName (which may be empty to test empty-CN
+// client certificates), signed by the server's generated client CA. Panics if
+// the server was not started with client certificate verification
+// ([tls.VerifyClientCertIfGiven] or [tls.RequireAndVerifyClientCert]) and
+// generated ClientCAs.
+func (s *Server) IssueClientCert(commonName string) tls.Certificate {
+	s.mu.Lock()
+	pki := s.pki
+	s.mu.Unlock()
+	return pki.IssueClientCert("restconftest", commonName)
 }
 
 type contextDialer interface {
@@ -433,6 +470,27 @@ func (s *Server) SetToken(token string) {
 	s.mu.Unlock()
 }
 
+// SetClientCertUser registers an RFC 8040 §2.5 TLS client certificate identity
+// matched against Subject.CommonName of a verified client leaf certificate
+// (requiring non-empty VerifiedChains on the TLS connection). Panics if
+// commonName is empty.
+func (s *Server) SetClientCertUser(commonName string) {
+	if commonName == "" {
+		panic("restconftest: SetClientCertUser commonName must not be empty")
+	}
+	s.mu.Lock()
+	s.core.setClientCertUser(commonName)
+	s.mu.Unlock()
+}
+
+// DeleteClientCertUser removes commonName from TLS client certificate
+// authentication.
+func (s *Server) DeleteClientCertUser(commonName string) {
+	s.mu.Lock()
+	s.core.deleteClientCertUser(commonName)
+	s.mu.Unlock()
+}
+
 // SetDelay configures a fixed close-aware response delay.
 func (s *Server) SetDelay(d time.Duration) {
 	s.mu.Lock()
@@ -584,6 +642,7 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		Path:       r.URL.Path,
 		RawQuery:   r.URL.RawQuery,
 		RemoteAddr: r.RemoteAddr,
+		TLS:        r.TLS,
 		BaseURL:    s.URL,
 		Headers:    r.Header,
 		Body:       body,

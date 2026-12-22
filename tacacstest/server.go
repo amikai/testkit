@@ -1,7 +1,6 @@
 package tacacstest
 
 import (
-	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -15,6 +14,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/amikai/testkit/internal/tlstest"
 )
 
 // UserOption configures a user added via [Server.SetUser].
@@ -42,10 +43,11 @@ func WithPrivLevel(level uint8) UserOption {
 // Server is an in-process TACACS+ server supporting TCP (RFC 8907) and TLS
 // (RFC 9887).
 //
-// [NewServer], [NewTestServer], [NewTLSServer], [NewTestTLSServer], and
-// [Server.Start] with a nil [Server.Listener] bind real OS sockets and must not
-// be used inside a [testing/synctest] bubble. See the package documentation for
-// use inside a bubble.
+// [NewServer], [NewTestServer], [NewTLSServer], [NewTestTLSServer],
+// [NewMTLSServer], [NewTestMTLSServer], and [Server.Start] with a nil
+// [Server.Listener] bind real OS sockets and must not be used inside a
+// [testing/synctest] bubble. See the package documentation for use inside a
+// bubble.
 type Server struct {
 	// Addr is the dialable host:port populated by [Server.Start].
 	Addr string
@@ -59,7 +61,12 @@ type Server struct {
 	// TLS enables RFC 9887 TACACS+ over TLS on [Server.Listener] when non-nil.
 	// If Certificates, GetCertificate, and GetConfigForClient are all empty,
 	// [Server.Start] generates an ephemeral self-signed loopback certificate
-	// without mutating TLS.
+	// without mutating TLS. Independently, when ClientAuth verifies client
+	// certificates ([tls.VerifyClientCertIfGiven] or
+	// [tls.RequireAndVerifyClientCert]) and ClientCAs is nil, [Server.Start]
+	// generates an ephemeral client CA for [Server.IssueClientCert] (and
+	// populates a default client certificate on [Server.ClientTLSConfig] when
+	// the server certificate was also generated).
 	TLS *tls.Config
 
 	// AllowUnencrypted permits FlagUnencrypted packets on plain TCP connections.
@@ -86,7 +93,7 @@ type Server struct {
 	wg             sync.WaitGroup
 	streamLn       net.Listener
 	conns          map[net.Conn]struct{}
-	certDER        []byte
+	pki            *tlstest.PKI
 	users          map[string]userRecord
 	enablePassword string
 	hasEnablePass  bool
@@ -141,6 +148,36 @@ func NewTestTLSServer(t testing.TB) *Server {
 	return s
 }
 
+// NewMTLSServer starts and returns a mutual-TLS TACACS+ over TLS 1.3 [Server]
+// (RFC 9887) requiring and verifying client certificates against an ephemeral
+// generated client CA.
+func NewMTLSServer() *Server {
+	s := NewUnstartedServer()
+	s.TLS = &tls.Config{
+		MinVersion: tls.VersionTLS13,
+		ClientAuth: tls.RequireAndVerifyClientCert,
+	}
+	s.AllowUnencrypted = true
+	s.Start()
+	return s
+}
+
+// NewTestMTLSServer starts a mutual-TLS TACACS+ over TLS 1.3 [Server] (RFC 9887)
+// bound to t requiring and verifying client certificates.
+func NewTestMTLSServer(t testing.TB) *Server {
+	t.Helper()
+	s := NewUnstartedServer()
+	s.TLS = &tls.Config{
+		MinVersion: tls.VersionTLS13,
+		ClientAuth: tls.RequireAndVerifyClientCert,
+	}
+	s.AllowUnencrypted = true
+	s.t = t
+	s.Start()
+	t.Cleanup(s.Close)
+	return s
+}
+
 // NewUnstartedServer returns an unstarted [Server].
 func NewUnstartedServer() *Server {
 	return &Server{
@@ -187,15 +224,11 @@ func (s *Server) Start() {
 		} else if cfg.MinVersion < tls.VersionTLS13 {
 			panic("tacacstest: Server.TLS.MinVersion must be at least TLS 1.3 (RFC 9887)")
 		}
-		if len(cfg.Certificates) == 0 && cfg.GetCertificate == nil && cfg.GetConfigForClient == nil {
-			tlsCert, leaf, err := generateLoopbackCert()
-			if err != nil {
-				panic(err)
-			}
-			cfg.Certificates = []tls.Certificate{tlsCert}
-			cfg.SessionTicketsDisabled = true
-			s.certDER = bytes.Clone(leaf.Raw)
+		pki, err := tlstest.SetupServer("tacacstest", cfg)
+		if err != nil {
+			panic(err)
 		}
+		s.pki = pki
 		ln = tls.NewListener(s.Listener, cfg)
 	}
 	s.streamLn = ln
@@ -259,43 +292,42 @@ func (s *Server) Close() {
 // nil if TLS is disabled or caller-supplied certificates are used.
 func (s *Server) Certificate() *x509.Certificate {
 	s.mu.Lock()
-	der := bytes.Clone(s.certDER)
+	pki := s.pki
 	s.mu.Unlock()
-	if len(der) == 0 {
-		return nil
-	}
-	cert, err := x509.ParseCertificate(der)
-	if err != nil {
-		return nil
-	}
-	return cert
+	return pki.Certificate()
 }
 
-// CertPool returns a fresh [*x509.CertPool] trusting the generated loopback
-// certificate, or nil if [Server.Certificate] returns nil.
+// CertPool returns a fresh [*x509.CertPool] containing [Server.Certificate], or
+// nil if [Server.Certificate] returns nil.
 func (s *Server) CertPool() *x509.CertPool {
-	cert := s.Certificate()
-	if cert == nil {
-		return nil
-	}
-	pool := x509.NewCertPool()
-	pool.AddCert(cert)
-	return pool
+	s.mu.Lock()
+	pki := s.pki
+	s.mu.Unlock()
+	return pki.CertPool()
 }
 
 // ClientTLSConfig returns a fresh [*tls.Config] configured for RFC 9887 TLS 1.3
-// and trusting the generated loopback certificate, or nil if
-// [Server.Certificate] returns nil.
+// and trusting the generated loopback certificate (and carrying a generated
+// default client certificate when mTLS was configured with generated
+// ClientCAs), or nil if [Server.Certificate] returns nil.
 func (s *Server) ClientTLSConfig() *tls.Config {
-	pool := s.CertPool()
-	if pool == nil {
-		return nil
-	}
-	return &tls.Config{
-		RootCAs:    pool,
-		ServerName: "localhost",
-		MinVersion: tls.VersionTLS13,
-	}
+	s.mu.Lock()
+	pki := s.pki
+	s.mu.Unlock()
+	return pki.ClientTLSConfig("localhost", tls.VersionTLS13)
+}
+
+// IssueClientCert mints a fresh client [tls.Certificate] with
+// Subject.CommonName set to commonName (which may be empty to test empty-CN
+// client certificates), signed by the server's generated client CA. Panics if
+// the server was not started with client certificate verification
+// ([tls.VerifyClientCertIfGiven] or [tls.RequireAndVerifyClientCert]) and
+// generated ClientCAs.
+func (s *Server) IssueClientCert(commonName string) tls.Certificate {
+	s.mu.Lock()
+	pki := s.pki
+	s.mu.Unlock()
+	return pki.IssueClientCert("tacacstest", commonName)
 }
 
 // SetUser registers or replaces a user and optional authorization settings.
@@ -525,6 +557,20 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn, isTLS bool, maxB
 	remoteAP, _ := addrToAddrPort(conn.RemoteAddr())
 	state := newConnState()
 
+	var tlsState *tls.ConnectionState
+	if tc, ok := conn.(*tls.Conn); ok {
+		if err := tc.HandshakeContext(ctx); err != nil {
+			if ctx.Err() == nil && !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
+				if s.t != nil {
+					s.t.Logf("tacacstest: TLS handshake from %v failed: %v", conn.RemoteAddr(), err)
+				}
+			}
+			return
+		}
+		st := tc.ConnectionState()
+		tlsState = &st
+	}
+
 	for {
 		hdr, wireRaw, obfBody, err := ReadPacketFrame(conn, maxBody)
 		if err != nil {
@@ -545,9 +591,13 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn, isTLS bool, maxB
 		}
 
 		plan := cfg.processPacket(seq, remoteAP, state, hdr, wireRaw, bodyRaw, isTLS)
+		plan.record.TLS = tlsState
 		if plan.exchange == nil {
 			s.recordPacket(plan.record)
 			return
+		}
+		if cfg.onPacket != nil {
+			plan.exchange.TLSState = tlstest.CloneConnectionState(tlsState)
 		}
 
 		defaultClose := plan.exchange.CloseConn

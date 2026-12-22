@@ -2,8 +2,9 @@
 // NMDA datastore extensions (RFC 8527) over HTTP or HTTPS for testing RESTCONF
 // clients.
 //
-// Use [NewTestServer] or [NewTestTLSServer] in tests, [NewServer] or
-// [NewTLSServer] without a [testing.TB], and [NewUnstartedServer] to configure
+// Use [NewTestServer], [NewTestTLSServer], or [NewTestMTLSServer] in tests,
+// [NewServer], [NewTLSServer], or [NewMTLSServer] without a [testing.TB], and
+// [NewUnstartedServer] to configure
 // [Server.Listener], [Server.TLS], [Server.RootPath], resources, credentials,
 // or hooks before calling [Server.Start].
 //
@@ -31,8 +32,10 @@
 //     If-None-Match (304), Accept-Patch, Accept negotiation between
 //     application/yang-data+json and application/yang-data+xml (406), and
 //     RFC 8040 §7 / RFC 8072 §2.3 error envelopes.
-//   - Authentication: optional HTTP Basic ([Server.SetUser]) and Bearer token
-//     ([Server.SetToken]) enforcement returning 401 with access-denied errors.
+//   - Authentication: optional HTTP Basic ([Server.SetUser]), Bearer token
+//     ([Server.SetToken]), and RFC 8040 §2.5 TLS client certificate
+//     ([Server.SetClientCertUser]) enforcement returning 401 with
+//     access-denied errors.
 //
 // # testing/synctest
 //

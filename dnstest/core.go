@@ -2,10 +2,13 @@ package dnstest
 
 import (
 	"bytes"
+	"crypto/tls"
 	"encoding/binary"
 	"math"
 	"slices"
 	"time"
+
+	"github.com/amikai/testkit/internal/tlstest"
 )
 
 const (
@@ -19,13 +22,15 @@ type RecordedQuery struct {
 	Seq           int
 	ReceivedAt    time.Time
 	RemoteAddr    string
-	Network       string // "udp", "tcp", "tls", or "doh"
+	Network       string               // "udp", "tcp", "tls", or "doh"
+	TLS           *tls.ConnectionState // non-nil on DoT and HTTPS DoH queries
 	Message       Message
 	ResponseRCode RCode
 	Truncated     bool
 }
 
 func cloneRecordedQuery(q RecordedQuery) RecordedQuery {
+	q.TLS = tlstest.CloneConnectionState(q.TLS)
 	q.Message = cloneMessage(q.Message)
 	return q
 }
@@ -36,6 +41,7 @@ type Exchange struct {
 	Seq        int
 	RemoteAddr string
 	Network    string
+	TLS        *tls.ConnectionState // non-nil on DoT and HTTPS DoH queries
 	Query      Message
 	Question   Question
 
@@ -72,6 +78,7 @@ type coreQuery struct {
 	Wire       []byte
 	RemoteAddr string
 	Network    string // "udp", "tcp", "tls", or "doh"
+	TLS        *tls.ConnectionState
 }
 
 type coreReply struct {
@@ -158,6 +165,7 @@ func (c *serverCore) resetQueries() {
 
 type preparedDNS struct {
 	ex          *Exchange
+	reqTLS      *tls.ConnectionState
 	serverDelay time.Duration
 	udpLimit    int
 	onQuery     func(*Exchange)
@@ -170,13 +178,19 @@ func shouldIgnoreWire(wire []byte) bool {
 
 func (c *serverCore) prepare(req coreQuery) preparedDNS {
 	c.seq++
+	var exTLS *tls.ConnectionState
+	if c.onQuery != nil {
+		exTLS = tlstest.CloneConnectionState(req.TLS)
+	}
 	ex := &Exchange{
 		Seq:        c.seq,
 		RemoteAddr: req.RemoteAddr,
 		Network:    req.Network,
+		TLS:        exTLS,
 	}
 	prep := preparedDNS{
 		ex:          ex,
+		reqTLS:      tlstest.CloneConnectionState(req.TLS),
 		serverDelay: c.delay,
 		udpLimit:    c.udpLimit,
 		onQuery:     c.onQuery,
@@ -346,15 +360,17 @@ func encodeDNSReply(prep preparedDNS) coreReply {
 	}
 }
 
-func (c *serverCore) recordQuery(now time.Time, store bool, ex *Exchange, reply coreReply) {
+func (c *serverCore) recordQuery(now time.Time, store bool, prep preparedDNS, reply coreReply) {
 	if !store {
 		return
 	}
+	ex := prep.ex
 	c.queries = append(c.queries, RecordedQuery{
 		Seq:           ex.Seq,
 		ReceivedAt:    now.UTC(),
 		RemoteAddr:    ex.RemoteAddr,
 		Network:       ex.Network,
+		TLS:           prep.reqTLS,
 		Message:       cloneMessage(ex.Query),
 		ResponseRCode: reply.RCode,
 		Truncated:     reply.Truncated,
@@ -370,7 +386,7 @@ func (c *serverCore) step(now time.Time, req coreQuery) coreReply {
 		prep.onQuery(prep.ex)
 	}
 	reply := encodeDNSReply(prep)
-	c.recordQuery(now, true, prep.ex, reply)
+	c.recordQuery(now, true, prep, reply)
 	return reply
 }
 

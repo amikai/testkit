@@ -16,6 +16,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/amikai/testkit/internal/tlstest"
 	"github.com/amikai/testkit/wiretest"
 )
 
@@ -472,7 +473,7 @@ func TestServerResolverModesTLSAndStandaloneHookGuards(t *testing.T) {
 				_ = tc.Close()
 			}
 
-			customCert, _, err := generateLoopbackCert()
+			customCert, _, err := tlstest.GenerateLoopbackCert("dnstest")
 			if err != nil {
 				t.Fatal(err)
 			}

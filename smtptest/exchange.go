@@ -1,6 +1,7 @@
 package smtptest
 
 import (
+	"crypto/tls"
 	"fmt"
 	"strconv"
 	"strings"
@@ -117,11 +118,12 @@ type Exchange struct {
 	Line       string // command line without CRLF
 	RemoteAddr string // client address
 
-	Helo     string   // accepted EHLO/HELO argument
-	AuthUser string   // authenticated user, if any
-	TLS      bool     // connection is TLS-protected
-	From     string   // reverse-path of the open transaction
-	To       []string // recipients accepted so far
+	Helo     string               // accepted EHLO/HELO argument
+	AuthUser string               // authenticated user, if any
+	TLS      bool                 // connection is TLS-protected
+	TLSState *tls.ConnectionState // TLS connection state when TLS is true; nil on plaintext
+	From     string               // reverse-path of the open transaction
+	To       []string             // recipients accepted so far
 
 	Data []byte // StageDataEnd only: message content (dot-unstuffed for DATA, raw octets for BDAT)
 

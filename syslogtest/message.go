@@ -3,13 +3,14 @@ package syslogtest
 import (
 	"bytes"
 	"crypto/tls"
-	"crypto/x509"
 	"errors"
 	"fmt"
 	"net/netip"
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/amikai/testkit/internal/tlstest"
 )
 
 var (
@@ -242,35 +243,9 @@ func cloneMessage(m Message) Message {
 		m.StructuredData = sd
 	}
 	if m.TLS != nil {
-		m.TLS = cloneTLSState(m.TLS)
+		m.TLS = tlstest.CloneConnectionState(m.TLS)
 	}
 	return m
-}
-
-func cloneTLSState(src *tls.ConnectionState) *tls.ConnectionState {
-	cp := *src
-	if src.PeerCertificates != nil {
-		cp.PeerCertificates = append([]*x509.Certificate(nil), src.PeerCertificates...)
-	}
-	if src.VerifiedChains != nil {
-		cp.VerifiedChains = make([][]*x509.Certificate, len(src.VerifiedChains))
-		for i, chain := range src.VerifiedChains {
-			cp.VerifiedChains[i] = append([]*x509.Certificate(nil), chain...)
-		}
-	}
-	if src.SignedCertificateTimestamps != nil {
-		cp.SignedCertificateTimestamps = make([][]byte, len(src.SignedCertificateTimestamps))
-		for i, sct := range src.SignedCertificateTimestamps {
-			cp.SignedCertificateTimestamps[i] = append([]byte(nil), sct...)
-		}
-	}
-	if src.OCSPResponse != nil {
-		cp.OCSPResponse = append([]byte(nil), src.OCSPResponse...)
-	}
-	if src.TLSUnique != nil {
-		cp.TLSUnique = append([]byte(nil), src.TLSUnique...)
-	}
-	return &cp
 }
 
 // ParseMessage decodes a single RFC 5424 or RFC 3164 syslog message from b.

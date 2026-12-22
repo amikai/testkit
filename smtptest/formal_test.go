@@ -16,6 +16,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/amikai/testkit/internal/tlstest"
 )
 
 type smtpPolicyRegime struct {
@@ -158,7 +160,7 @@ type formalTLSFixture struct {
 
 func newFormalTLSFixture(t *testing.T) *formalTLSFixture {
 	t.Helper()
-	tlsCert, leaf, err := generateLoopbackCert()
+	tlsCert, leaf, err := tlstest.GenerateLoopbackCert("smtptest")
 	if err != nil {
 		t.Fatalf("generateLoopbackCert: %v", err)
 	}
@@ -306,7 +308,7 @@ func hydrateModelState(regime smtpPolicyRegime, st smtpModelState, fix *formalTL
 	var baselineTLS *tls.ConnectionState
 	if regime.requireTLS || regime.implicitTLS {
 		cs := fix.activeServerTLS.ConnectionState()
-		baselineTLS = cloneTLSState(&cs)
+		baselineTLS = tlstest.CloneConnectionState(&cs)
 	}
 	baselineAuth := ""
 	if regime.hasUsers {

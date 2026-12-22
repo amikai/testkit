@@ -3,12 +3,15 @@ package tacacstest
 import (
 	"bytes"
 	"crypto/subtle"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"net/netip"
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/amikai/testkit/internal/tlstest"
 )
 
 const chapMinDataLen = 1 + 16 // 1-byte PPP ID + 16-byte MD5 response (challenge may be 0+ bytes)
@@ -83,6 +86,7 @@ type Exchange struct {
 	User           string
 	Authenticated  bool
 	TLS            bool
+	TLSState       *tls.ConnectionState // non-nil on TLS connections
 
 	ResponseHeader  Header
 	ResponseSecret  string
@@ -256,6 +260,7 @@ func (e *Exchange) SendRaw(b []byte) {
 type Record struct {
 	Seq           int
 	RemoteAddr    netip.AddrPort
+	TLS           *tls.ConnectionState // non-nil on TLS connections
 	Header        Header
 	User          string
 	Port          string
@@ -269,6 +274,7 @@ type Record struct {
 }
 
 func cloneRecord(r Record) Record {
+	r.TLS = tlstest.CloneConnectionState(r.TLS)
 	r.Args = slices.Clone(r.Args)
 	return r
 }

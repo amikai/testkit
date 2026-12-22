@@ -13,17 +13,19 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/amikai/testkit/internal/tlstest"
 )
 
 // Server is an in-process syslog collector test double supporting UDP
 // (RFC 5426), TCP (RFC 6587), TLS over TCP (RFC 5425), and injected
 // [net.PacketConn] or [net.Listener] endpoints.
 //
-// [NewUDPServer], [NewTCPServer], [NewTLSServer], [NewTestUDPServer],
-// [NewTestTCPServer], [NewTestTLSServer], and [Server.Start] with no injected
-// endpoint bind real OS sockets and must not be used inside a
-// [testing/synctest] bubble. See the package documentation for use inside a
-// bubble.
+// [NewUDPServer], [NewTCPServer], [NewTLSServer], [NewMTLSServer],
+// [NewTestUDPServer], [NewTestTCPServer], [NewTestTLSServer],
+// [NewTestMTLSServer], and [Server.Start] with no injected endpoint bind real
+// OS sockets and must not be used inside a [testing/synctest] bubble. See the
+// package documentation for use inside a bubble.
 type Server struct {
 	// Addr is the dialable address populated by [Server.Start] (read-only
 	// afterward). Unspecified IP addresses rewrite to 127.0.0.1:<port> or
@@ -43,7 +45,12 @@ type Server struct {
 	// TLS enables RFC 5425 TLS over Listener when non-nil. If Certificates,
 	// GetCertificate, and GetConfigForClient are all empty, [Server.Start]
 	// generates an ephemeral self-signed loopback certificate and disables TLS
-	// session tickets on a cloned config without mutating TLS.
+	// session tickets on a cloned config without mutating TLS. Independently,
+	// when ClientAuth verifies client certificates
+	// ([tls.VerifyClientCertIfGiven] or [tls.RequireAndVerifyClientCert]) and
+	// ClientCAs is nil, [Server.Start] generates an ephemeral client CA for
+	// [Server.IssueClientCert] (and populates a default client certificate on
+	// [Server.ClientTLSConfig] when the server certificate was also generated).
 	TLS *tls.Config
 
 	t testing.TB
@@ -59,7 +66,7 @@ type Server struct {
 
 	conns     map[net.Conn]struct{}
 	tlsConfig *tls.Config
-	certDER   []byte
+	pki       *tlstest.PKI
 
 	core   serverCore
 	notify chan struct{}
@@ -138,6 +145,32 @@ func NewTestTLSServer(t testing.TB) *Server {
 	return s
 }
 
+// NewMTLSServer starts and returns a mutual-TLS (RFC 5425) [Server] bound to a
+// loopback TCP port requiring and verifying client certificates against an
+// ephemeral generated client CA. Do not call inside a [testing/synctest]
+// bubble.
+func NewMTLSServer() *Server {
+	s := NewUnstartedServer()
+	s.Listener = listenLoopbackTCP()
+	s.TLS = &tls.Config{ClientAuth: tls.RequireAndVerifyClientCert}
+	s.Start()
+	return s
+}
+
+// NewTestMTLSServer starts a loopback mutual-TLS (RFC 5425) [Server] bound to t
+// requiring and verifying client certificates. Do not call inside a
+// [testing/synctest] bubble.
+func NewTestMTLSServer(t testing.TB) *Server {
+	t.Helper()
+	s := NewUnstartedServer()
+	s.t = t
+	s.Listener = listenLoopbackTCP()
+	s.TLS = &tls.Config{ClientAuth: tls.RequireAndVerifyClientCert}
+	s.Start()
+	t.Cleanup(s.Close)
+	return s
+}
+
 // NewUnstartedServer returns an unstarted [Server]. Configure
 // [Server.PacketConn], [Server.Listener], [Server.TLS], or
 // [Server.SetOnMessage] before calling [Server.Start].
@@ -179,23 +212,6 @@ func (s *Server) Start() {
 		}
 	}
 
-	if s.TLS != nil {
-		cfg := s.TLS.Clone()
-		if len(cfg.Certificates) == 0 && cfg.GetCertificate == nil && cfg.GetConfigForClient == nil {
-			tlsCert, leaf, err := generateLoopbackCert()
-			if err != nil {
-				panic(err)
-			}
-			cfg.Certificates = []tls.Certificate{tlsCert}
-			// A one-way syslog collector does not need TLS 1.3 session tickets,
-			// and disabling them avoids post-handshake RST races with
-			// short-lived write-only clients.
-			cfg.SessionTicketsDisabled = true
-			s.certDER = append([]byte(nil), leaf.Raw...)
-		}
-		s.tlsConfig = cfg
-	}
-
 	var localAddr net.Addr
 	if s.PacketConn != nil {
 		localAddr = s.PacketConn.LocalAddr()
@@ -207,6 +223,16 @@ func (s *Server) Start() {
 		if localAddr == nil {
 			panic("syslogtest: Server.Listener.Addr returned nil")
 		}
+	}
+
+	if s.TLS != nil {
+		cfg := s.TLS.Clone()
+		pki, err := tlstest.SetupServer("syslogtest", cfg)
+		if err != nil {
+			panic(err)
+		}
+		s.pki = pki
+		s.tlsConfig = cfg
 	}
 	s.Addr = dialableAddr(localAddr)
 
@@ -228,32 +254,30 @@ func (s *Server) Start() {
 // caller-supplied certificates.
 func (s *Server) Certificate() *x509.Certificate {
 	s.mu.Lock()
-	der := append([]byte(nil), s.certDER...)
+	pki := s.pki
 	s.mu.Unlock()
-	if len(der) == 0 {
-		return nil
-	}
-	cert, err := x509.ParseCertificate(der)
-	if err != nil {
-		return nil
-	}
-	return cert
+	return pki.Certificate()
 }
 
-// ClientTLSConfig returns a fresh [tls.Config] that trusts the generated
-// loopback certificate (valid for 127.0.0.1, ::1, and localhost), or nil if
-// [Server.Certificate] returns nil.
-func (s *Server) ClientTLSConfig() *tls.Config {
-	cert := s.Certificate()
-	if cert == nil {
-		return nil
-	}
+// CertPool returns a fresh [*x509.CertPool] containing [Server.Certificate], or
+// nil if [Server.Certificate] returns nil.
+func (s *Server) CertPool() *x509.CertPool {
 	s.mu.Lock()
+	pki := s.pki
+	s.mu.Unlock()
+	return pki.CertPool()
+}
+
+// ClientTLSConfig returns a fresh [*tls.Config] that trusts the generated
+// loopback certificate (valid for 127.0.0.1, ::1, and localhost, and carrying
+// a generated default client certificate when mTLS was configured with
+// generated ClientCAs), or nil if [Server.Certificate] returns nil.
+func (s *Server) ClientTLSConfig() *tls.Config {
+	s.mu.Lock()
+	pki := s.pki
 	addr := s.Addr
 	s.mu.Unlock()
 
-	pool := x509.NewCertPool()
-	pool.AddCert(cert)
 	serverName := "localhost"
 	if host, _, err := net.SplitHostPort(addr); err == nil {
 		switch host {
@@ -261,10 +285,20 @@ func (s *Server) ClientTLSConfig() *tls.Config {
 			serverName = host
 		}
 	}
-	return &tls.Config{
-		RootCAs:    pool,
-		ServerName: serverName,
-	}
+	return pki.ClientTLSConfig(serverName, 0)
+}
+
+// IssueClientCert mints a fresh client [tls.Certificate] with
+// Subject.CommonName set to commonName (which may be empty to test empty-CN
+// client certificates), signed by the server's generated client CA. Panics if
+// the server was not started with client certificate verification
+// ([tls.VerifyClientCertIfGiven] or [tls.RequireAndVerifyClientCert]) and
+// generated ClientCAs.
+func (s *Server) IssueClientCert(commonName string) tls.Certificate {
+	s.mu.Lock()
+	pki := s.pki
+	s.mu.Unlock()
+	return pki.IssueClientCert("syslogtest", commonName)
 }
 
 // Close stops accepting new messages, closes the underlying endpoint and any

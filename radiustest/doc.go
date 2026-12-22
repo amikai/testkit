@@ -3,11 +3,12 @@
 // authentication, accounting, and dynamic authorization (CoA / Disconnect)
 // clients.
 //
-// Use [NewTestServer], [NewTestTCPServer], or [NewTestTLSServer] in tests,
-// [NewServer], [NewTCPServer], or [NewTLSServer] without a [testing.TB], and
-// [NewUnstartedServer] to configure fields before [Server.Start]. Verified
-// requests are recorded for inspection via [Server.Requests],
-// [Server.ResetRequests], and [Server.WaitForRequest], while
+// Use [NewTestServer], [NewTestTCPServer], [NewTestTLSServer], or
+// [NewTestMTLSServer] in tests, [NewServer], [NewTCPServer], [NewTLSServer], or
+// [NewMTLSServer] without a [testing.TB], and [NewUnstartedServer] to configure
+// fields before [Server.Start]. Verified requests are recorded for inspection
+// via [Server.Requests], [Server.ResetRequests], and [Server.WaitForRequest]
+// (including [RecordedRequest.TLS] on RadSec connections), while
 // [Server.RequestCount] counts all received packets/frames (including discarded
 // packets). Use [Server.SetOnPacket] to inspect or mutate individual replies.
 //

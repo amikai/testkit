@@ -5,10 +5,11 @@
 //
 // Use [NewTestServer] in tests (which binds UDP and TCP on the same loopback
 // port so UDP-to-TCP truncation fallback works out of the box),
-// [NewTestUDPServer], [NewTestTCPServer], [NewTestTLSServer], or
-// [NewTestDoHServer] for a single transport, and [NewUnstartedServer] to
-// configure [Server.PacketConn], [Server.Listener], [Server.TLS], [Server.DoH],
-// [Server.DoHPath], records, delays, or hooks before calling [Server.Start].
+// [NewTestUDPServer], [NewTestTCPServer], [NewTestTLSServer],
+// [NewTestMTLSServer], or [NewTestDoHServer] for a single transport, and
+// [NewUnstartedServer] to configure [Server.PacketConn], [Server.Listener],
+// [Server.TLS], [Server.DoH], [Server.DoHPath], records, delays, or hooks
+// before calling [Server.Start].
 //
 // # Supported DNS Surface
 //

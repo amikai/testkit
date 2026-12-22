@@ -2,9 +2,12 @@ package restconftest
 
 import (
 	"bytes"
+	"crypto/tls"
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/amikai/testkit/internal/tlstest"
 )
 
 type sseSubscriber struct {
@@ -110,15 +113,20 @@ func (s *Server) serveSSE(w http.ResponseWriter, r *http.Request, sub string, bo
 	s.core.ensureDefaultStreams()
 	s.core.seq++
 	seq := s.core.seq
-	authed := s.core.checkAuth(r.Header)
+	authed := s.core.checkAuth(r.Header, r.TLS)
 	onReq := s.core.onRequest
 	srvDelay := s.core.delay
-	tokensOnly := len(s.core.tokens) > 0 && len(s.core.users) == 0
+	wwwAuth := s.core.wwwAuthenticateHeader()
 	s.mu.Unlock()
 
+	var exTLS *tls.ConnectionState
+	if onReq != nil {
+		exTLS = tlstest.CloneConnectionState(r.TLS)
+	}
 	ex := &Exchange{
 		Seq:             seq,
 		RemoteAddr:      r.RemoteAddr,
+		TLS:             exTLS,
 		Method:          r.Method,
 		Path:            r.URL.Path,
 		RawQuery:        r.URL.RawQuery,
@@ -126,6 +134,7 @@ func (s *Server) serveSSE(w http.ResponseWriter, r *http.Request, sub string, bo
 		Body:            bytes.Clone(body),
 		Authenticated:   authed,
 		ResponseHeaders: map[string][]string{"Cache-Control": {"no-cache"}},
+		origTLS:         tlstest.CloneConnectionState(r.TLS),
 		format:          errFmt,
 	}
 
@@ -162,10 +171,8 @@ func (s *Server) serveSSE(w http.ResponseWriter, r *http.Request, sub string, bo
 
 	if !authed {
 		setErrorResp(ex, http.StatusUnauthorized, errFmt, protocolError("access-denied", "authentication required"))
-		if tokensOnly {
-			ex.ResponseHeaders["WWW-Authenticate"] = []string{`Bearer realm="restconf"`}
-		} else {
-			ex.ResponseHeaders["WWW-Authenticate"] = []string{`Basic realm="restconf"`}
+		if wwwAuth != "" {
+			ex.ResponseHeaders["WWW-Authenticate"] = []string{wwwAuth}
 		}
 		finishEarly(true)
 		return

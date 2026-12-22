@@ -17,6 +17,8 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/amikai/testkit/internal/tlstest"
 )
 
 type phase uint8
@@ -311,8 +313,12 @@ func (c *session) finish(ex *Exchange, st step, quarantine string) (open bool) {
 	ex.Seq = seq
 	ex.Reply = st.reply
 	if hook != nil {
-		// Snapshot only for a hook: copying per RCPT is quadratic in the
-		// recipient count.
+		// Snapshot only for a hook: copying per RCPT or re-parsing peer
+		// certificates on every command is unnecessary without a hook.
+		if c.tls != nil {
+			st := c.tls.ConnectionState()
+			ex.TLSState = tlstest.CloneConnectionState(&st)
+		}
 		ex.To = cloneStrings(ex.To)
 		ex.Data = append([]byte(nil), ex.Data...)
 		if !c.srv.invokeHook(hook, ex) {
@@ -816,7 +822,7 @@ func (c *session) message(data []byte) Message {
 	}
 	if c.tls != nil {
 		st := c.tls.ConnectionState()
-		m.TLS = cloneTLSState(&st)
+		m.TLS = tlstest.CloneConnectionState(&st)
 	}
 	return m
 }

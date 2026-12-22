@@ -25,6 +25,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/amikai/testkit/internal/tlstest"
 	"github.com/amikai/testkit/wiretest"
 )
 
@@ -823,8 +824,8 @@ func generateTestClientCert(t *testing.T, cn string) (tls.Certificate, *x509.Cer
 	tmpl := &x509.Certificate{
 		SerialNumber:          big.NewInt(42),
 		Subject:               pkix.Name{CommonName: cn},
-		NotBefore:             certNotBefore,
-		NotAfter:              certNotAfter,
+		NotBefore:             tlstest.CertNotBefore,
+		NotAfter:              tlstest.CertNotAfter,
 		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
 		BasicConstraintsValid: true,

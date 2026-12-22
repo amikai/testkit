@@ -1,9 +1,10 @@
 // Package syslogtest provides an in-process syslog collector test double and
 // RFC 5424 and RFC 3164 message parser for testing application syslog output.
 //
-// Use [NewTestUDPServer], [NewTestTCPServer], or [NewTestTLSServer] in tests,
-// [NewUDPServer], [NewTCPServer], or [NewTLSServer] without a [testing.TB], and
-// [NewUnstartedServer] to configure fields before [Server.Start].
+// Use [NewTestUDPServer], [NewTestTCPServer], [NewTestTLSServer], or
+// [NewTestMTLSServer] in tests, [NewUDPServer], [NewTCPServer], [NewTLSServer],
+// or [NewMTLSServer] without a [testing.TB], and [NewUnstartedServer] to
+// configure fields before [Server.Start].
 //
 // # Scope
 //

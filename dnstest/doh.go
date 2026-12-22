@@ -219,6 +219,7 @@ func (s *Server) serveDoH(w http.ResponseWriter, r *http.Request) {
 		Wire:       wire,
 		RemoteAddr: r.RemoteAddr,
 		Network:    "doh",
+		TLS:        r.TLS,
 	})
 	if !ok || reply.Drop {
 		abortHTTPConn(w)

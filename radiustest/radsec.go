@@ -11,6 +11,8 @@ import (
 	"net/netip"
 	"sync"
 	"time"
+
+	"github.com/amikai/testkit/internal/tlstest"
 )
 
 // ReadPacketStream reads exactly one length-prefixed RADIUS packet frame
@@ -245,10 +247,13 @@ func (s *Server) serveStreamConn(ctx context.Context, conn net.Conn, secret, net
 		s.wg.Done()
 	}()
 
+	var tlsState *tls.ConnectionState
 	if tc, ok := conn.(*tls.Conn); ok {
 		if err := tc.HandshakeContext(connCtx); err != nil {
 			return
 		}
+		st := tc.ConnectionState()
+		tlsState = &st
 	}
 
 	writer := newChanWriter(conn, connCancel)
@@ -295,6 +300,7 @@ func (s *Server) serveStreamConn(ctx context.Context, conn net.Conn, secret, net
 			remoteAddr: remoteAddr,
 			remoteAP:   remoteAP,
 			network:    network,
+			tlsState:   tlsState,
 			seq:        seq,
 			parsed:     parsed,
 			raw:        raw,
@@ -315,6 +321,7 @@ type streamPacketInput struct {
 	remoteAddr net.Addr
 	remoteAP   netip.AddrPort
 	network    string
+	tlsState   *tls.ConnectionState
 	seq        int
 	parsed     radiusParsedDatagram
 	raw        []byte
@@ -337,11 +344,15 @@ func (s *Server) handleStreamPacket(ctx context.Context, in streamPacketInput) {
 		s.logDiscard("seq=%d stream from=%v: %s", in.seq, in.remoteAddr, discard)
 		return
 	}
+	if in.snap.onPacket != nil {
+		ex.TLS = tlstest.CloneConnectionState(in.tlsState)
+	}
 	orig := radiusOrigRequest{
 		seq:           in.seq,
 		receivedAt:    now,
 		remoteAddr:    in.remoteAP,
 		network:       ex.Network,
+		tls:           tlstest.CloneConnectionState(in.tlsState),
 		packet:        origReq,
 		raw:           origRaw,
 		authMethod:    ex.AuthMethod,

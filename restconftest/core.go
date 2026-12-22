@@ -3,6 +3,7 @@ package restconftest
 import (
 	"bytes"
 	"crypto/subtle"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"encoding/xml"
@@ -12,6 +13,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/amikai/testkit/internal/tlstest"
 )
 
 const xrdNamespace = "http" + "://docs.oasis-open.org/ns/xri/xrd-1.0"
@@ -50,6 +53,7 @@ type RecordedRequest struct {
 	Seq           int
 	ReceivedAt    time.Time
 	RemoteAddr    string
+	TLS           *tls.ConnectionState // non-nil on HTTPS requests
 	Method        string
 	Path          string
 	RawQuery      string
@@ -72,6 +76,7 @@ func cloneHeaders(h map[string][]string) map[string][]string {
 
 func cloneRecordedRequest(r RecordedRequest) RecordedRequest {
 	out := r
+	out.TLS = tlstest.CloneConnectionState(r.TLS)
 	out.Headers = cloneHeaders(r.Headers)
 	out.Body = bytes.Clone(r.Body)
 	return out
@@ -82,6 +87,7 @@ func cloneRecordedRequest(r RecordedRequest) RecordedRequest {
 type Exchange struct {
 	Seq           int
 	RemoteAddr    string
+	TLS           *tls.ConnectionState // non-nil on HTTPS requests
 	Method        string
 	Path          string
 	RawQuery      string
@@ -94,6 +100,7 @@ type Exchange struct {
 	ResponseBody    []byte
 	Delay           time.Duration
 
+	origTLS    *tls.ConnectionState
 	format     wireFormat
 	dropConn   bool
 	skipMutate bool
@@ -147,6 +154,7 @@ type coreRequest struct {
 	Path       string
 	RawQuery   string
 	RemoteAddr string
+	TLS        *tls.ConnectionState
 	BaseURL    string
 	Headers    map[string][]string
 	Body       []byte
@@ -171,6 +179,7 @@ type serverCore struct {
 	operations  map[string]OperationFunc
 	users       map[string]string
 	tokens      map[string]struct{}
+	certUsers   map[string]struct{}
 	streams     map[string]*streamMeta
 	streamOrder []string
 
@@ -283,6 +292,17 @@ func (c *serverCore) setToken(token string) {
 	c.tokens[token] = struct{}{}
 }
 
+func (c *serverCore) setClientCertUser(commonName string) {
+	if c.certUsers == nil {
+		c.certUsers = make(map[string]struct{})
+	}
+	c.certUsers[commonName] = struct{}{}
+}
+
+func (c *serverCore) deleteClientCertUser(commonName string) {
+	delete(c.certUsers, commonName)
+}
+
 func (c *serverCore) setOperation(name string, fn OperationFunc) {
 	if c.operations == nil {
 		c.operations = make(map[string]OperationFunc)
@@ -307,12 +327,27 @@ func (c *serverCore) resetRequests() {
 }
 
 func (c *serverCore) authRequired() bool {
-	return len(c.users) > 0 || len(c.tokens) > 0
+	return len(c.users) > 0 || len(c.tokens) > 0 || len(c.certUsers) > 0
 }
 
-func (c *serverCore) checkAuth(headers map[string][]string) bool {
+func (c *serverCore) wwwAuthenticateHeader() string {
+	if len(c.tokens) > 0 && len(c.users) == 0 {
+		return `Bearer realm="restconf"`
+	}
+	if len(c.users) > 0 {
+		return `Basic realm="restconf"`
+	}
+	return ""
+}
+
+func (c *serverCore) checkAuth(headers map[string][]string, tlsState *tls.ConnectionState) bool {
 	if !c.authRequired() {
 		return true
+	}
+	if len(c.certUsers) > 0 && tlsState != nil && len(tlsState.VerifiedChains) > 0 && len(tlsState.PeerCertificates) > 0 {
+		if _, ok := c.certUsers[tlsState.PeerCertificates[0].Subject.CommonName]; ok {
+			return true
+		}
 	}
 	authVal := firstHeader(headers, "Authorization")
 	if authVal == "" {
@@ -428,11 +463,16 @@ func (c *serverCore) prepare(now time.Time, req coreRequest) preparedRestconf {
 
 	accept := firstHeader(req.Headers, "Accept")
 	format, acceptOK := negotiateAccept(accept)
-	authed := c.checkAuth(req.Headers)
+	authed := c.checkAuth(req.Headers, req.TLS)
 
+	var exTLS *tls.ConnectionState
+	if c.onRequest != nil {
+		exTLS = tlstest.CloneConnectionState(req.TLS)
+	}
 	ex := &Exchange{
 		Seq:             seq,
 		RemoteAddr:      req.RemoteAddr,
+		TLS:             exTLS,
 		Method:          req.Method,
 		Path:            req.Path,
 		RawQuery:        req.RawQuery,
@@ -440,6 +480,7 @@ func (c *serverCore) prepare(now time.Time, req coreRequest) preparedRestconf {
 		Body:            bytes.Clone(req.Body),
 		Authenticated:   authed,
 		ResponseHeaders: map[string][]string{"Cache-Control": {"no-cache"}},
+		origTLS:         tlstest.CloneConnectionState(req.TLS),
 		format:          format,
 	}
 
@@ -474,10 +515,8 @@ func (c *serverCore) prepare(now time.Time, req coreRequest) preparedRestconf {
 
 	if !authed {
 		setErrorResp(ex, 401, format, protocolError("access-denied", "authentication required"))
-		if len(c.tokens) > 0 && len(c.users) == 0 {
-			ex.ResponseHeaders["WWW-Authenticate"] = []string{`Bearer realm="restconf"`}
-		} else {
-			ex.ResponseHeaders["WWW-Authenticate"] = []string{`Basic realm="restconf"`}
+		if hdr := c.wwwAuthenticateHeader(); hdr != "" {
+			ex.ResponseHeaders["WWW-Authenticate"] = []string{hdr}
 		}
 		return prep
 	}
@@ -1077,6 +1116,7 @@ func (c *serverCore) recordRequest(now time.Time, store bool, ex *Exchange) {
 		Seq:           ex.Seq,
 		ReceivedAt:    now.UTC(),
 		RemoteAddr:    ex.RemoteAddr,
+		TLS:           ex.origTLS,
 		Method:        ex.Method,
 		Path:          ex.Path,
 		RawQuery:      ex.RawQuery,

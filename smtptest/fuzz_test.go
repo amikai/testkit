@@ -13,6 +13,7 @@ import (
 	"testing"
 	"testing/synctest"
 
+	"github.com/amikai/testkit/internal/tlstest"
 	"github.com/amikai/testkit/wiretest"
 )
 
@@ -251,7 +252,7 @@ func FuzzSessionRawStream(f *testing.F) {
 	b64User := base64.StdEncoding.EncodeToString([]byte(fuzzUser))
 	forbidden := []string{fuzzSecret, b64Secret, b64Plain}
 
-	tlsCert, _, err := generateLoopbackCert()
+	tlsCert, _, err := tlstest.GenerateLoopbackCert("smtptest")
 	if err != nil {
 		f.Fatalf("generateLoopbackCert: %v", err)
 	}

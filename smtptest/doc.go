@@ -1,9 +1,10 @@
 // Package smtptest provides an in-process SMTP server test double for testing
 // SMTP clients.
 //
-// Use [NewTestServer], [NewTestSTARTTLSServer], or [NewTestTLSServer] in tests,
-// [NewServer], [NewSTARTTLSServer], or [NewTLSServer] without a [testing.TB],
-// and [NewUnstartedServer] to configure fields before [Server.Start] or
+// Use [NewTestServer], [NewTestSTARTTLSServer], [NewTestTLSServer], or
+// [NewTestMTLSServer] in tests, [NewServer], [NewSTARTTLSServer],
+// [NewTLSServer], or [NewMTLSServer] without a [testing.TB], and
+// [NewUnstartedServer] to configure fields before [Server.Start] or
 // [Server.StartTLS].
 //
 // # Scope
@@ -52,10 +53,10 @@
 //
 // # Failure transcripts
 //
-// Servers created by [NewTestServer], [NewTestSTARTTLSServer], or
-// [NewTestTLSServer] record per-connection SMTP transcripts (up to the 32 most
-// recent connections, 64 KiB each) and log them via t.Logf when cleanup runs on
-// a failed test. Passing tests do not log transcripts. Cleanups run in reverse
+// Servers created by [NewTestServer], [NewTestSTARTTLSServer],
+// [NewTestTLSServer], or [NewTestMTLSServer] record per-connection SMTP
+// transcripts (up to the 32 most recent connections, 64 KiB each) and log them
+// via t.Logf when cleanup runs on a failed test. Passing tests do not log transcripts. Cleanups run in reverse
 // registration order after parallel subtests finish, so a failure reported by a
 // cleanup registered before the server was created comes too late to trigger
 // transcript output.

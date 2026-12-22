@@ -16,6 +16,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/amikai/testkit/internal/tlstest"
 )
 
 type transportMode uint8
@@ -33,9 +35,9 @@ const (
 //
 // [NewServer], [NewTestServer], [NewUDPServer], [NewTestUDPServer],
 // [NewTCPServer], [NewTestTCPServer], [NewTLSServer], [NewTestTLSServer],
-// [NewDoHServer], [NewTestDoHServer], and [Server.Start] with nil
-// [Server.PacketConn] and [Server.Listener] bind real OS sockets and must not
-// be used inside a [testing/synctest] bubble.
+// [NewMTLSServer], [NewTestMTLSServer], [NewDoHServer], [NewTestDoHServer],
+// and [Server.Start] with nil [Server.PacketConn] and [Server.Listener] bind
+// real OS sockets and must not be used inside a [testing/synctest] bubble.
 type Server struct {
 	// Addr is the dialable host:port populated by [Server.Start].
 	Addr string
@@ -55,7 +57,12 @@ type Server struct {
 	// [Server.Listener] when non-nil. If Certificates, GetCertificate, and
 	// GetConfigForClient are all empty, [Server.Start] generates an ephemeral
 	// self-signed loopback certificate and disables TLS session tickets on a
-	// cloned config without mutating TLS.
+	// cloned config without mutating TLS. Independently, when ClientAuth
+	// verifies client certificates ([tls.VerifyClientCertIfGiven] or
+	// [tls.RequireAndVerifyClientCert]) and ClientCAs is nil, [Server.Start]
+	// generates an ephemeral client CA for [Server.IssueClientCert] (and
+	// populates a default client certificate on [Server.ClientTLSConfig] when
+	// the server certificate was also generated).
 	TLS *tls.Config
 
 	// DoH serves RFC 8484 DNS-over-HTTPS on [Server.Listener] instead of
@@ -84,7 +91,7 @@ type Server struct {
 	httpSrv    *http.Server
 	conns      map[net.Conn]struct{}
 	transports []*http.Transport
-	certDER    []byte
+	pki        *tlstest.PKI
 
 	core serverCore
 }
@@ -163,6 +170,30 @@ func NewTestTLSServer(t testing.TB) *Server {
 	s.mode = modeTLS
 	s.t = t
 	s.TLS = &tls.Config{}
+	s.Start()
+	t.Cleanup(s.Close)
+	return s
+}
+
+// NewMTLSServer starts and returns a mutual-TLS DNS-over-TLS (DoT) [Server]
+// requiring and verifying client certificates against an ephemeral generated
+// client CA.
+func NewMTLSServer() *Server {
+	s := NewUnstartedServer()
+	s.mode = modeTLS
+	s.TLS = &tls.Config{ClientAuth: tls.RequireAndVerifyClientCert}
+	s.Start()
+	return s
+}
+
+// NewTestMTLSServer starts a mutual-TLS DNS-over-TLS (DoT) [Server] bound to t
+// requiring and verifying client certificates.
+func NewTestMTLSServer(t testing.TB) *Server {
+	t.Helper()
+	s := NewUnstartedServer()
+	s.mode = modeTLS
+	s.t = t
+	s.TLS = &tls.Config{ClientAuth: tls.RequireAndVerifyClientCert}
 	s.Start()
 	t.Cleanup(s.Close)
 	return s
@@ -261,15 +292,11 @@ func (s *Server) Start() {
 			if s.DoH && len(cfg.NextProtos) == 0 {
 				cfg.NextProtos = []string{"h2", "http/1.1"}
 			}
-			if len(cfg.Certificates) == 0 && cfg.GetCertificate == nil && cfg.GetConfigForClient == nil {
-				tlsCert, leaf, err := generateLoopbackCert()
-				if err != nil {
-					panic(err)
-				}
-				cfg.Certificates = []tls.Certificate{tlsCert}
-				cfg.SessionTicketsDisabled = true
-				s.certDER = bytes.Clone(leaf.Raw)
+			pki, err := tlstest.SetupServer("dnstest", cfg)
+			if err != nil {
+				panic(err)
 			}
+			s.pki = pki
 			ln = tls.NewListener(s.Listener, cfg)
 		}
 		s.streamLn = ln
@@ -381,31 +408,42 @@ func (s *Server) Close() {
 // nil if TLS is disabled or caller-supplied certificates are used.
 func (s *Server) Certificate() *x509.Certificate {
 	s.mu.Lock()
-	der := bytes.Clone(s.certDER)
+	pki := s.pki
 	s.mu.Unlock()
-	if len(der) == 0 {
-		return nil
-	}
-	cert, err := x509.ParseCertificate(der)
-	if err != nil {
-		return nil
-	}
-	return cert
+	return pki.Certificate()
 }
 
-// ClientTLSConfig returns a fresh [tls.Config] trusting the generated loopback
-// certificate, or nil if [Server.Certificate] returns nil.
+// CertPool returns a fresh [*x509.CertPool] containing [Server.Certificate], or
+// nil if [Server.Certificate] returns nil.
+func (s *Server) CertPool() *x509.CertPool {
+	s.mu.Lock()
+	pki := s.pki
+	s.mu.Unlock()
+	return pki.CertPool()
+}
+
+// ClientTLSConfig returns a fresh [*tls.Config] trusting the generated loopback
+// certificate (and carrying a generated default client certificate when mTLS
+// was configured with generated ClientCAs), or nil if [Server.Certificate]
+// returns nil.
 func (s *Server) ClientTLSConfig() *tls.Config {
-	cert := s.Certificate()
-	if cert == nil {
-		return nil
-	}
-	pool := x509.NewCertPool()
-	pool.AddCert(cert)
-	return &tls.Config{
-		RootCAs:    pool,
-		ServerName: "localhost",
-	}
+	s.mu.Lock()
+	pki := s.pki
+	s.mu.Unlock()
+	return pki.ClientTLSConfig("localhost", 0)
+}
+
+// IssueClientCert mints a fresh client [tls.Certificate] with
+// Subject.CommonName set to commonName (which may be empty to test empty-CN
+// client certificates), signed by the server's generated client CA. Panics if
+// the server was not started with client certificate verification
+// ([tls.VerifyClientCertIfGiven] or [tls.RequireAndVerifyClientCert]) and
+// generated ClientCAs.
+func (s *Server) IssueClientCert(commonName string) tls.Certificate {
+	s.mu.Lock()
+	pki := s.pki
+	s.mu.Unlock()
+	return pki.IssueClientCert("dnstest", commonName)
 }
 
 type contextDialer interface {
@@ -784,6 +822,14 @@ func (s *Server) handleStreamConn(ctx context.Context, conn net.Conn, network st
 	if conn.RemoteAddr() != nil {
 		remote = conn.RemoteAddr().String()
 	}
+	var tlsState *tls.ConnectionState
+	if tc, ok := conn.(*tls.Conn); ok {
+		if err := tc.HandshakeContext(ctx); err != nil {
+			return
+		}
+		st := tc.ConnectionState()
+		tlsState = &st
+	}
 	for {
 		wire, err := readTCPFrame(conn)
 		if err != nil {
@@ -793,6 +839,7 @@ func (s *Server) handleStreamConn(ctx context.Context, conn net.Conn, network st
 			Wire:       wire,
 			RemoteAddr: remote,
 			Network:    network,
+			TLS:        tlsState,
 		})
 		if !ok || reply.Drop || len(reply.Wire) == 0 {
 			return
@@ -824,7 +871,7 @@ func (s *Server) processQuery(ctx context.Context, req coreQuery) (coreReply, bo
 	reply := encodeDNSReply(prep)
 
 	s.mu.Lock()
-	s.core.recordQuery(now, !s.closed, prep.ex, reply)
+	s.core.recordQuery(now, !s.closed, prep, reply)
 	if !s.closed {
 		s.broadcastLocked()
 	}

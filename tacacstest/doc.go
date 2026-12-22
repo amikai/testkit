@@ -1,8 +1,9 @@
 // Package tacacstest provides an in-process TACACS+ server (RFC 8907) and
 // TACACS+ over TLS server (RFC 9887) for testing AAA clients.
 //
-// Use [NewTestServer] or [NewTestTLSServer] in tests, [NewServer] or
-// [NewTLSServer] without a [testing.TB], and [NewUnstartedServer] to configure
+// Use [NewTestServer], [NewTestTLSServer], or [NewTestMTLSServer] in tests,
+// [NewServer], [NewTLSServer], or [NewMTLSServer] without a [testing.TB], and
+// [NewUnstartedServer] to configure
 // [Server.Listener], [Server.TLS], [Server.Secret], users, delays, or hooks
 // before calling [Server.Start].
 //
@@ -19,8 +20,9 @@
 //     configured AV pairs (and optional priv-lvl) or [AuthorStatusFail].
 //   - Accounting: Start, Stop, and Watchdog requests returning
 //     [AcctStatusSuccess].
-//   - Fault injection and inspection: [Server.ClientTLSConfig],
-//     [Server.SetDelay], [Server.SetOnPacket] ([Exchange.Drop],
+//   - Fault injection and inspection: [Server.CertPool],
+//     [Server.ClientTLSConfig], [Server.IssueClientCert], [Server.SetDelay],
+//     [Server.SetOnPacket] ([Exchange.Drop],
 //     [Exchange.SendRaw], typed reply helpers, [Exchange.ProcessingDelay],
 //     [Exchange.CloseConn]), [Server.RequestCount], [Server.Records],
 //     [Server.ResetRecords], and [Server.WaitFor].
