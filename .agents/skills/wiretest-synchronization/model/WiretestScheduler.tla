@@ -416,6 +416,40 @@ Next ==
     \/ SchedulerSpuriousSpin
     \/ Done
 
+\* Once Close starts, an already runnable scheduler must be scheduled, a
+\* parked scheduler must observe close, and a released Wait must return.
+\* A timer or wake may move a parked scheduler to runnable first. Neither
+\* closing the network nor initiating a new read is required. Time can
+\* advance only when the scheduler and any active reader are blocked.
+ResumeReader == readPC = "waiting" /\ PacketReadFromStep
+
+SchedulerSpec ==
+    /\ Init
+    /\ [][Next]_vars
+    /\ WF_vars(SchedulerLockAndStep)
+    /\ WF_vars(SchedulerCloseFromSelect)
+    /\ WF_vars(NetCloseFinishWgWait)
+    /\ WF_vars(AdvanceClock)
+    /\ WF_vars(SchedulerWakeFromSelect)
+    /\ WF_vars(ResumeReader)
+
+CloseEventuallyCompletes == (closePC = "wait_wg") ~> (closePC = "done")
+
+\* Sends are bounded. Every delayed packet must leave the heap. While
+\* open, every non-partitioned send must then be queued, read or dropped
+\* for lack of capacity. Closing the destination permits discarding it.
+PacketsEventuallySettle ==
+    (Len(inflight) > 0) ~>
+        (Len(inflight) = 0 /\
+            (netClosed \/ epClosed \/
+             sendsCount = partitionedCount + queueDropped + Len(epQueue) + deliveredCount))
+
+\* A deadline may be in the future. Merely changing it can cause a read
+\* to re-park. A read without data, deadline or close may wait forever.
+ReaderEventuallyReturns ==
+    (readPC = "waiting" /\ (Len(epQueue) > 0 \/ readDeadlineSet \/ epClosed \/ netClosed))
+        ~> (readPC = "idle")
+
 NoSchedulerCloseDeadlock ==
     /\ ~(closePC = "wait_wg" /\ netMu # "free" /\ wgCount > 0)
     /\ ~(closePC = "wait_wg" /\ wgCount > 0 /\ schedPC \in {"wait_idle", "wait_timer"} /\ ~schedWatchesClose)

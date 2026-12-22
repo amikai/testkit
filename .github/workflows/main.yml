@@ -32,6 +32,9 @@ jobs:
         run: |
           go run ./.agents/skills/netconftest-session-protocol/scripts/check.go --thorough --strict-drift
 
+      - name: Replay NETCONF model traces against Go
+        run: go test -tags=tlareplay -race -vet=all -count=1 -v -run '^TestTLAReplay$' ./netconftest
+
       - name: Verify wiretest TLA+ synchronization model
         run: |
           go run ./.agents/skills/wiretest-synchronization/scripts/check.go --thorough --strict-drift

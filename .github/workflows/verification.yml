@@ -33,12 +33,17 @@ jobs:
         run: |
           {
             echo '## Verification mutations'
-            awk '/: DETECTED / { detected++ }
-                 /: SURVIVED / { survived++ }
-                 /: AST REJECTED / { rejected++ }
-                 /^[[:space:]]+(mutations|matrix)_test\.go:[0-9]+: / && !/: (DETECTED|SURVIVED|AST REJECTED) / { errors++ }
-                 END { printf "Detected %d · Survived %d · AST rejections %d · Errors %d\n", detected, survived, rejected, errors }' mutations.log
+            awk '/: DETECTED / { detected++; next }
+                 /: SURVIVED / { survived++; next }
+                 /: AST REJECTED / { rejected++; next }
+                 /: TEMPORAL COUNTEREXAMPLE / { fairness++; next }
+                 /: REPLAY MISMATCH / { replay++; next }
+                 /^[[:space:]]+(mutations|matrix)_test\.go:[0-9]+: / { errors++ }
+                 END {
+                   printf "Detected %d · Survived %d · AST rejections %d · Errors %d\n\n", detected, survived, rejected, errors
+                   printf "Expected counterexamples · Fairness %d · Replay %d\n", fairness, replay
+                 }' mutations.log
             echo '```text'
-            awk '/: (DETECTED|SURVIVED|AST REJECTED) |^[[:space:]]*--- FAIL: |^FAIL|^ok[[:space:]]/ || /^[[:space:]]+(mutations|matrix)_test\.go:[0-9]+: /' mutations.log
+            awk '/: (DETECTED|SURVIVED|AST REJECTED|TEMPORAL COUNTEREXAMPLE|REPLAY MISMATCH) |^[[:space:]]*--- FAIL: |^FAIL|^ok[[:space:]]/ || /^[[:space:]]+(mutations|matrix)_test\.go:[0-9]+: /' mutations.log
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"

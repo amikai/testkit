@@ -2,8 +2,9 @@
 
 The two checkers extract facts from Go syntax and run TLC on bounded models.
 A digest tracks source changes. An AST fact describes a specific code pattern.
-A counterexample shows how the model can fail when that fact changes. These checks
-do not establish that every Go execution is represented, or prove eventual progress.
+A counterexample shows how the model can fail when that fact changes.
+The checks cover 20 state invariants, four conditional liveness properties, one action property and
+a bounded comparison of NETCONF executions. They do not cover every Go execution.
 
 ## Running the checks
 
@@ -15,17 +16,18 @@ when supplying the jar locally.
 go run ./.agents/skills/wiretest-synchronization/scripts/check.go --thorough --strict-drift
 go run ./.agents/skills/netconftest-session-protocol/scripts/check.go --thorough --strict-drift
 go test -count=1 -race -vet=all ./wiretest ./netconftest
+go test -tags=tlareplay -race -vet=all -count=1 -v -run '^TestTLAReplay$' ./netconftest
 go test -count=1 -v -timeout=15m ./.agents/verification
 go test -count=1 -v ./.agents/verification -run 'TestMutations/wiretest/notify-close$'
 ```
 
 The hidden test package needs an explicit path. Pull requests run the thorough
-checks and validate the matrix. The weekly and manual workflow runs the mutation suite.
+checks, replay the NETCONF traces and validate the matrix. The weekly and manual workflow runs the mutation suite.
 Each sweep copies the package and checker to a temporary directory, checks a clean
 baseline with strict digests, then builds each mutant separately. It uses the fast
 configuration with one TLC worker. Only the mutated copies run without strict digests.
 
-- `DETECTED` requires a changed fact and a TLC trace for the named invariant.
+- `DETECTED` requires a changed fact and a TLC trace for the expected property.
 - `SURVIVED` means the checker accepted the mutant. Stale edit sites, build errors,
   unexpected traces and tool failures also fail the suite.
 - `AST REJECTED` separately verifies that removing a wake channel from
@@ -39,6 +41,81 @@ the Go tests on every mutant. For example, removing the scheduler wake in
 Where several invariants fail together, the table identifies the expected first
 report for the target model. NETCONF checks RPC atomicity before stale lock ownership
 because a cancelled RPC can also acquire a lock.
+
+## NETCONF trace replay
+
+[NetconfReplay.tla](../skills/netconftest-session-protocol/model/NetconfReplay.tla)
+uses the session model's existing actions. Both sessions open before the first
+request. The caller waits for each reply before issuing the next request.
+The ten operations cover locking and unlocking running and candidate, copying
+inline XML to candidate, commit, confirmed commit, cancel, discard and killing
+the other session. Each session writes a distinct value. Built-in `edit-config`
+checks the target and lock without changing XML, so the write uses `copy-config`.
+
+[TestTLAReplay](../../netconftest/tla_replay_test.go) invokes the checker with
+`--replay --strict-drift` and uses the in-memory SSH channels from `formal_test.go`.
+The test requires 20 one-RPC, 380 two-RPC and 7,040 three-RPC traces.
+After each request it compares reply success or failure, running and candidate
+values, candidate dirtiness, lock owners, pending commit mode, owner and rollback
+value, and session membership. It also checks the Go RPC log against the requests.
+A mismatch reports the request prefix and both states. This projection excludes
+concurrent requests, timers, notifications, persistence and SSH transport.
+
+The `tlareplay` build tag keeps Java optional for ordinary Go tests.
+`TestReplayDetectsMissingRollback` uses a Go build overlay to remove restoration
+of running configuration while preserving the model inputs. It requires a
+`REPLAY MISMATCH` on the running value.
+
+## Scheduler liveness
+
+The fast and thorough configurations both check these properties. Weak
+fairness means that a continuously enabled action eventually executes.
+The controls in `TestMutations/wiretest` each isolate one temporal property,
+keep all safety invariants and remove one fairness assumption. TLC must show
+infinite stuttering in a state with an outstanding obligation. The controls
+are reported separately from the Go mutation count.
+
+| Property | When progress is required | Fairness control | Related Go test |
+|---|---|---|---|
+| CloseEventuallyCompletes | A call waiting on the scheduler must return | close-fairness | TestNetZeroVirtualTimeCloseAndLazyScheduler |
+| PacketsEventuallySettle | Delayed packets must leave the heap | packet-fairness | TestNetDelayedDeliveryWakesBlockedReader |
+| ReaderEventuallyReturns | A pending read must complete after data, a finite deadline or close | reader-fairness | TestNetPacketQueueOverflowAndShortenedDeadline, TestNetDelayedDeliveryWakesBlockedReader |
+
+The scheduler must eventually process a ready timer, wake or close, run when
+runnable, and release a waiting Close. The clock advances only when the model
+permits a virtual tick. Reader fairness only resumes a pending read. The model
+never requires a client to start reading or close the network. With bounded
+sends, an open destination must account for each packet as partitioned,
+dropped for capacity, queued or read. A closed destination can discard packets.
+A read without data, deadline or close may remain blocked indefinitely.
+
+## NetconfTimeout
+
+[NetconfTimeout.tla](../skills/netconftest-session-protocol/model/NetconfTimeout.tla)
+reuses the session transitions in a separate graph without symmetry reduction.
+Both normal and thorough runs check two sessions, up to three sequential RPCs
+and eight operations. Ticks and callbacks may interleave with RPC stages.
+To bound the timer state space, this model includes `lock_cand` and client
+disconnect but omits explicit `unlock_cand` and `kill_other`. The concurrent
+session model checks both RPCs. It does not track the two-tick countdown.
+An accepted confirmed commit arms a two-tick timer identified by its RPC
+number. A successful renewal installs a new timer and retains the original
+rollback image. A rejected request leaves the old deadline unchanged.
+
+| Property | Go implementation | AST facts | Mutations | Related Go tests |
+|---|---|---|---|---|
+| ConfirmedCommitEventuallyResolves | server.go Server.startConfirmTimerLocked, rollbackConfirmedLocked | ConfirmTimerCallsRollback | timer-no-rollback | TestSynctestConfirmedCommitDefaultTimeoutRollback, TestSynctestRejectedRenewalKeepsOriginalTimeout, TestSynctestConfirmedCommitPersistLifecycle |
+| TimeoutEffects | server.go Server.startConfirmTimerLocked | ConfirmTimerChecksIdentity | timer-stale | TestSynctestConfirmedCommitFollowUpPreservesInitialRollback, TestSynctestConfirmedCommitConfirmStopsTimer |
+
+Weak fairness applies to ticks and dispatch of expired callbacks. There is
+no fairness assumption that a client sends another RPC or that rollback succeeds.
+A pending commit must eventually clear. Confirmation, cancellation, ephemeral
+owner disconnect and server shutdown can resolve it before timeout. Persistent
+commits can outlive their owner. Without intervention the timer must resolve it.
+The action property checks that a callback clearing the commit restores the
+saved running value, and a superseded callback leaves session state unchanged.
+A callback may already be waiting for the server lock when a renewal arrives.
+Ticks model ordering only. Go `synctest` tests check the actual timeout durations.
 
 ## WiretestSync
 
@@ -71,13 +148,13 @@ See [NETCONF bounds](../skills/netconftest-session-protocol/SKILL.md). Paths are
 | Invariant | Go implementation | AST facts | Mutations | Related Go tests |
 |---|---|---|---|---|
 | NoLockOrderCycle | session.go session.respond | RespondLockOrder | inverted-locks | TestSynctestOutboundFaultDelayWithConcurrentNotify |
-| NoDeadSessionHoldsLock | session.go session.teardownLocked, Server.releaseLocksLocked, unlockLocked | TeardownReleasesLocks | stale-lock, release-helper | TestKillSessionReleasesLocks |
-| CandidateLockAndRollbackSafety | ops.go session.builtinLocked, session.go Server.unlockLocked | LockRejectsDirtyCandidate, UnlockCandidateClearsDirty | dirty-lock | TestCandidateLockRules, TestReleasingCandidateLockDiscardsChanges |
-| ForeignLockProtectsDatastore | ops.go session.builtinLocked, notLockedByOtherLocked | CommitChecksRunningAndCandidateLocks, CancelCommitChecksLocks | foreign-lock | TestCommitRespectsRunningLock |
+| NoDeadSessionHoldsLock | session.go session.teardownLocked, Server.releaseLocksLocked, unlockLocked | TeardownReleasesLocks | stale-lock, release-helper | TestKillSessionReleasesLocks, TestTLAReplay |
+| CandidateLockAndRollbackSafety | ops.go session.builtinLocked, session.go Server.unlockLocked | LockRejectsDirtyCandidate, UnlockCandidateClearsDirty | dirty-lock | TestCandidateLockRules, TestReleasingCandidateLockDiscardsChanges, TestTLAReplay |
+| ForeignLockProtectsDatastore | ops.go session.builtinLocked, notLockedByOtherLocked | CommitChecksRunningAndCandidateLocks, CancelCommitChecksLocks | foreign-lock | TestCommitRespectsRunningLock, TestTLAReplay |
 | RPCEffectAtomicity | session.go session.respond, handleParseError, abortWith, Server.recordLocked | RespondChecksCtxUnderSrvMu, RespondRecordsUnderSrvMu, ParseErrLocksWmuAndChecksCtx | cancelled-rpc, missing-record | TestKillSessionAbortsPendingWork, TestWaitRPCReturnsAfterStateApplied |
 | NotificationFramingOrder | session.go session.respond, deliverNotifications | RespondLockOrder | notification-order | TestNotificationNeverPrecedesSubscriptionReply |
 | SynctestWmuDurableBlocking | session.go Server.runSession, chanMutex.Lock, Unlock | WmuIsChannelMutex | sync-mutex | TestSynctestOutboundFaultDelayWithConcurrentNotify |
-| ConfirmedCommitSafety | session.go session.teardownLocked, server.go Server.rollbackConfirmedLocked | TeardownRollsBackConfirmed | no-rollback, rollback-helper | TestSynctestConfirmedCommitSessionTerminationRollback |
+| ConfirmedCommitSafety | session.go session.teardownLocked, server.go Server.rollbackConfirmedLocked | TeardownRollsBackConfirmed | no-rollback, rollback-helper | TestSynctestConfirmedCommitSessionTerminationRollback, TestTLAReplay |
 
 The rollback fact groups owner checks, persistent detachment, clearing the pending
 commit and restoring running configuration. The model treats failure of this pattern

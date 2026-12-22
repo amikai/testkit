@@ -124,6 +124,43 @@ func TestNetMultiClientUDPRoutingAndDial(t *testing.T) {
 	})
 }
 
+func TestNetDelayedDeliveryWakesBlockedReader(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		vnet := wiretest.NewNet(34)
+		defer vnet.Close()
+		const delay = 10 * time.Millisecond
+		vnet.SetPacketConfig(wiretest.PacketConfig{MinDelay: delay, MaxDelay: delay, QueueCap: 1})
+		a := vnet.MustListenPacket("udp", "127.0.0.1:10001")
+		b := vnet.MustListenPacket("udp", "127.0.0.1:10002")
+		// A missed wake will return at the deadline instead of delivery.
+		start := time.Now()
+		if err := b.SetReadDeadline(start.Add(time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() {
+			var buf [1]byte
+			_, _, err := b.ReadFrom(buf[:])
+			done <- err
+		}()
+		synctest.Wait()
+		// Both packets are due in one flush. The blocked reader cannot
+		// drain the first one until the scheduler releases Net.mu.
+		for range 2 {
+			if _, err := a.WriteTo([]byte{1}, b.LocalAddr()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := <-done; err != nil || time.Since(start) != delay {
+			t.Fatalf("ReadFrom returned %v at %v, want success at %v", err, time.Since(start), delay)
+		}
+		stats := vnet.PacketStats()
+		if vnet.InFlightPackets() != 0 || stats.Delivered != 1 || stats.QueueDropped != 1 {
+			t.Fatalf("in flight=%d, stats=%+v, want one delivered and one queue drop", vnet.InFlightPackets(), stats)
+		}
+	})
+}
+
 func TestNetEarlierPacketPreemptsSchedulerTimer(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		vnet := wiretest.NewNet(42)

@@ -12,7 +12,7 @@ Datastores == {"running", "candidate"}
 AllOps == {
     "lock_run", "lock_cand",
     "unlock_run", "unlock_cand",
-    "edit_cand", "commit", "discard",
+    "copy_inline_cand", "commit", "discard",
     "commit_confirmed", "commit_persist", "confirm_persist",
     "cancel_commit", "cancel_persist",
     "subscribe", "close_session", "kill_other",
@@ -356,7 +356,9 @@ ApplyBuiltin(s, op) ==
                  /\ candVal' = IF UnlockCandidateClearsDirty THEN running ELSE candVal
                  /\ pendingReply' = [pendingReply EXCEPT ![s] = "ok"]
                  /\ UNCHANGED <<running, candDirtyUnowned, ccMode, ccOwner, ccRollback, subscribed, ctxDone, notifQ, live, lockViolation, pendingClose>>
-      [] op = "edit_cand" ->
+      \* copy-config with inline XML unique to the caller. Built-in edit-config
+      \* validates the target and locks without writing the datastore.
+      [] op = "copy_inline_cand" ->
             IF locks["candidate"] # "none" /\ locks["candidate"] # s
             THEN /\ candDirty' = candDirty
                  /\ candVal' = candVal

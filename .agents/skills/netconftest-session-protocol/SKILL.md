@@ -42,9 +42,42 @@ To stage the TLA+ model, `CodeFacts.tla`, `NetconfChart.cfg`, and `NetconfView.m
 go run ./.agents/skills/netconftest-session-protocol/scripts/check.go --export-dir /tmp/netconf-tla-stage
 ```
 
+Each TLC invocation uses a unique metadata directory and removes it after success or failure. Reusing `--export-dir` preserves the staged model files.
+
 Then run `/statechart` on `/tmp/netconf-tla-stage/NetconfSessionProtocol.tla` (using `NetconfSessionProtocol.cfg` for counterexample shortest paths, or `NetconfChart.cfg` and `NetconfView.mjs` to draw the `<500`-state lifecycle chart).
 
 See the [verification matrix](../../verification/README.md) for each invariant's Go code, extracted facts, regression tests, and mutation command.
+
+## Sequential replay against Go
+
+Run the tagged test to compare 7,440 traces from `NetconfReplay.tla` against
+the Go server after each RPC. The checker flag `--replay` selects this bounded
+projection separately from the concurrent safety sweep. It uses two named sessions,
+ten operations and at most three RPCs. The abstract write `copy_inline_cand`
+uses `copy-config` because built-in `edit-config` only validates targets and locks.
+Keep the model, replay mapping and depth counts in sync when changing operations.
+
+```sh
+go test -tags=tlareplay -race -count=1 -v -run '^TestTLAReplay$' ./netconftest
+```
+
+## Confirmed commit timeout progress
+
+The normal and thorough checks also run `NetconfTimeout.cfg` without symmetry
+reduction. The timed model reuses session actions for two sessions and at most
+three sequential RPCs. It explores 168,551 distinct states. Timer ticks and
+callback dispatch can interleave with RPC stages. The two ticks distinguish
+pending, partially elapsed and due timers. Each accepted renewal replaces
+the active timer while a previously awakened callback may still run.
+
+`ConfirmedCommitEventuallyResolves` requires a pending commit to clear under
+weak fairness of timer ticks and callback dispatch. Clients need not act.
+`TimeoutEffects` checks rollback to the original running image and rejects
+stale callbacks that modify the session state. The checker inspects the timer
+arm in `Server.startConfirmTimerLocked` and the rollback helper. Use
+`TestSynctestRejectedRenewalKeepsOriginalTimeout` and the confirmed-commit
+`synctest` tests to check exact durations. The separate replay model excludes
+timeouts.
 
 ## Verified Properties and Harms
 
@@ -59,7 +92,7 @@ See the [verification matrix](../../verification/README.md) for each invariant's
 
 ## Bounds and What Is Left Out
 
-- **Verified scope:** 2 concurrent sessions (`Sessions = {s1, s2}` under permutation symmetry), `running` and `candidate` datastores, 17 operations (`lock`, `unlock`, `edit/copy-config`, `commit`, `commit_confirmed`, `commit_persist`, `confirm_persist`, `cancel_commit`, `cancel_persist`, `discard-changes`, `create-subscription`, `close-session`, `kill-session`, `parse_err`, `SendRaw`), asynchronous `confirm-timeout` expiration, concurrent `Server.Notify`, outbound virtual write delays, abrupt client disconnects, and `Server.Close`, up to `MaxRPCs = 2` (default, `172,183` distinct states) or `MaxRPCs = 3` (`--thorough`, `6,947,618` distinct states).
+- **Verified scope:** 2 concurrent sessions (`Sessions = {s1, s2}` under permutation symmetry), `running` and `candidate` datastores, 17 operations (`lock`, `unlock`, `copy-config` with inline XML targeting candidate, `commit`, `commit_confirmed`, `commit_persist`, `confirm_persist`, `cancel_commit`, `cancel_persist`, `discard-changes`, `create-subscription`, `close-session`, `kill-session`, `parse_err`, `SendRaw`), asynchronous `confirm-timeout` expiration, concurrent `Server.Notify`, outbound virtual write delays, abrupt client disconnects, and `Server.Close`, up to `MaxRPCs = 2` (default, `172,183` distinct states) or `MaxRPCs = 3` (`--thorough`, `6,947,618` distinct states).
 - **Left out:** XML tokenization and namespace rewriting (`netconftest/message.go`), RFC 6242 chunked byte framing (`netconftest/framing.go`), SSH handshake cryptography (`golang.org/x/crypto/ssh`), and unbounded notification queues (`> MaxNotifs`). Those layers are covered by unit, `rapid` property, DST, and `Fuzz*` suites.
 
 ## Telling a Real Bug from Modeling Drift

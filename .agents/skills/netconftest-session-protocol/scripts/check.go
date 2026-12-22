@@ -52,6 +52,8 @@ type extractedFacts struct {
 	TeardownRollsBackConfirmed           bool
 	RespondRecordsUnderSrvMu             bool
 	TeardownReleasesLocks                bool
+	ConfirmTimerCallsRollback            bool
+	ConfirmTimerChecksIdentity           bool
 }
 
 func (f extractedFacts) renderTLA() string {
@@ -73,6 +75,8 @@ CancelCommitChecksLocks == %s
 TeardownRollsBackConfirmed == %s
 RespondRecordsUnderSrvMu == %s
 TeardownReleasesLocks == %s
+ConfirmTimerCallsRollback == %s
+ConfirmTimerChecksIdentity == %s
 ====
 `,
 		b(f.WmuIsChannelMutex),
@@ -86,6 +90,8 @@ TeardownReleasesLocks == %s
 		b(f.TeardownRollsBackConfirmed),
 		b(f.RespondRecordsUnderSrvMu),
 		b(f.TeardownReleasesLocks),
+		b(f.ConfirmTimerCallsRollback),
+		b(f.ConfirmTimerChecksIdentity),
 	)
 }
 
@@ -95,10 +101,14 @@ func main() {
 
 func run() int {
 	thorough := flag.Bool("thorough", false, "run MaxRPCs=3 6.95M-state sweep instead of fast MaxRPCs=2 check")
+	replay := flag.Bool("replay", false, "emit sequential RPC expectations instead of the concurrent safety sweep")
 	strictDrift := flag.Bool("strict-drift", false, "exit non-zero if covered Go files or SKILL.md drift from pinned SHA-256 digests")
 	exportDir := flag.String("export-dir", "", "optional scratch directory outside the repo to stage TLA+ files")
 	workers := flag.Int("workers", min(max(runtime.NumCPU()/2, 1), 4), "number of TLC worker threads")
 	flag.Parse()
+	if *replay && *thorough {
+		return failf("--replay and --thorough select different models")
+	}
 
 	repoRoot, skillDir, err := resolvePaths()
 	if err != nil {
@@ -126,6 +136,8 @@ func run() int {
 	fmt.Printf("  TeardownRollsBackConfirmed           = %v\n", facts.TeardownRollsBackConfirmed)
 	fmt.Printf("  RespondRecordsUnderSrvMu             = %v\n", facts.RespondRecordsUnderSrvMu)
 	fmt.Printf("  TeardownReleasesLocks                = %v\n", facts.TeardownReleasesLocks)
+	fmt.Printf("  ConfirmTimerCallsRollback            = %v\n", facts.ConfirmTimerCallsRollback)
+	fmt.Printf("  ConfirmTimerChecksIdentity           = %v\n", facts.ConfirmTimerChecksIdentity)
 
 	stageDir := *exportDir
 	cleanup := func() {}
@@ -157,6 +169,10 @@ func run() int {
 		"NetconfSessionProtocol.tla",
 		"NetconfSessionProtocol.cfg",
 		"NetconfThorough.cfg",
+		"NetconfTimeout.tla",
+		"NetconfTimeout.cfg",
+		"NetconfReplay.tla",
+		"NetconfReplay.cfg",
 		"NetconfChart.cfg",
 		"NetconfView.mjs",
 	} {
@@ -182,10 +198,45 @@ func run() int {
 		return failf("resolve tla2tools.jar: %v", err)
 	}
 
-	cfgName := "NetconfSessionProtocol.cfg"
-	if *thorough {
+	modelName, cfgName := "NetconfSessionProtocol.tla", "NetconfSessionProtocol.cfg"
+	if *replay {
+		modelName, cfgName = "NetconfReplay.tla", "NetconfReplay.cfg"
+	} else if *thorough {
 		cfgName = "NetconfThorough.cfg"
 	}
+
+	out, ok := runModel(stageDir, jarPath, modelName, cfgName, *workers)
+	if !ok {
+		return 1
+	}
+	// The timer uses a separate state graph without symmetry reduction.
+	if !*replay {
+		if _, ok := runModel(stageDir, jarPath, "NetconfTimeout.tla", "NetconfTimeout.cfg", *workers); !ok {
+			return 1
+		}
+	}
+	if *strictDrift && driftReport != "" {
+		fmt.Fprintf(os.Stderr, "FAIL (--strict-drift):\n%s", driftReport)
+		return 1
+	}
+	if *replay {
+		for line := range strings.Lines(out) {
+			if row, ok := strings.CutPrefix(strings.TrimSpace(line), `"REPLAY `); ok {
+				fmt.Println("REPLAY", strings.TrimSuffix(row, `"`))
+			}
+		}
+	}
+	return 0
+}
+
+func runModel(stageDir, jarPath, modelName, cfgName string, workers int) (string, bool) {
+	// An export directory may be reused. Only remove metadata we created.
+	metaDir, err := os.MkdirTemp(stageDir, ".tlc-"+strings.TrimSuffix(modelName, ".tla")+"-")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "create TLC metadata directory for %s: %v\n", modelName, err)
+		return "", false
+	}
+	defer os.RemoveAll(metaDir)
 
 	start := time.Now()
 	cmd := exec.Command(
@@ -193,10 +244,11 @@ func run() int {
 		"-XX:+UseParallelGC",
 		"-cp", jarPath,
 		"tlc2.TLC",
-		"-workers", strconv.Itoa(*workers),
+		"-workers", strconv.Itoa(workers),
+		"-metadir", metaDir,
 		"-cleanup",
 		"-config", cfgName,
-		"NetconfSessionProtocol.tla",
+		modelName,
 	)
 	cmd.Dir = stageDir
 	var out bytes.Buffer
@@ -205,14 +257,8 @@ func run() int {
 	runErr := cmd.Run()
 	elapsed := time.Since(start).Round(10 * time.Millisecond)
 
-	if !reportTLCResult(cfgName, elapsed, out.String(), runErr) {
-		return 1
-	}
-	if *strictDrift && driftReport != "" {
-		fmt.Fprintf(os.Stderr, "FAIL (--strict-drift):\n%s", driftReport)
-		return 1
-	}
-	return 0
+	raw := out.String()
+	return raw, reportTLCResult(cfgName, elapsed, raw, runErr)
 }
 
 func resolvePaths() (repoRoot, skillDir string, err error) {
@@ -407,7 +453,11 @@ func extractCodeFacts(repoRoot string) (extractedFacts, error) {
 	facts.RespondLockOrder, facts.RespondChecksCtxUnderSrvMu, facts.RespondRecordsUnderSrvMu = checkRespondMethod(sessFile)
 	facts.ParseErrLocksWmuAndChecksCtx = checkHandleParseError(sessFile)
 	facts.UnlockCandidateClearsDirty = checkUnlockLocked(sessFile)
-	facts.TeardownRollsBackConfirmed = checkTeardownConfirmed(sessFile, serverFile)
+	rollback := checkRollbackHelper(serverFile)
+	facts.TeardownRollsBackConfirmed = rollback && checkTeardownConfirmed(sessFile)
+	callsRollback, checksIdentity := checkConfirmTimer(serverFile)
+	facts.ConfirmTimerCallsRollback = rollback && callsRollback
+	facts.ConfirmTimerChecksIdentity = checksIdentity
 	facts.TeardownReleasesLocks = checkTeardownLocks(sessFile)
 	facts.LockRejectsDirtyCandidate, facts.CommitChecksRunningAndCandidateLocks, facts.CancelCommitChecksLocks = checkBuiltinOps(opsFile)
 	if !checkForeignLockGuard(opsFile) {
@@ -655,7 +705,43 @@ func checkTeardownLocks(file *ast.File) bool {
 	return false
 }
 
-func checkTeardownConfirmed(file, server *ast.File) bool {
+// The timer can receive t.C and then wait for the server lock while a
+// follow-up commit replaces cc. Check both the call and its identity guard.
+func checkConfirmTimer(server *ast.File) (callsRollback, checksIdentity bool) {
+	for _, stmt := range body(server, "Server", "startConfirmTimerLocked") {
+		expr, ok := stmt.(*ast.ExprStmt)
+		if !ok {
+			continue
+		}
+		call, ok := expr.X.(*ast.CallExpr)
+		if !ok || syntax(call.Fun) != "s.wg.Go" || len(call.Args) != 1 {
+			continue
+		}
+		fn, ok := call.Args[0].(*ast.FuncLit)
+		if !ok || len(fn.Body.List) != 3 || syntax(fn.Body.List[0]) != "t := time.NewTimer(timeout)" {
+			continue
+		}
+		sel, ok := fn.Body.List[2].(*ast.SelectStmt)
+		if !ok {
+			continue
+		}
+		for _, arm := range sel.Body.List {
+			cc := arm.(*ast.CommClause)
+			if syntax(cc.Comm) != "<-t.C" || len(cc.Body) != 3 || syntax(cc.Body[0]) != "s.mu.Lock()" || syntax(cc.Body[2]) != "s.mu.Unlock()" {
+				continue
+			}
+			guard, ok := cc.Body[1].(*ast.IfStmt)
+			if !ok {
+				continue
+			}
+			return len(guard.Body.List) == 1 && syntax(guard.Body.List[0]) == "s.rollbackConfirmedLocked()",
+				syntax(guard.Cond) == "s.confirmed == cc && !s.closed"
+		}
+	}
+	return false, false
+}
+
+func checkRollbackHelper(server *ast.File) bool {
 	rollback := body(server, "Server", "rollbackConfirmedLocked")
 	if len(rollback) == 0 || syntax(rollback[0]) != "cc := s.confirmed" {
 		return false
@@ -669,6 +755,10 @@ func checkTeardownConfirmed(file, server *ast.File) bool {
 			restored = true
 		}
 	}
+	return cleared && restored
+}
+
+func checkTeardownConfirmed(file *ast.File) bool {
 	for _, stmt := range body(file, "session", "teardownLocked") {
 		guard, ok := stmt.(*ast.IfStmt)
 		if !ok || syntax(guard.Init) != "cc := se.srv.confirmed" || syntax(guard.Cond) != "cc != nil && cc.sessionID == se.id" || len(guard.Body.List) != 1 {
@@ -679,7 +769,7 @@ func checkTeardownConfirmed(file, server *ast.File) bool {
 			return false
 		}
 		ephemeral, ok := persist.Else.(*ast.BlockStmt)
-		return cleared && restored && ok && len(ephemeral.List) == 1 && syntax(ephemeral.List[0]) == "se.srv.rollbackConfirmedLocked()"
+		return ok && len(ephemeral.List) == 1 && syntax(ephemeral.List[0]) == "se.srv.rollbackConfirmedLocked()"
 	}
 	return false
 }

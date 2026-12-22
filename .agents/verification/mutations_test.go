@@ -1,8 +1,9 @@
 // These tests are opt-in. Each subtest runs a real checker on a temporary
-// copy of the Go package. No model, configuration or digest is rewritten.
+// copy of the Go package and skill. The fairness control changes only the staged model.
 package verification
 
 import (
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,9 +15,9 @@ import (
 type edit struct{ before, after string }
 
 type mutation struct {
-	name, file      string
-	edits           []edit
-	fact, invariant string
+	name, file     string
+	edits          []edit
+	fact, property string
 }
 
 var wire = []mutation{
@@ -40,6 +41,8 @@ const ctxGuard = "if se.ctx.Err() != nil {\n\t\ts.mu.Unlock()\n\t\treturn sessio
 const lockPair = "se.wmu.Lock()\n\tdefer se.wmu.Unlock()\n\ts.mu.Lock()\n\t" + ctxGuard
 
 var netconf = []mutation{
+	{"timer-no-rollback", "server.go", []edit{{"s.rollbackConfirmedLocked()", ""}}, "ConfirmTimerCallsRollback", "ConfirmedCommitEventuallyResolves"},
+	{"timer-stale", "server.go", []edit{{"s.confirmed == cc && !s.closed", "s.confirmed != nil && !s.closed"}}, "ConfirmTimerChecksIdentity", "TimeoutEffects"},
 	{"inverted-locks", "session.go", []edit{{lockPair, "s.mu.Lock()\n\tse.wmu.Lock()\n\tdefer se.wmu.Unlock()\n\t" + ctxGuard}}, "RespondLockOrder", "NoLockOrderCycle"},
 	{"stale-lock", "session.go", []edit{{"se.srv.releaseLocksLocked(se.id)", ""}}, "TeardownReleasesLocks", "NoDeadSessionHoldsLock"},
 	{"dirty-lock", "ops.go", []edit{{"if ds == Candidate && s.candidate != nil {", "if false {"}}, "LockRejectsDirtyCandidate", "CandidateLockAndRollbackSafety"},
@@ -60,9 +63,53 @@ var netconf = []mutation{
 	{"rollback-helper", "server.go", []edit{{"s.confirmed = nil\n\ts.running = cc.rollbackRunning", "s.running = cc.rollbackRunning"}}, "TeardownRollsBackConfirmed", "ConfirmedCommitSafety"},
 }
 
+var schedulerControls = []struct{ name, property, action, witness string }{
+	{"close-fairness", "CloseEventuallyCompletes", "NetCloseFinishWgWait", `closePC = "wait_wg"`},
+	{"packet-fairness", "PacketsEventuallySettle", "SchedulerWakeFromSelect", `schedPC = "wait_timer"`},
+	{"reader-fairness", "ReaderEventuallyReturns", "ResumeReader", `readPC = "waiting"`},
+}
+
 func TestMutations(t *testing.T) {
 	t.Run("wiretest", func(t *testing.T) { sweep(t, "wiretest", "wiretest-synchronization", wire) })
 	t.Run("netconftest", func(t *testing.T) { sweep(t, "netconftest", "netconftest-session-protocol", netconf) })
+}
+
+// TestReplayDetectsMissingRollback changes only the Go test binary. The
+// checker still reads the pinned source, so neither drift nor a changed AST
+// fact can explain this failure.
+func TestReplayDetectsMissingRollback(t *testing.T) {
+	root := filepath.Join("..", "..")
+	const source = "netconftest/server.go"
+	b, err := os.ReadFile(filepath.Join(root, source))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const restore = "s.running = cc.rollbackRunning"
+	if strings.Count(string(b), restore) != 1 {
+		t.Fatal("stale rollback edit site")
+	}
+
+	dir := t.TempDir()
+	mutant := filepath.Join(dir, "server.go")
+	if err := os.WriteFile(mutant, []byte(strings.Replace(string(b), restore, "", 1)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	overlay, err := json.Marshal(map[string]map[string]string{"Replace": {source: mutant}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "overlay.json")
+	if err := os.WriteFile(path, overlay, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := command(t, root, "go", "test", "-overlay", path, "-tags=tlareplay", "-count=1", "-run", "^TestTLAReplay$", "./netconftest")
+	if err == nil || !strings.Contains(out, ":copy_inline_cand,") ||
+		!strings.Contains(out, ":commit_confirmed,") || !strings.Contains(out, "Go: running=s") ||
+		!strings.Contains(out, "TLC: running=init") {
+		t.Fatalf("expected a replay mismatch after rollback, got %v\n%s", err, out)
+	}
+	t.Log("REPLAY MISMATCH netconftest/missing-rollback")
 }
 
 func command(t *testing.T, dir string, args ...string) (string, error) {
@@ -99,11 +146,50 @@ func sweep(t *testing.T, pkg, skill string, cases []mutation) {
 	if out, err := command(t, tmp, "go", "build", "-o", checker, filepath.Join(skillDir, "scripts", "check.go")); err != nil {
 		t.Fatalf("build checker: %v\n%s", err, out)
 	}
-	baseline, err := command(t, tmp, checker, "--strict-drift", "--workers=1")
+	// Reuse the same export directory across successful and failing runs.
+	// The staged sources should survive, but no TLC state should leak.
+	exportDir := t.TempDir()
+	runChecker := func(t *testing.T, flags ...string) (string, error) {
+		t.Helper()
+		args := []string{checker, "--workers=1", "--export-dir", exportDir}
+		out, runErr := command(t, tmp, append(args, flags...)...)
+		entries, err := os.ReadDir(exportDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, entry := range entries {
+			if entry.Name() == "states" || strings.HasPrefix(entry.Name(), ".tlc-") {
+				t.Errorf("checker left TLC metadata in export directory: %s", entry.Name())
+			}
+		}
+		return out, runErr
+	}
+	baseline, err := runChecker(t, "--strict-drift")
 	if err != nil {
 		t.Fatalf("baseline: %v\n%s", err, baseline)
 	}
 	if pkg == "wiretest" {
+		// TLC 1.7.4 does not name the failed temporal formula. Isolate
+		// each property in the copy, retaining every safety invariant.
+		for _, control := range schedulerControls {
+			t.Run(control.name, func(t *testing.T) {
+				model := filepath.Join(tmp, skillDir, "model")
+				apply(t, filepath.Join(model, "WiretestScheduler.tla"), []edit{{`/\ WF_vars(` + control.action + ")", ""}})
+				var others []edit
+				for _, c := range schedulerControls {
+					if c.property != control.property {
+						others = append(others, edit{"PROPERTY " + c.property, ""})
+					}
+				}
+				apply(t, filepath.Join(model, "WiretestScheduler.cfg"), others)
+				out, err := runChecker(t, "--strict-drift")
+				if err == nil || !strings.Contains(out, "Error: Temporal properties were violated.") ||
+					!strings.Contains(out, control.witness) || !strings.Contains(out, "Stuttering") {
+					t.Fatalf("expected counterexample for %s, got %v\n%s", control.property, err, out)
+				}
+				t.Logf("TEMPORAL COUNTEREXAMPLE wiretest/%s: %s", control.name, control.property)
+			})
+		}
 		for _, reject := range []struct {
 			name, file string
 			edits      []edit
@@ -118,7 +204,7 @@ func sweep(t *testing.T, pkg, skill string, cases []mutation) {
 				if out, err := command(t, tmp, "go", "build", "./"+pkg); err != nil {
 					t.Fatalf("invalid mutant: %v\n%s", err, out)
 				}
-				out, err := command(t, tmp, checker, "--workers=1")
+				out, err := runChecker(t)
 				if err == nil || !strings.Contains(out, reject.want) {
 					t.Fatalf("expected AST rejection %q, got %v\n%.900s", reject.want, err, out)
 				}
@@ -135,7 +221,7 @@ func sweep(t *testing.T, pkg, skill string, cases []mutation) {
 				t.Fatalf("invalid mutant: %v\n%s", err, out)
 			}
 			// Drift is expected only on this copy. It cannot count as a kill.
-			out, err := command(t, tmp, checker, "--workers=1")
+			out, err := runChecker(t)
 			fact := regexp.MustCompile("(?m)^  " + m.fact + " += (.+)$")
 			before, after := fact.FindString(baseline), fact.FindString(out)
 			violations := regexp.MustCompile("(?m)^Error: .+$").FindAllString(out, -1)
@@ -143,11 +229,21 @@ func sweep(t *testing.T, pkg, skill string, cases []mutation) {
 				t.Fatalf("SURVIVED %s: %s -> %s", m.name, before, after)
 			}
 			// A nonzero exit or a counterexample from another model is insufficient.
-			trace := regexp.MustCompile(`(?m)^Error: Invariant ` + m.invariant + ` is violated\.\r?\nError: The behavior up to this point is:\r?\nState 1:`)
-			if before == "" || after == "" || before == after || !trace.MatchString(out) {
-				t.Fatalf("unexpected result: %v, %q -> %q, want %s, errors %v\n%.1100s", err, before, after, m.invariant, violations, out)
+			kind := "Invariant "
+			if m.property == "TimeoutEffects" {
+				kind = "Action property "
 			}
-			t.Logf("DETECTED %s/%s: %s -> %s", pkg, m.name, strings.TrimSpace(after), m.invariant)
+			trace := regexp.MustCompile(`(?m)^Error: ` + kind + m.property + ` is violated\.\r?\nError: The behavior up to this point is:\r?\nState 1:`)
+			matched := trace.MatchString(out)
+			if m.property == "ConfirmedCommitEventuallyResolves" {
+				matched = strings.Contains(out, "FAIL (NetconfTimeout.cfg,") &&
+					strings.Contains(out, "Error: Temporal properties were violated.") &&
+					strings.Contains(out, "<DispatchReady ") && strings.Contains(out, "Stuttering")
+			}
+			if before == "" || after == "" || before == after || !matched {
+				t.Fatalf("unexpected result: %v, %q -> %q, want %s, errors %v\n%.1100s", err, before, after, m.property, violations, out)
+			}
+			t.Logf("DETECTED %s/%s: %s -> %s", pkg, m.name, strings.TrimSpace(after), m.property)
 		})
 	}
 }

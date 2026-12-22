@@ -9,7 +9,31 @@ import (
 	"testing"
 )
 
-// Check both configurations without launching Java on the pull request path.
+func matrixRows(t *testing.T, doc, heading string, columns int) map[string][]string {
+	t.Helper()
+	_, section, ok := strings.Cut(doc, "## "+heading+"\n")
+	if !ok {
+		t.Fatalf("missing matrix for %s", heading)
+	}
+	section, _, _ = strings.Cut(section, "\n## ")
+	rows := map[string][]string{}
+	for line := range strings.Lines(section) {
+		if !strings.HasPrefix(line, "| ") || strings.HasPrefix(line, "| Invariant ") || strings.HasPrefix(line, "| Property ") {
+			continue
+		}
+		cells := strings.Split(strings.Trim(strings.TrimSpace(line), "| "), " | ")
+		if len(cells) != columns || rows[cells[0]] != nil {
+			t.Fatalf("%s: malformed or duplicate matrix row %q", heading, line)
+		}
+		rows[cells[0]] = cells
+	}
+	if len(rows) == 0 {
+		t.Fatalf("empty matrix for %s", heading)
+	}
+	return rows
+}
+
+// Check all configurations without launching Java on the pull request path.
 func TestVerificationMatrix(t *testing.T) {
 	read := func(path string) string {
 		t.Helper()
@@ -25,7 +49,7 @@ func TestVerificationMatrix(t *testing.T) {
 	documented := map[string]bool{}
 	documentedFacts := map[string]bool{}
 	declaredFacts := map[string]map[string]bool{}
-	invariant := regexp.MustCompile(`(?m)^INVARIANT +(\w+)`)
+	directives := regexp.MustCompile(`(?m)^(?:SPECIFICATION|INVARIANT|PROPERTY) +\w+$`)
 	for _, model := range []struct {
 		name, thorough, skill string
 		cases                 []mutation
@@ -33,6 +57,7 @@ func TestVerificationMatrix(t *testing.T) {
 		{"WiretestSync", "WiretestThorough", "wiretest-synchronization", wire},
 		{"WiretestScheduler", "WiretestSchedulerThorough", "wiretest-synchronization", wire},
 		{"NetconfSessionProtocol", "NetconfThorough", "netconftest-session-protocol", netconf},
+		{"NetconfTimeout", "", "netconftest-session-protocol", netconf},
 	} {
 		dir := filepath.Join("..", "skills", model.skill, "model")
 		pkg, _, _ := strings.Cut(model.skill, "-")
@@ -62,35 +87,53 @@ func TestVerificationMatrix(t *testing.T) {
 				tests[match[1]] = true
 			}
 		}
-		_, section, ok := strings.Cut(doc, "## "+model.name+"\n")
-		if !ok {
-			t.Fatalf("missing matrix for %s", model.name)
+		checkTests := func(name, list string) {
+			t.Helper()
+			for _, test := range strings.Split(list, ", ") {
+				if !tests[test] {
+					t.Errorf("%s.%s refers to unknown test %s", model.name, name, test)
+				}
+			}
 		}
-		section, _, _ = strings.Cut(section, "\n## ")
-		rows := map[string][]string{}
-		for line := range strings.Lines(section) {
-			if !strings.HasPrefix(line, "| ") || strings.HasPrefix(line, "| Invariant ") {
+		rows := matrixRows(t, doc, model.name, 5)
+		var want []string
+		kind := "INVARIANT "
+		switch model.name {
+		case "WiretestScheduler":
+			want = append(want, "SPECIFICATION SchedulerSpec")
+			progress := matrixRows(t, doc, "Scheduler liveness", 4)
+			if len(progress) != len(schedulerControls) {
+				t.Errorf("Scheduler liveness has %d rows for %d controls", len(progress), len(schedulerControls))
+			}
+			for _, control := range schedulerControls {
+				want = append(want, "PROPERTY "+control.property)
+				row := progress[control.property]
+				if row == nil {
+					t.Errorf("Scheduler liveness missing %s", control.property)
+					continue
+				}
+				if row[2] != control.name {
+					t.Errorf("%s control = %q, want %q", control.property, row[2], control.name)
+				}
+				checkTests(control.property, row[3])
+			}
+		case "NetconfTimeout":
+			// These two invariants share the session model's documented rows.
+			want = append(want, "SPECIFICATION TimeoutSpec", "INVARIANT ConfirmedCommitSafety", "INVARIANT CandidateLockAndRollbackSafety")
+			kind = "PROPERTY "
+		}
+		for name := range rows {
+			want = append(want, kind+name)
+		}
+		slices.Sort(want)
+		for _, cfg := range []string{model.name, model.thorough} {
+			if cfg == "" {
 				continue
 			}
-			cells := strings.Split(strings.TrimSpace(line), " | ")
-			if len(cells) != 5 {
-				t.Fatalf("malformed matrix row %q", line)
-			}
-			name := strings.TrimPrefix(cells[0], "| ")
-			if rows[name] != nil {
-				t.Fatalf("duplicate row for %s", name)
-			}
-			rows[name] = cells
-		}
-		for _, cfg := range []string{model.name, model.thorough} {
-			properties := invariant.FindAllStringSubmatch(read(filepath.Join(dir, cfg+".cfg")), -1)
-			if len(properties) == 0 || len(properties) != len(rows) {
-				t.Errorf("%s has %d invariants but %d documented rows", cfg, len(properties), len(rows))
-			}
-			for _, property := range properties {
-				if rows[property[1]] == nil {
-					t.Errorf("%s missing %s", model.name, property[1])
-				}
+			got := directives.FindAllString(read(filepath.Join(dir, cfg+".cfg")), -1)
+			slices.Sort(got)
+			if !slices.Equal(got, want) {
+				t.Errorf("%s directives differ\n got %q\nwant %q", cfg, got, want)
 			}
 		}
 		for name, cells := range rows {
@@ -101,15 +144,11 @@ func TestVerificationMatrix(t *testing.T) {
 				}
 				documentedFacts[model.skill+"/"+fact] = true
 			}
-			for _, test := range strings.Split(strings.TrimSuffix(cells[4], " |"), ", ") {
-				if !tests[test] {
-					t.Errorf("%s.%s refers to unknown test %s", model.name, name, test)
-				}
-			}
+			checkTests(name, cells[4])
 			for _, id := range strings.Split(cells[3], ", ") {
 				documented[pkg+"/"+id] = true
 				found := slices.ContainsFunc(model.cases, func(m mutation) bool {
-					return m.name == id && m.invariant == name && slices.Contains(rowFacts, m.fact)
+					return m.name == id && m.property == name && slices.Contains(rowFacts, m.fact)
 				})
 				if !found {
 					t.Errorf("%s.%s has no matching mutant and fact for %q", model.name, name, id)

@@ -237,6 +237,29 @@ func TestSynctestConfirmedCommitDefaultTimeoutRollback(t *testing.T) {
 	})
 }
 
+func TestSynctestRejectedRenewalKeepsOriginalTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		srv, dial := newPipeServer(t)
+		srv.SetConfig(netconftest.Running, runningCfg)
+		srv.SetConfig(netconftest.Candidate, otherCfg)
+		a, b := dial(), dial()
+		a.rpc(`<commit><confirmed/><confirm-timeout>60</confirm-timeout></commit>`).ok(t)
+		time.Sleep(30 * time.Second)
+		synctest.Wait()
+		b.rpc(`<commit><confirmed/><confirm-timeout>120</confirm-timeout></commit>`).err(t, "in-use")
+		time.Sleep(29 * time.Second)
+		synctest.Wait()
+		if got := srv.Config(netconftest.Running); got != otherCfg {
+			t.Fatalf("early rollback at 59s after rejected renewal: %q", got)
+		}
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if got := srv.Config(netconftest.Running); got != runningCfg {
+			t.Fatalf("running at original 60s timeout = %q, want %q", got, runningCfg)
+		}
+	})
+}
+
 func TestSynctestConfirmedCommitConfirmStopsTimer(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		srv, dial := newPipeServer(t)

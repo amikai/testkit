@@ -70,6 +70,26 @@ See the [verification matrix](../../verification/README.md) for each invariant's
 5. **NoStrandedPacketOrReader.** `(*PacketEndpoint).TryReadFrom` and `(*PacketEndpoint).ReadFrom` both flush due packets under `Net.mu`, and `ReadFrom` snapshots `readable`, `readWake`, `closedCh`, and `Net.closedCh` before `Net.mu.Unlock`. `SetDeadline` and `SetReadDeadline` signal `readWake` under `Net.mu`, while `(*PacketEndpoint).closeLocked` and `(*Net).Close` close `closedCh` and clear `inflight` and endpoint queues under `Net.mu`. Reading `readable` or `readWake` after `Net.mu.Unlock` races with `notifyChan` channel replacement, and omitting `closedCh` close leaves `ReadFrom` hung when a packet, deadline, or close arrives.
 6. **QueueBoundAndDeliveryAccounting.** `(*Net).deliverLocked` enforces `QueueCap` on `PacketEndpoint.queue`, and while `Net` and `PacketEndpoint` remain open every sent packet is accounted for across partitioned drops, queue-full drops, `inflight` packets, queued packets, and delivered reads. Skipping the capacity check lets slow UDP readers grow memory without bound.
 
+## Temporal progress
+
+Both scheduler configurations check three temporal properties under
+`SchedulerSpec`. The `close-fairness`, `packet-fairness` and `reader-fairness`
+controls remove one weak fairness assumption at a time and require a TLC
+counterexample for the corresponding property.
+
+- `CloseEventuallyCompletes` requires a waiting `Net.Close` to return. The
+  runnable scheduler, scheduler close case and released waiter must make progress.
+- `PacketsEventuallySettle` requires delayed packets to leave the heap under
+  bounded sends. Open endpoints must account for queued, read and dropped
+  packets. The scheduler must process a ready wake or timer, and virtual
+  time must advance when the modeled goroutines are durably blocked.
+- `ReaderEventuallyReturns` requires an existing read with queued data, a
+  finite deadline or a closed endpoint or network to return. Weak fairness
+  applies to resuming the waiting reader. No new client call is assumed.
+
+These properties give no wall-clock bound. The chart configuration remains
+a safety-only visualization.
+
 ## Bounds and exclusions
 
 - **Default TCP scope in `WiretestSync.cfg`.** Explores `101,906` distinct states across one TCP stream pair over two ordered `pipeHalf` buffers with `DataHalves = {0}`, `BufMax = 1`, `MaxWrites = 1`, and `MaxChunkSize = 2`. Includes a second concurrent writer on `acquireWrite`, one `Net` partition and heal cycle, concurrent dual-lock `Reset` and `SetDeadline`, read and write deadlines, `faultGate` waiters, and two-phase `Net.Close`.
