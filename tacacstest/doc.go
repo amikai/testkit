@@ -19,10 +19,11 @@
 //     configured AV pairs (and optional priv-lvl) or [AuthorStatusFail].
 //   - Accounting: Start, Stop, and Watchdog requests returning
 //     [AcctStatusSuccess].
-//   - Fault injection and inspection: [Server.SetDelay], [Server.SetOnPacket]
-//     ([Exchange.Drop], [Exchange.SendRaw], typed reply helpers,
-//     [Exchange.ProcessingDelay], [Exchange.CloseConn]), [Server.RequestCount],
-//     and [Server.WaitFor].
+//   - Fault injection and inspection: [Server.ClientTLSConfig],
+//     [Server.SetDelay], [Server.SetOnPacket] ([Exchange.Drop],
+//     [Exchange.SendRaw], typed reply helpers, [Exchange.ProcessingDelay],
+//     [Exchange.CloseConn]), [Server.RequestCount], [Server.Records],
+//     [Server.ResetRecords], and [Server.WaitFor].
 //
 // # Out of Scope
 //

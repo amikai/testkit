@@ -76,7 +76,7 @@ func TestMetamorphicTACACSStreamSegmentationAndPipelining(t *testing.T) {
 
 			pipeline := bytes.Join(frames, nil)
 
-			runWithFault := func(fault wiretest.StreamFault, byteByByteWrite bool) ([]decodedTACACSFrame, int64) {
+			runWithFault := func(fault wiretest.StreamFault, byteByByteWrite bool) ([]decodedTACACSFrame, int) {
 				rawLn := wiretest.NewPipeListener()
 				var ln net.Listener = rawLn
 				var dial func(context.Context, string, string) (net.Conn, error) = rawLn.DialContext
@@ -143,7 +143,7 @@ func TestMetamorphicTACACSStreamSegmentationAndPipelining(t *testing.T) {
 				Direction:  wiretest.DirBoth,
 			}, false)
 
-			if baseCnt != int64(len(frames)) || oneByteCnt != baseCnt || randSegCnt != baseCnt {
+			if baseCnt != len(frames) || oneByteCnt != baseCnt || randSegCnt != baseCnt {
 				rt.Fatalf("RequestCount mismatch: base=%d oneByte=%d randSeg=%d", baseCnt, oneByteCnt, randSegCnt)
 			}
 			if !reflect.DeepEqual(baseOut, oneByteOut) {

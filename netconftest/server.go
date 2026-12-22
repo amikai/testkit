@@ -110,6 +110,7 @@ type Server struct {
 	live       map[uint32]*session
 	sessions   []Session
 	rpcs       []RPC
+	rpcGen     uint64
 	notify     chan struct{}
 }
 
@@ -446,7 +447,8 @@ func (s *Server) Sessions() []Session {
 	return out
 }
 
-// RPCs returns every parsed <rpc> the server has acted on since [Server.Start].
+// RPCs returns every parsed <rpc> the server has acted on since [Server.Start]
+// or the last [Server.ResetRPCs].
 // An RPC is recorded in the same step that applies its effect, after its
 // handler ran and before its reply is written (or when the handler drops
 // the session), so the server state already reflects it and a client that
@@ -467,23 +469,49 @@ func (s *Server) RPCs() []RPC {
 	return out
 }
 
+// ResetRPCs clears recorded RPCs while keeping [RPC.Seq] monotonically
+// increasing and leaving datastores, locks, and [Server.Sessions] intact.
+// Active [Server.WaitRPC] callers are woken.
+func (s *Server) ResetRPCs() {
+	s.mu.Lock()
+	s.rpcs = nil
+	s.rpcGen++
+	s.broadcastLocked()
+	s.mu.Unlock()
+}
+
 // WaitRPC blocks until a recorded RPC satisfies match and returns it, or
 // returns an error wrapping ctx.Err() or [net.ErrClosed]. RPCs already
-// recorded are checked first. Because an RPC is recorded together with its
-// effect (see [Server.RPCs]), state such as [Server.Config] and [Server.Notify]
-// subscriptions is up to date when WaitRPC returns.
+// recorded are checked first. Calling [Server.ResetRPCs] concurrently with
+// WaitRPC may still return an RPC snapshotted before the reset; call
+// [Server.ResetRPCs] before starting the next WaitRPC to separate test phases.
+// Because an RPC is recorded together with its effect (see [Server.RPCs]),
+// state such as [Server.Config] and [Server.Notify] subscriptions is up to
+// date when WaitRPC returns.
 func (s *Server) WaitRPC(ctx context.Context, match func(RPC) bool) (RPC, error) {
 	if match == nil {
 		panic("netconftest: WaitRPC match is nil")
 	}
 	next := 0
+	var gen uint64
+	haveGen := false
 	for {
 		s.mu.Lock()
-		batch := make([]RPC, 0, len(s.rpcs)-next)
-		for _, r := range s.rpcs[next:] {
-			batch = append(batch, cloneRPC(r))
+		if !haveGen {
+			gen = s.rpcGen
+			haveGen = true
+		} else if s.rpcGen != gen {
+			gen = s.rpcGen
+			next = 0
 		}
-		next = len(s.rpcs)
+		var batch []RPC
+		if next < len(s.rpcs) {
+			batch = make([]RPC, len(s.rpcs)-next)
+			for i, r := range s.rpcs[next:] {
+				batch[i] = cloneRPC(r)
+			}
+			next = len(s.rpcs)
+		}
 		closed := s.closed
 		ch := s.waitChanLocked()
 		s.mu.Unlock()

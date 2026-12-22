@@ -103,7 +103,8 @@ type tacacsStateMachine struct {
 	hookDelay   time.Duration
 
 	nextSID          uint32
-	expectedRequests int64
+	expectedRequests int
+	resetBase        int
 	lastValidSeq     int
 }
 
@@ -212,7 +213,7 @@ func (m *tacacsStateMachine) sendAndRead(rt *rapid.T, conn net.Conn, hdr tacacst
 	}
 	t0 := time.Now()
 	m.expectedRequests++
-	m.lastValidSeq = int(m.expectedRequests)
+	m.lastValidSeq = m.expectedRequests
 
 	if _, err := conn.Write(wire); err != nil {
 		rt.Fatalf("Write frame: %v", err)
@@ -452,7 +453,7 @@ func (m *tacacsStateMachine) AuthenASCIISession(rt *rapid.T) {
 				SessionID: sid,
 			}, m.secret, abortBody)
 			m.expectedRequests++
-			m.lastValidSeq = int(m.expectedRequests)
+			m.lastValidSeq = m.expectedRequests
 			if _, err := conn.Write(abortWire); err != nil {
 				rt.Fatalf("write abort: %v", err)
 			}
@@ -744,7 +745,7 @@ func (m *tacacsStateMachine) InjectProtocolError(rt *rapid.T) {
 		}
 		wire, _ := tacacstest.EncodePacket(hdr, m.secret, body)
 		m.expectedRequests++
-		m.lastValidSeq = int(m.expectedRequests)
+		m.lastValidSeq = m.expectedRequests
 		_, _ = conn.Write(wire)
 		var one [1]byte
 		if _, err := conn.Read(one[:]); !errors.Is(err, io.EOF) {
@@ -762,7 +763,7 @@ func (m *tacacsStateMachine) InjectProtocolError(rt *rapid.T) {
 		}
 		wire, _ := tacacstest.EncodePacket(hdr, m.secret, contBody)
 		m.expectedRequests++
-		m.lastValidSeq = int(m.expectedRequests)
+		m.lastValidSeq = m.expectedRequests
 		_, _ = conn.Write(wire)
 		var one [1]byte
 		if _, err := conn.Read(one[:]); !errors.Is(err, io.EOF) {
@@ -780,7 +781,7 @@ func (m *tacacsStateMachine) InjectProtocolError(rt *rapid.T) {
 		}
 		wire, _ := tacacstest.EncodePacket(hdr, m.secret, body)
 		m.expectedRequests++
-		m.lastValidSeq = int(m.expectedRequests)
+		m.lastValidSeq = m.expectedRequests
 		_, _ = conn.Write(wire)
 		if m.hookMode == tacHookDrop {
 			synctest.Wait()
@@ -812,10 +813,25 @@ func (m *tacacsStateMachine) InjectProtocolError(rt *rapid.T) {
 	}
 }
 
+func (m *tacacsStateMachine) ResetRecords(rt *rapid.T) {
+	synctest.Wait()
+	m.srv.ResetRecords()
+	m.resetBase = m.expectedRequests
+	m.lastValidSeq = 0
+}
+
 func (m *tacacsStateMachine) Check(rt *rapid.T) {
 	synctest.Wait()
 	if got := m.srv.RequestCount(); got != m.expectedRequests {
 		rt.Fatalf("RequestCount() = %d, want %d", got, m.expectedRequests)
+	}
+	wantRecs := m.expectedRequests - m.resetBase
+	recs := m.srv.Records()
+	if len(recs) != wantRecs || (wantRecs == 0 && recs != nil) {
+		rt.Fatalf("Records() len = %d (nil=%v), want %d", len(recs), recs == nil, wantRecs)
+	}
+	if wantRecs > 0 && (recs[0].Seq != m.resetBase+1 || recs[len(recs)-1].Seq != m.expectedRequests) {
+		rt.Fatalf("Records() Seq range = [%d..%d], want [%d..%d]", recs[0].Seq, recs[len(recs)-1].Seq, m.resetBase+1, m.expectedRequests)
 	}
 	if m.lastValidSeq > 0 {
 		target := m.lastValidSeq

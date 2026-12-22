@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -1141,6 +1142,68 @@ func TestConfirmedCommitFollowUpPersistTransitions(t *testing.T) {
 		b.rpc(`<cancel-commit><persist-id>p-up</persist-id></cancel-commit>`).ok(t)
 		if got := srv.Config(netconftest.Running); got != runningCfg {
 			t.Fatalf("running after canceling upgraded persistent commit = %q, want pre-initial %q", got, runningCfg)
+		}
+	})
+}
+
+func TestResetRPCsWakesWaitRPCAndPreservesMonotonicSeq(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		srv, dial := newPipeServer(t)
+		srv.SetConfig(netconftest.Running, runningCfg)
+		a, b := dial(), dial()
+
+		a.rpc(`<get/>`).data(t)
+		a.rpc(`<lock><target><running/></target></lock>`).ok(t)
+		if got := srv.RPCs(); len(got) != 2 || got[0].Seq != 1 || got[1].Seq != 2 {
+			t.Fatalf("initial RPCs() = %+v, want 2 entries with Seq 1..2", got)
+		}
+
+		// Start WaitRPC after scanning 2 existing non-matching RPCs (next == 2)
+		// and wait until it durably blocks on waitChanLocked.
+		resCh := make(chan netconftest.RPC, 1)
+		errCh := make(chan error, 1)
+		go func() {
+			r, err := srv.WaitRPC(t.Context(), func(r netconftest.RPC) bool {
+				return r.Operation == "validate"
+			})
+			if err != nil {
+				errCh <- err
+				return
+			}
+			resCh <- r
+		}()
+		synctest.Wait()
+
+		srv.ResetRPCs()
+		synctest.Wait()
+		if got := srv.RPCs(); len(got) != 0 {
+			t.Fatalf("RPCs() after ResetRPCs() = %+v, want empty", got)
+		}
+		// ResetRPCs must leave datastores, Sessions(), and active locks intact.
+		if got := srv.Config(netconftest.Running); got != runningCfg {
+			t.Fatalf("Config(Running) after ResetRPCs() = %q, want %q", got, runningCfg)
+		}
+		if got := srv.Sessions(); len(got) != 2 {
+			t.Fatalf("Sessions() after ResetRPCs() = %d, want 2", len(got))
+		}
+		b.rpc(`<lock><target><running/></target></lock>`).err(t, "lock-denied")
+
+		a.rpc(`<validate><source><running/></source></validate>`).ok(t)
+		synctest.Wait()
+		select {
+		case err := <-errCh:
+			t.Fatalf("WaitRPC failed across ResetRPCs: %v", err)
+		case r := <-resCh:
+			if r.Seq != 4 || r.Operation != "validate" {
+				t.Fatalf("WaitRPC returned %+v, want Seq=4 Operation=validate", r)
+			}
+		default:
+			t.Fatal("WaitRPC did not complete after matching post-reset RPC")
+		}
+
+		after := srv.RPCs()
+		if len(after) != 2 || after[0].Seq != 3 || after[1].Seq != 4 {
+			t.Fatalf("RPCs() after post-reset operations = %+v, want Seq 3..4", after)
 		}
 	})
 }

@@ -18,7 +18,7 @@ Go test doubles for network protocols, in the style of `net/http/httptest`, depe
 | [`smtptest`](./smtptest) | SMTP / ESMTP | Plaintext, STARTTLS, implicit TLS, `PIPELINING`, `8BITMIME`, `SMTPUTF8`, `CHUNKING`/`BDAT`, PLAIN/LOGIN/CRAM-MD5 AUTH, failure transcripts, `WaitFor` |
 | [`snmptest`](./snmptest) | SNMP v1/v2c/v3 (UDP) | Agent (`Get`/`GetNext`/`GetBulk`/`Set`, `WaitForRequest`) & trap/inform receiver (`WaitFor`), USM auth (MD5/SHA-1/SHA-2) & priv (DES/AES-128/192/256 Blumenthal & Reeder), fault hooks |
 | [`syslogtest`](./syslogtest) | Syslog (UDP/TCP/TLS) | RFC 5424 & RFC 3164 collector, auto-framing, `WaitFor`, preserves `ParseErr` on malformed frames |
-| [`tacacstest`](./tacacstest) | TACACS+ (TCP/TLS 1.3) | RFC 8907 & RFC 9887, MD5 obfuscation, single-connect, Authen (ASCII/PAP/CHAP/Enable), Author, Acct, `SetOnPacket`, `WaitFor` |
+| [`tacacstest`](./tacacstest) | TACACS+ (TCP/TLS 1.3) | RFC 8907 & RFC 9887 (`ClientTLSConfig()`), MD5 obfuscation, single-connect, Authen (ASCII/PAP/CHAP/Enable), Author, Acct, `SetOnPacket`, `Records` / `WaitFor` |
 | [`wiretest`](./wiretest) | Virtual net (UDP/TCP) | `Net` multi-endpoint switch (`DialContext`, `SetResolver`, `SetPartition`, `Isolate`, `HealAll`), `PacketConn` & `PipeListener`, seeded packet and stream faults for `testing/synctest` |
 
 ## Quick start

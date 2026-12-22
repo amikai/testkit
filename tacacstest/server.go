@@ -93,6 +93,7 @@ type Server struct {
 	delay          time.Duration
 	onPacket       func(*Exchange)
 	records        []Record
+	recGen         uint64
 
 	reqCount atomic.Int64
 }
@@ -282,6 +283,21 @@ func (s *Server) CertPool() *x509.CertPool {
 	return pool
 }
 
+// ClientTLSConfig returns a fresh [*tls.Config] configured for RFC 9887 TLS 1.3
+// and trusting the generated loopback certificate, or nil if
+// [Server.Certificate] returns nil.
+func (s *Server) ClientTLSConfig() *tls.Config {
+	pool := s.CertPool()
+	if pool == nil {
+		return nil
+	}
+	return &tls.Config{
+		RootCAs:    pool,
+		ServerName: "localhost",
+		MinVersion: tls.VersionTLS13,
+	}
+}
+
 // SetUser registers or replaces a user and optional authorization settings.
 func (s *Server) SetUser(username, password string, opts ...UserOption) {
 	u := userRecord{Password: password}
@@ -331,19 +347,58 @@ func (s *Server) SetOnPacket(fn func(*Exchange)) {
 }
 
 // RequestCount returns the total number of received TACACS+ frames.
-func (s *Server) RequestCount() int64 {
-	return s.reqCount.Load()
+func (s *Server) RequestCount() int { return int(s.reqCount.Load()) }
+
+// Records returns a deep-copied snapshot of all packets recorded since
+// [Server.Start] or the last [Server.ResetRecords].
+func (s *Server) Records() []Record {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.records) == 0 {
+		return nil
+	}
+	out := make([]Record, len(s.records))
+	for i, r := range s.records {
+		out[i] = cloneRecord(r)
+	}
+	return out
+}
+
+// ResetRecords clears recorded packets while keeping [Record.Seq] and
+// [Server.RequestCount] monotonically increasing. Active [Server.WaitFor]
+// callers are woken.
+func (s *Server) ResetRecords() {
+	s.mu.Lock()
+	s.records = nil
+	s.recGen++
+	s.broadcastLocked()
+	s.mu.Unlock()
 }
 
 // WaitFor blocks until a recorded packet satisfies match, or until ctx is
-// canceled, the server is closed, or the listener fails.
+// canceled, the server is closed, or the listener fails. Already-recorded
+// packets are checked first in arrival order. match is evaluated outside the
+// server mutex on detached copies. Calling [Server.ResetRecords] concurrently
+// with WaitFor may still return a packet snapshotted before the reset; call
+// [Server.ResetRecords] before starting the next WaitFor to separate test
+// phases. Panics if match is nil.
 func (s *Server) WaitFor(ctx context.Context, match func(Record) bool) (Record, error) {
 	if match == nil {
 		panic("tacacstest: WaitFor predicate is nil")
 	}
 	scanned := 0
+	var gen uint64
+	haveGen := false
+
 	for {
 		s.mu.Lock()
+		if !haveGen {
+			gen = s.recGen
+			haveGen = true
+		} else if s.recGen != gen {
+			gen = s.recGen
+			scanned = 0
+		}
 		var batch []Record
 		if scanned < len(s.records) {
 			batch = make([]Record, len(s.records)-scanned)
@@ -434,12 +489,14 @@ func (s *Server) serve(ctx context.Context, ln net.Listener, isTLS bool, maxBody
 	defer s.wg.Done()
 	for {
 		conn, err := ln.Accept()
+		wasClosing := ctx.Err() != nil
 		if err != nil {
-			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
-				return
+			if !wasClosing {
+				s.failServe(err)
+				if !errors.Is(err, net.ErrClosed) {
+					s.reportError("tacacstest: accept failed: %v", err)
+				}
 			}
-			s.failServe(err)
-			s.reportError("tacacstest: accept failed: %v", err)
 			return
 		}
 		s.mu.Lock()

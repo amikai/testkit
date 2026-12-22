@@ -23,7 +23,7 @@ import (
 
 type tacacsSimResult struct {
 	trace    []string
-	reqCount int64
+	reqCount int
 	netStats wiretest.StreamStats
 	tcpStats wiretest.StreamStats
 	tlsStats wiretest.StreamStats

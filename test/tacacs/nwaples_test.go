@@ -224,10 +224,7 @@ func TestNwaplesClientRejectedOverTLS13WithoutUnencryptedFlag(t *testing.T) {
 	srv.SetUser("bob", "pw", tacacstest.WithAuthorArgs("service=shell"))
 
 	dialer := &tls.Dialer{
-		Config: &tls.Config{
-			RootCAs:    srv.CertPool(),
-			MinVersion: tls.VersionTLS13,
-		},
+		Config: srv.ClientTLSConfig(),
 	}
 	client := &tacplus.Client{
 		Addr: srv.Addr,

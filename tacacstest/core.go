@@ -251,7 +251,8 @@ func (e *Exchange) SendRaw(b []byte) {
 	e.rawResp = bytes.Clone(b)
 }
 
-// Record is an immutable snapshot of a processed packet returned by [Server.WaitFor].
+// Record is an immutable snapshot of a processed packet returned by
+// [Server.Records] and [Server.WaitFor].
 type Record struct {
 	Seq           int
 	RemoteAddr    netip.AddrPort
@@ -273,14 +274,14 @@ func cloneRecord(r Record) Record {
 }
 
 type coreConfig struct {
-	secret               string
-	allowUnencrypted     bool
-	allowSingleConnect   bool
-	users                map[string]userRecord
-	enablePassword       string
-	hasEnablePassword    bool
-	delay                time.Duration
-	onPacket             func(*Exchange)
+	secret             string
+	allowUnencrypted   bool
+	allowSingleConnect bool
+	users              map[string]userRecord
+	enablePassword     string
+	hasEnablePassword  bool
+	delay              time.Duration
+	onPacket           func(*Exchange)
 }
 
 type packetPlan struct {
