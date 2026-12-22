@@ -831,7 +831,7 @@ func ParseMessage(wire []byte) (Message, error) {
 	if msg.Authorities, off, err = parseRecords(wire, off, nsCount); err != nil {
 		return Message{}, err
 	}
-	if msg.Additionals, off, err = parseRecords(wire, off, arCount); err != nil {
+	if msg.Additionals, _, err = parseRecords(wire, off, arCount); err != nil {
 		return Message{}, err
 	}
 

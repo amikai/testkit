@@ -532,10 +532,6 @@ func encryptAES128(privKul []byte, engineBoots, engineTime int32, salt []byte, p
 	return encryptAES(privKul, 16, engineBoots, engineTime, salt, plaintext)
 }
 
-func decryptAES128(privKul []byte, engineBoots, engineTime int32, salt []byte, ciphertext []byte) ([]byte, error) {
-	return decryptAES(privKul, 16, engineBoots, engineTime, salt, ciphertext)
-}
-
 func (p *usmProcessor) encryptScopedPDU(user V3User, engineID []byte, engineBoots, engineTime int32, privParams, scopedPDU []byte) ([]byte, error) {
 	keyLen, err := privKeyLen(user.PrivProtocol)
 	if err != nil {

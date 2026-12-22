@@ -117,13 +117,6 @@ func (c *client) send(msg string) {
 	}
 }
 
-func (c *client) sendRaw(b string) {
-	c.t.Helper()
-	if _, err := io.WriteString(c.w, b); err != nil {
-		c.t.Fatalf("send raw: %v", err)
-	}
-}
-
 func (c *client) recv() string {
 	c.t.Helper()
 	msg, err := c.recvErr()

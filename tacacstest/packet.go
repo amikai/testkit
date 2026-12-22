@@ -33,6 +33,7 @@ const (
 	TypeAccounting     PacketType = 0x03
 )
 
+// String returns the human-readable name of t.
 func (t PacketType) String() string {
 	switch t {
 	case TypeAuthentication:
@@ -310,6 +311,7 @@ type AuthenStart struct {
 	Data      []byte
 }
 
+// Encode serializes p into an RFC 8907 §5.1 Authentication START body.
 func (p AuthenStart) Encode() ([]byte, error) {
 	if len(p.User) > 255 || len(p.Port) > 255 || len(p.RemAddr) > 255 || len(p.Data) > 255 {
 		return nil, ErrInvalidLength
@@ -332,6 +334,7 @@ func (p AuthenStart) Encode() ([]byte, error) {
 	return out, nil
 }
 
+// DecodeAuthenStart parses an RFC 8907 §5.1 Authentication START body from b.
 func DecodeAuthenStart(b []byte) (AuthenStart, error) {
 	if len(b) < 8 {
 		return AuthenStart{}, ErrTruncatedPacket
@@ -372,6 +375,7 @@ type AuthenReply struct {
 	Data      []byte
 }
 
+// Encode serializes p into an RFC 8907 §5.2 Authentication REPLY body.
 func (p AuthenReply) Encode() ([]byte, error) {
 	if len(p.ServerMsg) > 65535 || len(p.Data) > 65535 {
 		return nil, ErrInvalidLength
@@ -387,6 +391,7 @@ func (p AuthenReply) Encode() ([]byte, error) {
 	return out, nil
 }
 
+// DecodeAuthenReply parses an RFC 8907 §5.2 Authentication REPLY body from b.
 func DecodeAuthenReply(b []byte) (AuthenReply, error) {
 	if len(b) < 6 {
 		return AuthenReply{}, ErrTruncatedPacket
@@ -412,6 +417,7 @@ type AuthenContinue struct {
 	Flags   uint8
 }
 
+// Encode serializes p into an RFC 8907 §5.3 Authentication CONTINUE body.
 func (p AuthenContinue) Encode() ([]byte, error) {
 	if len(p.UserMsg) > 65535 || len(p.Data) > 65535 {
 		return nil, ErrInvalidLength
@@ -426,6 +432,7 @@ func (p AuthenContinue) Encode() ([]byte, error) {
 	return out, nil
 }
 
+// DecodeAuthenContinue parses an RFC 8907 §5.3 Authentication CONTINUE body from b.
 func DecodeAuthenContinue(b []byte) (AuthenContinue, error) {
 	if len(b) < 5 {
 		return AuthenContinue{}, ErrTruncatedPacket
@@ -455,6 +462,7 @@ type AuthorRequest struct {
 	Args          []string
 }
 
+// Encode serializes p into an RFC 8907 §6.1 Authorization REQUEST body.
 func (p AuthorRequest) Encode() ([]byte, error) {
 	if len(p.User) > 255 || len(p.Port) > 255 || len(p.RemAddr) > 255 || len(p.Args) > 255 {
 		return nil, ErrInvalidLength
@@ -489,6 +497,7 @@ func (p AuthorRequest) Encode() ([]byte, error) {
 	return out, nil
 }
 
+// DecodeAuthorRequest parses an RFC 8907 §6.1 Authorization REQUEST body from b.
 func DecodeAuthorRequest(b []byte) (AuthorRequest, error) {
 	if len(b) < 8 {
 		return AuthorRequest{}, ErrTruncatedPacket
@@ -544,6 +553,7 @@ type AuthorResponse struct {
 	Args      []string
 }
 
+// Encode serializes p into an RFC 8907 §6.2 Authorization RESPONSE body.
 func (p AuthorResponse) Encode() ([]byte, error) {
 	if len(p.Args) > 255 || len(p.ServerMsg) > 65535 || len(p.Data) > 65535 {
 		return nil, ErrInvalidLength
@@ -573,6 +583,7 @@ func (p AuthorResponse) Encode() ([]byte, error) {
 	return out, nil
 }
 
+// DecodeAuthorResponse parses an RFC 8907 §6.2 Authorization RESPONSE body from b.
 func DecodeAuthorResponse(b []byte) (AuthorResponse, error) {
 	if len(b) < 6 {
 		return AuthorResponse{}, ErrTruncatedPacket
@@ -626,6 +637,7 @@ type AcctRequest struct {
 	Args          []string
 }
 
+// Encode serializes p into an RFC 8907 §7.1 Accounting REQUEST body.
 func (p AcctRequest) Encode() ([]byte, error) {
 	if len(p.User) > 255 || len(p.Port) > 255 || len(p.RemAddr) > 255 || len(p.Args) > 255 {
 		return nil, ErrInvalidLength
@@ -661,6 +673,7 @@ func (p AcctRequest) Encode() ([]byte, error) {
 	return out, nil
 }
 
+// DecodeAcctRequest parses an RFC 8907 §7.1 Accounting REQUEST body from b.
 func DecodeAcctRequest(b []byte) (AcctRequest, error) {
 	if len(b) < 9 {
 		return AcctRequest{}, ErrTruncatedPacket
@@ -716,6 +729,7 @@ type AcctReply struct {
 	Status    AcctStatus
 }
 
+// Encode serializes p into an RFC 8907 §7.2 Accounting REPLY body.
 func (p AcctReply) Encode() ([]byte, error) {
 	if len(p.ServerMsg) > 65535 || len(p.Data) > 65535 {
 		return nil, ErrInvalidLength
@@ -730,6 +744,7 @@ func (p AcctReply) Encode() ([]byte, error) {
 	return out, nil
 }
 
+// DecodeAcctReply parses an RFC 8907 §7.2 Accounting REPLY body from b.
 func DecodeAcctReply(b []byte) (AcctReply, error) {
 	if len(b) < 5 {
 		return AcctReply{}, ErrTruncatedPacket

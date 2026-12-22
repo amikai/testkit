@@ -259,7 +259,7 @@ func (s *Server) SetOffset(d time.Duration) {
 // SetTime sets the server clock to read t now and continue ticking with
 // [time.Now], overwriting any previous [Server.SetOffset] or SetTime value.
 func (s *Server) SetTime(t time.Time) {
-	d := t.Sub(time.Now())
+	d := time.Until(t)
 	s.mu.Lock()
 	s.core.offset = d
 	s.mu.Unlock()

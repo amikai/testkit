@@ -24,6 +24,7 @@ const (
 	StageDataEnd
 )
 
+// String returns the human-readable name of s.
 func (s Stage) String() string {
 	switch s {
 	case StageGreeting:
