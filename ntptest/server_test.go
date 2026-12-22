@@ -772,13 +772,13 @@ func TestLifecycleCloseEdgeCasesAndZeroValue(t *testing.T) {
 }
 
 func TestUnexpectedReadFromErrorReportedOnceWithoutSpin(t *testing.T) {
-	rec := &recordingTB{TB: t}
-	fc := &failingReadConn{err: errors.New("boom read"), readCh: make(chan struct{})}
+	rec := &recordingTB{TB: t, errCh: make(chan struct{}, 1)}
+	fc := &failingReadConn{err: errors.New("boom read")}
 	srv := NewUnstartedServer()
 	srv.t = rec
 	srv.Conn = fc
 	srv.Start()
-	<-fc.readCh
+	<-rec.errCh
 	srv.Close()
 
 	if fc.calls.Load() != 1 {
@@ -818,15 +818,12 @@ func (nilAddrConn) LocalAddr() net.Addr { return nil }
 func (nilAddrConn) Close() error        { return nil }
 
 type failingReadConn struct {
-	err    error
-	calls  atomic.Int32
-	readCh chan struct{}
-	once   sync.Once
+	err   error
+	calls atomic.Int32
 }
 
 func (c *failingReadConn) ReadFrom([]byte) (int, net.Addr, error) {
 	c.calls.Add(1)
-	c.once.Do(func() { close(c.readCh) })
 	return 0, nil, c.err
 }
 func (c *failingReadConn) WriteTo(p []byte, _ net.Addr) (int, error) { return len(p), nil }
@@ -1362,7 +1359,7 @@ func TestRequestsResetAndWaitForRequest(t *testing.T) {
 		defer log.SetOutput(origOut)
 
 		readBoom := errors.New("ntp socket read failure")
-		fc := &failingReadConn{err: readBoom, readCh: make(chan struct{})}
+		fc := &failingReadConn{err: readBoom}
 		srv := NewUnstartedServer()
 		srv.Conn = fc
 		srv.Start()
