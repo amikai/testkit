@@ -43,16 +43,16 @@ func TestFormalRadiusProtocolMatrix(t *testing.T) {
 	msRespBad := buildMSResp([24]byte{})
 
 	type reqCase struct {
-		name           string
-		code           Code
-		userName       string
-		attrs          []Attribute
-		wantDiscard    bool
-		wantAuth       bool
-		wantMethod     AuthMethod
-		wantMSSuccess  bool
-		badAcctAuth    bool
-		rawOverride    []byte
+		name          string
+		code          Code
+		userName      string
+		attrs         []Attribute
+		wantDiscard   bool
+		wantAuth      bool
+		wantMethod    AuthMethod
+		wantMSSuccess bool
+		badAcctAuth   bool
+		rawOverride   []byte
 	}
 
 	reqCases := []reqCase{
@@ -144,6 +144,39 @@ func TestFormalRadiusProtocolMatrix(t *testing.T) {
 			wantDiscard: true,
 		},
 		{
+			name:     "status_server_valid",
+			code:     CodeStatusServer,
+			userName: "alice",
+		},
+		{
+			name:     "disconnect_valid",
+			code:     CodeDisconnectRequest,
+			userName: "alice",
+			attrs:    []Attribute{StringAttr(AttrUserName, "alice"), StringAttr(AttrAcctSessionID, "sess-1")},
+		},
+		{
+			name:        "disconnect_bad_auth",
+			code:        CodeDisconnectRequest,
+			userName:    "alice",
+			attrs:       []Attribute{StringAttr(AttrUserName, "alice")},
+			badAcctAuth: true,
+			wantDiscard: true,
+		},
+		{
+			name:     "coa_valid",
+			code:     CodeCoARequest,
+			userName: "alice",
+			attrs:    []Attribute{StringAttr(AttrUserName, "alice"), Uint32Attr(AttrSessionTimeout, 600)},
+		},
+		{
+			name:        "coa_bad_auth",
+			code:        CodeCoARequest,
+			userName:    "alice",
+			attrs:       []Attribute{StringAttr(AttrUserName, "alice")},
+			badAcctAuth: true,
+			wantDiscard: true,
+		},
+		{
 			name:        "unsupported_code",
 			code:        CodeAccessAccept,
 			wantDiscard: true,
@@ -169,6 +202,8 @@ func TestFormalRadiusProtocolMatrix(t *testing.T) {
 		hookAccept
 		hookReject
 		hookChallenge
+		hookDisconnectNAK
+		hookCoANAK
 		hookDrop
 		hookSendRaw
 		hookKindCount
@@ -187,9 +222,6 @@ func TestFormalRadiusProtocolMatrix(t *testing.T) {
 		for _, requireMA := range []bool{false, true} {
 			for mode := maMode(0); mode < maModeCount; mode++ {
 				if rc.rawOverride != nil && mode != maNone {
-					continue
-				}
-				if rc.code == CodeAccountingRequest && mode != maNone {
 					continue
 				}
 				for _, proxyCount := range []int{0, 2} {
@@ -221,8 +253,22 @@ func TestFormalRadiusProtocolMatrix(t *testing.T) {
 								Authenticator: reqAuth,
 								Attributes:    attrs,
 							}
-							if rc.code == CodeAccountingRequest {
-								raw = makeSignedAccountingRequest(t, pkt, secret)
+							if hasComputedRequestAuthenticator(rc.code) {
+								var signErr error
+								raw, signErr = pkt.SignRequest(secret, mode != maNone)
+								if signErr != nil {
+									t.Fatal(signErr)
+								}
+								if mode == maCorrupt {
+									raw[HeaderSize+2] ^= 0xff
+									var zeros [16]byte
+									h := md5.New()
+									h.Write(raw[:4])
+									h.Write(zeros[:])
+									h.Write(raw[HeaderSize:])
+									h.Write([]byte(secret))
+									copy(raw[4:20], h.Sum(nil))
+								}
 								if rc.badAcctAuth {
 									raw[4] ^= 0xff
 								}
@@ -253,6 +299,16 @@ func TestFormalRadiusProtocolMatrix(t *testing.T) {
 								hookCalled = true
 								ex.Challenge([]byte("st-42"), StringAttr(AttrReplyMessage, "hook-chal"))
 							}
+						case hookDisconnectNAK:
+							core.onPacket = func(ex *Exchange) {
+								hookCalled = true
+								ex.DisconnectNAK(ErrorCauseSessionContextNotFound)
+							}
+						case hookCoANAK:
+							core.onPacket = func(ex *Exchange) {
+								hookCalled = true
+								ex.CoANAK(ErrorCauseAdministrativelyProhibited)
+							}
 						case hookDrop:
 							core.onPacket = func(ex *Exchange) {
 								hookCalled = true
@@ -275,6 +331,7 @@ func TestFormalRadiusProtocolMatrix(t *testing.T) {
 
 						wantDiscard := rc.wantDiscard ||
 							mode == maCorrupt ||
+							(rc.code == CodeStatusServer && mode == maNone) ||
 							(requireMA && rc.code == CodeAccessRequest && mode == maNone)
 
 						if wantDiscard {
@@ -313,7 +370,7 @@ func TestFormalRadiusProtocolMatrix(t *testing.T) {
 							if !res.send {
 								t.Fatalf("%s hk=%d: expected send=true", rc.name, hk)
 							}
-							wantMA := mode == maValid || (requireMA && rc.code == CodeAccessRequest)
+							wantMA := mode == maValid || rc.code == CodeStatusServer || (requireMA && rc.code == CodeAccessRequest)
 							resp := verifySignedResponse(t, res.wire, expectedReqAuth, secret, wantMA)
 							sentSigned++
 
@@ -325,13 +382,26 @@ func TestFormalRadiusProtocolMatrix(t *testing.T) {
 								wantCode = CodeAccessReject
 							case hookChallenge:
 								wantCode = CodeAccessChallenge
+							case hookDisconnectNAK:
+								wantCode = CodeDisconnectNAK
+							case hookCoANAK:
+								wantCode = CodeCoANAK
 							case hookNone:
-								if rc.code == CodeAccountingRequest {
+								switch rc.code {
+								case CodeAccountingRequest:
 									wantCode = CodeAccountingResponse
-								} else if rc.wantAuth {
+								case CodeStatusServer:
 									wantCode = CodeAccessAccept
-								} else {
-									wantCode = CodeAccessReject
+								case CodeDisconnectRequest:
+									wantCode = CodeDisconnectACK
+								case CodeCoARequest:
+									wantCode = CodeCoAACK
+								default:
+									if rc.wantAuth {
+										wantCode = CodeAccessAccept
+									} else {
+										wantCode = CodeAccessReject
+									}
 								}
 							}
 							if resp.Code != wantCode {

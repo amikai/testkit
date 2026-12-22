@@ -1,7 +1,10 @@
 package radiustest
 
 import (
+	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"io"
 	"log"
 	"net"
@@ -31,17 +34,18 @@ type user struct {
 // Hooks run concurrently across per-packet goroutines. Do not block, do not
 // call [Server.Close], and do not retain [*Exchange] after the hook returns.
 type Exchange struct {
-	Seq           int            // 1-based datagram sequence (counts discarded datagrams)
+	Seq           int            // 1-based packet sequence (counts discarded packets)
 	RemoteAddr    netip.AddrPort // unmapped client address and port
 	Request       Packet         // decoded RADIUS request
-	RequestRaw    []byte         // fresh copy of the full received datagram
+	RequestRaw    []byte         // fresh copy of the full received packet
 	AuthMethod    AuthMethod     // detected authentication method for Access-Request
 	UserName      string         // User-Name attribute value, if present
 	Password      string         // decrypted PAP password; empty for other methods or on decrypt error
 	Authenticated bool           // true if credentials matched a registered user
 
 	// Response is pre-filled with the default reply (Access-Accept, Access-Reject,
-	// or Accounting-Response) including echoed Proxy-State attributes.
+	// Accounting-Response, Disconnect-ACK, or CoA-ACK) including echoed
+	// Proxy-State attributes.
 	Response Packet
 
 	// ResponseSecret is used to sign Response. Defaults to Server.Secret;
@@ -63,8 +67,7 @@ type Exchange struct {
 }
 
 // Drop discards the request and skips ProcessingDelay and the delay set by
-// [Server.SetDelay]. The last call among [Exchange.Accept], [Exchange.Reject],
-// [Exchange.Challenge], Drop, and [Exchange.SendRaw] wins.
+// [Server.SetDelay]. The last response-selecting call on [Exchange] wins.
 func (e *Exchange) Drop() {
 	e.action = actionDrop
 	e.rawResp = nil
@@ -74,16 +77,14 @@ func (e *Exchange) Drop() {
 // Proxy-State attributes from the request. It clears any default attributes,
 // including generated MS-CHAP2-Success; use [Packet.Add] on Response to extend
 // an already-accepted reply instead.
-// The last call among Accept, [Exchange.Reject], [Exchange.Challenge],
-// [Exchange.Drop], and [Exchange.SendRaw] wins.
+// The last response-selecting call on [Exchange] wins.
 func (e *Exchange) Accept(attrs ...Attribute) {
 	e.setResponse(CodeAccessAccept, attrs)
 }
 
 // Reject replaces Response with an Access-Reject carrying attrs plus echoed
 // Proxy-State attributes from the request.
-// The last call among [Exchange.Accept], Reject, [Exchange.Challenge],
-// [Exchange.Drop], and [Exchange.SendRaw] wins.
+// The last response-selecting call on [Exchange] wins.
 func (e *Exchange) Reject(attrs ...Attribute) {
 	e.setResponse(CodeAccessReject, attrs)
 }
@@ -91,8 +92,7 @@ func (e *Exchange) Reject(attrs ...Attribute) {
 // Challenge replaces Response with an Access-Challenge carrying a State
 // attribute (when state is non-empty), attrs, and echoed Proxy-State
 // attributes from the request.
-// The last call among [Exchange.Accept], [Exchange.Reject], Challenge,
-// [Exchange.Drop], and [Exchange.SendRaw] wins.
+// The last response-selecting call on [Exchange] wins.
 func (e *Exchange) Challenge(state []byte, attrs ...Attribute) {
 	combined := make([]Attribute, 0, len(attrs)+1)
 	if len(state) > 0 {
@@ -102,9 +102,53 @@ func (e *Exchange) Challenge(state []byte, attrs ...Attribute) {
 	e.setResponse(CodeAccessChallenge, combined)
 }
 
+// DisconnectACK replaces Response with an RFC 5176 Disconnect-ACK carrying
+// attrs plus echoed Proxy-State attributes from the request.
+// The last response-selecting call on [Exchange] wins.
+func (e *Exchange) DisconnectACK(attrs ...Attribute) {
+	e.setResponse(CodeDisconnectACK, attrs)
+}
+
+// DisconnectNAK replaces Response with an RFC 5176 Disconnect-NAK carrying an
+// Error-Cause (attribute 101) when errorCause is non-zero (unless already
+// supplied in attrs), followed by attrs and echoed Proxy-State attributes.
+// The last response-selecting call on [Exchange] wins.
+func (e *Exchange) DisconnectNAK(errorCause uint32, attrs ...Attribute) {
+	e.setResponse(CodeDisconnectNAK, prependErrorCause(errorCause, attrs))
+}
+
+// CoAACK replaces Response with an RFC 5176 CoA-ACK carrying attrs plus echoed
+// Proxy-State attributes from the request.
+// The last response-selecting call on [Exchange] wins.
+func (e *Exchange) CoAACK(attrs ...Attribute) {
+	e.setResponse(CodeCoAACK, attrs)
+}
+
+// CoANAK replaces Response with an RFC 5176 CoA-NAK carrying an Error-Cause
+// (attribute 101) when errorCause is non-zero (unless already supplied in
+// attrs), followed by attrs and echoed Proxy-State attributes.
+// The last response-selecting call on [Exchange] wins.
+func (e *Exchange) CoANAK(errorCause uint32, attrs ...Attribute) {
+	e.setResponse(CodeCoANAK, prependErrorCause(errorCause, attrs))
+}
+
+func prependErrorCause(errorCause uint32, attrs []Attribute) []Attribute {
+	if errorCause == 0 {
+		return attrs
+	}
+	for _, a := range attrs {
+		if a.Type == AttrErrorCause {
+			return attrs
+		}
+	}
+	out := make([]Attribute, 0, len(attrs)+1)
+	out = append(out, Uint32Attr(AttrErrorCause, errorCause))
+	out = append(out, attrs...)
+	return out
+}
+
 // SendRaw transmits a copy of b verbatim instead of signing Response.
-// The last call among [Exchange.Accept], [Exchange.Reject],
-// [Exchange.Challenge], [Exchange.Drop], and SendRaw wins.
+// The last response-selecting call on [Exchange] wins.
 func (e *Exchange) SendRaw(b []byte) {
 	e.action = actionRaw
 	e.rawResp = append([]byte(nil), b...)
@@ -124,36 +168,56 @@ func (e *Exchange) setResponse(code Code, attrs []Attribute) {
 	e.rawResp = nil
 }
 
-// Server is an in-process RADIUS UDP server test double.
+// Server is an in-process RADIUS server test double supporting UDP (RFC 2865 /
+// RFC 2866 / RFC 5176), TCP (RFC 6613), and RadSec TLS (RFC 6614).
 //
-// [NewServer], [NewTestServer], and [Server.Start] with a nil [Server.Conn]
-// bind real UDP sockets and must not be used inside a [testing/synctest]
-// bubble. See the package documentation for use inside a bubble.
+// [NewServer], [NewTestServer], [NewTCPServer], [NewTestTCPServer],
+// [NewTLSServer], [NewTestTLSServer], and [Server.Start] with nil [Server.Conn]
+// and [Server.Listener] bind real OS sockets and must not be used inside a
+// [testing/synctest] bubble. See the package documentation for use inside a
+// bubble.
 type Server struct {
-	// Addr is the dialable UDP address populated by [Server.Start] (read-only
-	// afterward). Unspecified addresses rewrite to 127.0.0.1:<port> or
-	// [::1]:<port>.
+	// Addr is the dialable server address populated by [Server.Start]
+	// (read-only afterward). Unspecified addresses rewrite to 127.0.0.1:<port>
+	// or [::1]:<port>.
 	Addr string
 
-	// Conn is an optional [net.PacketConn] configured before [Server.Start].
-	// If nil, [Server.Start] binds udp4 127.0.0.1:0 (falling back to udp6
-	// [::1]:0).
+	// Conn is an optional UDP [net.PacketConn] configured before [Server.Start].
+	// If both Conn and Listener are nil and TLS is nil, [Server.Start] binds
+	// loopback UDP (unless constructed via [NewTCPServer] / [NewTestTCPServer]).
 	Conn net.PacketConn
 
+	// Listener is an optional stream [net.Listener] for TCP (RFC 6613) or
+	// RadSec TLS (RFC 6614) configured before [Server.Start].
+	Listener net.Listener
+
+	// TLS enables RadSec (RADIUS over TLS, RFC 6614, minimum TLS 1.2) on
+	// [Server.Listener]. When non-nil and [Server.Secret] is empty,
+	// [Server.Start] defaults Secret to [DefaultRadSecSecret] ("radsec"). If
+	// Certificates, GetCertificate, and GetConfigForClient are all empty,
+	// [Server.Start] generates an ephemeral self-signed loopback certificate
+	// without mutating TLS.
+	TLS *tls.Config
+
 	// Secret is the RADIUS shared secret. Must be non-empty before
-	// [Server.Start] and treated as read-only afterward.
+	// [Server.Start] unless [Server.TLS] is non-nil (which defaults to
+	// [DefaultRadSecSecret]), and treated as read-only afterward.
 	Secret string
 
-	t testing.TB
+	t      testing.TB
+	useTCP bool
 
-	mu        sync.Mutex
-	started   bool
-	closed    bool
-	ctx       context.Context
-	cancel    context.CancelFunc
-	closeDone chan struct{}
-	wg        sync.WaitGroup
-	core      serverCore
+	mu          sync.Mutex
+	started     bool
+	closed      bool
+	ctx         context.Context
+	cancel      context.CancelFunc
+	closeDone   chan struct{}
+	wg          sync.WaitGroup
+	streamLn    net.Listener
+	streamConns map[net.Conn]struct{}
+	certDER     []byte
+	core        serverCore
 
 	reqCount atomic.Int64
 }
@@ -166,10 +230,10 @@ func NewServer(secret string) *Server {
 	return s
 }
 
-// NewTestServer starts a [Server] bound to t, registers [Server.Close] with
+// NewTestServer starts a UDP [Server] bound to t, registers [Server.Close] with
 // t.Cleanup, reports panics in the hook set by [Server.SetOnPacket] and
-// unexpected socket errors via t.Errorf, and logs discarded datagrams via
-// t.Logf. Do not call inside a [testing/synctest] bubble.
+// unexpected socket errors via t.Errorf, and logs discarded packets via t.Logf.
+// Do not call inside a [testing/synctest] bubble.
 func NewTestServer(t testing.TB, secret string) *Server {
 	t.Helper()
 	s := NewUnstartedServer(secret)
@@ -179,16 +243,62 @@ func NewTestServer(t testing.TB, secret string) *Server {
 	return s
 }
 
+// NewTCPServer starts and returns a plaintext TCP RADIUS [Server] (RFC 6613)
+// bound to a loopback TCP port. Do not call inside a [testing/synctest] bubble.
+func NewTCPServer(secret string) *Server {
+	s := NewUnstartedServer(secret)
+	s.useTCP = true
+	s.Start()
+	return s
+}
+
+// NewTestTCPServer starts a plaintext TCP RADIUS [Server] (RFC 6613) bound to t
+// and registers [Server.Close] with t.Cleanup.
+// Do not call inside a [testing/synctest] bubble.
+func NewTestTCPServer(t testing.TB, secret string) *Server {
+	t.Helper()
+	s := NewUnstartedServer(secret)
+	s.t = t
+	s.useTCP = true
+	s.Start()
+	t.Cleanup(s.Close)
+	return s
+}
+
+// NewTLSServer starts and returns a RadSec (RADIUS over TLS, RFC 6614) [Server]
+// bound to a loopback TCP port with shared secret [DefaultRadSecSecret]
+// ("radsec") and an ephemeral self-signed loopback certificate.
+// Do not call inside a [testing/synctest] bubble.
+func NewTLSServer() *Server {
+	s := NewUnstartedServer(DefaultRadSecSecret)
+	s.TLS = &tls.Config{MinVersion: tls.VersionTLS12}
+	s.Start()
+	return s
+}
+
+// NewTestTLSServer starts a RadSec (RADIUS over TLS, RFC 6614) [Server] bound
+// to t with shared secret [DefaultRadSecSecret] ("radsec") and registers
+// [Server.Close] with t.Cleanup.
+// Do not call inside a [testing/synctest] bubble.
+func NewTestTLSServer(t testing.TB) *Server {
+	t.Helper()
+	s := NewUnstartedServer(DefaultRadSecSecret)
+	s.t = t
+	s.TLS = &tls.Config{MinVersion: tls.VersionTLS12}
+	s.Start()
+	t.Cleanup(s.Close)
+	return s
+}
+
 // NewUnstartedServer returns an unstarted [Server] with the given shared
-// secret. Configure [Server.Conn], users, or runtime controls before calling
-// [Server.Start].
+// secret. Configure [Server.Conn], [Server.Listener], [Server.TLS], users, or
+// runtime controls before calling [Server.Start].
 func NewUnstartedServer(secret string) *Server {
 	return &Server{Secret: secret}
 }
 
-// Start binds a loopback UDP socket if Conn is nil and starts serving.
-// Start panics if already started, closed, Secret is empty, or Conn.LocalAddr
-// returns nil.
+// Start binds a loopback UDP socket or TCP listener when neither Conn nor
+// Listener is set and begins serving RADIUS requests.
 func (s *Server) Start() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -199,29 +309,81 @@ func (s *Server) Start() {
 	if s.closed {
 		panic("radiustest: Server already closed")
 	}
+	if s.Conn != nil && s.TLS != nil && s.Listener == nil {
+		panic("radiustest: Server.TLS requires Server.Listener when Server.Conn is set")
+	}
+	if s.Secret == "" && s.TLS != nil {
+		s.Secret = DefaultRadSecSecret
+	}
 	if s.Secret == "" {
 		panic("radiustest: Server.Secret must not be empty")
 	}
-	if s.Conn == nil {
-		s.Conn = listenLoopbackUDP()
-	}
-	localAddr := s.Conn.LocalAddr()
-	if localAddr == nil {
-		panic("radiustest: Server.Conn.LocalAddr returned nil")
+
+	if s.Conn == nil && s.Listener == nil {
+		if s.TLS != nil || s.useTCP {
+			s.Listener = listenLoopbackTCP()
+		} else {
+			s.Conn = listenLoopbackUDP()
+		}
 	}
 
-	s.Addr = dialableAddr(localAddr)
+	var primaryAddr net.Addr
+	if s.Conn != nil {
+		localAddr := s.Conn.LocalAddr()
+		if localAddr == nil {
+			panic("radiustest: Server.Conn.LocalAddr returned nil")
+		}
+		primaryAddr = localAddr
+	}
+
+	var streamLn net.Listener
+	if s.Listener != nil {
+		lnAddr := s.Listener.Addr()
+		if lnAddr == nil {
+			panic("radiustest: Server.Listener.Addr returned nil")
+		}
+		if primaryAddr == nil {
+			primaryAddr = lnAddr
+		}
+		streamLn = s.Listener
+		if s.TLS != nil {
+			cfg := s.TLS.Clone()
+			if cfg.MinVersion == 0 {
+				cfg.MinVersion = tls.VersionTLS12
+			}
+			if len(cfg.Certificates) == 0 && cfg.GetCertificate == nil && cfg.GetConfigForClient == nil {
+				tlsCert, leaf, err := generateLoopbackCert()
+				if err != nil {
+					panic(err)
+				}
+				cfg.Certificates = []tls.Certificate{tlsCert}
+				cfg.SessionTicketsDisabled = true
+				s.certDER = bytes.Clone(leaf.Raw)
+			}
+			streamLn = tls.NewListener(s.Listener, cfg)
+		}
+		s.streamLn = streamLn
+	}
+
+	s.Addr = dialableAddr(primaryAddr)
 
 	secret := s.Secret
 	s.core.secret = secret
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 	s.started = true
-	s.wg.Add(1)
-	go s.serve(s.ctx, s.Conn, secret)
+	if s.Conn != nil {
+		s.wg.Add(1)
+		go s.serve(s.ctx, s.Conn, secret)
+	}
+	if streamLn != nil {
+		s.wg.Add(1)
+		go s.serveStream(s.ctx, streamLn, secret)
+	}
 }
 
-// Close cancels active delays, closes Conn, and waits for all goroutines.
-// Close is idempotent and safe on unstarted servers and across goroutines.
+// Close cancels active delays, closes Conn, Listener, and active stream
+// connections, and waits for all goroutines. Close is idempotent and safe on
+// unstarted servers and across goroutines.
 func (s *Server) Close() {
 	s.mu.Lock()
 	if s.closed {
@@ -236,7 +398,14 @@ func (s *Server) Close() {
 	s.closed = true
 	done := make(chan struct{})
 	s.closeDone = done
-	cancel, conn := s.cancel, s.Conn
+	cancel, conn, ln, streamLn := s.cancel, s.Conn, s.Listener, s.streamLn
+	var activeConns []net.Conn
+	if len(s.streamConns) > 0 {
+		activeConns = make([]net.Conn, 0, len(s.streamConns))
+		for c := range s.streamConns {
+			activeConns = append(activeConns, c)
+		}
+	}
 	s.mu.Unlock()
 
 	defer close(done)
@@ -246,8 +415,59 @@ func (s *Server) Close() {
 	if conn != nil {
 		_ = conn.Close()
 	}
+	if streamLn != nil {
+		_ = streamLn.Close()
+	} else if ln != nil {
+		_ = ln.Close()
+	}
+	for _, c := range activeConns {
+		_ = c.Close()
+	}
 	if wasStarted {
 		s.wg.Wait()
+	}
+}
+
+// Certificate returns a fresh copy of the generated self-signed RadSec
+// certificate, or nil if TLS is disabled or caller-supplied certificates are
+// used.
+func (s *Server) Certificate() *x509.Certificate {
+	s.mu.Lock()
+	der := bytes.Clone(s.certDER)
+	s.mu.Unlock()
+	if len(der) == 0 {
+		return nil
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		return nil
+	}
+	return cert
+}
+
+// CertPool returns a fresh [*x509.CertPool] containing [Server.Certificate], or
+// nil if [Server.Certificate] returns nil.
+func (s *Server) CertPool() *x509.CertPool {
+	cert := s.Certificate()
+	if cert == nil {
+		return nil
+	}
+	pool := x509.NewCertPool()
+	pool.AddCert(cert)
+	return pool
+}
+
+// ClientTLSConfig returns a fresh [*tls.Config] trusting the generated loopback
+// RadSec certificate, or nil if [Server.Certificate] returns nil.
+func (s *Server) ClientTLSConfig() *tls.Config {
+	pool := s.CertPool()
+	if pool == nil {
+		return nil
+	}
+	return &tls.Config{
+		RootCAs:    pool,
+		ServerName: "localhost",
+		MinVersion: tls.VersionTLS12,
 	}
 }
 
@@ -300,8 +520,8 @@ func (s *Server) SetOnPacket(fn func(*Exchange)) {
 	s.mu.Unlock()
 }
 
-// RequestCount returns the total number of received datagrams, including
-// discarded malformed or unverified datagrams.
+// RequestCount returns the total number of received RADIUS packets/frames,
+// including discarded malformed or unverified packets.
 func (s *Server) RequestCount() int { return int(s.reqCount.Load()) }
 
 func (s *Server) serve(ctx context.Context, conn net.PacketConn, secret string) {

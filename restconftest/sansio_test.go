@@ -21,6 +21,10 @@ func TestSansIOCoreHasNoIOOrClockDependencies(t *testing.T) {
 		"core.go",
 		"error.go",
 		"media.go",
+		"patch_apply.go",
+		"patch_codec.go",
+		"query.go",
+		"sse_format.go",
 	}
 
 	forbiddenImports := map[string]bool{

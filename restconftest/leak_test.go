@@ -315,3 +315,60 @@ func TestOversizedContentLengthEOFAllocationBounded(t *testing.T) {
 		t.Fatal("truncated POST must not store resource")
 	}
 }
+
+func TestSSEAbruptDisconnectAndServerCloseNoLeak(t *testing.T) {
+	base := leaktest.Snapshot()
+
+	ln := wiretest.NewPipeListener()
+	srv := NewUnstartedServer()
+	srv.t = t
+	srv.Listener = ln
+	srv.Start()
+
+	// Client 1: raw PipeConn subscribes to SSE and resets abruptly after headers + 1 event.
+	c1, err := ln.DialContext(t.Context(), "tcp", srv.Addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p1 := c1.(*wiretest.PipeConn)
+	_, err = p1.Write([]byte("GET /restconf/streams/NETCONF HTTP/1.1\r\nHost: localhost\r\nAccept: text/event-stream\r\n\r\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = srv.WaitForRequest(t.Context(), func(r RecordedRequest) bool {
+		return r.Path == "/restconf/streams/NETCONF"
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.Notify([]byte(`{"example:ev":1}`))
+	_ = p1.Reset()
+
+	// Client 2: stays subscribed while Server.Close tears down active SSE streams.
+	cli := srv.Client()
+	var subWG sync.WaitGroup
+	subWG.Add(1)
+	go func() {
+		defer subWG.Done()
+		resp, err := cli.Get(srv.URL + "/restconf/streams/NETCONF/xml")
+		if err != nil {
+			return
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+	}()
+	_, err = srv.WaitForRequest(t.Context(), func(r RecordedRequest) bool {
+		return r.Path == "/restconf/streams/NETCONF/xml"
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.Notify([]byte(`<alarm xmlns="urn:ex"><severity>major</severity></alarm>`))
+
+	srv.Close()
+	subWG.Wait()
+
+	if leaked := leaktest.Check(base); leaked != "" {
+		t.Fatalf("leaked goroutines after SSE disconnect/close:\n%s", leaked)
+	}
+}

@@ -267,6 +267,57 @@ func TestRadclientInterop(t *testing.T) {
 		assert.GreaterOrEqual(t, res.Elapsed, 900*time.Millisecond)
 		assert.GreaterOrEqual(t, srv.RequestCount(), 1)
 	})
+
+	t.Run("coa_ack_and_nak", func(t *testing.T) {
+		srv := newTestServer(t)
+		attrs := fmt.Sprintf("User-Name = %q\nAcct-Session-Id = \"coa-sess-1\"\nSession-Timeout = 1800\n", testUser)
+		res := rc.run(t, srv.Addr, "coa", attrs)
+		assert.Equal(t, 0, res.ExitCode, res.Output)
+		assert.Contains(t, res.Output, "Received CoA-ACK")
+
+		srv.SetOnPacket(func(ex *radiustest.Exchange) {
+			ex.CoANAK(radiustest.ErrorCauseAdministrativelyProhibited)
+		})
+		resNAK := rc.run(t, srv.Addr, "coa", attrs)
+		assert.Equal(t, 1, resNAK.ExitCode, resNAK.Output)
+		assert.Contains(t, resNAK.Output, "Received CoA-NAK")
+		assert.Contains(t, resNAK.Output, "Error-Cause")
+	})
+
+	t.Run("disconnect_ack_and_nak", func(t *testing.T) {
+		srv := newTestServer(t)
+		attrs := fmt.Sprintf("User-Name = %q\nAcct-Session-Id = \"disc-sess-1\"\n", testUser)
+		res := rc.run(t, srv.Addr, "disconnect", attrs)
+		assert.Equal(t, 0, res.ExitCode, res.Output)
+		assert.Contains(t, res.Output, "Received Disconnect-ACK")
+
+		srv.SetOnPacket(func(ex *radiustest.Exchange) {
+			ex.DisconnectNAK(radiustest.ErrorCauseSessionContextNotFound)
+		})
+		resNAK := rc.run(t, srv.Addr, "disconnect", attrs)
+		assert.Equal(t, 1, resNAK.ExitCode, resNAK.Output)
+		assert.Contains(t, resNAK.Output, "Received Disconnect-NAK")
+		assert.Contains(t, resNAK.Output, "Error-Cause")
+	})
+
+	t.Run("status_server", func(t *testing.T) {
+		srv := newTestServer(t)
+		res := rc.run(t, srv.Addr, "status", "Message-Authenticator = 0x00\n")
+		assert.Equal(t, 0, res.ExitCode, res.Output)
+		assert.Contains(t, res.Output, "Received Access-Accept")
+	})
+
+	t.Run("tcp_transport_if_supported", func(t *testing.T) {
+		help := (clitest.Cmd{Timeout: 5 * time.Second}).Exec(t, rc.bin, "-h")
+		if !strings.Contains(help.Output, "-P") {
+			t.Skip("radclient build does not advertise -P tcp flag")
+		}
+		srv := radiustest.NewTestTCPServer(t, testSecret)
+		srv.SetUser(testUser, testPass, testReplyAttrs()...)
+		res := rc.run(t, srv.Addr, "auth", papAttrs, "-P", "tcp")
+		assert.Equal(t, 0, res.ExitCode, res.Output)
+		assert.Contains(t, res.Output, "Received Access-Accept")
+	})
 }
 
 func TestRadtestInterop(t *testing.T) {

@@ -501,4 +501,143 @@ func TestLayehRadiusInterop(t *testing.T) {
 		require.ErrorIs(t, err, context.DeadlineExceeded)
 		assert.GreaterOrEqual(t, srv.RequestCount(), 2)
 	})
+
+	t.Run("coa_disconnect_and_status_server_rfc5176", func(t *testing.T) {
+		srv := newTestServer(t)
+		client := newLayehClient()
+
+		// 1. Default Disconnect-Request -> Disconnect-ACK + echoed Proxy-State.
+		discReq := radius.New(radius.CodeDisconnectRequest, []byte(testSecret))
+		require.NoError(t, rfc2865.UserName_SetString(discReq, testUser))
+		require.NoError(t, rfc2866.AcctSessionID_SetString(discReq, "sess-disc-1"))
+		require.NoError(t, rfc2865.ProxyState_Add(discReq, []byte("ps-d1")))
+		require.NoError(t, signMessageAuth(discReq, []byte(testSecret)))
+
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		discResp, err := client.Exchange(ctx, discReq, srv.Addr)
+		cancel()
+		require.NoError(t, err)
+		assert.Equal(t, radius.CodeDisconnectACK, discResp.Code)
+		ps, err := rfc2865.ProxyState_Gets(discResp)
+		require.NoError(t, err)
+		assert.Equal(t, [][]byte{[]byte("ps-d1")}, ps)
+
+		// 2. CoA-Request -> CoA-ACK default, then CoA-NAK with Error-Cause 501.
+		coaReq := radius.New(radius.CodeCoARequest, []byte(testSecret))
+		require.NoError(t, rfc2865.UserName_SetString(coaReq, testUser))
+		require.NoError(t, rfc2865.SessionTimeout_Set(coaReq, 1200))
+		require.NoError(t, signMessageAuth(coaReq, []byte(testSecret)))
+
+		ctx2, cancel2 := context.WithTimeout(t.Context(), 5*time.Second)
+		coaResp, err := client.Exchange(ctx2, coaReq, srv.Addr)
+		cancel2()
+		require.NoError(t, err)
+		assert.Equal(t, radius.CodeCoAACK, coaResp.Code)
+
+		srv.SetOnPacket(func(ex *radiustest.Exchange) {
+			switch ex.Request.Code {
+			case radiustest.CodeCoARequest:
+				ex.CoANAK(radiustest.ErrorCauseAdministrativelyProhibited,
+					radiustest.StringAttr(radiustest.AttrReplyMessage, "policy denied"))
+			case radiustest.CodeDisconnectRequest:
+				ex.DisconnectNAK(radiustest.ErrorCauseSessionContextNotFound)
+			}
+		})
+
+		ctx3, cancel3 := context.WithTimeout(t.Context(), 5*time.Second)
+		coaNAK, err := client.Exchange(ctx3, coaReq, srv.Addr)
+		cancel3()
+		require.NoError(t, err)
+		assert.Equal(t, radius.CodeCoANAK, coaNAK.Code)
+		ecVal, err := radius.Integer(coaNAK.Get(radius.Type(radiustest.AttrErrorCause)))
+		require.NoError(t, err)
+		assert.Equal(t, radiustest.ErrorCauseAdministrativelyProhibited, ecVal)
+
+		ctx4, cancel4 := context.WithTimeout(t.Context(), 5*time.Second)
+		discNAK, err := client.Exchange(ctx4, discReq, srv.Addr)
+		cancel4()
+		require.NoError(t, err)
+		assert.Equal(t, radius.CodeDisconnectNAK, discNAK.Code)
+		ecDisc, err := radius.Integer(discNAK.Get(radius.Type(radiustest.AttrErrorCause)))
+		require.NoError(t, err)
+		assert.Equal(t, radiustest.ErrorCauseSessionContextNotFound, ecDisc)
+
+		// 3. Status-Server -> Access-Accept.
+		srv.SetOnPacket(nil)
+		stReq := radius.New(radius.CodeStatusServer, []byte(testSecret))
+		require.NoError(t, signMessageAuth(stReq, []byte(testSecret)))
+		ctx5, cancel5 := context.WithTimeout(t.Context(), 5*time.Second)
+		stResp, err := client.Exchange(ctx5, stReq, srv.Addr)
+		cancel5()
+		require.NoError(t, err)
+		assert.Equal(t, radius.CodeAccessAccept, stResp.Code)
+	})
+
+	t.Run("tcp_and_radsec_tls_rfc6614_interop", func(t *testing.T) {
+		// 1. Plaintext TCP via layeh.com/radius Client{Net: "tcp"}.
+		tcpSrv := radiustest.NewTestTCPServer(t, testSecret)
+		tcpSrv.SetUser(testUser, testPass, testReplyAttrs()...)
+		tcpClient := &radius.Client{
+			Net:             "tcp",
+			Retry:           500 * time.Millisecond,
+			MaxPacketErrors: 1,
+		}
+
+		tcpReq := radius.New(radius.CodeAccessRequest, []byte(testSecret))
+		require.NoError(t, rfc2865.UserName_SetString(tcpReq, testUser))
+		require.NoError(t, rfc2865.UserPassword_SetString(tcpReq, testPass))
+
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		tcpResp, err := tcpClient.Exchange(ctx, tcpReq, tcpSrv.Addr)
+		cancel()
+		require.NoError(t, err)
+		assert.Equal(t, radius.CodeAccessAccept, tcpResp.Code)
+		assertStandardReplyAttrs(t, tcpResp)
+
+		// 2. RadSec TLS (RFC 6614) with default "radsec" shared secret over persistent TLS stream.
+		tlsSrv := radiustest.NewTestTLSServer(t)
+		tlsSrv.SetUser(testUser, testPass, testReplyAttrs()...)
+
+		tlsConn, err := tlsSrv.DialTLS(t.Context())
+		require.NoError(t, err)
+		defer tlsConn.Close()
+
+		radsecSecret := []byte(radiustest.DefaultRadSecSecret)
+
+		// Exchange Access-Request, CoA-Request, and Status-Server sequentially over the same TLS connection.
+		accessReq := radius.New(radius.CodeAccessRequest, radsecSecret)
+		require.NoError(t, rfc2865.UserName_SetString(accessReq, testUser))
+		require.NoError(t, rfc2865.UserPassword_SetString(accessReq, testPass))
+		require.NoError(t, signMessageAuth(accessReq, radsecSecret))
+
+		coaReq := radius.New(radius.CodeCoARequest, radsecSecret)
+		require.NoError(t, rfc2865.UserName_SetString(coaReq, testUser))
+		require.NoError(t, rfc2865.SessionTimeout_Set(coaReq, 1800))
+		require.NoError(t, signMessageAuth(coaReq, radsecSecret))
+
+		statusReq := radius.New(radius.CodeStatusServer, radsecSecret)
+		require.NoError(t, signMessageAuth(statusReq, radsecSecret))
+
+		for _, tc := range []struct {
+			pkt      *radius.Packet
+			wantCode radius.Code
+		}{
+			{accessReq, radius.CodeAccessAccept},
+			{coaReq, radius.CodeCoAACK},
+			{statusReq, radius.CodeAccessAccept},
+		} {
+			reqWire, err := tc.pkt.Encode()
+			require.NoError(t, err)
+			_, err = tlsConn.Write(reqWire)
+			require.NoError(t, err)
+
+			respWire, err := radiustest.ReadPacketStream(tlsConn)
+			require.NoError(t, err)
+			require.True(t, radius.IsAuthenticResponse(respWire, reqWire, radsecSecret))
+
+			parsed, err := radius.Parse(respWire, radsecSecret)
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantCode, parsed.Code)
+		}
+	})
 }

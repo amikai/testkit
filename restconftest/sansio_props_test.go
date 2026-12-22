@@ -487,11 +487,14 @@ func TestRestconfCoreStatefulNMDARandomWalk(t *testing.T) {
 					seen["route:/ds/"+string(targetDS)]++
 				}
 
-				rawQuery := queryChoices[rng.IntN(len(queryChoices))]
-				if rawQuery == "content=invalid" && rng.IntN(2) == 0 {
-					rawQuery = ""
-				}
 				method := methods[rng.IntN(len(methods))]
+				rawQuery := ""
+				if method == "GET" || method == "HEAD" || rng.IntN(8) == 0 {
+					rawQuery = queryChoices[rng.IntN(len(queryChoices))]
+					if rawQuery == "content=invalid" && rng.IntN(2) == 0 {
+						rawQuery = ""
+					}
+				}
 				existing, exists := shadow.get(targetDS, targetKey)
 				preExists, preExisting = exists, existing
 
@@ -788,6 +791,10 @@ func predictRestconfStep(
 	}
 
 	if req.RawQuery == "content=invalid" {
+		wantHeaders["Content-Type"] = format.mediaType()
+		return 400, wantHeaders, nil, nil
+	}
+	if req.RawQuery != "" && req.Method != "GET" && req.Method != "HEAD" {
 		wantHeaders["Content-Type"] = format.mediaType()
 		return 400, wantHeaders, nil, nil
 	}

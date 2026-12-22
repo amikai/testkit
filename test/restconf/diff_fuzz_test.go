@@ -398,6 +398,67 @@ func refValidateJSONPayload(raw []byte) bool {
 	return json.Valid(raw)
 }
 
+func refIsCanonicalDecimalInt(s string) bool {
+	if s == "" {
+		return false
+	}
+	if s[0] == '-' {
+		s = s[1:]
+		if s == "" || s == "0" {
+			return false
+		}
+	}
+	if s == "0" {
+		return true
+	}
+	if s[0] < '1' || s[0] > '9' {
+		return false
+	}
+	for i := 1; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func refNormalizeJSONNumbers(v any) (any, bool) {
+	switch val := v.(type) {
+	case json.Number:
+		if refIsCanonicalDecimalInt(val.String()) {
+			if iv, err := strconv.ParseInt(val.String(), 10, 64); err == nil && iv >= -(1<<53) && iv <= (1<<53) {
+				return float64(iv), true
+			}
+			return val, true
+		}
+		fv, err := val.Float64()
+		if err != nil {
+			return nil, false
+		}
+		return fv, true
+	case map[string]any:
+		for k, ch := range val {
+			norm, ok := refNormalizeJSONNumbers(ch)
+			if !ok {
+				return nil, false
+			}
+			val[k] = norm
+		}
+		return val, true
+	case []any:
+		for i, ch := range val {
+			norm, ok := refNormalizeJSONNumbers(ch)
+			if !ok {
+				return nil, false
+			}
+			val[i] = norm
+		}
+		return val, true
+	default:
+		return v, true
+	}
+}
+
 func refJSONMergePatch(existing, patch []byte) ([]byte, bool) {
 	decodeObj := func(b []byte) (map[string]any, bool) {
 		dec := json.NewDecoder(bytes.NewReader(b))
@@ -406,6 +467,7 @@ func refJSONMergePatch(existing, patch []byte) ([]byte, bool) {
 			return nil, false
 		}
 		dec2 := json.NewDecoder(bytes.NewReader(b))
+		dec2.UseNumber()
 		var m map[string]any
 		if err := dec2.Decode(&m); err != nil || m == nil {
 			return nil, false
@@ -413,7 +475,11 @@ func refJSONMergePatch(existing, patch []byte) ([]byte, bool) {
 		if _, err := dec2.Token(); !errors.Is(err, io.EOF) {
 			return nil, false
 		}
-		return m, true
+		norm, ok := refNormalizeJSONNumbers(m)
+		if !ok {
+			return nil, false
+		}
+		return norm.(map[string]any), true
 	}
 	baseObj, ok := decodeObj(existing)
 	if !ok {
@@ -825,6 +891,9 @@ func (o *refOracle) step(method, path, rawQuery string, hdr http.Header, body []
 				return errResp(http.StatusBadRequest, outMedia, "invalid-value", "invalid content query parameter "+cv)
 			}
 		}
+		if method != "GET" && method != "HEAD" && (len(q["content"]) > 0 || len(q["depth"]) > 0 || len(q["fields"]) > 0) {
+			return errResp(http.StatusBadRequest, outMedia, "invalid-value", "query parameters are only supported on GET and HEAD")
+		}
 	}
 
 	isReadOnly := ds == restconftest.DatastoreIntended || ds == restconftest.DatastoreOperational
@@ -1146,6 +1215,9 @@ func FuzzRestconfDifferentialOracle(f *testing.F) {
 			}
 
 			rawQuery := queries[cur.pick(len(queries))]
+			if method != "GET" && method != "HEAD" && cur.pick(4) != 0 {
+				rawQuery = ""
+			}
 			hdr := make(http.Header)
 			if acc := acceptHeaders[cur.pick(len(acceptHeaders))]; acc != "" {
 				hdr.Set("Accept", acc)

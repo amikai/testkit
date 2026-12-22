@@ -2,11 +2,14 @@ package restconftest
 
 import "strings"
 
-// Standard RESTCONF media types (RFC 8040 §5.2, RFC 6415).
+// Standard RESTCONF media types (RFC 8040 §5.2 & §6.3, RFC 8072 §4.2, RFC 6415).
 const (
-	MediaTypeJSON     = "application/yang-data+json"
-	MediaTypeXML      = "application/yang-data+xml"
-	MediaTypeHostMeta = "application/xrd+xml"
+	MediaTypeJSON          = "application/yang-data+json"
+	MediaTypeXML           = "application/yang-data+xml"
+	MediaTypeYANGPatchJSON = "application/yang-patch+json"
+	MediaTypeYANGPatchXML  = "application/yang-patch+xml"
+	MediaTypeEventStream   = "text/event-stream"
+	MediaTypeHostMeta      = "application/xrd+xml"
 )
 
 type wireFormat uint8
@@ -23,6 +26,29 @@ func (f wireFormat) mediaType() string {
 	return MediaTypeJSON
 }
 
+func parseAcceptPart(part string) (media string, q float64, ok bool) {
+	part = strings.TrimSpace(part)
+	if part == "" {
+		return "", 0, false
+	}
+	media = part
+	q = 1.0
+	if semi := strings.IndexByte(part, ';'); semi >= 0 {
+		media = strings.TrimSpace(part[:semi])
+		for param := range strings.SplitSeq(part[semi+1:], ";") {
+			param = strings.TrimSpace(param)
+			if len(param) >= 2 && (param[0] == 'q' || param[0] == 'Q') && param[1] == '=' {
+				if parsed, valid := parseQValue(strings.TrimSpace(param[2:])); valid {
+					q = parsed
+				} else {
+					q = 0
+				}
+			}
+		}
+	}
+	return strings.ToLower(media), q, true
+}
+
 // negotiateAccept selects JSON or XML from an HTTP Accept header value.
 // Empty Accept defaults to JSON per RFC 8040 §5.2.
 func negotiateAccept(accept string) (wireFormat, bool) {
@@ -34,32 +60,14 @@ func negotiateAccept(accept string) (wireFormat, bool) {
 	bestQ := -1.0
 	bestSpec := -1
 	for part := range strings.SplitSeq(accept, ",") {
-		part = strings.TrimSpace(part)
-		if part == "" {
-			continue
-		}
-		media := part
-		q := 1.0
-		if semi := strings.IndexByte(part, ';'); semi >= 0 {
-			media = strings.TrimSpace(part[:semi])
-			for param := range strings.SplitSeq(part[semi+1:], ";") {
-				param = strings.TrimSpace(param)
-				if strings.HasPrefix(strings.ToLower(param), "q=") {
-					if parsed, ok := parseQValue(strings.TrimSpace(param[2:])); ok {
-						q = parsed
-					} else {
-						q = 0
-					}
-				}
-			}
-		}
-		if q <= 0 {
+		media, q, ok := parseAcceptPart(part)
+		if !ok || q <= 0 {
 			continue
 		}
 		var cand wireFormat
 		var spec int
 		var matched bool
-		switch strings.ToLower(media) {
+		switch media {
 		case MediaTypeJSON:
 			cand, spec, matched = formatJSON, 3, true
 		case MediaTypeXML:
@@ -117,4 +125,39 @@ func parseContentMediaType(ct string) string {
 		ct = strings.TrimSpace(ct[:semi])
 	}
 	return strings.ToLower(ct)
+}
+
+// negotiateSSEAccept reports whether accept permits text/event-stream per
+// RFC 8040 §6.3 and RFC 9110 §12.5.1 media-range specificity (respecting
+// explicit q=0 exclusions such as "text/event-stream;q=0, */*;q=1").
+func negotiateSSEAccept(accept string) bool {
+	accept = strings.TrimSpace(accept)
+	if accept == "" {
+		return true
+	}
+	bestSpec := -1
+	bestQ := 0.0
+	for part := range strings.SplitSeq(accept, ",") {
+		media, q, ok := parseAcceptPart(part)
+		if !ok {
+			continue
+		}
+		spec := -1
+		switch media {
+		case MediaTypeEventStream:
+			spec = 2
+		case "text/*":
+			spec = 1
+		case "*/*":
+			spec = 0
+		}
+		if spec < 0 {
+			continue
+		}
+		if spec > bestSpec || (spec == bestSpec && q > bestQ) {
+			bestSpec = spec
+			bestQ = q
+		}
+	}
+	return bestSpec >= 0 && bestQ > 0
 }

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/hmac"
 	"crypto/md5"
+	"crypto/tls"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -1123,4 +1124,87 @@ func TestStandaloneOnPacketPanicAndGoexitRecovery(t *testing.T) {
 	if !strings.Contains(logged, "panic in OnPacket: standalone-radius-panic") || !strings.Contains(logged, "OnPacket exited via runtime.Goexit") {
 		t.Fatalf("missing standalone RADIUS panic/Goexit logs: %q", logged)
 	}
+}
+
+func TestSynctestRadSecSegmentedStreamAndCoA(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		baseLn := wiretest.NewPipeListener()
+		faultLn := wiretest.WrapListener(baseLn, wiretest.StreamFault{
+			MaxSegment: 3,
+			Delay:      2 * time.Millisecond,
+			Direction:  wiretest.DirBoth,
+		})
+
+		srv := NewUnstartedServer("")
+		srv.t = t
+		srv.Listener = faultLn
+		srv.TLS = &tls.Config{}
+		srv.SetUser("alice", "pw-sync", StringAttr(AttrReplyMessage, "radsec-synctest"))
+		srv.SetDelay(250 * time.Millisecond)
+		srv.Start()
+		defer srv.Close()
+
+		conn, err := srv.DialTLS(t.Context())
+		if err != nil {
+			t.Fatalf("DialTLS in synctest: %v", err)
+		}
+		defer conn.Close()
+
+		reqAuth := [16]byte{7, 7, 7, 7}
+		encPW, err := EncryptUserPassword("pw-sync", reqAuth, DefaultRadSecSecret)
+		if err != nil {
+			t.Fatal(err)
+		}
+		papReq, err := (Packet{
+			Code:          CodeAccessRequest,
+			Identifier:    10,
+			Authenticator: reqAuth,
+			Attributes: []Attribute{
+				StringAttr(AttrUserName, "alice"),
+				{Type: AttrUserPassword, Value: encPW},
+			},
+		}).SignRequest(DefaultRadSecSecret, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		coaReq, err := (Packet{
+			Code:       CodeCoARequest,
+			Identifier: 11,
+			Attributes: []Attribute{
+				StringAttr(AttrUserName, "alice"),
+				Uint32Attr(AttrSessionTimeout, 900),
+			},
+		}).SignRequest(DefaultRadSecSecret, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var coaAuth [16]byte
+		copy(coaAuth[:], coaReq[4:20])
+
+		if _, err := conn.Write(append(bytes.Clone(papReq), coaReq...)); err != nil {
+			t.Fatal(err)
+		}
+
+		gotCodes := make(map[uint8]Code, 2)
+		for range 2 {
+			raw, err := ReadPacketStream(conn)
+			if err != nil {
+				t.Fatalf("ReadPacketStream: %v", err)
+			}
+			switch raw[1] {
+			case 10:
+				p := verifyResponseWire(t, raw, reqAuth, DefaultRadSecSecret, true)
+				gotCodes[10] = p.Code
+			case 11:
+				p := verifyResponseWire(t, raw, coaAuth, DefaultRadSecSecret, true)
+				gotCodes[11] = p.Code
+			default:
+				t.Fatalf("unexpected reply ID %d", raw[1])
+			}
+		}
+		if gotCodes[10] != CodeAccessAccept || gotCodes[11] != CodeCoAACK {
+			t.Fatalf("gotCodes = %v", gotCodes)
+		}
+	})
 }

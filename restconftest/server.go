@@ -57,6 +57,7 @@ type Server struct {
 	conns      map[net.Conn]struct{}
 	transports []*http.Transport
 	certDER    []byte
+	sseSubs    map[string]map[*sseSubscriber]struct{}
 
 	core serverCore
 }
@@ -344,9 +345,27 @@ func (s *Server) SetResource(path string, data []byte) string {
 	return s.SetDatastoreResource(DatastoreRunning, path, data)
 }
 
+// SetConfigResource stores a config-only (config true) resource at path in the
+// running datastore and returns its assigned ETag. Queries with
+// content=nonconfig omit this resource (returning 404).
+func (s *Server) SetConfigResource(path string, data []byte) string {
+	return s.setResourceWithClass(DatastoreRunning, path, data, resourceConfigOnly)
+}
+
+// SetStateResource stores a state-only (config false) resource at path in the
+// running datastore and returns its assigned ETag. Queries with content=config
+// omit this resource (returning 404).
+func (s *Server) SetStateResource(path string, data []byte) string {
+	return s.setResourceWithClass(DatastoreRunning, path, data, resourceNonConfigOnly)
+}
+
 // SetDatastoreResource stores JSON (or XML if data starts with '<') at path in
 // ds and returns its assigned ETag. Panics if ds is invalid.
 func (s *Server) SetDatastoreResource(ds Datastore, path string, data []byte) string {
+	return s.setResourceWithClass(ds, path, data, resourceUnclassified)
+}
+
+func (s *Server) setResourceWithClass(ds Datastore, path string, data []byte, class resourceClass) string {
 	if !ds.valid() {
 		panic(fmt.Sprintf("restconftest: invalid datastore %q", ds))
 	}
@@ -357,7 +376,7 @@ func (s *Server) SetDatastoreResource(ds Datastore, path string, data []byte) st
 	now := time.Now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.core.setResource(ds, path, data, format, now)
+	return s.core.setResourceWithClass(ds, path, data, format, class, now)
 }
 
 // Resource returns a copy of the stored resource in the running datastore.
@@ -522,7 +541,13 @@ func (s *Server) failServe(err error) {
 }
 
 func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
 	s.wg.Add(1)
+	s.mu.Unlock()
 	defer s.wg.Done()
 
 	body, err := io.ReadAll(io.LimitReader(r.Body, maxRequestBodyBytes+1))
@@ -545,11 +570,21 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	escapedPath := r.URL.EscapedPath()
+	if escapedPath == "" {
+		escapedPath = r.URL.Path
+	}
+	if streamSub, ok := s.isStreamRequest(escapedPath); ok {
+		s.serveSSE(w, r, streamSub, body)
+		return
+	}
+
 	req := coreRequest{
 		Method:     r.Method,
 		Path:       r.URL.Path,
 		RawQuery:   r.URL.RawQuery,
 		RemoteAddr: r.RemoteAddr,
+		BaseURL:    s.URL,
 		Headers:    r.Header,
 		Body:       body,
 	}
@@ -557,30 +592,52 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	now := time.Now()
 	s.mu.Lock()
 	prep := s.core.prepare(now, req)
-	s.mu.Unlock()
-
-	if prep.opFn != nil {
-		out, status, rpcErr, ok := s.invokeOperation(prep.opFn, prep.opBody)
-		if !ok {
-			abortHTTPConn(w)
-			return
+	if prep.opFn == nil && prep.onRequest == nil {
+		if !prep.ex.dropConn {
+			s.core.commitMutation(now, prep.mutation, prep.ex)
 		}
-		applyOperationResult(prep.ex, out, status, rpcErr)
-	}
-	if prep.onRequest != nil && !s.invokeOnRequest(prep.onRequest, prep.ex) {
-		abortHTTPConn(w)
-		return
-	}
+		s.core.recordRequest(now, !s.closed, prep.ex)
+		if !s.closed {
+			s.broadcastLocked()
+		}
+		s.mu.Unlock()
+	} else {
+		s.mu.Unlock()
 
-	s.mu.Lock()
-	if !prep.ex.dropConn {
-		s.core.commitMutation(now, prep.mutation, prep.ex)
+		if prep.opFn != nil {
+			out, status, rpcErr, ok := s.invokeOperation(prep.opFn, prep.opBody)
+			if !ok {
+				abortHTTPConn(w)
+				return
+			}
+			applyOperationResult(prep.ex, out, status, rpcErr)
+		}
+		var hookSnap hookExchangeSnapshot
+		if prep.onRequest != nil {
+			hookSnap = snapshotExchangeForHook(prep.ex)
+			if !s.invokeOnRequest(prep.onRequest, prep.ex) {
+				abortHTTPConn(w)
+				return
+			}
+		}
+
+		s.mu.Lock()
+		if prep.onRequest != nil && !prep.ex.dropConn && !prep.ex.skipMutate && prep.isWrite {
+			if s.core.writeGen != prep.writeGen {
+				s.core.reprepareDatastoreWrite(now, req, &prep, hookSnap)
+			} else {
+				noteHookHeaderOverrides(prep.mutation, prep.ex, hookSnap)
+			}
+		}
+		if !prep.ex.dropConn {
+			s.core.commitMutation(now, prep.mutation, prep.ex)
+		}
+		s.core.recordRequest(now, !s.closed, prep.ex)
+		if !s.closed {
+			s.broadcastLocked()
+		}
+		s.mu.Unlock()
 	}
-	s.core.recordRequest(now, !s.closed, prep.ex)
-	if !s.closed {
-		s.broadcastLocked()
-	}
-	s.mu.Unlock()
 
 	if prep.ex.dropConn {
 		abortHTTPConn(w)

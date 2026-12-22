@@ -9,11 +9,12 @@ import (
 	"fmt"
 	"maps"
 	"math"
-	"net/url"
 	"slices"
 	"strings"
 	"time"
 )
+
+const xrdNamespace = "http" + "://docs.oasis-open.org/ns/xri/xrd-1.0"
 
 // Datastore identifies an RFC 8527 NMDA datastore.
 type Datastore string
@@ -136,6 +137,7 @@ func (e *Exchange) RespondError(status int, err Error) {
 type storedResource struct {
 	data    []byte
 	format  wireFormat
+	class   resourceClass
 	etag    string
 	modTime time.Time
 }
@@ -145,6 +147,7 @@ type coreRequest struct {
 	Path       string
 	RawQuery   string
 	RemoteAddr string
+	BaseURL    string
 	Headers    map[string][]string
 	Body       []byte
 }
@@ -161,12 +164,15 @@ type serverCore struct {
 	rootPath string
 	delay    time.Duration
 	etagSeq  uint64
+	writeGen uint64
 
 	// datastores[ds][normalizedPath] -> storedResource
-	datastores map[Datastore]map[string]storedResource
-	operations map[string]OperationFunc
-	users      map[string]string
-	tokens     map[string]struct{}
+	datastores  map[Datastore]map[string]storedResource
+	operations  map[string]OperationFunc
+	users       map[string]string
+	tokens      map[string]struct{}
+	streams     map[string]*streamMeta
+	streamOrder []string
 
 	onRequest func(*Exchange)
 
@@ -176,9 +182,11 @@ type serverCore struct {
 }
 
 func newServerCore(rootPath string) serverCore {
-	return serverCore{
+	c := serverCore{
 		rootPath: normalizeRootPath(rootPath),
 	}
+	c.ensureDefaultStreams()
+	return c
 }
 
 func normalizeRootPath(p string) string {
@@ -213,6 +221,10 @@ func (c *serverCore) nextETag() string {
 }
 
 func (c *serverCore) setResource(ds Datastore, path string, data []byte, format wireFormat, now time.Time) string {
+	return c.setResourceWithClass(ds, path, data, format, resourceUnclassified, now)
+}
+
+func (c *serverCore) setResourceWithClass(ds Datastore, path string, data []byte, format wireFormat, class resourceClass, now time.Time) string {
 	if c.datastores == nil {
 		c.datastores = make(map[Datastore]map[string]storedResource)
 	}
@@ -221,9 +233,11 @@ func (c *serverCore) setResource(ds Datastore, path string, data []byte, format 
 	}
 	key := normalizeResourcePath(path)
 	etag := c.nextETag()
+	c.writeGen++
 	c.datastores[ds][key] = storedResource{
 		data:    bytes.Clone(data),
 		format:  format,
+		class:   class,
 		etag:    etag,
 		modTime: now.UTC().Truncate(time.Second),
 	}
@@ -250,6 +264,7 @@ func (c *serverCore) deleteResource(ds Datastore, path string) bool {
 	if _, ok := c.datastores[ds][key]; !ok {
 		return false
 	}
+	c.writeGen++
 	delete(c.datastores[ds], key)
 	return true
 }
@@ -381,16 +396,25 @@ func etagMatchesWeak(headerVal, currentETag string) bool {
 }
 
 type pendingMutation struct {
-	kind   string // "put", "delete"
-	ds     Datastore
-	path   string
-	data   []byte
-	format wireFormat
+	kind            string // "put", "delete", "yang-patch"
+	ds              Datastore
+	path            string
+	data            []byte
+	format          wireFormat
+	class           resourceClass
+	patchChanges    map[string]yangPatchResourceChange
+	keepHookETag    bool
+	keepHookLastMod bool
 }
 
 type preparedRestconf struct {
 	ex          *Exchange
 	mutation    *pendingMutation
+	writeGen    uint64
+	isWrite     bool
+	writeDS     Datastore
+	writePath   string
+	writeQuery  restconfQuery
 	serverDelay time.Duration
 	onRequest   func(*Exchange)
 	opFn        OperationFunc
@@ -421,6 +445,7 @@ func (c *serverCore) prepare(now time.Time, req coreRequest) preparedRestconf {
 
 	prep := preparedRestconf{
 		ex:          ex,
+		writeGen:    c.writeGen,
 		serverDelay: c.delay,
 		onRequest:   c.onRequest,
 	}
@@ -432,7 +457,13 @@ func (c *serverCore) prepare(now time.Time, req coreRequest) preparedRestconf {
 			ex.ResponseHeaders["Allow"] = []string{"GET, HEAD"}
 			return prep
 		}
-		body := []byte(fmt.Sprintf(`<XRD xmlns="http://docs.oasis-open.org/ns/xri/xrd-1.0"><Link rel="restconf" href="%s"/></XRD>`, c.rootPath))
+		var xrdBuf bytes.Buffer
+		xrdBuf.WriteString(`<XRD xmlns="`)
+		xrdBuf.WriteString(xrdNamespace)
+		xrdBuf.WriteString(`"><Link rel="restconf" href="`)
+		_ = xml.EscapeText(&xrdBuf, []byte(c.rootPath))
+		xrdBuf.WriteString(`"/></XRD>`)
+		body := xrdBuf.Bytes()
 		ex.StatusCode = 200
 		ex.ResponseHeaders["Content-Type"] = []string{MediaTypeHostMeta}
 		if req.Method == "GET" {
@@ -530,28 +561,30 @@ func (c *serverCore) prepare(now time.Time, req coreRequest) preparedRestconf {
 		return prep
 	}
 
-	// Validate query parameters (RFC 8040 §4.8 content=config|nonconfig|all).
-	if req.RawQuery != "" {
-		q, err := url.ParseQuery(req.RawQuery)
-		if err != nil {
-			setErrorResp(ex, 400, format, protocolError("invalid-value", "malformed query string"))
-			return prep
-		}
-		if contentVals, ok := q["content"]; ok {
-			for _, cv := range contentVals {
-				if cv != "config" && cv != "nonconfig" && cv != "all" {
-					setErrorResp(ex, 400, format, protocolError("invalid-value", "invalid content query parameter "+cv))
-					return prep
-				}
-			}
-		}
+	// Validate query parameters (RFC 8040 §4.8 content, depth, fields).
+	parsedQuery, qErr := parseDatastoreQuery(req.RawQuery)
+	if qErr != nil {
+		setErrorResp(ex, 400, format, *qErr)
+		return prep
+	}
+	if parsedQuery.hasAny() && req.Method != "GET" && req.Method != "HEAD" {
+		setErrorResp(ex, 400, format, protocolError("invalid-value", "query parameters are only supported on GET and HEAD"))
+		return prep
 	}
 
-	c.prepareDatastoreOp(now, req, ds, resPath, format, &prep)
+	c.prepareDatastoreOp(now, req, ds, resPath, format, parsedQuery, &prep)
 	return prep
 }
 
-func (c *serverCore) prepareDatastoreOp(now time.Time, req coreRequest, ds Datastore, resPath string, format wireFormat, prep *preparedRestconf) {
+func (c *serverCore) prepareDatastoreOp(
+	now time.Time,
+	req coreRequest,
+	ds Datastore,
+	resPath string,
+	format wireFormat,
+	query restconfQuery,
+	prep *preparedRestconf,
+) {
 	ex := prep.ex
 	existing, exists := c.getResource(ds, resPath)
 	ifMatch := firstHeader(req.Headers, "If-Match")
@@ -564,11 +597,25 @@ func (c *serverCore) prepareDatastoreOp(now time.Time, req coreRequest, ds Datas
 			ex.ResponseHeaders["Allow"] = []string{"GET, HEAD, OPTIONS"}
 		} else {
 			ex.ResponseHeaders["Allow"] = []string{"GET, HEAD, OPTIONS, POST, PUT, PATCH, DELETE"}
+			ex.ResponseHeaders["Accept-Patch"] = []string{
+				MediaTypeJSON + ", " + MediaTypeXML + ", " + MediaTypeYANGPatchJSON + ", " + MediaTypeYANGPatchXML,
+			}
 		}
 		return
 
 	case "GET", "HEAD":
 		if !exists {
+			if (ds == DatastoreRunning || ds == DatastoreOperational) &&
+				resPath == "ietf-restconf-monitoring:restconf-state/streams" &&
+				query.content != "config" {
+				ex.StatusCode = 200
+				ex.ResponseHeaders["Content-Type"] = []string{format.mediaType()}
+				if req.Method == "GET" {
+					rawStreams := c.marshalStreamsMonitoring(format, req.BaseURL)
+					ex.ResponseBody = applyQueryTransforms(rawStreams, resPath, format, query)
+				}
+				return
+			}
 			if resPath == "" {
 				// Empty root datastore returns an empty JSON/XML container.
 				ex.StatusCode = 200
@@ -582,6 +629,10 @@ func (c *serverCore) prepareDatastoreOp(now time.Time, req coreRequest, ds Datas
 				}
 				return
 			}
+			setErrorResp(ex, 404, format, protocolError("data-missing", "resource not found"))
+			return
+		}
+		if !existing.class.matchesContent(query.content) {
 			setErrorResp(ex, 404, format, protocolError("data-missing", "resource not found"))
 			return
 		}
@@ -601,7 +652,7 @@ func (c *serverCore) prepareDatastoreOp(now time.Time, req coreRequest, ds Datas
 			ex.ResponseHeaders["Last-Modified"] = []string{existing.modTime.UTC().Format("Mon, 02 Jan 2006 15:04:05 GMT")}
 		}
 		if req.Method == "GET" {
-			ex.ResponseBody = bytes.Clone(existing.data)
+			ex.ResponseBody = applyQueryTransforms(existing.data, resPath, existing.format, query)
 		}
 		return
 
@@ -615,6 +666,11 @@ func (c *serverCore) prepareDatastoreOp(now time.Time, req coreRequest, ds Datas
 		setErrorResp(ex, 405, format, protocolError("operation-not-supported", "unsupported HTTP method"))
 		return
 	}
+
+	prep.isWrite = true
+	prep.writeDS = ds
+	prep.writePath = resPath
+	prep.writeQuery = query
 
 	// Write methods on writable datastore (RFC 9110 §13.1.1 & §13.1.2).
 	if ifMatch != "" && (!exists || !etagMatchesStrong(ifMatch, existing.etag)) {
@@ -647,7 +703,13 @@ func (c *serverCore) prepareDatastoreOp(now time.Time, req coreRequest, ds Datas
 		}
 		ex.StatusCode = 201
 		ex.ResponseHeaders["Location"] = []string{req.Path}
-		prep.mutation = &pendingMutation{kind: "put", ds: ds, path: resPath, data: bytes.Clone(req.Body), format: bodyFmt}
+		prep.mutation = &pendingMutation{
+			kind:   "put",
+			ds:     ds,
+			path:   resPath,
+			data:   bytes.Clone(req.Body),
+			format: bodyFmt,
+		}
 
 	case "PUT":
 		bodyFmt, ok := validateWritePayload(req.Headers, req.Body)
@@ -655,14 +717,63 @@ func (c *serverCore) prepareDatastoreOp(now time.Time, req coreRequest, ds Datas
 			setErrorResp(ex, 400, format, protocolError("malformed-message", "invalid request payload"))
 			return
 		}
+		preservedClass := resourceUnclassified
 		if exists {
 			ex.StatusCode = 204
+			preservedClass = existing.class
 		} else {
 			ex.StatusCode = 201
 		}
-		prep.mutation = &pendingMutation{kind: "put", ds: ds, path: resPath, data: bytes.Clone(req.Body), format: bodyFmt}
+		prep.mutation = &pendingMutation{
+			kind:   "put",
+			ds:     ds,
+			path:   resPath,
+			data:   bytes.Clone(req.Body),
+			format: bodyFmt,
+			class:  preservedClass,
+		}
 
 	case "PATCH":
+		ct := parseContentMediaType(firstHeader(req.Headers, "Content-Type"))
+		if isYANGPatchMediaType(ct) {
+			yp, ypErr := parseYANGPatch(ct, req.Body)
+			if ypErr != nil {
+				ex.StatusCode = 400
+				ex.ResponseHeaders["Content-Type"] = []string{format.mediaType()}
+				ex.ResponseBody = marshalYANGPatchGlobalError(format, yp.PatchID, *ypErr)
+				return
+			}
+			changes, st, globalErr, editErr := c.executeYANGPatch(ds, resPath, yp)
+			if globalErr != nil {
+				ex.StatusCode = st
+				ex.ResponseHeaders["Content-Type"] = []string{format.mediaType()}
+				ex.ResponseBody = marshalYANGPatchGlobalError(format, yp.PatchID, *globalErr)
+				return
+			}
+			if editErr != nil {
+				ex.StatusCode = st
+				ex.ResponseHeaders["Content-Type"] = []string{format.mediaType()}
+				ex.ResponseBody = marshalYANGPatchEditErrors(format, yp.PatchID, []yangPatchEditError{*editErr})
+				return
+			}
+			ex.StatusCode = 200
+			ex.ResponseHeaders["Content-Type"] = []string{format.mediaType()}
+			ex.ResponseBody = marshalYANGPatchOK(format, yp.PatchID)
+			if exists && len(changes) == 0 {
+				ex.ResponseHeaders["ETag"] = []string{existing.etag}
+				if !existing.modTime.IsZero() {
+					ex.ResponseHeaders["Last-Modified"] = []string{existing.modTime.UTC().Format("Mon, 02 Jan 2006 15:04:05 GMT")}
+				}
+			}
+			prep.mutation = &pendingMutation{
+				kind:         "yang-patch",
+				ds:           ds,
+				path:         resPath,
+				patchChanges: changes,
+			}
+			return
+		}
+
 		if !exists {
 			setErrorResp(ex, 404, format, protocolError("data-missing", "resource not found"))
 			return
@@ -673,7 +784,166 @@ func (c *serverCore) prepareDatastoreOp(now time.Time, req coreRequest, ds Datas
 			return
 		}
 		ex.StatusCode = 204
-		prep.mutation = &pendingMutation{kind: "put", ds: ds, path: resPath, data: merged, format: formatJSON}
+		prep.mutation = &pendingMutation{
+			kind:   "put",
+			ds:     ds,
+			path:   resPath,
+			data:   merged,
+			format: formatJSON,
+			class:  existing.class,
+		}
+	}
+}
+
+var standardDatastoreHeaders = [...]string{
+	"Cache-Control",
+	"Content-Type",
+	"ETag",
+	"Last-Modified",
+	"Location",
+	"Allow",
+}
+
+func isStandardDatastoreHeader(k string) bool {
+	for _, std := range standardDatastoreHeaders {
+		if strings.EqualFold(k, std) {
+			return true
+		}
+	}
+	return false
+}
+
+func collectHeaderValuesCaseInsensitive(h map[string][]string, name string) ([]string, bool) {
+	var keys []string
+	for k := range h {
+		if strings.EqualFold(k, name) {
+			keys = append(keys, k)
+		}
+	}
+	if len(keys) == 0 {
+		return nil, false
+	}
+	slices.Sort(keys)
+	var merged []string
+	for _, k := range keys {
+		merged = append(merged, h[k]...)
+	}
+	return merged, true
+}
+
+func deleteHeaderCaseInsensitive(h map[string][]string, name string) {
+	for k := range h {
+		if strings.EqualFold(k, name) {
+			delete(h, k)
+		}
+	}
+}
+
+type hookExchangeSnapshot struct {
+	statusCode int
+	body       []byte
+	headers    map[string][]string
+}
+
+func snapshotExchangeForHook(ex *Exchange) hookExchangeSnapshot {
+	return hookExchangeSnapshot{
+		statusCode: ex.StatusCode,
+		body:       bytes.Clone(ex.ResponseBody),
+		headers:    cloneHeaders(ex.ResponseHeaders),
+	}
+}
+
+func headerChangedByHook(before, after map[string][]string, name string) bool {
+	bVals, hadBefore := collectHeaderValuesCaseInsensitive(before, name)
+	aVals, hadAfter := collectHeaderValuesCaseInsensitive(after, name)
+	return hadBefore != hadAfter || !slices.Equal(bVals, aVals)
+}
+
+func restoreHookStandardHeader(dst, snapHeaders, hookHeaders map[string][]string, stdName string) {
+	deleteHeaderCaseInsensitive(dst, stdName)
+	var matchedKeys []string
+	for k := range hookHeaders {
+		if strings.EqualFold(k, stdName) {
+			matchedKeys = append(matchedKeys, k)
+		}
+	}
+	for _, k := range matchedKeys {
+		// If the hook added a differently-cased key (e.g. "cache-control") without
+		// deleting the pre-populated canonical key ("Cache-Control"), drop the
+		// untouched pre-hook entry so net/http does not emit duplicate headers.
+		if len(matchedKeys) > 1 {
+			if origVals, existed := snapHeaders[k]; existed && slices.Equal(origVals, hookHeaders[k]) {
+				continue
+			}
+		}
+		dst[k] = slices.Clone(hookHeaders[k])
+	}
+}
+
+func noteHookHeaderOverrides(m *pendingMutation, ex *Exchange, snap hookExchangeSnapshot) {
+	if m == nil {
+		return
+	}
+	for _, std := range standardDatastoreHeaders {
+		if headerChangedByHook(snap.headers, ex.ResponseHeaders, std) {
+			restoreHookStandardHeader(ex.ResponseHeaders, snap.headers, cloneHeaders(ex.ResponseHeaders), std)
+		}
+	}
+	if headerChangedByHook(snap.headers, ex.ResponseHeaders, "ETag") {
+		m.keepHookETag = true
+	}
+	if headerChangedByHook(snap.headers, ex.ResponseHeaders, "Last-Modified") {
+		m.keepHookLastMod = true
+	}
+}
+
+// reprepareDatastoreWrite re-evaluates preconditions and datastore deltas under
+// the server lock if c.datastores changed while an OnRequest hook was running.
+// If the re-evaluated write still succeeds (prep.mutation != nil), any status,
+// body, or header edits made by the hook relative to snap are re-applied; if it
+// turns into an error (prep.mutation == nil), the new error response is used
+// while keeping custom non-standard headers added by the hook.
+func (c *serverCore) reprepareDatastoreWrite(now time.Time, req coreRequest, prep *preparedRestconf, snap hookExchangeSnapshot) {
+	ex := prep.ex
+	hookStatus := ex.StatusCode
+	statusChanged := hookStatus != snap.statusCode
+	hookBody := bytes.Clone(ex.ResponseBody)
+	bodyChanged := !bytes.Equal(hookBody, snap.body)
+	hookHeaders := cloneHeaders(ex.ResponseHeaders)
+
+	customHeaders := make(map[string][]string)
+	for k, vals := range hookHeaders {
+		if !isStandardDatastoreHeader(k) {
+			customHeaders[k] = slices.Clone(vals)
+		}
+	}
+	ex.ResponseHeaders = map[string][]string{"Cache-Control": {"no-cache"}}
+	for k, vals := range customHeaders {
+		ex.ResponseHeaders[k] = vals
+	}
+	ex.ResponseBody = nil
+	prep.mutation = nil
+	c.prepareDatastoreOp(now, req, prep.writeDS, prep.writePath, ex.format, prep.writeQuery, prep)
+
+	if prep.mutation == nil {
+		return
+	}
+	if statusChanged {
+		ex.StatusCode = hookStatus
+	}
+	if bodyChanged {
+		ex.ResponseBody = hookBody
+	}
+	for _, std := range standardDatastoreHeaders {
+		if headerChangedByHook(snap.headers, hookHeaders, std) {
+			restoreHookStandardHeader(ex.ResponseHeaders, snap.headers, hookHeaders, std)
+		}
+	}
+	if headerChangedByHook(snap.headers, hookHeaders, "ETag") {
+		prep.mutation.keepHookETag = true
+	}
+	if headerChangedByHook(snap.headers, hookHeaders, "Last-Modified") {
+		prep.mutation.keepHookLastMod = true
 	}
 }
 
@@ -696,12 +966,12 @@ func validateWritePayload(headers map[string][]string, body []byte) (wireFormat,
 }
 
 func mergeJSONPatch(base, patch []byte) ([]byte, bool) {
-	var baseMap map[string]any
-	var patchMap map[string]any
-	if err := json.Unmarshal(base, &baseMap); err != nil || baseMap == nil {
+	baseMap, ok := unmarshalJSONObjectPreserveNumbers(base)
+	if !ok {
 		return nil, false
 	}
-	if err := json.Unmarshal(patch, &patchMap); err != nil || patchMap == nil {
+	patchMap, ok := unmarshalJSONObjectPreserveNumbers(patch)
+	if !ok {
 		return nil, false
 	}
 	maps.Copy(baseMap, patchMap)
@@ -750,13 +1020,52 @@ func (c *serverCore) commitMutation(now time.Time, m *pendingMutation, ex *Excha
 	if m == nil || ex.skipMutate || ex.dropConn {
 		return
 	}
+	setCommitHeaders := func(etag string) {
+		if !m.keepHookETag {
+			deleteHeaderCaseInsensitive(ex.ResponseHeaders, "ETag")
+			ex.ResponseHeaders["ETag"] = []string{etag}
+		}
+		if !m.keepHookLastMod {
+			deleteHeaderCaseInsensitive(ex.ResponseHeaders, "Last-Modified")
+			ex.ResponseHeaders["Last-Modified"] = []string{now.UTC().Truncate(time.Second).Format("Mon, 02 Jan 2006 15:04:05 GMT")}
+		}
+	}
+
 	switch m.kind {
 	case "put":
-		etag := c.setResource(m.ds, m.path, m.data, m.format, now)
-		ex.ResponseHeaders["ETag"] = []string{etag}
-		ex.ResponseHeaders["Last-Modified"] = []string{now.UTC().Truncate(time.Second).Format("Mon, 02 Jan 2006 15:04:05 GMT")}
+		etag := c.setResourceWithClass(m.ds, m.path, m.data, m.format, m.class, now)
+		setCommitHeaders(etag)
 	case "delete":
 		c.deleteResource(m.ds, m.path)
+	case "yang-patch":
+		if len(m.patchChanges) == 0 {
+			return
+		}
+		keys := make([]string, 0, len(m.patchChanges))
+		for k := range m.patchChanges {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		var lastETag, targetETag string
+		for _, k := range keys {
+			ch := m.patchChanges[k]
+			if ch.deleted {
+				c.deleteResource(m.ds, k)
+				continue
+			}
+			etag := c.setResourceWithClass(m.ds, k, ch.data, ch.format, ch.class, now)
+			lastETag = etag
+			if k == m.path {
+				targetETag = etag
+			}
+		}
+		chosen := targetETag
+		if chosen == "" {
+			chosen = lastETag
+		}
+		if chosen != "" {
+			setCommitHeaders(chosen)
+		}
 	}
 }
 
@@ -785,7 +1094,15 @@ func (c *serverCore) step(now time.Time, req coreRequest) coreResponse {
 		applyOperationResult(prep.ex, out, status, rpcErr)
 	}
 	if prep.onRequest != nil {
+		hookSnap := snapshotExchangeForHook(prep.ex)
 		prep.onRequest(prep.ex)
+		if !prep.ex.dropConn && !prep.ex.skipMutate && prep.isWrite {
+			if c.writeGen != prep.writeGen {
+				c.reprepareDatastoreWrite(now, req, &prep, hookSnap)
+			} else {
+				noteHookHeaderOverrides(prep.mutation, prep.ex, hookSnap)
+			}
+		}
 	}
 	if !prep.ex.dropConn {
 		c.commitMutation(now, prep.mutation, prep.ex)

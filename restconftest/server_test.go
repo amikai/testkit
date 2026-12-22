@@ -925,3 +925,105 @@ func TestClientVirtualDialingAndStandaloneGoexit(t *testing.T) {
 		}
 	})
 }
+
+func TestSynctestSSEReplayAndStopTimeAutoClose(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ln := wiretest.NewPipeListener()
+		srv := NewUnstartedServer()
+		srv.t = t
+		srv.Listener = ln
+		srv.Start()
+		defer srv.Close()
+
+		cli := srv.Client()
+
+		t0 := time.Now().UTC()
+		srv.Notify([]byte(`{"example:ev":{"seq":1}}`))
+
+		time.Sleep(10 * time.Second)
+		srv.Notify([]byte(`{"example:ev":{"seq":2}}`))
+
+		time.Sleep(10 * time.Second)
+		// Current virtual time is T+20s; subscribe from T+5s until T+60s.
+		startParam := t0.Add(5 * time.Second).Format(time.RFC3339)
+		stopParam := t0.Add(60 * time.Second).Format(time.RFC3339)
+
+		doneCh := make(chan string, 1)
+		errCh := make(chan error, 1)
+		go func() {
+			resp, err := cli.Get(srv.URL + "/restconf/streams/NETCONF?start-time=" + startParam + "&stop-time=" + stopParam)
+			if err != nil {
+				errCh <- err
+				return
+			}
+			raw, err := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if err != nil {
+				errCh <- err
+				return
+			}
+			doneCh <- string(raw)
+		}()
+
+		_, err := srv.WaitForRequest(t.Context(), func(r RecordedRequest) bool {
+			return r.Path == "/restconf/streams/NETCONF" && r.StatusCode == 200
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		time.Sleep(10 * time.Second) // T+30s
+		if n := srv.Notify([]byte(`{"example:ev":{"seq":3}}`)); n != 1 {
+			t.Fatalf("live Notify delivered to %d subscribers, want 1", n)
+		}
+
+		// Advance to T+60s so stop-time timer closes the SSE stream deterministically.
+		time.Sleep(30 * time.Second)
+		synctest.Wait()
+
+		select {
+		case err := <-errCh:
+			t.Fatalf("SSE client failed: %v", err)
+		case streamBody := <-doneCh:
+			if strings.Contains(streamBody, `"seq":1`) {
+				t.Fatalf("replayed event before start-time: %s", streamBody)
+			}
+			if !strings.Contains(streamBody, `"seq":2`) || !strings.Contains(streamBody, `"seq":3`) {
+				t.Fatalf("missing expected replayed/live events in SSE stream:\n%s", streamBody)
+			}
+		default:
+			t.Fatal("SSE stream did not auto-close at virtual stop-time")
+		}
+
+		// Backpressure race check: queue multiple pre-stop-time events into subscriber.ch
+		// while the client has not read resp.Body yet, advance past stop-time so stopCh is
+		// ready concurrently with subscriber.ch, then read all events to EOF.
+		tBase := time.Now().UTC()
+		start2 := tBase.Format(time.RFC3339)
+		stop2 := tBase.Add(10 * time.Second).Format(time.RFC3339)
+		resp2, err := cli.Get(srv.URL + "/restconf/streams/NETCONF?start-time=" + start2 + "&stop-time=" + stop2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(5 * time.Second)
+		bigPad := strings.Repeat("x", 16384)
+		for seq := 10; seq < 20; seq++ {
+			srv.Notify([]byte(fmt.Sprintf(`{"example:ev":{"seq":%d,"pad":%q}}`, seq, bigPad)))
+		}
+		// Advance past stop2 before draining resp2.Body so stopCh is already fired while
+		// events remain queued in subscriber.ch.
+		time.Sleep(10 * time.Second)
+		raw2, err := io.ReadAll(resp2.Body)
+		resp2.Body.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		body2 := string(raw2)
+		for seq := 10; seq < 20; seq++ {
+			want := fmt.Sprintf(`"seq":%d`, seq)
+			if !strings.Contains(body2, want) {
+				t.Fatalf("stop-time dropped queued pre-stop event %s", want)
+			}
+		}
+	})
+}

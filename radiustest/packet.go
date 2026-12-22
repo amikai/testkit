@@ -16,6 +16,9 @@ const (
 	HeaderSize = 20
 	// MaxPacketLength is the maximum RFC 2865 RADIUS packet length in bytes.
 	MaxPacketLength = 4096
+	// DefaultRadSecSecret is the fixed shared secret defined by RFC 6614 §2.3
+	// for RADIUS over TLS (RadSec) connections.
+	DefaultRadSecSecret = "radsec"
 	// VendorMicrosoft is the IANA Private Enterprise Number for Microsoft (RFC 2548).
 	VendorMicrosoft uint32 = 311
 
@@ -30,7 +33,7 @@ var (
 	ErrInvalidLength = errors.New("radiustest: invalid RADIUS packet length")
 	// ErrInvalidAttribute is returned when an attribute is truncated or exceeds wire limits.
 	ErrInvalidAttribute = errors.New("radiustest: invalid RADIUS attribute")
-	// ErrBadAuthenticator is returned when an Accounting-Request Authenticator fails MD5 verification.
+	// ErrBadAuthenticator is returned when an Accounting, Disconnect, or CoA Request Authenticator fails MD5 verification.
 	ErrBadAuthenticator = errors.New("radiustest: invalid request authenticator")
 	// ErrBadMessageAuthenticator is returned when Message-Authenticator is malformed, duplicated, or fails HMAC-MD5 verification.
 	ErrBadMessageAuthenticator = errors.New("radiustest: invalid Message-Authenticator")
@@ -40,7 +43,7 @@ var (
 	ErrInvalidPassword = errors.New("radiustest: invalid User-Password")
 )
 
-// Code is the 1-byte RADIUS packet type code (RFC 2865 §3).
+// Code is the 1-byte RADIUS packet type code (RFC 2865, RFC 5176, RFC 5997).
 type Code uint8
 
 const (
@@ -50,6 +53,13 @@ const (
 	CodeAccountingRequest  Code = 4
 	CodeAccountingResponse Code = 5
 	CodeAccessChallenge    Code = 11
+	CodeStatusServer       Code = 12
+	CodeDisconnectRequest  Code = 40
+	CodeDisconnectACK      Code = 41
+	CodeDisconnectNAK      Code = 42
+	CodeCoARequest         Code = 43
+	CodeCoAACK             Code = 44
+	CodeCoANAK             Code = 45
 )
 
 // String returns the standard RADIUS code name.
@@ -67,9 +77,27 @@ func (c Code) String() string {
 		return "Accounting-Response"
 	case CodeAccessChallenge:
 		return "Access-Challenge"
+	case CodeStatusServer:
+		return "Status-Server"
+	case CodeDisconnectRequest:
+		return "Disconnect-Request"
+	case CodeDisconnectACK:
+		return "Disconnect-ACK"
+	case CodeDisconnectNAK:
+		return "Disconnect-NAK"
+	case CodeCoARequest:
+		return "CoA-Request"
+	case CodeCoAACK:
+		return "CoA-ACK"
+	case CodeCoANAK:
+		return "CoA-NAK"
 	default:
 		return fmt.Sprintf("Code(%d)", uint8(c))
 	}
+}
+
+func hasComputedRequestAuthenticator(c Code) bool {
+	return c == CodeAccountingRequest || c == CodeDisconnectRequest || c == CodeCoARequest
 }
 
 // AttrType is the 1-byte RADIUS attribute type code.
@@ -92,8 +120,31 @@ const (
 	AttrProxyState           AttrType = 33
 	AttrAcctStatusType       AttrType = 40
 	AttrAcctSessionID        AttrType = 44
+	AttrEventTimestamp       AttrType = 55
 	AttrCHAPChallenge        AttrType = 60
 	AttrMessageAuthenticator AttrType = 80
+	AttrErrorCause           AttrType = 101
+)
+
+// Standard RFC 5176 §3.6 Error-Cause (attribute 101) integer values.
+const (
+	ErrorCauseResidualSessionContextRemoved  uint32 = 201
+	ErrorCauseInvalidEAPPacket               uint32 = 202
+	ErrorCauseUnsupportedAttribute           uint32 = 401
+	ErrorCauseMissingAttribute               uint32 = 402
+	ErrorCauseNASIdentificationMismatch      uint32 = 403
+	ErrorCauseInvalidRequest                 uint32 = 404
+	ErrorCauseUnsupportedService             uint32 = 405
+	ErrorCauseUnsupportedExtension           uint32 = 406
+	ErrorCauseInvalidAttributeValue          uint32 = 407
+	ErrorCauseAdministrativelyProhibited     uint32 = 501
+	ErrorCauseRequestNotRoutable             uint32 = 502
+	ErrorCauseSessionContextNotFound         uint32 = 503
+	ErrorCauseSessionContextNotRemovable     uint32 = 504
+	ErrorCauseOtherProxyProcessingError      uint32 = 505
+	ErrorCauseResourcesUnavailable           uint32 = 506
+	ErrorCauseRequestInitiated               uint32 = 507
+	ErrorCauseMultipleSessionSelectionUnsupp uint32 = 508
 )
 
 // Attribute is a RADIUS type-length-value attribute.
@@ -223,6 +274,15 @@ func (p Packet) GetString(t AttrType) (string, bool) {
 	return string(v), true
 }
 
+// GetUint32 returns the first 4-byte attribute value with type t as a big-endian uint32.
+func (p Packet) GetUint32(t AttrType) (uint32, bool) {
+	v, ok := p.Get(t)
+	if !ok || len(v) != 4 {
+		return 0, false
+	}
+	return binary.BigEndian.Uint32(v), true
+}
+
 // GetVSA returns the first matching vendor sub-attribute value for vendorID and vendorType.
 func (p Packet) GetVSA(vendorID uint32, vendorType uint8) ([]byte, bool) {
 	for _, a := range p.Attributes {
@@ -310,6 +370,56 @@ func (p Packet) MarshalBinary() ([]byte, error) {
 	return wire, nil
 }
 
+// SignRequest encodes p as a RADIUS request signed with secret.
+// For Accounting-Request (RFC 2866 §3), Disconnect-Request, and CoA-Request
+// (RFC 5176 §2.3), the 16-byte Request Authenticator is computed over zeroed
+// header authenticator bytes. When withMessageAuth is true,
+// Message-Authenticator is placed as the first attribute and signed with
+// HMAC-MD5.
+func (p Packet) SignRequest(secret string, withMessageAuth bool) ([]byte, error) {
+	out := Packet{
+		Code:          p.Code,
+		Identifier:    p.Identifier,
+		Authenticator: p.Authenticator,
+	}
+	if hasComputedRequestAuthenticator(p.Code) {
+		out.Authenticator = [16]byte{}
+	}
+	if withMessageAuth {
+		out.Attributes = make([]Attribute, 0, len(p.Attributes)+1)
+		out.Attributes = append(out.Attributes, Attribute{
+			Type:  AttrMessageAuthenticator,
+			Value: make([]byte, 16),
+		})
+		for _, a := range p.Attributes {
+			if a.Type != AttrMessageAuthenticator {
+				out.Attributes = append(out.Attributes, a)
+			}
+		}
+	} else {
+		out.Attributes = p.Attributes
+	}
+
+	wire, err := out.MarshalBinary()
+	if err != nil {
+		return nil, err
+	}
+
+	if withMessageAuth {
+		mac := hmac.New(md5.New, []byte(secret))
+		mac.Write(wire)
+		copy(wire[HeaderSize+2:HeaderSize+18], mac.Sum(nil))
+	}
+
+	if hasComputedRequestAuthenticator(p.Code) {
+		h := md5.New()
+		h.Write(wire)
+		h.Write([]byte(secret))
+		copy(wire[4:20], h.Sum(nil))
+	}
+	return wire, nil
+}
+
 // SignResponse encodes p as a RADIUS response signed against reqAuth and secret.
 // When withMessageAuth is true, Message-Authenticator is placed as the first
 // attribute (draft-ietf-radext-deprecating-radius) and computed with HMAC-MD5
@@ -390,8 +500,10 @@ func ParsePacket(b []byte) (Packet, error) {
 }
 
 // VerifyRequest verifies cryptographic authenticators on a raw RADIUS request:
-// the RFC 2866 §3 Accounting-Request Authenticator (when Code is
-// CodeAccountingRequest) and the RFC 3579 §3.2 Message-Authenticator (when
+// the RFC 2866 §3 / RFC 5176 §2.3 computed Request Authenticator (when Code is
+// CodeAccountingRequest, CodeDisconnectRequest, or CodeCoARequest), the
+// RFC 5997 §4.1 mandatory Message-Authenticator on CodeStatusServer, and the
+// RFC 3579 §3.2 / RFC 5176 §3.5 Message-Authenticator HMAC-MD5 digest (when
 // AttrMessageAuthenticator is present).
 func VerifyRequest(raw []byte, secret string) error {
 	if len(raw) < HeaderSize {
@@ -402,6 +514,7 @@ func VerifyRequest(raw []byte, secret string) error {
 		return ErrInvalidLength
 	}
 	pkt := raw[:length]
+	code := Code(pkt[0])
 
 	maValOff := -1
 	for off := HeaderSize; off < length; {
@@ -421,8 +534,12 @@ func VerifyRequest(raw []byte, secret string) error {
 		off += attrLen
 	}
 
+	if code == CodeStatusServer && maValOff == -1 {
+		return ErrBadMessageAuthenticator
+	}
+
 	var zeros [16]byte
-	if Code(pkt[0]) == CodeAccountingRequest {
+	if hasComputedRequestAuthenticator(code) {
 		h := md5.New()
 		h.Write(pkt[:4])
 		h.Write(zeros[:])
@@ -435,7 +552,7 @@ func VerifyRequest(raw []byte, secret string) error {
 
 	if maValOff != -1 {
 		mac := hmac.New(md5.New, []byte(secret))
-		if Code(pkt[0]) == CodeAccountingRequest {
+		if hasComputedRequestAuthenticator(code) {
 			mac.Write(pkt[:4])
 			mac.Write(zeros[:])
 			mac.Write(pkt[HeaderSize:maValOff])

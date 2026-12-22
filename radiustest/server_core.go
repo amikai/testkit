@@ -54,12 +54,21 @@ type radiusParsedDatagram struct {
 	hasMA    bool
 }
 
+func isSupportedRequestCode(c Code) bool {
+	switch c {
+	case CodeAccessRequest, CodeAccountingRequest, CodeStatusServer, CodeDisconnectRequest, CodeCoARequest:
+		return true
+	default:
+		return false
+	}
+}
+
 func parseRadiusDatagram(data []byte, secret string) (radiusParsedDatagram, string) {
 	req, err := ParsePacket(data)
 	if err != nil {
 		return radiusParsedDatagram{}, fmt.Sprintf("%v (len=%d)", err, len(data))
 	}
-	if req.Code != CodeAccessRequest && req.Code != CodeAccountingRequest {
+	if !isSupportedRequestCode(req.Code) {
 		return radiusParsedDatagram{}, fmt.Sprintf("unsupported RADIUS code %v", req.Code)
 	}
 	if err := VerifyRequest(data, secret); err != nil {
@@ -75,6 +84,9 @@ func parseRadiusDatagram(data []byte, secret string) (radiusParsedDatagram, stri
 }
 
 func buildRadiusExchange(seq int, remoteAP netip.AddrPort, parsed radiusParsedDatagram, raw []byte, secret string, snap radiusSnapshot) (*Exchange, string) {
+	if parsed.req.Code == CodeStatusServer && !parsed.hasMA {
+		return nil, "missing required Message-Authenticator on Status-Server"
+	}
 	if snap.requireMessageAuth && parsed.req.Code == CodeAccessRequest && !parsed.hasMA {
 		return nil, "missing required Message-Authenticator"
 	}
@@ -93,7 +105,7 @@ func buildRadiusExchange(seq int, remoteAP netip.AddrPort, parsed radiusParsedDa
 		RequestRaw:      raw,
 		UserName:        parsed.userName,
 		ResponseSecret:  secret,
-		SignMessageAuth: parsed.hasMA || (snap.requireMessageAuth && parsed.req.Code == CodeAccessRequest),
+		SignMessageAuth: parsed.hasMA || parsed.req.Code == CodeStatusServer || (snap.requireMessageAuth && parsed.req.Code == CodeAccessRequest),
 		proxyStates:     proxyStates,
 		Response: Packet{
 			Identifier: parsed.req.Identifier,
@@ -120,6 +132,15 @@ func buildRadiusExchange(seq int, remoteAP netip.AddrPort, parsed radiusParsedDa
 		}
 	case CodeAccountingRequest:
 		ex.Response.Code = CodeAccountingResponse
+		ex.Response.Attributes = cloneAttrs(proxyStates)
+	case CodeStatusServer:
+		ex.Response.Code = CodeAccessAccept
+		ex.Response.Attributes = cloneAttrs(proxyStates)
+	case CodeDisconnectRequest:
+		ex.Response.Code = CodeDisconnectACK
+		ex.Response.Attributes = cloneAttrs(proxyStates)
+	case CodeCoARequest:
+		ex.Response.Code = CodeCoAACK
 		ex.Response.Attributes = cloneAttrs(proxyStates)
 	}
 

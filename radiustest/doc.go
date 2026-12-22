@@ -1,19 +1,25 @@
-// Package radiustest provides an in-process RADIUS UDP server test double and
-// wire codec for testing RADIUS authentication and accounting clients.
+// Package radiustest provides an in-process RADIUS server test double and wire
+// codec over UDP, TCP (RFC 6613), and RadSec TLS (RFC 6614) for testing RADIUS
+// authentication, accounting, and dynamic authorization (CoA / Disconnect)
+// clients.
 //
-// Use [NewTestServer] in tests, [NewServer] without a [testing.TB], and
+// Use [NewTestServer], [NewTestTCPServer], or [NewTestTLSServer] in tests,
+// [NewServer], [NewTCPServer], or [NewTLSServer] without a [testing.TB], and
 // [NewUnstartedServer] to configure fields before [Server.Start]. [Server] does
 // not record requests. Inspect them in the hook set by [Server.SetOnPacket],
 // and use [Server.RequestCount] for totals.
 //
 // # Scope
 //
-// [Server] handles RADIUS over UDP for Access-Request (RFC 2865 PAP, CHAP,
+// [Server] handles RADIUS over UDP, TCP, and RadSec TLS (default shared secret
+// [DefaultRadSecSecret] "radsec") for Access-Request (RFC 2865 PAP, CHAP,
 // Proxy-State, and Vendor-Specific attributes), MS-CHAPv2 (RFC 2548 and
 // RFC 2759 Microsoft VSA 311 sub-attributes 11, 25, and 26), Accounting-Request
-// (RFC 2866), and Message-Authenticator verification and response signing
-// (RFC 3579 and draft-ietf-radext-deprecating-radius). EAP, CoA and Disconnect
-// (RFC 5176), and RadSec (TCP and TLS) are out of scope.
+// (RFC 2866), Status-Server keepalives (RFC 5997 / RFC 6614 §2.4), Dynamic
+// Authorization CoA-Request and Disconnect-Request (RFC 5176, including
+// Error-Cause NAKs), and Message-Authenticator verification and response
+// signing (RFC 3579 and draft-ietf-radext-deprecating-radius). EAP is out of
+// scope.
 //
 // # testing/synctest
 //
@@ -21,5 +27,10 @@
 // [github.com/amikai/testkit/wiretest]. Construct a [Server] with
 // [NewUnstartedServer] and assign a UDP endpoint from wiretest.NewNet (via
 // MustListenPacket) or wiretest.NewPacketPair (optionally wrapped with
-// wiretest.WrapPacketConn) to [Server.Conn] before calling [Server.Start].
+// wiretest.WrapPacketConn) to [Server.Conn], or assign a stream listener from
+// wiretest.NewNet (via MustListen) or wiretest.NewPipeListener (optionally
+// wrapped with wiretest.WrapListener) to [Server.Listener] (with optional
+// [Server.TLS] for RadSec) before calling [Server.Start]. [Server.Dial] and
+// [Server.DialTLS] automatically route through virtual endpoints that implement
+// DialContext.
 package radiustest

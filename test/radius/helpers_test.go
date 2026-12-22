@@ -175,7 +175,7 @@ func signMessageAuth(p *radius.Packet, secret []byte) error {
 	if err != nil {
 		return err
 	}
-	if p.Code == radius.CodeAccountingRequest {
+	if p.Code == radius.CodeAccountingRequest || p.Code == radius.CodeDisconnectRequest || p.Code == radius.CodeCoARequest {
 		clear(wire[4:20])
 	}
 	mac := hmac.New(md5.New, secret)
