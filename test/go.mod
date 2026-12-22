@@ -14,6 +14,7 @@ require (
 	github.com/emersion/go-smtp v0.26.0
 	github.com/gosnmp/gosnmp v1.47.0
 	github.com/miekg/dns v1.1.74
+	github.com/nwaples/tacplus v0.0.3
 	github.com/scrapli/scrapligo v1.4.5
 	github.com/stretchr/testify v1.12.1
 	github.com/wneessen/go-mail v0.8.2
@@ -28,7 +29,6 @@ require (
 require (
 	github.com/creack/pty v1.1.23 // indirect
 	github.com/go-test/deep v1.1.2 // indirect
-	github.com/nwaples/tacplus v0.0.3 // indirect
 	github.com/sirikothe/gotextfsm v1.0.1-0.20200816110946-6aa2cfd355e4 // indirect
 	github.com/toorop/go-dkim v0.0.0-20201103131630-e1cd1a0a5208 // indirect
 	go.yaml.in/yaml/v3 v3.0.5 // indirect
