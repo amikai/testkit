@@ -220,14 +220,14 @@ func TestStrictAddressingAtomicityAndMultiUnitGateway(t *testing.T) {
 		t.Fatalf("unit 3 default table read = %v, want [333]", regs)
 	}
 
-	// Unit.Clear and Server.ClearData.
+	// Unit.Clear and Server.Clear.
 	srv.Unit(1).Clear()
 	if got := srv.Unit(1).HoldingRegisters(0, 1)[0]; got != 0 {
 		t.Fatalf("after Unit(1).Clear(), got %d, want 0", got)
 	}
-	srv.ClearData()
+	srv.Clear()
 	if got := srv.Unit(2).HoldingRegisters(0, 1)[0]; got != 0 {
-		t.Fatalf("after ClearData(), Unit(2) got %d, want 0", got)
+		t.Fatalf("after Clear(), Unit(2) got %d, want 0", got)
 	}
 }
 
@@ -241,7 +241,7 @@ func TestRequestsResetWaitForRequestAndHookIsolation(t *testing.T) {
 
 		srv := NewUnstartedServer()
 		srv.Listener = pipeLn
-		srv.SetErrorLog(log.New(&syncWriter{mu: &errMu, w: &errBuf}, "", 0))
+		srv.ErrorLog = log.New(&syncWriter{mu: &errMu, w: &errBuf}, "", 0)
 		srv.SetHoldingRegisters(0, 10)
 
 		srv.SetOnRequest(func(ex *Exchange) {
@@ -488,7 +488,7 @@ func TestExternalListenerCloseWakesWaitForRequestInSynctest(t *testing.T) {
 		pipeLn := wiretest.NewPipeListener()
 		srv := NewUnstartedServer()
 		srv.Listener = pipeLn
-		srv.SetErrorLog(log.New(io.Discard, "", 0))
+		srv.ErrorLog = log.New(io.Discard, "", 0)
 		srv.Start()
 		defer srv.Close()
 

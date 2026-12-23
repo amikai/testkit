@@ -136,6 +136,10 @@ type Server struct {
 	// [MaxPDULength] (253). Values above 65534 clamp to 65534.
 	MaxPDULength int
 
+	// ErrorLog specifies an optional logger for unexpected server errors when
+	// the server was constructed without a [testing.TB].
+	ErrorLog *log.Logger
+
 	t testing.TB
 
 	mu        sync.Mutex
@@ -253,6 +257,9 @@ func (s *Server) Start() {
 	}
 	if s.MaxPDULength > 0 {
 		s.core.maxPDU = min(s.MaxPDULength, 65534)
+	}
+	if s.ErrorLog != nil {
+		s.errorLog = s.ErrorLog
 	}
 	maxPDU := s.core.effectiveMaxPDU()
 
@@ -392,14 +399,6 @@ func (s *Server) IssueClientCertWithRole(commonName, role string) tls.Certificat
 	return pki.IssueClientCertWithExtensions("modbustest", commonName, ext)
 }
 
-// SetErrorLog configures an optional logger for unexpected server errors when
-// the server was constructed without a [testing.TB].
-func (s *Server) SetErrorLog(l *log.Logger) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.errorLog = l
-}
-
 // SetStrictAddressing dynamically enables or disables strict mapped-address
 // checking across all data tables.
 func (s *Server) SetStrictAddressing(strict bool) {
@@ -498,9 +497,9 @@ func (s *Server) InputRegisters(addr, quantity uint16) []uint16 {
 	return s.core.defaultData.getInputRegisters(addr, quantity)
 }
 
-// ClearData resets the default data tables and removes all isolated per-unit
+// Clear resets the default data tables and removes all isolated per-unit
 // tables created via [Server.Unit].
-func (s *Server) ClearData() {
+func (s *Server) Clear() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.core.defaultData.clear()
@@ -786,6 +785,9 @@ func (s *Server) reportError(format string, args ...any) {
 	}
 	s.mu.Lock()
 	l := s.errorLog
+	if l == nil {
+		l = s.ErrorLog
+	}
 	s.mu.Unlock()
 	if l != nil {
 		l.Printf(format, args...)
