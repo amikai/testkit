@@ -1889,26 +1889,71 @@ func FuzzDSTStreamProtocolsChaos(f *testing.F) {
 	})
 }
 
+type readCountingConn struct {
+	net.Conn
+	readBytes int64
+}
+
+func (c *readCountingConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	c.readBytes += int64(n)
+	return n, err
+}
+
 func TestDSTSMTPOutboundDisconnectAtLeastOnce(t *testing.T) {
 	silenceStdLog(t)
 
-	runOnce := func(seed uint64, resetRate float64) ([]string, int, wiretest.StreamStats) {
+	var preDataBytes, postDataBytes int64
+	synctest.Test(t, func(t *testing.T) {
+		ln := wiretest.NewPipeListener()
+		defer ln.Close()
+
+		srv := smtptest.NewUnstartedServer()
+		srv.Listener = ln
+		srv.Start()
+		defer srv.Close()
+
+		raw, err := ln.DialContext(context.Background(), "tcp", srv.Addr)
+		if err != nil {
+			t.Fatalf("measure dial: %v", err)
+		}
+		conn := &readCountingConn{Conn: raw}
+		defer conn.Close()
+
+		cli, err := smtp.NewClient(conn, "localhost")
+		if err != nil {
+			t.Fatalf("measure NewClient: %v", err)
+		}
+		if err := cli.Mail("a@example.com"); err != nil {
+			t.Fatalf("measure Mail: %v", err)
+		}
+		if err := cli.Rcpt("b@example.com"); err != nil {
+			t.Fatalf("measure Rcpt: %v", err)
+		}
+		wc, err := cli.Data()
+		if err != nil {
+			t.Fatalf("measure Data: %v", err)
+		}
+		preDataBytes = conn.readBytes
+		if _, err := io.WriteString(wc, "Subject: probe\r\n\r\nbody\r\n"); err != nil {
+			t.Fatalf("measure write DATA: %v", err)
+		}
+		if err := wc.Close(); err != nil {
+			t.Fatalf("measure close DATA: %v", err)
+		}
+		postDataBytes = conn.readBytes
+		_ = cli.Quit()
+	})
+	if preDataBytes <= 30 || postDataBytes <= preDataBytes+3 {
+		t.Fatalf("unexpected outbound byte offsets: preDataBytes=%d, postDataBytes=%d", preDataBytes, postDataBytes)
+	}
+
+	runOnce := func(seed uint64, cfg wiretest.StreamConfig) ([]string, int, wiretest.StreamStats) {
 		var acked []string
 		var committedCount int
 		var st wiretest.StreamStats
 		synctest.Test(t, func(t *testing.T) {
-			ln := wiretest.NewStreamListener(seed, wiretest.StreamConfig{
-				MinDelay:          time.Millisecond,
-				MaxDelay:          3 * time.Millisecond,
-				MaxJitter:         time.Millisecond,
-				MinSegment:        8,
-				MaxSegment:        48,
-				DisconnectRate:    0.75,
-				MinDisconnectByte: 30,
-				MaxDisconnectByte: 220,
-				ResetRate:         resetRate,
-				Direction:         wiretest.DirOutbound,
-			})
+			ln := wiretest.NewStreamListener(seed, cfg)
 			defer ln.Close()
 
 			srv := smtptest.NewUnstartedServer()
@@ -1984,25 +2029,60 @@ func TestDSTSMTPOutboundDisconnectAtLeastOnce(t *testing.T) {
 		return acked, committedCount, st
 	}
 
-	var sawTwoGeneralsGap bool
+	baseCfg := wiretest.StreamConfig{
+		MinDelay:   time.Millisecond,
+		MaxDelay:   3 * time.Millisecond,
+		MaxJitter:  time.Millisecond,
+		MinSegment: 8,
+		MaxSegment: 48,
+		Direction:  wiretest.DirOutbound,
+	}
+
+	twoGenCfg := baseCfg
+	twoGenCfg.DisconnectRate = 1.0
+	twoGenCfg.MinDisconnectByte = preDataBytes + 1
+	twoGenCfg.MaxDisconnectByte = preDataBytes + 3
+
+	a1, c1, s1 := runOnce(1, twoGenCfg)
+	a2, c2, s2 := runOnce(1, twoGenCfg)
+	if !slices.Equal(a1, a2) || c1 != c2 || s1 != s2 {
+		t.Fatalf("graceful Two-Generals cutoff diverged: (%v, %d, %+v) vs (%v, %d, %+v)", a1, c1, s1, a2, c2, s2)
+	}
+	if c1 <= len(a1) {
+		t.Fatalf("graceful post-DATA cutoff did not trigger commit-before-250 gap: committed=%d, acked=%d", c1, len(a1))
+	}
+
+	twoGenResetCfg := twoGenCfg
+	twoGenResetCfg.ResetRate = 1.0
+	ra1, rc1, rs1 := runOnce(1, twoGenResetCfg)
+	_, rc2, rs2 := runOnce(1, twoGenResetCfg)
+	if rc1 != rc2 || rs1 != rs2 {
+		t.Fatalf("abrupt RST Two-Generals cutoff server state diverged: (%d, %+v) vs (%d, %+v)", rc1, rs1, rc2, rs2)
+	}
+	if rc1 <= len(ra1) {
+		t.Fatalf("abrupt RST post-DATA cutoff did not trigger commit-before-250 gap: committed=%d, acked=%d", rc1, len(ra1))
+	}
+
+	gracefulCfg := baseCfg
+	gracefulCfg.DisconnectRate = 0.75
+	gracefulCfg.MinDisconnectByte = 30
+	gracefulCfg.MaxDisconnectByte = postDataBytes + 20
+
+	resetCfg := gracefulCfg
+	resetCfg.ResetRate = 1.0
+
 	rapid.Check(t, func(rt *rapid.T) {
 		seed := rapid.Uint64().Draw(rt, "seed")
-		a1, c1, s1 := runOnce(seed, 0)
-		a2, c2, s2 := runOnce(seed, 0)
+		a1, c1, s1 := runOnce(seed, gracefulCfg)
+		a2, c2, s2 := runOnce(seed, gracefulCfg)
 		if !slices.Equal(a1, a2) || c1 != c2 || s1 != s2 {
 			rt.Fatalf("graceful outbound cutoff seed %d diverged: (%v, %d, %+v) vs (%v, %d, %+v)", seed, a1, c1, s1, a2, c2, s2)
 		}
-		if c1 > len(a1) {
-			sawTwoGeneralsGap = true
-		}
 
-		_, rc1, rs1 := runOnce(seed, 1.0)
-		_, rc2, rs2 := runOnce(seed, 1.0)
+		_, rc1, rs1 := runOnce(seed, resetCfg)
+		_, rc2, rs2 := runOnce(seed, resetCfg)
 		if rc1 != rc2 || rs1 != rs2 {
 			rt.Fatalf("abrupt RST outbound cutoff seed %d server state diverged: (%d, %+v) vs (%d, %+v)", seed, rc1, rs1, rc2, rs2)
 		}
 	})
-	if !sawTwoGeneralsGap {
-		t.Fatal("outbound disconnect range never triggered post-DATA Two-Generals commit-before-250 window")
-	}
 }
