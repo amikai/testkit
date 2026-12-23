@@ -267,10 +267,10 @@ func NewTCPServer(t testing.TB, secret string) *Server {
 	return s
 }
 
-// NewTLSServer starts a RadSec (RADIUS over TLS, RFC 6614) [Server] bound
-// to t with shared secret [DefaultRadSecSecret] ("radsec") and registers
-// [Server.Close] with t.Cleanup.
-// Do not call inside a [testing/synctest] bubble.
+// NewTLSServer starts a RadSec (RADIUS over TLS, RFC 6614) [Server] bound to t
+// with shared secret [DefaultRadSecSecret] ("radsec") and an ephemeral
+// self-signed loopback certificate, and registers [Server.Close] with
+// t.Cleanup. Do not call inside a [testing/synctest] bubble.
 func NewTLSServer(t testing.TB) *Server {
 	t.Helper()
 	s := NewUnstartedServer()
@@ -282,9 +282,11 @@ func NewTLSServer(t testing.TB) *Server {
 	return s
 }
 
-// NewMTLSServer starts a mutual-TLS RadSec (RFC 6614) [Server] bound to t
-// requiring and verifying client certificates.
-// Do not call inside a [testing/synctest] bubble.
+// NewMTLSServer starts a mutual-TLS RadSec (RFC 6614) [Server] bound to t with
+// shared secret [DefaultRadSecSecret] ("radsec"), requiring and verifying
+// client certificates against an ephemeral generated client CA, and registers
+// [Server.Close] with t.Cleanup. Do not call inside a [testing/synctest]
+// bubble.
 func NewMTLSServer(t testing.TB) *Server {
 	t.Helper()
 	s := NewUnstartedServer()

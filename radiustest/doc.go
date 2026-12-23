@@ -29,12 +29,13 @@
 //
 // Inside a [testing/synctest] bubble, use the in-memory transports from
 // [github.com/amikai/testkit/wiretest]. Construct a [Server] with
-// [NewUnstartedServer] and assign a UDP endpoint from wiretest.NewNet (via
-// MustListenPacket) or wiretest.NewPacketPair (optionally wrapped with
-// wiretest.WrapPacketConn) to [Server.Conn], or assign a stream listener from
-// wiretest.NewNet (via MustListen) or wiretest.NewPipeListener (optionally
-// wrapped with wiretest.WrapListener) to [Server.Listener] (with optional
-// [Server.TLS] for RadSec) before calling [Server.Start]. [Server.Dial] and
-// [Server.DialTLS] automatically route through virtual endpoints that implement
-// DialContext.
+// [NewUnstartedServer], set [Server.Secret] (required unless [Server.TLS] is
+// non-nil, which defaults empty [Server.Secret] to [DefaultRadSecSecret]), and
+// assign a UDP endpoint from wiretest.NewNet (via MustListenPacket) or
+// wiretest.NewPacketPair (optionally wrapped with wiretest.WrapPacketConn) to
+// [Server.Conn], or assign a stream listener from wiretest.NewNet (via
+// MustListen) or wiretest.NewPipeListener (optionally wrapped with
+// wiretest.WrapListener) to [Server.Listener] (with optional [Server.TLS] for
+// RadSec) before calling [Server.Start]. [Server.Dial] and [Server.DialTLS]
+// automatically route through virtual endpoints that implement DialContext.
 package radiustest

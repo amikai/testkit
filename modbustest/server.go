@@ -171,8 +171,9 @@ func NewServer(t testing.TB) *Server {
 	return s
 }
 
-// NewTLSServer starts a Modbus/TCP Security (MBAPS) TLS [Server] bound to t
-// and registers [Server.Close] with t.Cleanup.
+// NewTLSServer starts a Modbus/TCP Security (MBAPS) TLS [Server] with an
+// ephemeral self-signed loopback certificate bound to t and registers
+// [Server.Close] with t.Cleanup.
 func NewTLSServer(t testing.TB) *Server {
 	t.Helper()
 	s := NewUnstartedServer()
@@ -183,8 +184,9 @@ func NewTLSServer(t testing.TB) *Server {
 	return s
 }
 
-// NewMTLSServer starts a mutual-TLS Modbus/TCP Security (MBAPS) [Server]
-// bound to t requiring and verifying client certificates.
+// NewMTLSServer starts a mutual-TLS Modbus/TCP Security (MBAPS) [Server] bound
+// to t, requiring and verifying client certificates against an ephemeral
+// generated client CA, and registers [Server.Close] with t.Cleanup.
 func NewMTLSServer(t testing.TB) *Server {
 	t.Helper()
 	s := NewUnstartedServer()

@@ -101,8 +101,8 @@ type Server struct {
 	core serverCore
 }
 
-// NewServer starts a dual UDP+TCP DNS [Server] bound to t and registers
-// [Server.Close] with t.Cleanup.
+// NewServer starts a dual UDP+TCP DNS [Server] on the same loopback port bound
+// to t and registers [Server.Close] with t.Cleanup.
 func NewServer(t testing.TB) *Server {
 	t.Helper()
 	s := NewUnstartedServer()
@@ -112,7 +112,8 @@ func NewServer(t testing.TB) *Server {
 	return s
 }
 
-// NewUDPServer starts a UDP-only DNS [Server] bound to t.
+// NewUDPServer starts a UDP-only DNS [Server] bound to t and registers
+// [Server.Close] with t.Cleanup.
 func NewUDPServer(t testing.TB) *Server {
 	t.Helper()
 	s := NewUnstartedServer()
@@ -123,7 +124,8 @@ func NewUDPServer(t testing.TB) *Server {
 	return s
 }
 
-// NewTCPServer starts a TCP-only DNS [Server] bound to t.
+// NewTCPServer starts a TCP-only DNS [Server] bound to t and registers
+// [Server.Close] with t.Cleanup.
 func NewTCPServer(t testing.TB) *Server {
 	t.Helper()
 	s := NewUnstartedServer()
@@ -134,7 +136,9 @@ func NewTCPServer(t testing.TB) *Server {
 	return s
 }
 
-// NewTLSServer starts a DNS-over-TLS (DoT) [Server] bound to t.
+// NewTLSServer starts a DNS-over-TLS (DoT) [Server] with an ephemeral
+// self-signed loopback certificate bound to t and registers [Server.Close] with
+// t.Cleanup.
 func NewTLSServer(t testing.TB) *Server {
 	t.Helper()
 	s := NewUnstartedServer()
@@ -146,8 +150,9 @@ func NewTLSServer(t testing.TB) *Server {
 	return s
 }
 
-// NewMTLSServer starts a mutual-TLS DNS-over-TLS (DoT) [Server] bound to t
-// requiring and verifying client certificates.
+// NewMTLSServer starts a mutual-TLS DNS-over-TLS (DoT) [Server] bound to t,
+// requiring and verifying client certificates against an ephemeral generated
+// client CA, and registers [Server.Close] with t.Cleanup.
 func NewMTLSServer(t testing.TB) *Server {
 	t.Helper()
 	s := NewUnstartedServer()
@@ -159,8 +164,9 @@ func NewMTLSServer(t testing.TB) *Server {
 	return s
 }
 
-// NewDoHServer starts a DNS-over-HTTPS (DoH, RFC 8484) [Server] bound to t
-// and registers [Server.Close] with t.Cleanup.
+// NewDoHServer starts a DNS-over-HTTPS (DoH, RFC 8484) [Server] over HTTPS
+// (HTTP/2 and HTTP/1.1) with an ephemeral self-signed loopback certificate at
+// "/dns-query" bound to t and registers [Server.Close] with t.Cleanup.
 func NewDoHServer(t testing.TB) *Server {
 	t.Helper()
 	s := NewUnstartedServer()
