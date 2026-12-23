@@ -69,5 +69,30 @@ func TestServerRequireMessageAuthenticatorStartupField(t *testing.T) {
 		if err != nil || resp.Code != radiustest.CodeAccessAccept {
 			t.Fatalf("signed reply = (%+v, %v)", resp, err)
 		}
+
+		// Pre-Start SetRequireMessageAuthenticator(false) must override RequireMessageAuthenticator = true.
+		srvConn2, cliConn2 := wiretest.NewPacketPair(18122, 18123)
+		defer cliConn2.Close()
+
+		srv2 := radiustest.NewUnstartedServer(secret)
+		srv2.Conn = srvConn2
+		srv2.RequireMessageAuthenticator = true
+		srv2.SetRequireMessageAuthenticator(false)
+		srv2.SetUser("alice", "pw")
+		srv2.Start()
+		defer srv2.Close()
+
+		_ = cliConn2.SetReadDeadline(time.Now().Add(time.Second))
+		if _, err := cliConn2.Write(unsigned); err != nil {
+			t.Fatal(err)
+		}
+		n2, err := cliConn2.Read(buf)
+		if err != nil {
+			t.Fatalf("unsigned Access-Request after pre-Start SetRequireMessageAuthenticator(false) err = %v", err)
+		}
+		resp2, err := radiustest.ParsePacket(buf[:n2])
+		if err != nil || resp2.Code != radiustest.CodeAccessAccept {
+			t.Fatalf("unsigned reply after setter override = (%+v, %v)", resp2, err)
+		}
 	})
 }

@@ -92,11 +92,12 @@ type Server struct {
 	notify    chan struct{}
 	wg        sync.WaitGroup
 
-	streamLn   net.Listener
-	httpSrv    *http.Server
-	conns      map[net.Conn]struct{}
-	transports []*http.Transport
-	pki        *tlstest.PKI
+	streamLn    net.Listener
+	httpSrv     *http.Server
+	conns       map[net.Conn]struct{}
+	transports  []*http.Transport
+	pki         *tlstest.PKI
+	udpLimitSet bool
 
 	core serverCore
 }
@@ -230,7 +231,10 @@ func NewTestDoHServer(t testing.TB) *Server {
 	return s
 }
 
-// NewUnstartedServer returns an unstarted [Server].
+// NewUnstartedServer returns an unstarted [Server]. Configure
+// [Server.PacketConn], [Server.Listener], [Server.TLS], [Server.DoH],
+// [Server.DoHPath], [Server.UDPSizeLimit], records, delays, or hooks before
+// calling [Server.Start].
 func NewUnstartedServer() *Server {
 	return &Server{
 		mode:   modeDual,
@@ -261,8 +265,8 @@ func (s *Server) Start() {
 	if s.mode == modeDoH {
 		s.DoH = true
 	}
-	if s.UDPSizeLimit > 0 && s.core.udpLimit == 0 {
-		s.core.udpLimit = s.UDPSizeLimit
+	if !s.udpLimitSet {
+		s.core.udpLimit = max(s.UDPSizeLimit, 0)
 	}
 
 	if s.PacketConn == nil && s.Listener == nil {
@@ -635,6 +639,7 @@ func (s *Server) SetDelay(d time.Duration) {
 func (s *Server) SetUDPSizeLimit(n int) {
 	s.mu.Lock()
 	s.core.udpLimit = max(n, 0)
+	s.udpLimitSet = true
 	s.mu.Unlock()
 }
 

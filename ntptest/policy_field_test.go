@@ -50,5 +50,24 @@ func TestServerRequireAuthStartupField(t *testing.T) {
 		if err != nil || !ntptest.VerifyMAC(buf[:n], 1, ntptest.AuthAES128, key) {
 			t.Fatalf("signed reply = (n=%d, err=%v)", n, err)
 		}
+
+		// Pre-Start SetRequireAuth(false) must override RequireAuth = true.
+		srvConn2, cliConn2 := wiretest.NewPacketPair(12303, 12304)
+		defer cliConn2.Close()
+
+		srv2 := ntptest.NewUnstartedServer()
+		srv2.Conn = srvConn2
+		srv2.RequireAuth = true
+		srv2.SetRequireAuth(false)
+		srv2.Start()
+		defer srv2.Close()
+
+		_ = cliConn2.SetReadDeadline(time.Now().Add(time.Second))
+		if _, err := cliConn2.Write(req); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := cliConn2.Read(buf); err != nil {
+			t.Fatalf("unsigned reply after pre-Start SetRequireAuth(false) err = %v", err)
+		}
 	})
 }
