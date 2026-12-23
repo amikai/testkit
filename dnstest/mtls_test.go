@@ -49,14 +49,10 @@ func TestDNSDoTAndDoHMTLSAndConnectionState(t *testing.T) {
 		t.Fatal("plaintext UDP server must return nil CertPool")
 	}
 
-	standaloneMTLS := NewMTLSServer(t)
-	if standaloneMTLS.CertPool() == nil {
-		standaloneMTLS.Close()
+	dot := NewMTLSServer(t)
+	if dot.CertPool() == nil {
 		t.Fatal("NewMTLSServer CertPool() returned nil")
 	}
-	standaloneMTLS.Close()
-
-	dot := NewMTLSServer(t)
 	dot.AddRecord(RecordA("mtls.example.com", "192.0.2.200", 60))
 
 	addrs, err := dot.Resolver().LookupHost(t.Context(), "mtls.example.com")

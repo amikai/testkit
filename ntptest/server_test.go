@@ -148,43 +148,30 @@ func startMemServer(t *testing.T) (*Server, *wiretest.PacketConn) {
 }
 
 func TestDefaultsNewServer(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		make func(*testing.T) (*Server, func())
-	}{
-		{"NewServer", func(t *testing.T) (*Server, func()) {
-			return NewServer(t), func() {}
-		}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			srv, cleanup := tc.make(t)
-			defer cleanup()
-
-			if srv.Addr == "" {
-				t.Fatal("Addr is empty after Start")
-			}
-			res := queryNTP(t, srv.Addr, Packet{Version: 4, Mode: ModeClient, Poll: 6})
-			validateNormalReply(t, res)
-			if res.resp.Leap != LeapNoWarning || res.resp.Stratum != 1 || res.resp.Poll != 6 || res.resp.Precision != -20 {
-				t.Fatalf("unexpected header: %+v", res.resp)
-			}
-			if res.resp.RootDelay != 0 || res.resp.RootDispersion != ShortFormatFromDuration(time.Millisecond) {
-				t.Fatalf("RootDelay=%v RootDispersion=%v", res.resp.RootDelay, res.resp.RootDispersion)
-			}
-			if res.resp.ReferenceID != defaultRefID {
-				t.Fatalf("ReferenceID = %q, want LOCL", res.resp.ReferenceID)
-			}
-			t2 := res.resp.ReceiveTime.Time(res.t1)
-			if diff := t2.Sub(res.resp.ReferenceTime.Time(t2)); diff != 64*time.Second {
-				t.Fatalf("T2 - ReferenceTime = %v, want 64s", diff)
-			}
-			if absDuration(res.theta) > 100*time.Millisecond {
-				t.Fatalf("theta = %v, want near 0", res.theta)
-			}
-			if srv.RequestCount() != 1 {
-				t.Fatalf("RequestCount = %d, want 1", srv.RequestCount())
-			}
-		})
+	srv := NewServer(t)
+	if srv.Addr == "" {
+		t.Fatal("Addr is empty after Start")
+	}
+	res := queryNTP(t, srv.Addr, Packet{Version: 4, Mode: ModeClient, Poll: 6})
+	validateNormalReply(t, res)
+	if res.resp.Leap != LeapNoWarning || res.resp.Stratum != 1 || res.resp.Poll != 6 || res.resp.Precision != -20 {
+		t.Fatalf("unexpected header: %+v", res.resp)
+	}
+	if res.resp.RootDelay != 0 || res.resp.RootDispersion != ShortFormatFromDuration(time.Millisecond) {
+		t.Fatalf("RootDelay=%v RootDispersion=%v", res.resp.RootDelay, res.resp.RootDispersion)
+	}
+	if res.resp.ReferenceID != defaultRefID {
+		t.Fatalf("ReferenceID = %q, want LOCL", res.resp.ReferenceID)
+	}
+	t2 := res.resp.ReceiveTime.Time(res.t1)
+	if diff := t2.Sub(res.resp.ReferenceTime.Time(t2)); diff != 64*time.Second {
+		t.Fatalf("T2 - ReferenceTime = %v, want 64s", diff)
+	}
+	if absDuration(res.theta) > 100*time.Millisecond {
+		t.Fatalf("theta = %v, want near 0", res.theta)
+	}
+	if srv.RequestCount() != 1 {
+		t.Fatalf("RequestCount = %d, want 1", srv.RequestCount())
 	}
 }
 

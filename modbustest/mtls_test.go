@@ -61,21 +61,14 @@ func assertModbusMTLSRejected(t *testing.T, addr string, cfg *tls.Config) {
 func TestModbusMTLSAndRoleAuthorization(t *testing.T) {
 	t.Parallel()
 
-	standalone := NewMTLSServer(t)
-	if standalone.CertPool() == nil {
-		standalone.Close()
-		t.Fatal("NewMTLSServer CertPool() returned nil")
-	}
-	standalone.Close()
-
-	oneWayStandalone := NewTLSServer(t)
-	if oneWayStandalone.Certificate() == nil {
-		oneWayStandalone.Close()
+	if NewTLSServer(t).Certificate() == nil {
 		t.Fatal("NewTLSServer Certificate() returned nil")
 	}
-	oneWayStandalone.Close()
 
 	srv := NewMTLSServer(t)
+	if srv.CertPool() == nil {
+		t.Fatal("NewMTLSServer CertPool() returned nil")
+	}
 	srv.SetHoldingRegisters(10, 0x1111)
 
 	var hookMu sync.Mutex

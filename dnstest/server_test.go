@@ -184,30 +184,23 @@ func TestSynctestVirtualDelayAndCloseCancellation(t *testing.T) {
 func TestConstructorsZoneMutationsAndWaitForQuery(t *testing.T) {
 	sDual := NewServer(t)
 	if sDual.Addr == "" || sDual.Certificate() != nil || sDual.ClientTLSConfig() != nil {
-		sDual.Close()
 		t.Fatalf("NewServer plaintext TLS accessors should be nil: addr=%q", sDual.Addr)
 	}
 	sDual.Close()
 	sDual.Close()
 
-	sUDP := NewUDPServer(t)
-	sUDP.Close()
 	_ = NewUDPServer(t)
 
 	sTCP := NewTCPServer(t)
-	sTCP.Close()
-	tcpTestSrv := NewTCPServer(t)
-	tcpTestSrv.SetRecords("api.example.com", RecordA("api.example.com", "192.0.2.1", 60))
-	tcpTestSrv.SetRecords("api.example.com", RecordA("api.example.com", "192.0.2.2", 60))
-	tcpTestSrv.DeleteRecords("api.example.com")
-	tcpTestSrv.SetRecords("api.example.com")
+	sTCP.SetRecords("api.example.com", RecordA("api.example.com", "192.0.2.1", 60))
+	sTCP.SetRecords("api.example.com", RecordA("api.example.com", "192.0.2.2", 60))
+	sTCP.DeleteRecords("api.example.com")
+	sTCP.SetRecords("api.example.com")
 
 	sTLS := NewTLSServer(t)
 	if sTLS.Certificate() == nil || sTLS.ClientTLSConfig() == nil {
-		sTLS.Close()
 		t.Fatal("NewTLSServer missing Certificate or ClientTLSConfig")
 	}
-	sTLS.Close()
 
 	synctest.Test(t, func(t *testing.T) {
 		srvUDP, cliUDP := wiretest.NewPacketPair(53020, 53021)
