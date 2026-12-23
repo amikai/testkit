@@ -17,7 +17,7 @@
 //     abort flag) and enable service, PAP single-round, and CHAP MD5
 //     verification (constant-time).
 //   - Authorization: user lookup returning [AuthorStatusPassAdd] with
-//     configured AV pairs (and optional priv-lvl) or [AuthorStatusFail].
+//     configured AV pairs or [AuthorStatusFail].
 //   - Accounting: Start, Stop, and Watchdog requests returning
 //     [AcctStatusSuccess].
 //   - Fault injection and inspection: [Server.CertPool],

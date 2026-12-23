@@ -57,7 +57,7 @@ func TestAbruptDisconnectAndCloseInterruptsDelayedPacketsNoLeak(t *testing.T) {
 	tlsSrv.Close()
 
 	// 2. Plain TCP server with truncated headers, mid-body disconnects, TCP RST
-	// mid-ASCII-session, blocked WaitFor callers, and 1-hour delayed replies
+	// mid-ASCII-session, blocked WaitForRequest callers, and 1-hour delayed replies
 	// interrupted by Close().
 	tcpLn := wiretest.NewPipeListener()
 	srv := NewUnstartedServer()

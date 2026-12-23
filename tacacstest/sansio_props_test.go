@@ -417,11 +417,11 @@ func TestTACACSCoreDefensiveCloneAndBoundaries(t *testing.T) {
 	if err != nil || !bytes.Equal(wire, []byte{0xDE, 0xAD, 0xBE, 0xEF}) {
 		t.Fatalf("SendRaw clone isolation failed: wire=%x err=%v", wire, err)
 	}
-	recCp := cloneRecord(rec)
+	recCp := cloneRecordedRequest(rec)
 	if len(recCp.Args) > 0 {
 		recCp.Args[0] = "mutated"
 		if rec.Args[0] == "mutated" {
-			t.Fatal("cloneRecord aliased Args slice")
+			t.Fatal("cloneRecordedRequest aliased Args slice")
 		}
 	}
 

@@ -369,7 +369,7 @@ func (s *Server) Requests() []RecordedRequest {
 	}
 	out := make([]RecordedRequest, len(s.requests))
 	for i, r := range s.requests {
-		out[i] = cloneRecord(r)
+		out[i] = cloneRecordedRequest(r)
 	}
 	return out
 }
@@ -413,7 +413,7 @@ func (s *Server) WaitForRequest(ctx context.Context, pred func(RecordedRequest) 
 		if scanned < len(s.requests) {
 			batch = make([]RecordedRequest, len(s.requests)-scanned)
 			for i, r := range s.requests[scanned:] {
-				batch[i] = cloneRecord(r)
+				batch[i] = cloneRecordedRequest(r)
 			}
 			scanned = len(s.requests)
 		}
@@ -489,7 +489,7 @@ func (s *Server) snapshotConfig() coreConfig {
 func (s *Server) recordRequest(rec RecordedRequest) {
 	s.mu.Lock()
 	if !s.closed {
-		s.requests = append(s.requests, cloneRecord(rec))
+		s.requests = append(s.requests, cloneRecordedRequest(rec))
 		s.broadcastLocked()
 	}
 	s.mu.Unlock()
@@ -569,9 +569,9 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn, isTLS bool, maxB
 		}
 
 		plan := cfg.processPacket(seq, remoteAP, state, hdr, wireRaw, bodyRaw, isTLS)
-		plan.record.TLS = tlsState
+		plan.request.TLS = tlsState
 		if plan.exchange == nil {
-			s.recordRequest(plan.record)
+			s.recordRequest(plan.request)
 			return
 		}
 		if cfg.onRequest != nil {
