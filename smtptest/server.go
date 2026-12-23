@@ -130,8 +130,10 @@ func NewServer(t testing.TB) *Server {
 	return s
 }
 
-// NewSTARTTLSServer starts a STARTTLS loopback [Server] bound to t like
-// [NewServer]. Do not call inside a [testing/synctest] bubble.
+// NewSTARTTLSServer starts a loopback [Server] bound to t like [NewServer]
+// that advertises STARTTLS with an ephemeral self-signed loopback certificate
+// and registers [Server.Close] with t.Cleanup. Do not call inside a
+// [testing/synctest] bubble.
 func NewSTARTTLSServer(t testing.TB) *Server {
 	t.Helper()
 	s := newTestServer(t)
@@ -141,8 +143,10 @@ func NewSTARTTLSServer(t testing.TB) *Server {
 	return s
 }
 
-// NewTLSServer starts an implicit-TLS loopback [Server] bound to t like
-// [NewServer]. Do not call inside a [testing/synctest] bubble.
+// NewTLSServer starts an implicit-TLS ("smtps") loopback [Server] bound to t
+// like [NewServer] with an ephemeral self-signed loopback certificate and
+// registers [Server.Close] with t.Cleanup. Do not call inside a
+// [testing/synctest] bubble.
 func NewTLSServer(t testing.TB) *Server {
 	t.Helper()
 	s := newTestServer(t)
@@ -151,9 +155,10 @@ func NewTLSServer(t testing.TB) *Server {
 	return s
 }
 
-// NewMTLSServer starts a mutual-TLS implicit-TLS loopback [Server] bound to
-// t requiring and verifying client certificates. Do not call inside a
-// [testing/synctest] bubble.
+// NewMTLSServer starts a mutual-TLS implicit-TLS ("smtps") loopback [Server]
+// bound to t like [NewServer], requiring and verifying client certificates
+// against an ephemeral generated client CA, and registers [Server.Close] with
+// t.Cleanup. Do not call inside a [testing/synctest] bubble.
 func NewMTLSServer(t testing.TB) *Server {
 	t.Helper()
 	s := newTestServer(t)

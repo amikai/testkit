@@ -100,11 +100,11 @@ func NewTCPServer(t testing.TB) *Server {
 	return s
 }
 
-// NewTLSServer starts a loopback TLS [Server] bound to t, registers
-// [Server.Close] with t.Cleanup, reports unexpected errors and panics in the
-// hook set by [Server.SetOnMessage] via t.Errorf, and logs connection and
-// framing diagnostics via t.Logf. Do not call inside a [testing/synctest]
-// bubble.
+// NewTLSServer starts a loopback TLS [Server] with an ephemeral self-signed
+// loopback certificate bound to t, registers [Server.Close] with t.Cleanup,
+// reports unexpected errors and panics in the hook set by [Server.SetOnMessage]
+// via t.Errorf, and logs connection and framing diagnostics via t.Logf. Do not
+// call inside a [testing/synctest] bubble.
 func NewTLSServer(t testing.TB) *Server {
 	t.Helper()
 	s := NewUnstartedServer()
@@ -116,8 +116,11 @@ func NewTLSServer(t testing.TB) *Server {
 	return s
 }
 
-// NewMTLSServer starts a loopback mutual-TLS (RFC 5425) [Server] bound to t
-// requiring and verifying client certificates. Do not call inside a
+// NewMTLSServer starts a loopback mutual-TLS (RFC 5425) [Server] bound to t,
+// requiring and verifying client certificates against an ephemeral generated
+// client CA, registers [Server.Close] with t.Cleanup, reports unexpected errors
+// and panics in the hook set by [Server.SetOnMessage] via t.Errorf, and logs
+// connection and framing diagnostics via t.Logf. Do not call inside a
 // [testing/synctest] bubble.
 func NewMTLSServer(t testing.TB) *Server {
 	t.Helper()

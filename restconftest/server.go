@@ -80,8 +80,8 @@ func NewServer(t testing.TB) *Server {
 	return s
 }
 
-// NewTLSServer starts an HTTPS RESTCONF [Server] bound to t and registers
-// [Server.Close] with t.Cleanup.
+// NewTLSServer starts an HTTPS RESTCONF [Server] with an ephemeral self-signed
+// loopback certificate bound to t and registers [Server.Close] with t.Cleanup.
 func NewTLSServer(t testing.TB) *Server {
 	t.Helper()
 	s := NewUnstartedServer()
@@ -92,8 +92,9 @@ func NewTLSServer(t testing.TB) *Server {
 	return s
 }
 
-// NewMTLSServer starts a mutual-TLS HTTPS RESTCONF [Server] bound to t
-// requiring and verifying client certificates.
+// NewMTLSServer starts a mutual-TLS HTTPS RESTCONF [Server] bound to t,
+// requiring and verifying client certificates against an ephemeral generated
+// client CA, and registers [Server.Close] with t.Cleanup.
 func NewMTLSServer(t testing.TB) *Server {
 	t.Helper()
 	s := NewUnstartedServer()

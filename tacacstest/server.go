@@ -94,8 +94,9 @@ func NewServer(t testing.TB, secret string) *Server {
 	return s
 }
 
-// NewTLSServer starts a TACACS+ over TLS 1.3 [Server] (RFC 9887) bound to t
-// and registers [Server.Close] with t.Cleanup.
+// NewTLSServer starts a TACACS+ over TLS 1.3 [Server] (RFC 9887) with an
+// ephemeral self-signed loopback certificate bound to t and registers
+// [Server.Close] with t.Cleanup.
 func NewTLSServer(t testing.TB) *Server {
 	t.Helper()
 	s := NewUnstartedServer()
@@ -108,7 +109,8 @@ func NewTLSServer(t testing.TB) *Server {
 }
 
 // NewMTLSServer starts a mutual-TLS TACACS+ over TLS 1.3 [Server] (RFC 9887)
-// bound to t requiring and verifying client certificates.
+// bound to t, requiring and verifying client certificates against an ephemeral
+// generated client CA, and registers [Server.Close] with t.Cleanup.
 func NewMTLSServer(t testing.TB) *Server {
 	t.Helper()
 	s := NewUnstartedServer()
