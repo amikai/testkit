@@ -89,7 +89,7 @@ func TestMetamorphicTACACSStreamSegmentationAndPipelining(t *testing.T) {
 				srv := tacacstest.NewUnstartedServer()
 				srv.Listener = ln
 				srv.Secret = secret
-				srv.SetUser("alice", pw, tacacstest.WithAuthorArgs("service=shell"), tacacstest.WithPrivLevel(15))
+				srv.SetUser("alice", pw, "service=shell", "priv-lvl=15")
 				srv.Start()
 				defer srv.Close()
 
@@ -201,7 +201,7 @@ func TestMetamorphicTACACSTCPMD5VsTLS13UnencryptedEquivalence(t *testing.T) {
 				} else {
 					srv.Secret = secret
 				}
-				srv.SetUser("alice", alicePW, tacacstest.WithAuthorArgs("service=shell"), tacacstest.WithPrivLevel(priv))
+				srv.SetUser("alice", alicePW, "service=shell", fmt.Sprintf("priv-lvl=%d", priv))
 				srv.SetEnablePassword(enablePW)
 				srv.Start()
 				defer srv.Close()

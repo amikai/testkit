@@ -29,10 +29,7 @@ func TestTacquitoClientInterop(t *testing.T) {
 		srv := tacacstest.NewUnstartedServer()
 		srv.Listener = segLn
 		srv.Secret = secret
-		srv.SetUser("alice", "s3cr3t",
-			tacacstest.WithAuthorArgs("service=shell", "cmd=show"),
-			tacacstest.WithPrivLevel(15),
-		)
+		srv.SetUser("alice", "s3cr3t", "service=shell", "cmd=show", "priv-lvl=15")
 		srv.Start()
 		t.Cleanup(srv.Close)
 
@@ -223,7 +220,7 @@ func TestTacquitoClientInterop(t *testing.T) {
 		require.NoError(t, tacquito.Unmarshal(resp.Body, &reply))
 		assert.Equal(t, tacquito.AuthenStatusPass, reply.Status)
 
-		recs := srv.Records()
+		recs := srv.Requests()
 		require.Len(t, recs, 1)
 		require.NotNil(t, recs[0].TLS)
 		require.NotEmpty(t, recs[0].TLS.PeerCertificates)

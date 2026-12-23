@@ -129,10 +129,7 @@ func runTACACSDST(t *testing.T, seed uint64, steps int) tacacsSimResult {
 			argA := fmt.Sprintf("gen-a=%d", gen)
 			argB := fmt.Sprintf("gen-b=%d", gen)
 			for _, s := range []*tacacstest.Server{tcpSrv, tlsSrv} {
-				s.SetUser("ops", pw,
-					tacacstest.WithAuthorArgs(argA, argB),
-					tacacstest.WithPrivLevel(15),
-				)
+				s.SetUser("ops", pw, argA, argB, "priv-lvl=15")
 				s.SetEnablePassword(en)
 			}
 		}
@@ -463,10 +460,7 @@ func TestDSTTACACSChaos(t *testing.T) {
 			srv := tacacstest.NewUnstartedServer()
 			srv.Listener = ln
 			srv.Secret = secret
-			srv.SetUser("ops", "s3cr3t",
-				tacacstest.WithAuthorArgs("gen-a=99", "gen-b=99"),
-				tacacstest.WithPrivLevel(15),
-			)
+			srv.SetUser("ops", "s3cr3t", "gen-a=99", "gen-b=99", "priv-lvl=15")
 			srv.Start()
 			defer srv.Close()
 
