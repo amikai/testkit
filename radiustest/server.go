@@ -214,6 +214,11 @@ type Server struct {
 	// [DefaultRadSecSecret]), and treated as read-only afterward.
 	Secret string
 
+	// RequireMessageAuthenticator discards Access-Request packets lacking a
+	// valid Message-Authenticator attribute when [Server.Start] is called (and
+	// may be toggled dynamically via [Server.SetRequireMessageAuthenticator]).
+	RequireMessageAuthenticator bool
+
 	t      testing.TB
 	useTCP bool
 
@@ -364,6 +369,9 @@ func (s *Server) Start() {
 	}
 	if s.notify == nil {
 		s.notify = make(chan struct{})
+	}
+	if s.RequireMessageAuthenticator {
+		s.core.requireMessageAuth = true
 	}
 
 	if s.Conn == nil && s.Listener == nil {

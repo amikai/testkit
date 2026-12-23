@@ -73,6 +73,11 @@ type Server struct {
 	// "/dns-query").
 	DoHPath string
 
+	// UDPSizeLimit overrides the UDP response truncation threshold in bytes
+	// when [Server.Start] is called (<= 0 uses automatic 512 / EDNS0 sizing;
+	// may also be updated dynamically via [Server.SetUDPSizeLimit]).
+	UDPSizeLimit int
+
 	mode    transportMode
 	dohPath string
 	t       testing.TB
@@ -255,6 +260,9 @@ func (s *Server) Start() {
 	}
 	if s.mode == modeDoH {
 		s.DoH = true
+	}
+	if s.UDPSizeLimit > 0 && s.core.udpLimit == 0 {
+		s.core.udpLimit = s.UDPSizeLimit
 	}
 
 	if s.PacketConn == nil && s.Listener == nil {

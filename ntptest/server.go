@@ -139,6 +139,11 @@ type Server struct {
 	// [::1]:0).
 	Conn net.PacketConn
 
+	// RequireAuth discards unauthenticated client requests lacking a valid
+	// symmetric MAC when [Server.Start] is called (and may be toggled
+	// dynamically via [Server.SetRequireAuth]).
+	RequireAuth bool
+
 	t testing.TB
 
 	mu        sync.Mutex
@@ -198,6 +203,9 @@ func (s *Server) Start() {
 	}
 	if s.notify == nil {
 		s.notify = make(chan struct{})
+	}
+	if s.RequireAuth {
+		s.core.requireAuth = true
 	}
 	if s.Conn == nil {
 		s.Conn = listenLoopbackUDP()
