@@ -44,10 +44,7 @@ func TestServerTCPASCIIAuthorAcctAndSingleConnect(t *testing.T) {
 	t.Parallel()
 	const secret = "testing123"
 	srv := tacacstest.NewTestServer(t, secret)
-	srv.SetUser("alice", "s3cr3t",
-		tacacstest.WithAuthorArgs("service=shell"),
-		tacacstest.WithPrivLevel(15),
-	)
+	srv.SetUser("alice", "s3cr3t", "service=shell", "priv-lvl=15")
 
 	conn, err := net.DialTimeout("tcp", srv.Addr, time.Second)
 	if err != nil {
@@ -126,7 +123,7 @@ func TestServerTCPASCIIAuthorAcctAndSingleConnect(t *testing.T) {
 	// WaitFor finds the accounting record deterministically.
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	rec, err := srv.WaitFor(ctx, func(r tacacstest.Record) bool {
+	rec, err := srv.WaitForRequest(ctx, func(r tacacstest.RecordedRequest) bool {
 		return r.Header.Type == tacacstest.TypeAccounting && r.AcctFlags == tacacstest.AcctFlagStart && r.User == "alice"
 	})
 	if err != nil {
@@ -252,7 +249,7 @@ func TestServerHooksDropSendRawAndNonSingleConnectClose(t *testing.T) {
 	}
 
 	// Hook: Drop causes client read deadline timeout.
-	srv.SetOnPacket(func(ex *tacacstest.Exchange) {
+	srv.SetOnRequest(func(ex *tacacstest.Exchange) {
 		switch ex.Header.SessionID {
 		case 301:
 			ex.Drop()
@@ -447,7 +444,7 @@ func TestServerWaitForCanceledOnClose(t *testing.T) {
 
 	errCh := make(chan error, 1)
 	go func() {
-		_, err := srv.WaitFor(ctx, func(tacacstest.Record) bool { return false })
+		_, err := srv.WaitForRequest(ctx, func(tacacstest.RecordedRequest) bool { return false })
 		errCh <- err
 	}()
 	srv.Close()
@@ -502,7 +499,7 @@ func TestOnPacketPanicGoexitAndLifecycleGuards(t *testing.T) {
 	ft := &tacacsFakeTB{TB: t}
 	srv := tacacstest.NewTestServer(ft, "guard-secret")
 	srv.SetUser("alice", "pw")
-	srv.SetOnPacket(func(ex *tacacstest.Exchange) {
+	srv.SetOnRequest(func(ex *tacacstest.Exchange) {
 		switch ex.Header.SessionID {
 		case 901:
 			panic("boom-in-hook")
@@ -555,10 +552,10 @@ func TestOnPacketPanicGoexitAndLifecycleGuards(t *testing.T) {
 	}
 	srv.Close()
 
-	if !ft.hasError("panic in OnPacket: boom-in-hook") {
+	if !ft.hasError("panic in OnRequest: boom-in-hook") {
 		t.Fatalf("expected panic reported via Errorf, got %v", ft.errors)
 	}
-	if !ft.hasError("OnPacket exited via runtime.Goexit") {
+	if !ft.hasError("OnRequest exited via runtime.Goexit") {
 		t.Fatalf("expected Goexit reported via Errorf, got %v", ft.errors)
 	}
 
@@ -668,7 +665,7 @@ func TestOnPacketPanicGoexitAndLifecycleGuards(t *testing.T) {
 	})
 	assertPanics("waitfor_nil", func() {
 		s := tacacstest.NewUnstartedServer()
-		_, _ = s.WaitFor(context.Background(), nil)
+		_, _ = s.WaitForRequest(context.Background(), nil)
 	})
 }
 
@@ -701,7 +698,7 @@ func TestStandaloneOnPacketPanicAndGoexit(t *testing.T) {
 		srv.Listener = ln
 		srv.Secret = "standalone-secret"
 		srv.SetUser("alice", "pw")
-		srv.SetOnPacket(func(ex *tacacstest.Exchange) {
+		srv.SetOnRequest(func(ex *tacacstest.Exchange) {
 			switch ex.Header.SessionID {
 			case 1:
 				panic("standalone-tacacs-panic")
@@ -754,7 +751,7 @@ func TestStandaloneOnPacketPanicAndGoexit(t *testing.T) {
 	})
 
 	logged := logBuf.String()
-	if !strings.Contains(logged, "panic in OnPacket: standalone-tacacs-panic") || !strings.Contains(logged, "OnPacket exited via runtime.Goexit") {
+	if !strings.Contains(logged, "panic in OnRequest: standalone-tacacs-panic") || !strings.Contains(logged, "OnRequest exited via runtime.Goexit") {
 		t.Fatalf("missing standalone TACACS+ panic/Goexit logs: %q", logged)
 	}
 }
@@ -814,12 +811,12 @@ func TestRecordsResetRecordsAndExternalListenerClose(t *testing.T) {
 		srv.Listener = ln
 		srv.TLS = &tls.Config{}
 		srv.AllowUnencrypted = true
-		srv.SetUser("alice", "pw", tacacstest.WithAuthorArgs("service=shell"), tacacstest.WithPrivLevel(15))
+		srv.SetUser("alice", "pw", "service=shell", "priv-lvl=15")
 		srv.SetEnablePassword("enpw")
 		srv.Start()
 		defer srv.Close()
 
-		if recs := srv.Records(); recs != nil {
+		if recs := srv.Requests(); recs != nil {
 			t.Fatalf("initial Records() = %+v, want nil", recs)
 		}
 		var count int = srv.RequestCount()
@@ -856,22 +853,22 @@ func TestRecordsResetRecordsAndExternalListenerClose(t *testing.T) {
 			}
 		}
 
-		snap := srv.Records()
+		snap := srv.Requests()
 		if len(snap) != 2 || snap[0].Seq != 1 || snap[1].Seq != 2 {
 			t.Fatalf("Records() = %+v, want 2 records with Seq 1..2", snap)
 		}
 		// Mutating returned slice and Args must not affect stored records.
 		snap[0].Args[0] = "tampered"
 		snap[0].User = "mallory"
-		if fresh := srv.Records(); fresh[0].Args[0] != "cmd=show" || fresh[0].User != "alice" {
+		if fresh := srv.Requests(); fresh[0].Args[0] != "cmd=show" || fresh[0].User != "alice" {
 			t.Fatalf("Records() returned aliased data: %+v", fresh[0])
 		}
 
 		// Block WaitFor after scanning the 2 existing records, then ResetRecords.
-		waitCh := make(chan tacacstest.Record, 1)
+		waitCh := make(chan tacacstest.RecordedRequest, 1)
 		waitErrCh := make(chan error, 1)
 		go func() {
-			rec, werr := srv.WaitFor(t.Context(), func(r tacacstest.Record) bool {
+			rec, werr := srv.WaitForRequest(t.Context(), func(r tacacstest.RecordedRequest) bool {
 				return r.Header.Type == tacacstest.TypeAccounting
 			})
 			if werr != nil {
@@ -882,9 +879,9 @@ func TestRecordsResetRecordsAndExternalListenerClose(t *testing.T) {
 		}()
 		synctest.Wait()
 
-		srv.ResetRecords()
+		srv.ResetRequests()
 		synctest.Wait()
-		if recs := srv.Records(); recs != nil {
+		if recs := srv.Requests(); recs != nil {
 			t.Fatalf("Records() after ResetRecords() = %+v, want nil", recs)
 		}
 		if got := srv.RequestCount(); got != 2 {
@@ -912,7 +909,7 @@ func TestRecordsResetRecordsAndExternalListenerClose(t *testing.T) {
 				t.Fatalf("WaitFor after ResetRecords = %+v, want Seq=3 User=alice", got)
 			}
 		}
-		if post := srv.Records(); len(post) != 1 || post[0].Seq != 3 || srv.RequestCount() != 3 {
+		if post := srv.Requests(); len(post) != 1 || post[0].Seq != 3 || srv.RequestCount() != 3 {
 			t.Fatalf("post-reset state: Records=%+v RequestCount=%d", post, srv.RequestCount())
 		}
 
@@ -920,7 +917,7 @@ func TestRecordsResetRecordsAndExternalListenerClose(t *testing.T) {
 		// without reporting spurious test errors.
 		extErrCh := make(chan error, 1)
 		go func() {
-			_, werr := srv.WaitFor(t.Context(), func(r tacacstest.Record) bool {
+			_, werr := srv.WaitForRequest(t.Context(), func(r tacacstest.RecordedRequest) bool {
 				return r.Seq == 999
 			})
 			extErrCh <- werr
@@ -933,7 +930,7 @@ func TestRecordsResetRecordsAndExternalListenerClose(t *testing.T) {
 			t.Fatalf("external Listener.Close WaitFor err = %v, want net.ErrClosed", werr)
 		}
 		// Future WaitFor calls that do not match existing records also fail immediately.
-		if _, werr := srv.WaitFor(t.Context(), func(r tacacstest.Record) bool { return r.Seq == 999 }); !errors.Is(werr, net.ErrClosed) {
+		if _, werr := srv.WaitForRequest(t.Context(), func(r tacacstest.RecordedRequest) bool { return r.Seq == 999 }); !errors.Is(werr, net.ErrClosed) {
 			t.Fatalf("post-Listener.Close WaitFor err = %v, want net.ErrClosed", werr)
 		}
 	})
@@ -943,7 +940,7 @@ func TestRecordsResetRecordsAndExternalListenerClose(t *testing.T) {
 	realSrv := tacacstest.NewTestServer(ft, "ext-close-secret")
 	waitErrCh := make(chan error, 1)
 	go func() {
-		_, err := realSrv.WaitFor(t.Context(), func(tacacstest.Record) bool { return false })
+		_, err := realSrv.WaitForRequest(t.Context(), func(tacacstest.RecordedRequest) bool { return false })
 		waitErrCh <- err
 	}()
 	_ = realSrv.Listener.Close()
