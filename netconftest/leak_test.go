@@ -26,7 +26,7 @@ func TestAbruptDisconnectNoGoroutineLeak(t *testing.T) {
 	srv.Listener = ln
 
 	delayed := make(chan struct{}, 2)
-	srv.SetRPCHandler(func(r *Request) {
+	srv.SetOnRPC(func(r *Request) {
 		if r.Operation == "get" {
 			r.Delay = time.Hour
 			delayed <- struct{}{}

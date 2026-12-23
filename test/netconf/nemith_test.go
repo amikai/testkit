@@ -147,7 +147,7 @@ func TestNemithRPCErrors(t *testing.T) {
 
 func TestNemithHandlerError(t *testing.T) {
 	srv := newServer(t, nil)
-	srv.SetRPCHandler(func(r *netconftest.Request) {
+	srv.SetOnRPC(func(r *netconftest.Request) {
 		if r.Operation == "commit" {
 			r.ReplyError(
 				netconftest.RPCError{Type: netconftest.ErrorTypeApplication, Tag: netconftest.ErrorTagOperationFailed, Message: "first"},
@@ -193,7 +193,7 @@ func TestNemithNotification(t *testing.T) {
 
 func TestNemithServerDisconnect(t *testing.T) {
 	srv := newServer(t, nil)
-	srv.SetRPCHandler(func(r *netconftest.Request) {
+	srv.SetOnRPC(func(r *netconftest.Request) {
 		if r.Operation == "get" {
 			r.Disconnect()
 		}
@@ -430,7 +430,7 @@ func TestNemithPoolSynctest(t *testing.T) {
 			srv.SetUser(user, pass)
 			srv.SetConfig(netconftest.Running, runningCfg)
 			srv.SetState(stateData)
-			srv.SetRPCHandler(func(r *netconftest.Request) {
+			srv.SetOnRPC(func(r *netconftest.Request) {
 				if (r.Operation == "get" && stallGet.Load()) ||
 					(r.Operation == "close-session" && stallClose.Load()) {
 					r.Delay = time.Hour

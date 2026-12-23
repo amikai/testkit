@@ -261,7 +261,7 @@ func newInvariantMachine(rt *rapid.T, useSkip bool) *invariantMachine {
 		useSkip: useSkip,
 		locks:   make(map[netconftest.Datastore]uint32),
 	}
-	srv.SetRPCHandler(func(r *netconftest.Request) {
+	srv.SetOnRPC(func(r *netconftest.Request) {
 		m.delayMu.Lock()
 		delay := m.delayNext
 		entered := m.delayEntered

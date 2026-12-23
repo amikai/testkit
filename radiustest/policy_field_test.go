@@ -18,7 +18,8 @@ func TestServerRequireMessageAuthenticatorStartupField(t *testing.T) {
 		srvConn, cliConn := wiretest.NewPacketPair(18120, 18121)
 		defer cliConn.Close()
 
-		srv := radiustest.NewUnstartedServer(secret)
+		srv := radiustest.NewUnstartedServer()
+		srv.Secret = secret
 		srv.Conn = srvConn
 		srv.RequireMessageAuthenticator = true
 		srv.SetUser("alice", "pw")
@@ -74,7 +75,8 @@ func TestServerRequireMessageAuthenticatorStartupField(t *testing.T) {
 		srvConn2, cliConn2 := wiretest.NewPacketPair(18122, 18123)
 		defer cliConn2.Close()
 
-		srv2 := radiustest.NewUnstartedServer(secret)
+		srv2 := radiustest.NewUnstartedServer()
+		srv2.Secret = secret
 		srv2.Conn = srvConn2
 		srv2.RequireMessageAuthenticator = true
 		srv2.SetRequireMessageAuthenticator(false)

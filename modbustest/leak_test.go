@@ -67,7 +67,7 @@ func TestAbruptDisconnectAndCloseInterruptsDelayedRequestsNoLeak(t *testing.T) {
 	entered := make(chan struct{}, 6)
 	srv.SetOnRequest(func(ex *Exchange) {
 		if ex.Request.Header.TransactionID >= 500 {
-			ex.ProcessingDelay = 30 * time.Minute
+			ex.Delay = 30 * time.Minute
 			entered <- struct{}{}
 		}
 	})

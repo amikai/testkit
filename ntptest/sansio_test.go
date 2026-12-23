@@ -111,7 +111,7 @@ func TestServerCoreSansIOStep(t *testing.T) {
 			toServerDelay: 30 * time.Millisecond,
 			toClientDelay: 10 * time.Millisecond,
 			onPacket: func(ex *Exchange) {
-				ex.ProcessingDelay = 25 * time.Millisecond
+				ex.Delay = 25 * time.Millisecond
 			},
 		}
 
@@ -189,7 +189,7 @@ func TestSynctestCloseCancelsDelayedUnmarshalableReply(t *testing.T) {
 		srv.Conn = srvConn
 		hookRan := make(chan struct{})
 		srv.SetOnPacket(func(ex *Exchange) {
-			ex.ProcessingDelay = 10 * time.Second
+			ex.Delay = 10 * time.Second
 			ex.Response.Version = 9 // invalid wire header, fails MarshalBinary if reached
 			close(hookRan)
 		})
@@ -207,7 +207,7 @@ func TestSynctestCloseCancelsDelayedUnmarshalableReply(t *testing.T) {
 		closeStart := time.Now()
 		srv.Close()
 		if elapsed := time.Since(closeStart); elapsed != 0 {
-			t.Fatalf("Close waited %v instead of canceling ProcessingDelay immediately", elapsed)
+			t.Fatalf("Close waited %v instead of canceling Delay immediately", elapsed)
 		}
 	})
 }

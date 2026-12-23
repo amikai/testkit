@@ -257,7 +257,7 @@ func buildRadiusExchange(seq int, remoteAP netip.AddrPort, network string, parse
 }
 
 func radiusResponseDelay(ex *Exchange, serverDelay time.Duration) time.Duration {
-	proc := max(ex.ProcessingDelay, 0)
+	proc := max(ex.Delay, 0)
 	srv := max(serverDelay, 0)
 	if proc > time.Duration(math.MaxInt64)-srv {
 		return time.Duration(math.MaxInt64)

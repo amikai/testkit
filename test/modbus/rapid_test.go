@@ -327,7 +327,7 @@ func (m *modbusStateMachine) installActiveHook() {
 		return
 	}
 	m.srv.SetOnRequest(func(ex *modbustest.Exchange) {
-		ex.ProcessingDelay = delay
+		ex.Delay = delay
 		switch mode {
 		case mbHookDelayAndTxIDShift:
 			ex.Response.Header.TransactionID = ex.Request.Header.TransactionID ^ 0x4000

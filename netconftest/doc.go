@@ -37,7 +37,7 @@
 // The server has no YANG schema. Datastores hold opaque XML, built-in
 // edit-config checks the target and lock without mutating datastore content,
 // and get and get-config ignore filters and return the whole datastore. Use
-// [Server.SetRPCHandler] to model schema-specific edits, filters, or faults.
+// [Server.SetOnRPC] to model schema-specific edits, filters, or faults.
 //
 // # testing/synctest
 //

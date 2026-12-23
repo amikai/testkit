@@ -12,7 +12,7 @@ Go test doubles for network protocols, in the style of `net/http/httptest`, depe
 | --- | --- | --- |
 | [`dnstest`](./dnstest) | DNS (UDP/TCP/DoT/DoH) | Dual UDP+TCP on one port for `TC=1` fallback, DoT & RFC 8484 DoH (`HTTPClient()`), mTLS (`NewMTLSServer`, `IssueClientCert`), `CertPool()`, `TLS` state recording, A/AAAA/CNAME/PTR/NS/TXT/MX/SRV/SOA/CAA/SVCB/HTTPS/EDNS0, `Resolver()`, fault hooks, `WaitForQuery` |
 | [`modbustest`](./modbustest) | Modbus TCP / MBAPS | MBAP framing over TCP & TLS 1.2+ / mTLS (`NewMTLSServer`, `IssueClientCert`, `IssueClientCertWithRole`, `CertRole` for Role OID `1.3.6.1.4.1.50316.802.1`), `TLS` state recording, FC `0x01`–`0x06`/`0x0F`/`0x10`/`0x16`/`0x17` & MEI `0x2B`/`0x0E` Device ID, `StrictAddressing`, per-`Unit` gateway tables & `SetAllowedUnits`, 32/64-bit `WordOrder` codecs, fault hooks, `WaitForRequest` |
-| [`netconftest`](./netconftest) | NETCONF over SSH | base:1.0 & 1.1 framing, running/candidate/startup datastores, confirmed commit & rollback, locks, notifications, RPC handler & fault hooks, `WaitRPC` |
+| [`netconftest`](./netconftest) | NETCONF over SSH | base:1.0 & 1.1 framing, running/candidate/startup datastores, confirmed commit & rollback, locks, notifications, RPC handler & fault hooks, `WaitForRPC` |
 | [`ntptest`](./ntptest) | NTP v1–v4 (UDP) | Clock offset / time jump, propagation delay, symmetric key auth (MD5/SHA-1/SHA-2/AES-CMAC) & crypto-NAK, Kiss-o'-Death, packet fault hooks, `WaitForRequest` |
 | [`radiustest`](./radiustest) | RADIUS (UDP/TCP/RadSec TLS) | PAP, CHAP, MS-CHAPv2, Accounting, RFC 5176 CoA & Disconnect (`Error-Cause`), RFC 6614 RadSec TLS/mTLS & TCP (`DialTLS()`, `IssueClientCert`), `TLS` state recording, `Status-Server`, `Message-Authenticator`, challenge & fault hooks, `WaitForRequest` |
 | [`restconftest`](./restconftest) | RESTCONF (HTTP/HTTPS) | RFC 8040 & RFC 8527 NMDA datastores, CRUD, plain PATCH & RFC 8072 YANG Patch (JSON/XML), SSE event streams (`Notify`), `content`/`depth`/`fields` queries, ETag/`If-Match`/`If-None-Match`, Basic/Bearer & RFC 8040 §2.5 mTLS client-cert auth (`SetClientCertUser`), `CertPool()`, `TLS` state recording, RPC operations, `WaitForRequest` |
@@ -55,7 +55,7 @@ srv.SetUser("admin", "admin")
 srv.SetConfig(netconftest.Running, `<system xmlns="urn:example:sys"><hostname>r1</hostname></system>`)
 // Dial srv.Addr over SSH with srv.ClientConfig("admin", "admin"), then:
 
-rpc, err := srv.WaitRPC(ctx, func(r netconftest.RPC) bool {
+rpc, err := srv.WaitForRPC(ctx, func(r netconftest.RPC) bool {
 	return r.Operation == "edit-config"
 })
 ```
@@ -180,7 +180,7 @@ synctest.Test(t, func(t *testing.T) {
 
 - **Minimal dependencies**: the root module uses only the Go standard library and `golang.org/x` (`x/crypto/ssh` for `netconftest`).
 - **Automatic cleanup**: `NewTest*` constructors bind loopback ports and register `t.Cleanup`.
-- **Fault injection**: use `SetOnPacket` / `SetOnQuery` / `SetOnRequest` / `SetOnExchange` / `SetRPCHandler` to drop packets, add latency, override replies, or send raw bytes.
+- **Fault injection**: use `SetOnPacket` / `SetOnQuery` / `SetOnRequest` / `SetOnExchange` / `SetOnRPC` to drop packets, add latency, override replies, or send raw bytes.
 - **`testing/synctest` ready**: attach `NewUnstarted*` servers to `wiretest.NewNet` for multi-endpoint TCP and UDP routing, partitions (`SetPartition`, `Isolate`, `HealAll`), and seeded faults, or use `NewPacketPair`, `NewPipeListener`, `WrapPacketConn`, and `WrapListener` for point-to-point links.
 
 ## Bugs found

@@ -45,7 +45,7 @@ const (
 // Calling [Exchange.Drop], [Exchange.ReplyException], [Exchange.ReplyPDU], or
 // [Exchange.SendRaw] (or directly modifying Response.Function or Response.Data)
 // overrides default handling and suppresses any register/coil write that the
-// request would otherwise perform. Adjusting ProcessingDelay, CloseConn, or
+// request would otherwise perform. Adjusting Delay, CloseConn, or
 // Response.Header (for example, to inject a mismatched TransactionID) while
 // keeping default handling still commits register writes atomically.
 type Exchange struct {
@@ -56,9 +56,9 @@ type Exchange struct {
 	RequestRaw []byte               // raw received wire bytes (MBAP header + PDU)
 	Response   Frame                // reply frame to send unless overridden
 
-	// ProcessingDelay adds per-request artificial latency before sending the
+	// Delay adds per-request artificial latency before sending the
 	// reply (in addition to [Server.SetDelay]). Ignored when Dropped.
-	ProcessingDelay time.Duration
+	Delay time.Duration
 
 	// CloseConn instructs the server to close the client TCP connection after
 	// sending (or dropping) this transaction's reply.
@@ -934,7 +934,7 @@ func (c *serverCore) commit(prep preparedModbus, store bool) modbusCommitResult 
 		Raw:        prep.orig.raw,
 	}
 
-	totalDelay := clampAddDuration(prep.baseDelay, ex.ProcessingDelay)
+	totalDelay := clampAddDuration(prep.baseDelay, ex.Delay)
 
 	switch {
 	case ex.action == actionDrop:

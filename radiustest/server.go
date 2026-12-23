@@ -63,15 +63,15 @@ type Exchange struct {
 	// to emit draft-ietf-radext-deprecating-radius replies for unsigned requests.
 	SignMessageAuth bool
 
-	// ProcessingDelay adds a close-aware wait before transmitting the reply.
-	ProcessingDelay time.Duration
+	// Delay adds a close-aware wait before transmitting the reply.
+	Delay time.Duration
 
 	proxyStates []Attribute
 	action      exchangeAction
 	rawResp     []byte
 }
 
-// Drop discards the request and skips ProcessingDelay and the delay set by
+// Drop discards the request and skips Delay and the delay set by
 // [Server.SetDelay]. The last response-selecting call on [Exchange] wins.
 func (e *Exchange) Drop() {
 	e.action = actionDrop
@@ -243,7 +243,8 @@ type Server struct {
 // NewServer starts and returns a [Server] bound to a loopback UDP port.
 // Do not call inside a [testing/synctest] bubble.
 func NewServer(secret string) *Server {
-	s := NewUnstartedServer(secret)
+	s := NewUnstartedServer()
+	s.Secret = secret
 	s.Start()
 	return s
 }
@@ -254,7 +255,8 @@ func NewServer(secret string) *Server {
 // Do not call inside a [testing/synctest] bubble.
 func NewTestServer(t testing.TB, secret string) *Server {
 	t.Helper()
-	s := NewUnstartedServer(secret)
+	s := NewUnstartedServer()
+	s.Secret = secret
 	s.t = t
 	s.Start()
 	t.Cleanup(s.Close)
@@ -264,7 +266,8 @@ func NewTestServer(t testing.TB, secret string) *Server {
 // NewTCPServer starts and returns a plaintext TCP RADIUS [Server] (RFC 6613)
 // bound to a loopback TCP port. Do not call inside a [testing/synctest] bubble.
 func NewTCPServer(secret string) *Server {
-	s := NewUnstartedServer(secret)
+	s := NewUnstartedServer()
+	s.Secret = secret
 	s.useTCP = true
 	s.Start()
 	return s
@@ -275,7 +278,8 @@ func NewTCPServer(secret string) *Server {
 // Do not call inside a [testing/synctest] bubble.
 func NewTestTCPServer(t testing.TB, secret string) *Server {
 	t.Helper()
-	s := NewUnstartedServer(secret)
+	s := NewUnstartedServer()
+	s.Secret = secret
 	s.t = t
 	s.useTCP = true
 	s.Start()
@@ -288,7 +292,8 @@ func NewTestTCPServer(t testing.TB, secret string) *Server {
 // ("radsec") and an ephemeral self-signed loopback certificate.
 // Do not call inside a [testing/synctest] bubble.
 func NewTLSServer() *Server {
-	s := NewUnstartedServer(DefaultRadSecSecret)
+	s := NewUnstartedServer()
+	s.Secret = DefaultRadSecSecret
 	s.TLS = &tls.Config{MinVersion: tls.VersionTLS12}
 	s.Start()
 	return s
@@ -300,7 +305,8 @@ func NewTLSServer() *Server {
 // Do not call inside a [testing/synctest] bubble.
 func NewTestTLSServer(t testing.TB) *Server {
 	t.Helper()
-	s := NewUnstartedServer(DefaultRadSecSecret)
+	s := NewUnstartedServer()
+	s.Secret = DefaultRadSecSecret
 	s.t = t
 	s.TLS = &tls.Config{MinVersion: tls.VersionTLS12}
 	s.Start()
@@ -312,7 +318,8 @@ func NewTestTLSServer(t testing.TB) *Server {
 // requiring and verifying client certificates against an ephemeral generated
 // client CA. Do not call inside a [testing/synctest] bubble.
 func NewMTLSServer() *Server {
-	s := NewUnstartedServer(DefaultRadSecSecret)
+	s := NewUnstartedServer()
+	s.Secret = DefaultRadSecSecret
 	s.TLS = &tls.Config{
 		MinVersion: tls.VersionTLS12,
 		ClientAuth: tls.RequireAndVerifyClientCert,
@@ -326,7 +333,8 @@ func NewMTLSServer() *Server {
 // Do not call inside a [testing/synctest] bubble.
 func NewTestMTLSServer(t testing.TB) *Server {
 	t.Helper()
-	s := NewUnstartedServer(DefaultRadSecSecret)
+	s := NewUnstartedServer()
+	s.Secret = DefaultRadSecSecret
 	s.t = t
 	s.TLS = &tls.Config{
 		MinVersion: tls.VersionTLS12,
@@ -337,13 +345,12 @@ func NewTestMTLSServer(t testing.TB) *Server {
 	return s
 }
 
-// NewUnstartedServer returns an unstarted [Server] with the given shared
-// secret. Configure [Server.Conn], [Server.Listener], [Server.TLS],
+// NewUnstartedServer returns an unstarted [Server]. Configure [Server.Secret],
+// [Server.Conn], [Server.Listener], [Server.TLS],
 // [Server.RequireMessageAuthenticator], users, or runtime controls before
 // calling [Server.Start].
-func NewUnstartedServer(secret string) *Server {
+func NewUnstartedServer() *Server {
 	return &Server{
-		Secret: secret,
 		notify: make(chan struct{}),
 	}
 }

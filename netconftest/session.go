@@ -530,7 +530,7 @@ const (
 )
 
 // Request is one received RPC offered to the handler set by
-// [Server.SetRPCHandler]. The handler may answer it with [Request.ReplyOK],
+// [Server.SetOnRPC]. The handler may answer it with [Request.ReplyOK],
 // [Request.ReplyData], [Request.ReplyError], or [Request.Reply], drop the
 // session with [Request.Disconnect], write malformed bytes with
 // [Request.SendRaw], or return without choosing to let the built-in operation

@@ -112,7 +112,7 @@ func TestBeevikNTPInterop(t *testing.T) {
 		srv := ntptest.NewTestServer(t)
 		srv.SetNetworkDelay(30*time.Millisecond, 40*time.Millisecond)
 		srv.SetOnPacket(func(ex *ntptest.Exchange) {
-			ex.ProcessingDelay = 25 * time.Millisecond
+			ex.Delay = 25 * time.Millisecond
 		})
 
 		start := time.Now()

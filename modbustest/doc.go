@@ -32,7 +32,7 @@
 //   - Fault injection and inspection: [Server.CertPool],
 //     [Server.ClientTLSConfig], [Server.IssueClientCert], [Server.SetDelay],
 //     [Server.SetOnRequest] ([Exchange.Drop], [Exchange.ReplyException],
-//     [Exchange.ReplyPDU], [Exchange.SendRaw], [Exchange.ProcessingDelay],
+//     [Exchange.ReplyPDU], [Exchange.SendRaw], [Exchange.Delay],
 //     [Exchange.CloseConn]), [Server.RequestCount], [Server.Requests],
 //     [Server.ResetRequests], and [Server.WaitForRequest].
 //

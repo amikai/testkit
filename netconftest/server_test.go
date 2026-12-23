@@ -392,7 +392,7 @@ func TestKillSessionAbortsPendingWork(t *testing.T) {
 	srv.SetConfig(netconftest.Running, runningCfg)
 	srv.SetConfig(netconftest.Candidate, otherCfg)
 	entered := make(chan struct{})
-	srv.SetRPCHandler(func(r *netconftest.Request) {
+	srv.SetOnRPC(func(r *netconftest.Request) {
 		if r.Operation == "commit" {
 			r.Delay = time.Hour
 			close(entered)
@@ -413,9 +413,9 @@ func TestKillSessionAbortsPendingWork(t *testing.T) {
 	}
 }
 
-func TestWaitRPCReturnsAfterStateApplied(t *testing.T) {
+func TestWaitForRPCReturnsAfterStateApplied(t *testing.T) {
 	srv := netconftest.NewTestServer(t)
-	srv.SetRPCHandler(func(r *netconftest.Request) {
+	srv.SetOnRPC(func(r *netconftest.Request) {
 		if r.Operation == "edit-config" {
 			srv.SetConfig(netconftest.Running, otherCfg)
 			r.ReplyOK()
@@ -424,22 +424,22 @@ func TestWaitRPCReturnsAfterStateApplied(t *testing.T) {
 	c := open(t, srv)
 	for i := range 50 {
 		c.send(`<rpc xmlns="` + baseNS + `" message-id="e` + strconv.Itoa(i) + `"><edit-config><target><running/></target><config/></edit-config></rpc>`)
-		if _, err := srv.WaitRPC(t.Context(), func(r netconftest.RPC) bool { return r.MessageID == "e"+strconv.Itoa(i) }); err != nil {
+		if _, err := srv.WaitForRPC(t.Context(), func(r netconftest.RPC) bool { return r.MessageID == "e"+strconv.Itoa(i) }); err != nil {
 			t.Fatal(err)
 		}
 		if got := srv.Config(netconftest.Running); got != otherCfg {
-			t.Fatalf("Config after WaitRPC = %q", got)
+			t.Fatalf("Config after WaitForRPC = %q", got)
 		}
 		srv.SetConfig(netconftest.Running, "")
 		c.recv()
 	}
 
 	c.send(`<rpc xmlns="` + baseNS + `" message-id="s"><create-subscription xmlns="urn:ietf:params:xml:ns:netconf:notification:1.0"/></rpc>`)
-	if _, err := srv.WaitRPC(t.Context(), func(r netconftest.RPC) bool { return r.MessageID == "s" }); err != nil {
+	if _, err := srv.WaitForRPC(t.Context(), func(r netconftest.RPC) bool { return r.MessageID == "s" }); err != nil {
 		t.Fatal(err)
 	}
 	if n := srv.Notify(`<x xmlns="urn:example"/>`); n != 1 {
-		t.Fatalf("Notify right after WaitRPC(create-subscription) reached %d sessions", n)
+		t.Fatalf("Notify right after WaitForRPC(create-subscription) reached %d sessions", n)
 	}
 }
 
@@ -476,7 +476,7 @@ func TestServerLiteral(t *testing.T) {
 	defer srv.Close()
 	c := open(t, srv)
 	c.rpc(`<get/>`).data(t)
-	if _, err := srv.WaitRPC(t.Context(), func(r netconftest.RPC) bool { return r.Operation == "get" }); err != nil {
+	if _, err := srv.WaitForRPC(t.Context(), func(r netconftest.RPC) bool { return r.Operation == "get" }); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -528,7 +528,7 @@ func TestNotifications(t *testing.T) {
 func TestRPCHandler(t *testing.T) {
 	srv := netconftest.NewTestServer(t)
 	srv.SetConfig(netconftest.Running, runningCfg)
-	srv.SetRPCHandler(func(r *netconftest.Request) {
+	srv.SetOnRPC(func(r *netconftest.Request) {
 		switch r.Operation {
 		case "get-config":
 			if strings.Contains(string(r.Body), "<candidate/>") {
@@ -580,14 +580,14 @@ func TestRPCHandler(t *testing.T) {
 func TestRPCHandlerFaults(t *testing.T) {
 	t.Run("Disconnect", func(t *testing.T) {
 		srv := netconftest.NewTestServer(t)
-		srv.SetRPCHandler(func(r *netconftest.Request) { r.Disconnect() })
+		srv.SetOnRPC(func(r *netconftest.Request) { r.Disconnect() })
 		c := open(t, srv)
 		c.send(`<rpc xmlns="` + baseNS + `" message-id="1"><get/></rpc>`)
 		c.expectClosed()
 	})
 	t.Run("SendRaw", func(t *testing.T) {
 		srv := netconftest.NewTestServer(t)
-		srv.SetRPCHandler(func(r *netconftest.Request) { r.SendRaw([]byte("\n#999\nshort")) })
+		srv.SetOnRPC(func(r *netconftest.Request) { r.SendRaw([]byte("\n#999\nshort")) })
 		c := open(t, srv)
 		c.send(`<rpc xmlns="` + baseNS + `" message-id="1"><get/></rpc>`)
 		got, err := io.ReadAll(c.r)
@@ -597,7 +597,7 @@ func TestRPCHandlerFaults(t *testing.T) {
 	})
 	t.Run("Delay", func(t *testing.T) {
 		srv := netconftest.NewTestServer(t)
-		srv.SetRPCHandler(func(r *netconftest.Request) { r.Delay = 50 * time.Millisecond })
+		srv.SetOnRPC(func(r *netconftest.Request) { r.Delay = 50 * time.Millisecond })
 		c := open(t, srv)
 		start := time.Now()
 		c.rpc(`<get/>`).data(t)
@@ -608,7 +608,7 @@ func TestRPCHandlerFaults(t *testing.T) {
 	t.Run("CloseInterruptsDelay", func(t *testing.T) {
 		srv := netconftest.NewTestServer(t)
 		entered := make(chan struct{})
-		srv.SetRPCHandler(func(r *netconftest.Request) {
+		srv.SetOnRPC(func(r *netconftest.Request) {
 			r.Delay = time.Hour
 			close(entered)
 		})
@@ -642,7 +642,7 @@ func (r *recordingTB) Errorf(format string, args ...any) {
 func TestHandlerPanicIsReported(t *testing.T) {
 	rec := &recordingTB{TB: t}
 	srv := netconftest.NewTestServer(rec)
-	srv.SetRPCHandler(func(*netconftest.Request) { panic("boom") })
+	srv.SetOnRPC(func(*netconftest.Request) { panic("boom") })
 	c := open(t, srv)
 	c.send(`<rpc xmlns="` + baseNS + `" message-id="1"><get/></rpc>`)
 	c.expectClosed()
@@ -673,14 +673,14 @@ func TestPasswordAuthentication(t *testing.T) {
 	}
 }
 
-func TestWaitRPC(t *testing.T) {
+func TestWaitForRPC(t *testing.T) {
 	srv := netconftest.NewTestServer(t)
 	c := open(t, srv)
 	go func() {
 		time.Sleep(10 * time.Millisecond)
 		c.send(`<rpc xmlns="` + baseNS + `" message-id="9"><commit/></rpc>`)
 	}()
-	r, err := srv.WaitRPC(t.Context(), func(r netconftest.RPC) bool { return r.Operation == "commit" })
+	r, err := srv.WaitForRPC(t.Context(), func(r netconftest.RPC) bool { return r.Operation == "commit" })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -690,12 +690,12 @@ func TestWaitRPC(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Millisecond)
 	defer cancel()
-	if _, err := srv.WaitRPC(ctx, func(netconftest.RPC) bool { return false }); !errors.Is(err, context.DeadlineExceeded) {
-		t.Errorf("WaitRPC after deadline = %v", err)
+	if _, err := srv.WaitForRPC(ctx, func(netconftest.RPC) bool { return false }); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("WaitForRPC after deadline = %v", err)
 	}
 	srv.Close()
-	if _, err := srv.WaitRPC(t.Context(), func(netconftest.RPC) bool { return false }); !errors.Is(err, net.ErrClosed) {
-		t.Errorf("WaitRPC after Close = %v", err)
+	if _, err := srv.WaitForRPC(t.Context(), func(netconftest.RPC) bool { return false }); !errors.Is(err, net.ErrClosed) {
+		t.Errorf("WaitForRPC after Close = %v", err)
 	}
 }
 
@@ -1146,7 +1146,7 @@ func TestConfirmedCommitFollowUpPersistTransitions(t *testing.T) {
 	})
 }
 
-func TestResetRPCsWakesWaitRPCAndPreservesMonotonicSeq(t *testing.T) {
+func TestResetRPCsWakesWaitForRPCAndPreservesMonotonicSeq(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		srv, dial := newPipeServer(t)
 		srv.SetConfig(netconftest.Running, runningCfg)
@@ -1158,12 +1158,12 @@ func TestResetRPCsWakesWaitRPCAndPreservesMonotonicSeq(t *testing.T) {
 			t.Fatalf("initial RPCs() = %+v, want 2 entries with Seq 1..2", got)
 		}
 
-		// Start WaitRPC after scanning 2 existing non-matching RPCs (next == 2)
+		// Start WaitForRPC after scanning 2 existing non-matching RPCs (next == 2)
 		// and wait until it durably blocks on waitChanLocked.
 		resCh := make(chan netconftest.RPC, 1)
 		errCh := make(chan error, 1)
 		go func() {
-			r, err := srv.WaitRPC(t.Context(), func(r netconftest.RPC) bool {
+			r, err := srv.WaitForRPC(t.Context(), func(r netconftest.RPC) bool {
 				return r.Operation == "validate"
 			})
 			if err != nil {
@@ -1192,13 +1192,13 @@ func TestResetRPCsWakesWaitRPCAndPreservesMonotonicSeq(t *testing.T) {
 		synctest.Wait()
 		select {
 		case err := <-errCh:
-			t.Fatalf("WaitRPC failed across ResetRPCs: %v", err)
+			t.Fatalf("WaitForRPC failed across ResetRPCs: %v", err)
 		case r := <-resCh:
 			if r.Seq != 4 || r.Operation != "validate" {
-				t.Fatalf("WaitRPC returned %+v, want Seq=4 Operation=validate", r)
+				t.Fatalf("WaitForRPC returned %+v, want Seq=4 Operation=validate", r)
 			}
 		default:
-			t.Fatal("WaitRPC did not complete after matching post-reset RPC")
+			t.Fatal("WaitForRPC did not complete after matching post-reset RPC")
 		}
 
 		after := srv.RPCs()

@@ -284,9 +284,9 @@ func TestSynctestProcessingAndAsymmetricNetworkDelay(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		srv, cli := startMemServer(t)
 
-		// Honest ProcessingDelay: preserves 0 offset and 0 network RTT while advancing T3.
+		// Honest Delay: preserves 0 offset and 0 network RTT while advancing T3.
 		srv.SetOnPacket(func(ex *Exchange) {
-			ex.ProcessingDelay = 40 * time.Millisecond
+			ex.Delay = 40 * time.Millisecond
 		})
 		res := queryConn(t, cli, Packet{Version: 4, Mode: ModeClient})
 		validateNormalReply(t, res)
@@ -294,13 +294,13 @@ func TestSynctestProcessingAndAsymmetricNetworkDelay(t *testing.T) {
 			t.Fatalf("elapsed = %v, want 40ms", res.t4.Sub(res.t1))
 		}
 		if res.theta != 0 || res.delta != 0 {
-			t.Fatalf("ProcessingDelay(40ms): theta=%v delta=%v, want (0, 0)", res.theta, res.delta)
+			t.Fatalf("Delay(40ms): theta=%v delta=%v, want (0, 0)", res.theta, res.delta)
 		}
 
-		// Manual Response.TransmitTime override must not be clobbered by ProcessingDelay.
+		// Manual Response.TransmitTime override must not be clobbered by Delay.
 		const customT3 Timestamp = 0xabcdef0123456789
 		srv.SetOnPacket(func(ex *Exchange) {
-			ex.ProcessingDelay = 10 * time.Millisecond
+			ex.Delay = 10 * time.Millisecond
 			ex.Response.TransmitTime = customT3
 		})
 		resCustom := queryConn(t, cli, Packet{Version: 4, Mode: ModeClient})
@@ -327,10 +327,10 @@ func TestSynctestProcessingAndAsymmetricNetworkDelay(t *testing.T) {
 			t.Fatalf("clamped delays: theta=%v delta=%v, want (0, 0)", resClamp.theta, resClamp.delta)
 		}
 
-		// Drop skips ProcessingDelay and toClientDelay (no lingering timer after drop).
+		// Drop skips Delay and toClientDelay (no lingering timer after drop).
 		srv.SetNetworkDelay(0, 5*time.Second)
 		srv.SetOnPacket(func(ex *Exchange) {
-			ex.ProcessingDelay = 5 * time.Second
+			ex.Delay = 5 * time.Second
 			ex.Drop()
 		})
 		wire, _ := (Packet{Version: 4, Mode: ModeClient, TransmitTime: 1}).MarshalBinary()
@@ -1232,7 +1232,7 @@ func TestRequestsResetAndWaitForRequest(t *testing.T) {
 			srv, cli := startMemServer(t)
 			srv.SetNetworkDelay(30*time.Millisecond, 200*time.Millisecond)
 			srv.SetOnPacket(func(ex *Exchange) {
-				ex.ProcessingDelay = 5 * time.Second
+				ex.Delay = 5 * time.Second
 			})
 
 			t0 := time.Now()
@@ -1242,7 +1242,7 @@ func TestRequestsResetAndWaitForRequest(t *testing.T) {
 			}
 
 			// WaitForRequest must return right after toServerDelay (30ms) without waiting
-			// for ProcessingDelay (5s) or toClientDelay (200ms), while already capturing
+			// for Delay (5s) or toClientDelay (200ms), while already capturing
 			// the +5s TransmitTime advance.
 			got1, err := srv.WaitForRequest(t.Context(), func(r RecordedRequest) bool {
 				return r.Packet.TransmitTime == 0x101
@@ -1251,7 +1251,7 @@ func TestRequestsResetAndWaitForRequest(t *testing.T) {
 				t.Fatalf("WaitForRequest: %v", err)
 			}
 			if elapsed := time.Since(t0); elapsed != 30*time.Millisecond {
-				t.Fatalf("WaitForRequest woke at %v, want 30ms (before ProcessingDelay)", elapsed)
+				t.Fatalf("WaitForRequest woke at %v, want 30ms (before Delay)", elapsed)
 			}
 			if !got1.ReceivedAt.Equal(t0.Add(30 * time.Millisecond).UTC()) {
 				t.Fatalf("ReceivedAt = %v, want %v", got1.ReceivedAt, t0.Add(30*time.Millisecond).UTC())

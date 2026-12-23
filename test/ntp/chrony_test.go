@@ -175,7 +175,7 @@ func TestChronyInterop(t *testing.T) {
 			setup: func(s *ntptest.Server) {
 				s.SetNetworkDelay(asymmetricToServer, asymmetricToClient)
 				s.SetOnPacket(func(ex *ntptest.Exchange) {
-					ex.ProcessingDelay = asymmetricProcessing
+					ex.Delay = asymmetricProcessing
 				})
 			},
 			maxSamples:  2,

@@ -768,13 +768,13 @@ func executeFormalAction(srv *Server, sess *[2]*session, act formalAction) error
 			return fmt.Errorf("dead session handleMessage returned %v, want sessionAborted", st)
 		}
 	case actHandlerDisconnect:
-		srv.SetRPCHandler(func(r *Request) { r.Disconnect() })
+		srv.SetOnRPC(func(r *Request) { r.Disconnect() })
 		sess[act.slot].handleMessage(rpcGet)
-		srv.SetRPCHandler(nil)
+		srv.SetOnRPC(nil)
 	case actHandlerSendRaw:
-		srv.SetRPCHandler(func(r *Request) { r.SendRaw(rawAbortPayload) })
+		srv.SetOnRPC(func(r *Request) { r.SendRaw(rawAbortPayload) })
 		sess[act.slot].handleMessage(rpcGet)
-		srv.SetRPCHandler(nil)
+		srv.SetOnRPC(nil)
 	case actClientDisconnect:
 		se := sess[act.slot]
 		if mc, ok := se.conn.(*memConn); ok {
@@ -1501,7 +1501,7 @@ func TestFormalSessionConcurrencyInvariants(t *testing.T) {
 							}
 
 							if stall == "inHandlerDelay" {
-								srv.SetRPCHandler(func(r *Request) {
+								srv.SetOnRPC(func(r *Request) {
 									if r.SessionID == se1.id {
 										r.Delay = time.Hour
 									}
@@ -1617,7 +1617,7 @@ func TestFormalSessionConcurrencyInvariants(t *testing.T) {
 				notified := make(chan struct{})
 				go func() {
 					defer close(notified)
-					if _, err := srv.WaitRPC(t.Context(), func(r RPC) bool {
+					if _, err := srv.WaitForRPC(t.Context(), func(r RPC) bool {
 						return r.Operation == "create-subscription"
 					}); err == nil {
 						srv.Notify(formalEv)
@@ -1682,7 +1682,7 @@ func TestFormalSessionConcurrencyInvariants(t *testing.T) {
 				watcherDone := make(chan struct{})
 				go func() {
 					defer close(watcherDone)
-					if _, err := srv.WaitRPC(t.Context(), func(r RPC) bool {
+					if _, err := srv.WaitForRPC(t.Context(), func(r RPC) bool {
 						return r.Operation == "close-session"
 					}); err == nil {
 						srv.Notify(formalEv)
@@ -1728,7 +1728,7 @@ func TestFormalSessionConcurrencyInvariants(t *testing.T) {
 				})
 				srv := NewUnstartedServer()
 				srv.Listener = fln
-				srv.SetRPCHandler(func(r *Request) {
+				srv.SetOnRPC(func(r *Request) {
 					if r.Operation == "get" {
 						r.SendRaw(rawAbortPayload)
 					}
@@ -1747,7 +1747,7 @@ func TestFormalSessionConcurrencyInvariants(t *testing.T) {
 				watcherDone := make(chan struct{})
 				go func() {
 					defer close(watcherDone)
-					if _, err := srv.WaitRPC(t.Context(), func(r RPC) bool {
+					if _, err := srv.WaitForRPC(t.Context(), func(r RPC) bool {
 						return r.Operation == "get"
 					}); err == nil {
 						srv.Notify(formalEv)

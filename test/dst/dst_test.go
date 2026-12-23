@@ -729,7 +729,8 @@ func runRADIUSDST(t *testing.T, seed uint64, steps int) radiusSimResult {
 		})
 
 		srvConn := vnet.MustListenPacket("udp", "127.0.0.1:18120")
-		srv := radiustest.NewUnstartedServer(secret)
+		srv := radiustest.NewUnstartedServer()
+		srv.Secret = secret
 		srv.Conn = srvConn
 		srv.SetUser("pap-alice", "pap-s3cret", radiustest.StringAttr(radiustest.AttrFilterID, "pap-ok"))
 		srv.SetUser("chap-bob", "chap-s3cret", radiustest.StringAttr(radiustest.AttrFilterID, "chap-ok"))

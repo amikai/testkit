@@ -131,7 +131,8 @@ func TestRadSecIssueClientCertCustomServerCertAndPanicGuards(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	customMTLS := NewUnstartedServer(DefaultRadSecSecret)
+	customMTLS := NewUnstartedServer()
+	customMTLS.Secret = DefaultRadSecSecret
 	customMTLS.TLS = &tls.Config{
 		Certificates: []tls.Certificate{customSrvCert},
 		ClientAuth:   tls.RequireAndVerifyClientCert,
@@ -182,7 +183,8 @@ func TestRadSecIssueClientCertCustomServerCertAndPanicGuards(t *testing.T) {
 		fn()
 	}
 
-	unstarted := NewUnstartedServer("sec")
+	unstarted := NewUnstartedServer()
+	unstarted.Secret = "sec"
 	assertPanics("unstarted", func() { _ = unstarted.IssueClientCert("x") })
 
 	udp := NewTestServer(t, "sec")
@@ -191,13 +193,15 @@ func TestRadSecIssueClientCertCustomServerCertAndPanicGuards(t *testing.T) {
 	oneWay := NewTestTLSServer(t)
 	assertPanics("one_way_tls", func() { _ = oneWay.IssueClientCert("x") })
 
-	anyAuth := NewUnstartedServer(DefaultRadSecSecret)
+	anyAuth := NewUnstartedServer()
+	anyAuth.Secret = DefaultRadSecSecret
 	anyAuth.TLS = &tls.Config{ClientAuth: tls.RequireAnyClientCert}
 	anyAuth.Start()
 	t.Cleanup(anyAuth.Close)
 	assertPanics("require_any_client_cert", func() { _ = anyAuth.IssueClientCert("x") })
 
-	customCA := NewUnstartedServer(DefaultRadSecSecret)
+	customCA := NewUnstartedServer()
+	customCA.Secret = DefaultRadSecSecret
 	customCA.TLS = &tls.Config{
 		ClientAuth: tls.RequireAndVerifyClientCert,
 		ClientCAs:  rootPool,

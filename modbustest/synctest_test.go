@@ -33,9 +33,9 @@ func TestSynctestServerDelayTimeoutAndZeroVirtualClose(t *testing.T) {
 		srv.SetDelay(4 * time.Second)
 		srv.SetOnRequest(func(ex *Exchange) {
 			if ex.Request.Header.TransactionID == 1 {
-				ex.ProcessingDelay = 3 * time.Second
+				ex.Delay = 3 * time.Second
 			} else {
-				ex.ProcessingDelay = time.Hour
+				ex.Delay = time.Hour
 			}
 		})
 		srv.Start()
@@ -47,7 +47,7 @@ func TestSynctestServerDelayTimeoutAndZeroVirtualClose(t *testing.T) {
 		}
 		defer conn.Close()
 
-		// 1. Virtual clock latency = SetDelay (4s) + ProcessingDelay (3s) = 7s exact.
+		// 1. Virtual clock latency = SetDelay (4s) + Delay (3s) = 7s exact.
 		start := time.Now()
 		resp := exchangeModbusFrame(t, conn, 1, 1, FuncReadHoldingRegisters, u16Pair(0, 1))
 		if d := time.Since(start); d != 7*time.Second {

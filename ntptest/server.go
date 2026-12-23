@@ -40,7 +40,7 @@ type Exchange struct {
 	Authenticated bool           // true if request carried a valid symmetric MAC
 
 	// Response is pre-filled with an RFC 5905 Mode 4 reply. Mutate fields freely.
-	// Changing Response.TransmitTime without ProcessingDelay skips the wait and
+	// Changing Response.TransmitTime without Delay skips the wait and
 	// only tests client subtraction formulas (RTT may shrink or go negative).
 	Response Packet
 
@@ -49,9 +49,9 @@ type Exchange struct {
 	// unsigned 48-byte reply.
 	ResponseKeyID uint32
 
-	// ProcessingDelay adds a close-aware wait before replying. When Response.TransmitTime
-	// is untouched on a normal reply, it advances by ProcessingDelay after the wait.
-	ProcessingDelay time.Duration
+	// Delay adds a close-aware wait before replying. When Response.TransmitTime
+	// is untouched on a normal reply, it advances by Delay after the wait.
+	Delay time.Duration
 
 	origReq       Packet
 	defaultResp   Packet
@@ -62,7 +62,7 @@ type Exchange struct {
 	rawResp       []byte
 }
 
-// Drop discards the request and skips ProcessingDelay and the toClient delay
+// Drop discards the request and skips Delay and the toClient delay
 // set by [Server.SetNetworkDelay]. The last call among Drop, [Exchange.Kiss],
 // [Exchange.CryptoNAK], and [Exchange.SendRaw] wins.
 func (e *Exchange) Drop() {
@@ -517,8 +517,8 @@ func (s *Server) handlePacket(ctx context.Context, conn net.PacketConn, addr net
 	if ex.action == actionDrop {
 		return
 	}
-	if ex.ProcessingDelay > 0 {
-		if !sleepContext(ctx, ex.ProcessingDelay) {
+	if ex.Delay > 0 {
+		if !sleepContext(ctx, ex.Delay) {
 			return
 		}
 	}

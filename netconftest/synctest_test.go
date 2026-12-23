@@ -20,7 +20,7 @@ func TestSynctestPipeListener(t *testing.T) {
 		srv.Start()
 		defer srv.Close()
 		srv.SetConfig(netconftest.Running, runningCfg)
-		srv.SetRPCHandler(func(r *netconftest.Request) { r.Delay = time.Hour })
+		srv.SetOnRPC(func(r *netconftest.Request) { r.Delay = time.Hour })
 
 		conn, err := ln.DialContext(t.Context(), "tcp", srv.Addr)
 		if err != nil {
@@ -64,7 +64,7 @@ func TestSynctestDisconnectReleasesDelayedSession(t *testing.T) {
 		a, b := dial(), dial()
 		a.rpc(`<lock><target><running/></target></lock>`).ok(t)
 		entered := make(chan struct{})
-		srv.SetRPCHandler(func(r *netconftest.Request) {
+		srv.SetOnRPC(func(r *netconftest.Request) {
 			if r.Operation == "get" {
 				r.Delay = time.Hour
 				close(entered)
@@ -85,7 +85,7 @@ func TestSynctestCloseStopsPendingCommit(t *testing.T) {
 		srv.SetConfig(netconftest.Candidate, otherCfg)
 		c := dial()
 		entered, release := make(chan struct{}), make(chan struct{})
-		srv.SetRPCHandler(func(*netconftest.Request) {
+		srv.SetOnRPC(func(*netconftest.Request) {
 			close(entered)
 			<-release
 		})
@@ -113,7 +113,7 @@ func TestHalfCloseStillReceivesDelayedReply(t *testing.T) {
 		srv.Start()
 		defer srv.Close()
 		srv.SetConfig(netconftest.Running, runningCfg)
-		srv.SetRPCHandler(func(r *netconftest.Request) {
+		srv.SetOnRPC(func(r *netconftest.Request) {
 			if r.Operation == "get" {
 				r.Delay = time.Second
 			}

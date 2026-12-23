@@ -86,10 +86,10 @@ func TestFormalNTPProtocolMatrix(t *testing.T) {
 				}
 				switch hk {
 				case hookProcDelay:
-					core.onPacket = func(ex *Exchange) { ex.ProcessingDelay = 20 * time.Millisecond }
+					core.onPacket = func(ex *Exchange) { ex.Delay = 20 * time.Millisecond }
 				case hookProcDelayCustomT3:
 					core.onPacket = func(ex *Exchange) {
-						ex.ProcessingDelay = 20 * time.Millisecond
+						ex.Delay = 20 * time.Millisecond
 						ex.Response.TransmitTime = customT3
 					}
 				case hookKiss:

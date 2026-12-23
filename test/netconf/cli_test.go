@@ -68,7 +68,7 @@ func TestPythonNcclientInterop(t *testing.T) {
 			cmd.Stdout, cmd.Stderr = &out, &out
 			require.NoError(t, cmd.Start())
 
-			_, err := srv.WaitRPC(ctx, func(r netconftest.RPC) bool { return r.Operation == "create-subscription" })
+			_, err := srv.WaitForRPC(ctx, func(r netconftest.RPC) bool { return r.Operation == "create-subscription" })
 			if err != nil {
 				cancel()
 				_ = cmd.Wait()

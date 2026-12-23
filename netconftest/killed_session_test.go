@@ -94,7 +94,7 @@ func TestSessionKilledBeforeHelloIsNeverServed(t *testing.T) {
 	var handlerRanAfterKill atomic.Bool
 	var killCompleted atomic.Bool
 
-	srv.SetRPCHandler(func(r *netconftest.Request) {
+	srv.SetOnRPC(func(r *netconftest.Request) {
 		if r.Operation == "edit-config" {
 			if killCompleted.Load() {
 				handlerRanAfterKill.Store(true)
@@ -171,7 +171,7 @@ func TestKilledSessionDoesNotServeBufferedRPC(t *testing.T) {
 	var handlerRanAfterKill atomic.Bool
 	var killCompleted atomic.Bool
 
-	srv.SetRPCHandler(func(r *netconftest.Request) {
+	srv.SetOnRPC(func(r *netconftest.Request) {
 		if r.Operation == "edit-config" {
 			if killCompleted.Load() {
 				handlerRanAfterKill.Store(true)
@@ -245,7 +245,7 @@ func TestDuplicateParameterCheckedAfterSupport(t *testing.T) {
 	t.Run("duplicate_parameter_reaches_handler_and_is_recorded", func(t *testing.T) {
 		srv := netconftest.NewTestServer(t)
 		var handlerSaw bool
-		srv.SetRPCHandler(func(r *netconftest.Request) {
+		srv.SetOnRPC(func(r *netconftest.Request) {
 			handlerSaw = true
 			r.ReplyOK()
 		})
