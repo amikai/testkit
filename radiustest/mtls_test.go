@@ -40,14 +40,10 @@ func assertRadSecHandshakeRejected(t *testing.T, addr string, cfg *tls.Config) {
 func TestRadSecMTLSAndConnectionStateRecording(t *testing.T) {
 	t.Parallel()
 
-	standalone := NewMTLSServer(t)
-	if standalone.CertPool() == nil {
-		standalone.Close()
+	srv := NewMTLSServer(t)
+	if srv.CertPool() == nil {
 		t.Fatal("NewMTLSServer CertPool() returned nil")
 	}
-	standalone.Close()
-
-	srv := NewMTLSServer(t)
 	var hookMu sync.Mutex
 	var hookSawCN string
 	srv.SetOnPacket(func(ex *Exchange) {

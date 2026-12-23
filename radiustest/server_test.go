@@ -737,7 +737,7 @@ func TestLifecycleAndEdgeCases(t *testing.T) {
 	unstarted.Close()
 	unstarted.Close()
 
-	assertPanics := func(name string, fn func()) {
+	assertPanics := func(name string, fn func(*testing.T)) {
 		t.Helper()
 		t.Run(name, func(t *testing.T) {
 			defer func() {
@@ -745,22 +745,22 @@ func TestLifecycleAndEdgeCases(t *testing.T) {
 					t.Fatalf("%s did not panic", name)
 				}
 			}()
-			fn()
+			fn(t)
 		})
 	}
 
-	assertPanics("empty_secret", func() { NewServer(t, "") })
-	assertPanics("double_start", func() {
+	assertPanics("empty_secret", func(t *testing.T) { NewServer(t, "") })
+	assertPanics("double_start", func(t *testing.T) {
 		s := NewServer(t, "secret")
 		s.Start()
 	})
-	assertPanics("start_after_close", func() {
+	assertPanics("start_after_close", func(*testing.T) {
 		s := NewUnstartedServer()
 		s.Secret = "secret"
 		s.Close()
 		s.Start()
 	})
-	assertPanics("nil_local_addr", func() {
+	assertPanics("nil_local_addr", func(*testing.T) {
 		s := NewUnstartedServer()
 		s.Secret = "secret"
 		s.Conn = nilAddrConn{}

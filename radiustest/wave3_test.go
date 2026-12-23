@@ -271,7 +271,7 @@ func TestRadSecTLSAndTCPTransportsAndDualMode(t *testing.T) {
 		t.Fatalf("expected RadSec TLS connection EOF after unsigned Status-Server, got %v", err)
 	}
 
-	// 2. Plaintext TCP server (NewTCPServer & NewTCPServer) + TCP half-close (CloseWrite)
+	// 2. Plaintext TCP server (NewTCPServer) + TCP half-close (CloseWrite)
 	// and client disconnect without triggering t.Errorf.
 	tcpSrv := NewTCPServer(t, "tcp-secret")
 	if tcpSrv.Certificate() != nil || tcpSrv.ClientTLSConfig() != nil {
@@ -344,10 +344,7 @@ func TestRadSecTLSAndTCPTransportsAndDualMode(t *testing.T) {
 		bad.Start()
 	}()
 
-	// 4. NewTLSServer + empty-Secret TLS fallback to "radsec".
-	standaloneTLS := NewTLSServer(t)
-	standaloneTLS.Close()
-
+	// 4. Empty-Secret TLS fallback to "radsec".
 	emptySecretTLS := NewUnstartedServer()
 	emptySecretTLS.TLS = &tls.Config{}
 	emptySecretTLS.Start()
