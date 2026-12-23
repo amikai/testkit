@@ -1,6 +1,7 @@
 package netconf_test
 
 import (
+	"os"
 	"testing"
 	"time"
 
@@ -103,4 +104,19 @@ func TestScrapligoNetconfRPCError(t *testing.T) {
 	require.Len(t, r.ErrorMessages, 1)
 	assert.Contains(t, r.ErrorMessages[0], "<error-tag>invalid-value</error-tag>")
 	assert.Contains(t, r.ErrorMessages[0], "MTU out of range")
+}
+
+func TestScrapligoNetconfV1Dot1DoubleHashLine(t *testing.T) {
+	if os.Getenv("TESTKIT_UPSTREAM_BUGS") == "" {
+		t.Skip("upstream bug: https://github.com/scrapli/scrapligo/issues/266")
+	}
+	srv := newServer(t, nil)
+	const cfgWithDoubleHash = `<interfaces xmlns="` + ifNS + `"><interface><name>eth0</name><description>` + "\n##\nuplink" + `</description></interface></interfaces>`
+	srv.SetConfig(netconftest.Running, cfgWithDoubleHash)
+
+	d := openScrapli(t, srv, netconf.V1Dot1)
+	r, err := d.GetConfig("running")
+	require.NoError(t, err)
+	require.NoError(t, r.Failed)
+	assert.Contains(t, r.Result, "<description>\n##\nuplink</description>")
 }

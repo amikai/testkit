@@ -2,6 +2,8 @@ package smtp_test
 
 import (
 	"bytes"
+	"os"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -73,4 +75,36 @@ func TestWneessenGoMailRejected(t *testing.T) {
 			assert.Equal(t, v.code, se.ErrorCode())
 		})
 	}
+}
+
+func TestWneessenGoMailOpportunisticAuthConcurrent(t *testing.T) {
+	if os.Getenv("TESTKIT_UPSTREAM_BUGS") == "" {
+		t.Skip("upstream bug: https://github.com/wneessen/go-mail/issues/691")
+	}
+	srv := newServer(t, smtptest.NewTestSTARTTLSServer)
+	c := newGoMailClient(t, srv,
+		gomail.WithTLSPolicy(gomail.TLSMandatory),
+		gomail.WithTLSConfig(srv.ClientTLSConfig()),
+		gomail.WithOpportunisticSMTPAuth(gomail.SMTPAuthSCRAMSHA256),
+	)
+
+	const workers = 4
+	msgs := make([]*gomail.Msg, workers)
+	for i := range workers {
+		msgs[i] = newGoMailMsg(t, rcpt)
+	}
+
+	errs := make([]error, workers)
+	var wg sync.WaitGroup
+	for i := range workers {
+		wg.Go(func() {
+			errs[i] = c.DialAndSend(msgs[i])
+		})
+	}
+	wg.Wait()
+
+	for _, err := range errs {
+		require.NoError(t, err)
+	}
+	waitMessages(t, srv, workers)
 }
