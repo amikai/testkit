@@ -290,7 +290,6 @@ func (c *session) exchange(stage Stage, verb, arg, line string) *Exchange {
 		RemoteAddr: c.remote,
 		Helo:       c.helo,
 		AuthUser:   c.authUser,
-		TLS:        c.tls != nil,
 		From:       c.from,
 		To:         c.to,
 	}
@@ -317,7 +316,7 @@ func (c *session) finish(ex *Exchange, st step, quarantine string) (open bool) {
 		// certificates on every command is unnecessary without a hook.
 		if c.tls != nil {
 			st := c.tls.ConnectionState()
-			ex.TLSState = tlstest.CloneConnectionState(&st)
+			ex.TLS = tlstest.CloneConnectionState(&st)
 		}
 		ex.To = cloneStrings(ex.To)
 		ex.Data = append([]byte(nil), ex.Data...)

@@ -62,6 +62,11 @@ type Server struct {
 	// extension. Zero means 10 MiB; negative values panic at [Server.Start].
 	MaxMessageSize int64
 
+	// RequireTLS rejects commands other than EHLO, HELO, NOOP, RSET, STARTTLS,
+	// and QUIT with 530 on plaintext sessions when [Server.Start] is called
+	// (and may be toggled dynamically with [Server.SetRequireTLS]).
+	RequireTLS bool
+
 	t           testing.TB
 	transcripts *transcriptStore
 
@@ -250,6 +255,9 @@ func (s *Server) start(implicit bool) {
 	s.maxSize = s.MaxMessageSize
 	if s.maxSize == 0 {
 		s.maxSize = defaultMaxSize
+	}
+	if s.RequireTLS {
+		s.requireTLS = true
 	}
 
 	if s.notify == nil {

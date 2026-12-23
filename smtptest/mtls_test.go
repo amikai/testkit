@@ -59,12 +59,12 @@ func TestSMTPMTLSCertPoolIssueClientCertAndSTARTTLS(t *testing.T) {
 	var seenCNs []string
 	var mu sync.Mutex
 	srv.SetOnExchange(func(ex *smtptest.Exchange) {
-		if ex.TLS && ex.TLSState != nil && len(ex.TLSState.PeerCertificates) > 0 {
+		if ex.TLS != nil && len(ex.TLS.PeerCertificates) > 0 {
 			mu.Lock()
-			seenCNs = append(seenCNs, ex.TLSState.PeerCertificates[0].Subject.CommonName)
+			seenCNs = append(seenCNs, ex.TLS.PeerCertificates[0].Subject.CommonName)
 			mu.Unlock()
-			ex.TLSState.PeerCertificates[0].Subject.CommonName = "hook-mutated"
-			ex.TLSState.PeerCertificates[0] = nil
+			ex.TLS.PeerCertificates[0].Subject.CommonName = "hook-mutated"
+			ex.TLS.PeerCertificates[0] = nil
 		}
 	})
 
@@ -101,7 +101,7 @@ func TestSMTPMTLSCertPoolIssueClientCertAndSTARTTLS(t *testing.T) {
 	gotCNs := slices.Clone(seenCNs)
 	mu.Unlock()
 	if len(gotCNs) == 0 || slices.ContainsFunc(gotCNs, func(s string) bool { return s != "mailer-mtls" }) {
-		t.Fatalf("Exchange.TLSState CNs = %v, want all mailer-mtls", gotCNs)
+		t.Fatalf("Exchange.TLS CNs = %v, want all mailer-mtls", gotCNs)
 	}
 
 	stSrv := smtptest.NewUnstartedServer()
@@ -114,16 +114,13 @@ func TestSMTPMTLSCertPoolIssueClientCertAndSTARTTLS(t *testing.T) {
 	stSrv.SetOnExchange(func(ex *smtptest.Exchange) {
 		mu.Lock()
 		defer mu.Unlock()
-		if !ex.TLS {
-			if ex.TLSState != nil {
-				t.Errorf("pre-STARTTLS Exchange.TLSState = %+v, want nil", ex.TLSState)
-			}
+		if ex.TLS == nil {
 			preTLSStates++
 		} else {
-			if ex.TLSState == nil || len(ex.TLSState.PeerCertificates) == 0 {
-				t.Errorf("post-STARTTLS Exchange.TLSState missing PeerCertificates: %+v", ex.TLSState)
+			if len(ex.TLS.PeerCertificates) == 0 {
+				t.Errorf("post-STARTTLS Exchange.TLS missing PeerCertificates: %+v", ex.TLS)
 			} else {
-				postCN = ex.TLSState.PeerCertificates[0].Subject.CommonName
+				postCN = ex.TLS.PeerCertificates[0].Subject.CommonName
 			}
 			postTLSStates++
 		}

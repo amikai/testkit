@@ -855,7 +855,7 @@ func TestHookReplyBoundariesGenericTextAndExchangeTLS(t *testing.T) {
 		var tlsFlags []bool
 		srv.SetOnExchange(func(ex *smtptest.Exchange) {
 			mu.Lock()
-			tlsFlags = append(tlsFlags, ex.TLS)
+			tlsFlags = append(tlsFlags, ex.TLS != nil)
 			mu.Unlock()
 		})
 		w := greet(t, srv)
@@ -870,6 +870,22 @@ func TestHookReplyBoundariesGenericTextAndExchangeTLS(t *testing.T) {
 		if !slices.Equal(tlsFlags, want) {
 			t.Fatalf("Exchange.TLS sequence = %v, want %v", tlsFlags, want)
 		}
+	})
+
+	t.Run("RequireTLSStartupField", func(t *testing.T) {
+		srv := smtptest.NewUnstartedServer()
+		srv.TLS = &tls.Config{}
+		srv.RequireTLS = true
+		srv.Start()
+		t.Cleanup(srv.Close)
+
+		w := greet(t, srv)
+		w.cmd("MAIL FROM:<a@example.com>", 530)
+		w.cmd("STARTTLS", 220)
+		w.startTLS(srv.ClientTLSConfig())
+		w.cmd("EHLO secure.test", 250)
+		w.cmd("MAIL FROM:<a@example.com>", 250)
+		w.cmd("QUIT", 221)
 	})
 }
 
