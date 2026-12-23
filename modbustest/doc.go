@@ -4,8 +4,8 @@
 // Use [NewTestServer], [NewTestTLSServer], or [NewTestMTLSServer] in tests,
 // [NewServer], [NewTLSServer], or [NewMTLSServer] without a [testing.TB], and
 // [NewUnstartedServer] to configure [Server.Listener], [Server.TLS],
-// [Server.StrictAddressing], data tables, delays, or hooks before calling
-// [Server.Start].
+// [Server.StrictAddressing], [Server.MaxPDULength], [Server.ErrorLog], data
+// tables, delays, or hooks before calling [Server.Start].
 //
 // # Supported Modbus Surface
 //

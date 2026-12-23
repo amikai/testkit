@@ -282,6 +282,8 @@ func TestRequestsResetWaitForRequestAndHookIsolation(t *testing.T) {
 			}
 		})
 		srv.Start()
+		// ErrorLog is snapshotted at Start(); post-Start mutation must not race or divert logs.
+		srv.ErrorLog = log.New(io.Discard, "", 0)
 
 		conn, err := pipeLn.DialContext(t.Context(), "tcp", srv.Addr)
 		if err != nil {

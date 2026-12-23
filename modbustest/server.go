@@ -137,7 +137,8 @@ type Server struct {
 	MaxPDULength int
 
 	// ErrorLog specifies an optional logger for unexpected server errors when
-	// the server was constructed without a [testing.TB].
+	// the server was constructed without a [testing.TB]. Configure before
+	// calling [Server.Start].
 	ErrorLog *log.Logger
 
 	t testing.TB
@@ -227,7 +228,10 @@ func NewTestMTLSServer(t testing.TB) *Server {
 	return s
 }
 
-// NewUnstartedServer returns an unstarted [Server].
+// NewUnstartedServer returns an unstarted [Server]. Configure [Server.Listener],
+// [Server.TLS], [Server.StrictAddressing], [Server.MaxPDULength],
+// [Server.ErrorLog], data tables, delays, or hooks before calling
+// [Server.Start].
 func NewUnstartedServer() *Server {
 	return &Server{
 		notify: make(chan struct{}),
@@ -258,9 +262,7 @@ func (s *Server) Start() {
 	if s.MaxPDULength > 0 {
 		s.core.maxPDU = min(s.MaxPDULength, 65534)
 	}
-	if s.ErrorLog != nil {
-		s.errorLog = s.ErrorLog
-	}
+	s.errorLog = s.ErrorLog
 	maxPDU := s.core.effectiveMaxPDU()
 
 	if s.Listener == nil {
@@ -785,9 +787,6 @@ func (s *Server) reportError(format string, args ...any) {
 	}
 	s.mu.Lock()
 	l := s.errorLog
-	if l == nil {
-		l = s.ErrorLog
-	}
 	s.mu.Unlock()
 	if l != nil {
 		l.Printf(format, args...)
