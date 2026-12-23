@@ -112,8 +112,8 @@ func TestTACACSCoreStatefulRandomWalk(t *testing.T) {
 			enablePassword:     "en-init",
 			hasEnablePassword:  true,
 			users: map[string]userRecord{
-				"alice": {Password: "pw-a", AuthorArgs: []string{"service=shell"}, PrivLevel: 15, HasPrivLevel: true},
-				"bob":   {Password: "pw-b", AuthorArgs: []string{"priv-lvl*7", "cmd=show"}, PrivLevel: 15, HasPrivLevel: true},
+				"alice": {Password: "pw-a", AuthorArgs: []string{"service=shell", "priv-lvl=15"}},
+				"bob":   {Password: "pw-b", AuthorArgs: []string{"priv-lvl*7", "cmd=show"}},
 			},
 		}
 		conn := newConnState()
@@ -131,16 +131,14 @@ func TestTACACSCoreStatefulRandomWalk(t *testing.T) {
 				case 0:
 					newPW := fmt.Sprintf("pw-%d", step)
 					cfg.users["alice"] = userRecord{
-						Password:     newPW,
-						AuthorArgs:   []string{"service=shell", fmt.Sprintf("gen=%d", step)},
-						PrivLevel:    15,
-						HasPrivLevel: true,
+						Password:   newPW,
+						AuthorArgs: []string{"service=shell", fmt.Sprintf("gen=%d", step), "priv-lvl=15"},
 					}
 				case 1:
 					if _, exists := cfg.users["temp"]; exists {
 						delete(cfg.users, "temp")
 					} else {
-						cfg.users["temp"] = userRecord{Password: "tpw", PrivLevel: 1, HasPrivLevel: true}
+						cfg.users["temp"] = userRecord{Password: "tpw", AuthorArgs: []string{"priv-lvl=1"}}
 					}
 				case 2:
 					cfg.enablePassword = fmt.Sprintf("en-%d", step)
@@ -330,9 +328,6 @@ func TestTACACSCoreStatefulRandomWalk(t *testing.T) {
 					resp, _ := DecodeAuthorResponse(rb)
 					if u, ok := cfg.users[user]; ok {
 						wantArgs := slices.Clone(u.AuthorArgs)
-						if u.HasPrivLevel && !hasPrivLvlArg(wantArgs) {
-							wantArgs = append(wantArgs, fmt.Sprintf("priv-lvl=%d", u.PrivLevel))
-						}
 						if resp.Status != AuthorStatusPassAdd || !reflect.DeepEqual(resp.Args, wantArgs) {
 							t.Fatalf("Author user=%q got %+v, want args %v", user, resp, wantArgs)
 						}
@@ -465,7 +460,7 @@ func TestTACACSCoreStepAllocBounds(t *testing.T) {
 		secret:             "bench-secret",
 		allowSingleConnect: true,
 		users: map[string]userRecord{
-			"alice": {Password: "pw123", AuthorArgs: []string{"service=shell"}, PrivLevel: 15, HasPrivLevel: true},
+			"alice": {Password: "pw123", AuthorArgs: []string{"service=shell", "priv-lvl=15"}},
 		},
 	}
 	body, err := (AuthenStart{

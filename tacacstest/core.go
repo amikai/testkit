@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"net/netip"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/amikai/testkit/internal/tlstest"
@@ -17,10 +16,8 @@ import (
 const chapMinDataLen = 1 + 16 // 1-byte PPP ID + 16-byte MD5 response (challenge may be 0+ bytes)
 
 type userRecord struct {
-	Password     string
-	PrivLevel    uint8
-	HasPrivLevel bool
-	AuthorArgs   []string
+	Password   string
+	AuthorArgs []string
 }
 
 func cloneUserRecord(u userRecord) userRecord {
@@ -68,8 +65,8 @@ const (
 	actionRaw
 )
 
-// Exchange describes a received TACACS+ packet and its mutable reply plan
-// passed to the hook registered with [Server.SetOnPacket].
+// Exchange describes a received TACACS+ request and its mutable reply plan
+// passed to the hook registered with [Server.SetOnRequest].
 //
 // Hooks must not block, must not call [Server.Close], and must not retain
 // [*Exchange] after returning.
@@ -85,13 +82,12 @@ type Exchange struct {
 	AcctRequest    *AcctRequest
 	User           string
 	Authenticated  bool
-	TLS            bool
-	TLSState       *tls.ConnectionState // non-nil on TLS connections
+	TLS            *tls.ConnectionState // non-nil on TLS connections
 
-	ResponseHeader  Header
-	ResponseSecret  string
-	ProcessingDelay time.Duration
-	CloseConn       bool
+	ResponseHeader Header
+	ResponseSecret string
+	Delay          time.Duration
+	CloseConn      bool
 
 	action     exchangeAction
 	authenResp *AuthenReply
@@ -255,9 +251,9 @@ func (e *Exchange) SendRaw(b []byte) {
 	e.rawResp = bytes.Clone(b)
 }
 
-// Record is an immutable snapshot of a processed packet returned by
-// [Server.Records] and [Server.WaitFor].
-type Record struct {
+// RecordedRequest is an immutable snapshot of a processed TACACS+ request
+// returned by [Server.Requests] and [Server.WaitForRequest].
+type RecordedRequest struct {
 	Seq           int
 	RemoteAddr    netip.AddrPort
 	TLS           *tls.ConnectionState // non-nil on TLS connections
@@ -273,7 +269,7 @@ type Record struct {
 	Status        uint8
 }
 
-func cloneRecord(r Record) Record {
+func cloneRecord(r RecordedRequest) RecordedRequest {
 	r.TLS = tlstest.CloneConnectionState(r.TLS)
 	r.Args = slices.Clone(r.Args)
 	return r
@@ -287,12 +283,12 @@ type coreConfig struct {
 	enablePassword     string
 	hasEnablePassword  bool
 	delay              time.Duration
-	onPacket           func(*Exchange)
+	onRequest          func(*Exchange)
 }
 
 type packetPlan struct {
 	exchange *Exchange
-	record   Record
+	record   RecordedRequest
 	err      error
 	sess     *sessionState
 }
@@ -312,25 +308,12 @@ func constantTimeEqualString(a, b string) bool {
 	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
 }
 
-func hasPrivLvlArg(args []string) bool {
-	for _, a := range args {
-		if strings.HasPrefix(a, "priv-lvl=") || strings.HasPrefix(a, "priv-lvl*") {
-			return true
-		}
-	}
-	return false
-}
-
 func (c *coreConfig) defaultAuthorArgs(username string) ([]string, bool) {
 	u, ok := c.users[username]
 	if !ok {
 		return nil, false
 	}
-	args := slices.Clone(u.AuthorArgs)
-	if u.HasPrivLevel && !hasPrivLvlArg(args) {
-		args = append(args, fmt.Sprintf("priv-lvl=%d", u.PrivLevel))
-	}
-	return args, true
+	return slices.Clone(u.AuthorArgs), true
 }
 
 func (c *coreConfig) processPacket(
@@ -341,7 +324,7 @@ func (c *coreConfig) processPacket(
 	wireRaw, bodyRaw []byte,
 	isTLS bool,
 ) packetPlan {
-	rec := Record{
+	rec := RecordedRequest{
 		Seq:        seq,
 		RemoteAddr: remote,
 		Header:     hdr,
@@ -391,7 +374,6 @@ func (c *coreConfig) processPacket(
 			Header:         hdr,
 			BodyRaw:        bytes.Clone(bodyRaw),
 			WireRaw:        bytes.Clone(wireRaw),
-			TLS:            true,
 			ResponseHeader: respHdr,
 			ResponseSecret: c.secret,
 			CloseConn:      true,
@@ -409,7 +391,6 @@ func (c *coreConfig) processPacket(
 			Header:         hdr,
 			BodyRaw:        bytes.Clone(bodyRaw),
 			WireRaw:        bytes.Clone(wireRaw),
-			TLS:            isTLS,
 			ResponseHeader: respHdr,
 			ResponseSecret: c.secret,
 			CloseConn:      true,
@@ -450,7 +431,6 @@ func (c *coreConfig) processPacket(
 		Header:         hdr,
 		BodyRaw:        bytes.Clone(bodyRaw),
 		WireRaw:        bytes.Clone(wireRaw),
-		TLS:            isTLS,
 		ResponseHeader: respHdr,
 		ResponseSecret: c.secret,
 		action:         actionReply,
@@ -675,9 +655,9 @@ func (c *coreConfig) handleAuthenContinue(ex *Exchange, sess *sessionState, cont
 }
 
 // commitPlan applies the final (possibly hook-modified) Exchange back to conn
-// and returns the encoded wire frame (nil if dropped), updated Record, and
-// whether the connection should be closed.
-func (c *coreConfig) commitPlan(conn *connState, plan packetPlan, defaultClose bool) ([]byte, Record, bool, error) {
+// and returns the encoded wire frame (nil if dropped), updated RecordedRequest,
+// and whether the connection should be closed.
+func (c *coreConfig) commitPlan(conn *connState, plan packetPlan, defaultClose bool) ([]byte, RecordedRequest, bool, error) {
 	ex := plan.exchange
 	rec := plan.record
 	if ex == nil {

@@ -237,8 +237,8 @@ func TestSansIOAuthorAndAcct(t *testing.T) {
 	cfg := &coreConfig{
 		secret: "k",
 		users: map[string]userRecord{
-			"alice": {Password: "p", AuthorArgs: []string{"service=shell"}, PrivLevel: 15, HasPrivLevel: true},
-			"bob":   {Password: "p", AuthorArgs: []string{"priv-lvl=7"}, PrivLevel: 15, HasPrivLevel: true},
+			"alice": {Password: "p", AuthorArgs: []string{"service=shell", "priv-lvl=15"}},
+			"bob":   {Password: "p", AuthorArgs: []string{"priv-lvl=7"}},
 		},
 	}
 

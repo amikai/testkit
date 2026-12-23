@@ -68,9 +68,9 @@ func TestAbruptDisconnectAndCloseInterruptsDelayedPacketsNoLeak(t *testing.T) {
 	srv.SetDelay(30 * time.Minute)
 
 	entered := make(chan struct{}, 6)
-	srv.SetOnPacket(func(ex *Exchange) {
+	srv.SetOnRequest(func(ex *Exchange) {
 		if ex.Header.SessionID >= 500 {
-			ex.ProcessingDelay = 30 * time.Minute
+			ex.Delay = 30 * time.Minute
 			entered <- struct{}{}
 		}
 	})
@@ -143,9 +143,9 @@ func TestAbruptDisconnectAndCloseInterruptsDelayedPacketsNoLeak(t *testing.T) {
 		go func() {
 			defer waiterWG.Done()
 			waiterReady <- struct{}{}
-			_, werr := srv.WaitFor(context.Background(), func(Record) bool { return false })
+			_, werr := srv.WaitForRequest(context.Background(), func(RecordedRequest) bool { return false })
 			if werr == nil {
-				t.Errorf("WaitFor unexpectedly succeeded on Close")
+				t.Errorf("WaitForRequest unexpectedly succeeded on Close")
 			}
 		}()
 	}

@@ -50,18 +50,18 @@ func TestTACACSMTLSAndTLSConnectionStateRecording(t *testing.T) {
 	standalone.Close()
 
 	srv := tacacstest.NewTestMTLSServer(t)
-	srv.SetUser("alice", "pw", tacacstest.WithPrivLevel(15))
+	srv.SetUser("alice", "pw", "priv-lvl=15")
 
 	var hookMu sync.Mutex
 	var hookSawCN string
-	srv.SetOnPacket(func(ex *tacacstest.Exchange) {
-		if ex.TLS && ex.TLSState != nil && len(ex.TLSState.PeerCertificates) > 0 {
+	srv.SetOnRequest(func(ex *tacacstest.Exchange) {
+		if ex.TLS != nil && len(ex.TLS.PeerCertificates) > 0 {
 			hookMu.Lock()
-			hookSawCN = ex.TLSState.PeerCertificates[0].Subject.CommonName
+			hookSawCN = ex.TLS.PeerCertificates[0].Subject.CommonName
 			hookMu.Unlock()
-			ex.TLSState.PeerCertificates[0].Subject.CommonName = "hook-mutated"
-			ex.TLSState.PeerCertificates[0].Raw[0] ^= 0xff
-			ex.TLSState.PeerCertificates[0] = nil
+			ex.TLS.PeerCertificates[0].Subject.CommonName = "hook-mutated"
+			ex.TLS.PeerCertificates[0].Raw[0] ^= 0xff
+			ex.TLS.PeerCertificates[0] = nil
 		}
 	})
 
@@ -99,19 +99,19 @@ func TestTACACSMTLSAndTLSConnectionStateRecording(t *testing.T) {
 	gotHookCN := hookSawCN
 	hookMu.Unlock()
 	if gotHookCN != "nas-core-01" {
-		t.Fatalf("Exchange.TLSState CN = %q, want nas-core-01", gotHookCN)
+		t.Fatalf("Exchange.TLS CN = %q, want nas-core-01", gotHookCN)
 	}
-	recs := srv.Records()
+	recs := srv.Requests()
 	if len(recs) != 1 || recs[0].TLS == nil || len(recs[0].TLS.PeerCertificates) != 1 {
-		t.Fatalf("Record.TLS missing or corrupted by hook: %+v", recs)
+		t.Fatalf("RecordedRequest.TLS missing or corrupted by hook: %+v", recs)
 	}
 	if got := recs[0].TLS.PeerCertificates[0].Subject.CommonName; got != "nas-core-01" {
-		t.Fatalf("Record.TLS CN = %q, want nas-core-01", got)
+		t.Fatalf("RecordedRequest.TLS CN = %q, want nas-core-01", got)
 	}
 	recs[0].TLS.PeerCertificates[0].Subject.CommonName = "caller-mutated"
 	recs[0].TLS.PeerCertificates[0] = nil
-	if again := srv.Records(); again[0].TLS.PeerCertificates[0] == nil || again[0].TLS.PeerCertificates[0].Subject.CommonName != "nas-core-01" {
-		t.Fatal("mutating Records()[0].TLS mutated stored Record")
+	if again := srv.Requests(); again[0].TLS.PeerCertificates[0] == nil || again[0].TLS.PeerCertificates[0].Subject.CommonName != "nas-core-01" {
+		t.Fatal("mutating Requests()[0].TLS mutated stored RecordedRequest")
 	}
 
 	plainSrv := tacacstest.NewUnstartedServer()
@@ -131,8 +131,8 @@ func TestTACACSMTLSAndTLSConnectionStateRecording(t *testing.T) {
 		Flags:     tacacstest.FlagUnencrypted,
 		SessionID: 802,
 	}, body)
-	if pRecs := plainSrv.Records(); len(pRecs) != 1 || pRecs[0].TLS != nil {
-		t.Fatalf("expected nil Record.TLS on plaintext TCP, got %+v", pRecs)
+	if pRecs := plainSrv.Requests(); len(pRecs) != 1 || pRecs[0].TLS != nil {
+		t.Fatalf("expected nil RecordedRequest.TLS on plaintext TCP, got %+v", pRecs)
 	}
 }
 
@@ -147,7 +147,7 @@ func TestTACACSIssueClientCertCustomServerCertAndPanicGuards(t *testing.T) {
 	customMTLS := tacacstest.NewUnstartedServer()
 	customMTLS.Listener = ln
 	customMTLS.AllowUnencrypted = true
-	customMTLS.SetUser("alice", "pw", tacacstest.WithPrivLevel(15))
+	customMTLS.SetUser("alice", "pw", "priv-lvl=15")
 	customMTLS.TLS = &tls.Config{
 		MinVersion:   tls.VersionTLS13,
 		Certificates: []tls.Certificate{customSrvCert},
@@ -185,8 +185,8 @@ func TestTACACSIssueClientCertCustomServerCertAndPanicGuards(t *testing.T) {
 	if resp, err := tacacstest.DecodeAuthorResponse(rb); err != nil || resp.Status != tacacstest.AuthorStatusPassAdd {
 		t.Fatalf("custom-cert TACACS+ AuthorResponse = (%+v, %v)", resp, err)
 	}
-	if recs := customMTLS.Records(); len(recs) != 1 || recs[0].TLS == nil || recs[0].TLS.PeerCertificates[0].Subject.CommonName != "custom-tacacs-nas" {
-		t.Fatalf("custom-cert TACACS+ Record = %+v", recs)
+	if recs := customMTLS.Requests(); len(recs) != 1 || recs[0].TLS == nil || recs[0].TLS.PeerCertificates[0].Subject.CommonName != "custom-tacacs-nas" {
+		t.Fatalf("custom-cert TACACS+ RecordedRequest = %+v", recs)
 	}
 
 	assertPanics := func(name string, fn func()) {

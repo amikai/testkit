@@ -22,10 +22,10 @@
 //     [AcctStatusSuccess].
 //   - Fault injection and inspection: [Server.CertPool],
 //     [Server.ClientTLSConfig], [Server.IssueClientCert], [Server.SetDelay],
-//     [Server.SetOnPacket] ([Exchange.Drop],
-//     [Exchange.SendRaw], typed reply helpers, [Exchange.ProcessingDelay],
-//     [Exchange.CloseConn]), [Server.RequestCount], [Server.Records],
-//     [Server.ResetRecords], and [Server.WaitFor].
+//     [Server.SetOnRequest] ([Exchange.Drop],
+//     [Exchange.SendRaw], typed reply helpers, [Exchange.Delay],
+//     [Exchange.CloseConn]), [Server.RequestCount], [Server.Requests],
+//     [Server.ResetRequests], and [Server.WaitForRequest].
 //
 // # Out of Scope
 //
