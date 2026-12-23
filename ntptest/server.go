@@ -139,18 +139,24 @@ type Server struct {
 	// [::1]:0).
 	Conn net.PacketConn
 
+	// RequireAuth discards unauthenticated client requests lacking a valid
+	// symmetric MAC when [Server.Start] is called (and may be toggled
+	// dynamically via [Server.SetRequireAuth]).
+	RequireAuth bool
+
 	t testing.TB
 
-	mu        sync.Mutex
-	started   bool
-	closed    bool
-	serveErr  error
-	ctx       context.Context
-	cancel    context.CancelFunc
-	closeDone chan struct{}
-	notify    chan struct{}
-	wg        sync.WaitGroup
-	core      serverCore
+	mu             sync.Mutex
+	started        bool
+	closed         bool
+	serveErr       error
+	ctx            context.Context
+	cancel         context.CancelFunc
+	closeDone      chan struct{}
+	notify         chan struct{}
+	wg             sync.WaitGroup
+	requireAuthSet bool
+	core           serverCore
 
 	reqCount atomic.Int64
 }
@@ -176,8 +182,8 @@ func NewTestServer(t testing.TB) *Server {
 	return s
 }
 
-// NewUnstartedServer returns an unstarted [Server]. Configure [Server.Conn] or
-// runtime controls before calling [Server.Start].
+// NewUnstartedServer returns an unstarted [Server]. Configure [Server.Conn],
+// [Server.RequireAuth], or runtime controls before calling [Server.Start].
 func NewUnstartedServer() *Server {
 	return &Server{
 		notify: make(chan struct{}),
@@ -198,6 +204,9 @@ func (s *Server) Start() {
 	}
 	if s.notify == nil {
 		s.notify = make(chan struct{})
+	}
+	if !s.requireAuthSet {
+		s.core.requireAuth = s.RequireAuth
 	}
 	if s.Conn == nil {
 		s.Conn = listenLoopbackUDP()
@@ -304,6 +313,7 @@ func (s *Server) ClearKeys() {
 func (s *Server) SetRequireAuth(require bool) {
 	s.mu.Lock()
 	s.core.requireAuth = require
+	s.requireAuthSet = true
 	s.mu.Unlock()
 }
 

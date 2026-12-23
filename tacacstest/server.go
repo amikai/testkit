@@ -18,28 +18,6 @@ import (
 	"github.com/amikai/testkit/internal/tlstest"
 )
 
-// UserOption configures a user added via [Server.SetUser].
-type UserOption func(*userRecord)
-
-// WithAuthorArgs sets the authorization AV pairs returned in
-// [AuthorStatusPassAdd] responses for the user.
-func WithAuthorArgs(args ...string) UserOption {
-	cloned := slices.Clone(args)
-	return func(u *userRecord) {
-		u.AuthorArgs = slices.Clone(cloned)
-	}
-}
-
-// WithPrivLevel sets the privilege level for the user. During authorization,
-// priv-lvl=<level> is appended when the user's AuthorArgs do not already
-// contain a priv-lvl entry.
-func WithPrivLevel(level uint8) UserOption {
-	return func(u *userRecord) {
-		u.PrivLevel = level
-		u.HasPrivLevel = true
-	}
-}
-
 // Server is an in-process TACACS+ server supporting TCP (RFC 8907) and TLS
 // (RFC 9887).
 //
@@ -98,9 +76,9 @@ type Server struct {
 	enablePassword string
 	hasEnablePass  bool
 	delay          time.Duration
-	onPacket       func(*Exchange)
-	records        []Record
-	recGen         uint64
+	onRequest      func(*Exchange)
+	requests       []RecordedRequest
+	reqGen         uint64
 
 	reqCount atomic.Int64
 }
@@ -245,7 +223,7 @@ func (s *Server) Start() {
 }
 
 // Close cancels active delays, closes the listener and active connections,
-// wakes blocked [Server.WaitFor] callers, and waits for all goroutines.
+// wakes blocked [Server.WaitForRequest] callers, and waits for all goroutines.
 // Close is idempotent and safe before [Server.Start].
 func (s *Server) Close() {
 	s.mu.Lock()
@@ -330,19 +308,19 @@ func (s *Server) IssueClientCert(commonName string) tls.Certificate {
 	return pki.IssueClientCert("tacacstest", commonName)
 }
 
-// SetUser registers or replaces a user and optional authorization settings.
-func (s *Server) SetUser(username, password string, opts ...UserOption) {
-	u := userRecord{Password: password}
-	for _, opt := range opts {
-		if opt != nil {
-			opt(&u)
-		}
+// SetUser registers or replaces a user with optional authorization AV pairs
+// (such as "service=shell" or "priv-lvl=15") returned in [AuthorStatusPassAdd]
+// responses.
+func (s *Server) SetUser(username, password string, authorArgs ...string) {
+	u := userRecord{
+		Password:   password,
+		AuthorArgs: slices.Clone(authorArgs),
 	}
 	s.mu.Lock()
 	if s.users == nil {
 		s.users = make(map[string]userRecord)
 	}
-	s.users[username] = cloneUserRecord(u)
+	s.users[username] = u
 	s.mu.Unlock()
 }
 
@@ -370,53 +348,53 @@ func (s *Server) SetDelay(d time.Duration) {
 	s.mu.Unlock()
 }
 
-// SetOnPacket registers a per-packet hook invoked without holding the server
+// SetOnRequest registers a per-request hook invoked without holding the server
 // lock. Pass nil to restore default AAA behavior.
-func (s *Server) SetOnPacket(fn func(*Exchange)) {
+func (s *Server) SetOnRequest(fn func(*Exchange)) {
 	s.mu.Lock()
-	s.onPacket = fn
+	s.onRequest = fn
 	s.mu.Unlock()
 }
 
 // RequestCount returns the total number of received TACACS+ frames.
 func (s *Server) RequestCount() int { return int(s.reqCount.Load()) }
 
-// Records returns a deep-copied snapshot of all packets recorded since
-// [Server.Start] or the last [Server.ResetRecords].
-func (s *Server) Records() []Record {
+// Requests returns a deep-copied snapshot of all requests recorded since
+// [Server.Start] or the last [Server.ResetRequests].
+func (s *Server) Requests() []RecordedRequest {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if len(s.records) == 0 {
+	if len(s.requests) == 0 {
 		return nil
 	}
-	out := make([]Record, len(s.records))
-	for i, r := range s.records {
-		out[i] = cloneRecord(r)
+	out := make([]RecordedRequest, len(s.requests))
+	for i, r := range s.requests {
+		out[i] = cloneRecordedRequest(r)
 	}
 	return out
 }
 
-// ResetRecords clears recorded packets while keeping [Record.Seq] and
-// [Server.RequestCount] monotonically increasing. Active [Server.WaitFor]
-// callers are woken.
-func (s *Server) ResetRecords() {
+// ResetRequests clears recorded requests while keeping [RecordedRequest.Seq]
+// and [Server.RequestCount] monotonically increasing. Active
+// [Server.WaitForRequest] callers are woken.
+func (s *Server) ResetRequests() {
 	s.mu.Lock()
-	s.records = nil
-	s.recGen++
+	s.requests = nil
+	s.reqGen++
 	s.broadcastLocked()
 	s.mu.Unlock()
 }
 
-// WaitFor blocks until a recorded packet satisfies match, or until ctx is
-// canceled, the server is closed, or the listener fails. Already-recorded
-// packets are checked first in arrival order. match is evaluated outside the
-// server mutex on detached copies. Calling [Server.ResetRecords] concurrently
-// with WaitFor may still return a packet snapshotted before the reset; call
-// [Server.ResetRecords] before starting the next WaitFor to separate test
-// phases. Panics if match is nil.
-func (s *Server) WaitFor(ctx context.Context, match func(Record) bool) (Record, error) {
-	if match == nil {
-		panic("tacacstest: WaitFor predicate is nil")
+// WaitForRequest blocks until a recorded request satisfies pred, or until ctx
+// is canceled, the server is closed, or the listener fails. Already-recorded
+// requests are checked first in arrival order. pred is evaluated outside the
+// server mutex on detached copies. Calling [Server.ResetRequests] concurrently
+// with WaitForRequest may still return a request snapshotted before the reset;
+// call [Server.ResetRequests] before starting the next WaitForRequest to
+// separate test phases. Panics if pred is nil.
+func (s *Server) WaitForRequest(ctx context.Context, pred func(RecordedRequest) bool) (RecordedRequest, error) {
+	if pred == nil {
+		panic("tacacstest: WaitForRequest predicate is nil")
 	}
 	scanned := 0
 	var gen uint64
@@ -425,19 +403,19 @@ func (s *Server) WaitFor(ctx context.Context, match func(Record) bool) (Record, 
 	for {
 		s.mu.Lock()
 		if !haveGen {
-			gen = s.recGen
+			gen = s.reqGen
 			haveGen = true
-		} else if s.recGen != gen {
-			gen = s.recGen
+		} else if s.reqGen != gen {
+			gen = s.reqGen
 			scanned = 0
 		}
-		var batch []Record
-		if scanned < len(s.records) {
-			batch = make([]Record, len(s.records)-scanned)
-			for i, r := range s.records[scanned:] {
-				batch[i] = cloneRecord(r)
+		var batch []RecordedRequest
+		if scanned < len(s.requests) {
+			batch = make([]RecordedRequest, len(s.requests)-scanned)
+			for i, r := range s.requests[scanned:] {
+				batch[i] = cloneRecordedRequest(r)
 			}
-			scanned = len(s.records)
+			scanned = len(s.requests)
 		}
 		closed := s.closed
 		serveErr := s.serveErr
@@ -445,20 +423,20 @@ func (s *Server) WaitFor(ctx context.Context, match func(Record) bool) (Record, 
 		s.mu.Unlock()
 
 		for _, r := range batch {
-			if match(r) {
+			if pred(r) {
 				return r, nil
 			}
 		}
 		if closed {
-			return Record{}, fmt.Errorf("tacacstest: WaitFor aborted: %w", net.ErrClosed)
+			return RecordedRequest{}, fmt.Errorf("tacacstest: WaitForRequest aborted: %w", net.ErrClosed)
 		}
 		if serveErr != nil {
-			return Record{}, fmt.Errorf("tacacstest: WaitFor aborted: %w", serveErr)
+			return RecordedRequest{}, fmt.Errorf("tacacstest: WaitForRequest aborted: %w", serveErr)
 		}
 		select {
 		case <-ch:
 		case <-ctx.Done():
-			return Record{}, fmt.Errorf("tacacstest: WaitFor failed: %w", ctx.Err())
+			return RecordedRequest{}, fmt.Errorf("tacacstest: WaitForRequest failed: %w", ctx.Err())
 		}
 	}
 }
@@ -504,14 +482,14 @@ func (s *Server) snapshotConfig() coreConfig {
 		enablePassword:     s.enablePassword,
 		hasEnablePassword:  s.hasEnablePass,
 		delay:              s.delay,
-		onPacket:           s.onPacket,
+		onRequest:          s.onRequest,
 	}
 }
 
-func (s *Server) recordPacket(rec Record) {
+func (s *Server) recordRequest(rec RecordedRequest) {
 	s.mu.Lock()
 	if !s.closed {
-		s.records = append(s.records, cloneRecord(rec))
+		s.requests = append(s.requests, cloneRecordedRequest(rec))
 		s.broadcastLocked()
 	}
 	s.mu.Unlock()
@@ -591,17 +569,17 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn, isTLS bool, maxB
 		}
 
 		plan := cfg.processPacket(seq, remoteAP, state, hdr, wireRaw, bodyRaw, isTLS)
-		plan.record.TLS = tlsState
+		plan.request.TLS = tlsState
 		if plan.exchange == nil {
-			s.recordPacket(plan.record)
+			s.recordRequest(plan.request)
 			return
 		}
-		if cfg.onPacket != nil {
-			plan.exchange.TLSState = tlstest.CloneConnectionState(tlsState)
+		if cfg.onRequest != nil {
+			plan.exchange.TLS = tlstest.CloneConnectionState(tlsState)
 		}
 
 		defaultClose := plan.exchange.CloseConn
-		if cfg.onPacket != nil && !s.invokeOnPacket(cfg.onPacket, plan.exchange) {
+		if cfg.onRequest != nil && !s.invokeOnRequest(cfg.onRequest, plan.exchange) {
 			return
 		}
 
@@ -613,10 +591,10 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn, isTLS bool, maxB
 			return
 		}
 
-		s.recordPacket(rec)
+		s.recordRequest(rec)
 
 		if plan.exchange.action != actionDrop && plan.exchange.action != actionAbort {
-			delay := responseDelay(cfg.delay, plan.exchange.ProcessingDelay)
+			delay := responseDelay(cfg.delay, plan.exchange.Delay)
 			if !sleepContext(ctx, delay) {
 				return
 			}
@@ -633,14 +611,14 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn, isTLS bool, maxB
 	}
 }
 
-func (s *Server) invokeOnPacket(fn func(*Exchange), ex *Exchange) (ok bool) {
+func (s *Server) invokeOnRequest(fn func(*Exchange), ex *Exchange) (ok bool) {
 	normalReturn := false
 	defer func() {
 		if rec := recover(); rec != nil {
-			s.reportError("tacacstest: panic in OnPacket: %v", rec)
+			s.reportError("tacacstest: panic in OnRequest: %v", rec)
 			ok = false
 		} else if !normalReturn {
-			s.reportError("tacacstest: OnPacket exited via runtime.Goexit")
+			s.reportError("tacacstest: OnRequest exited via runtime.Goexit")
 			ok = false
 		}
 	}()

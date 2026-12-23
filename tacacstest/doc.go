@@ -17,15 +17,15 @@
 //     abort flag) and enable service, PAP single-round, and CHAP MD5
 //     verification (constant-time).
 //   - Authorization: user lookup returning [AuthorStatusPassAdd] with
-//     configured AV pairs (and optional priv-lvl) or [AuthorStatusFail].
+//     configured AV pairs or [AuthorStatusFail].
 //   - Accounting: Start, Stop, and Watchdog requests returning
 //     [AcctStatusSuccess].
 //   - Fault injection and inspection: [Server.CertPool],
 //     [Server.ClientTLSConfig], [Server.IssueClientCert], [Server.SetDelay],
-//     [Server.SetOnPacket] ([Exchange.Drop],
-//     [Exchange.SendRaw], typed reply helpers, [Exchange.ProcessingDelay],
-//     [Exchange.CloseConn]), [Server.RequestCount], [Server.Records],
-//     [Server.ResetRecords], and [Server.WaitFor].
+//     [Server.SetOnRequest] ([Exchange.Drop],
+//     [Exchange.SendRaw], typed reply helpers, [Exchange.Delay],
+//     [Exchange.CloseConn]), [Server.RequestCount], [Server.Requests],
+//     [Server.ResetRequests], and [Server.WaitForRequest].
 //
 // # Out of Scope
 //

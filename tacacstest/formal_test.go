@@ -221,17 +221,17 @@ func TestFormalBFSStateMachine(t *testing.T) {
 	t.Parallel()
 
 	type coverage struct {
-		awaitUser      bool
-		awaitPass      bool
-		multiSession   bool
-		abortCleaned   bool
-		hookDropKept   bool
-		hookPassClosed bool
-		unencRejected          bool
-		tlsMissingUnencReject  bool
-		badSeqRejected         bool
-		missingSession bool
-		seq253Closed   bool
+		awaitUser             bool
+		awaitPass             bool
+		multiSession          bool
+		abortCleaned          bool
+		hookDropKept          bool
+		hookPassClosed        bool
+		unencRejected         bool
+		tlsMissingUnencReject bool
+		badSeqRejected        bool
+		missingSession        bool
+		seq253Closed          bool
 	}
 
 	var cov coverage
@@ -256,7 +256,7 @@ func TestFormalBFSStateMachine(t *testing.T) {
 				enablePassword:     "enpw",
 				hasEnablePassword:  true,
 				users: map[string]userRecord{
-					"alice": {Password: "pw", AuthorArgs: []string{"service=shell"}, PrivLevel: 15, HasPrivLevel: true},
+					"alice": {Password: "pw", AuthorArgs: []string{"service=shell", "priv-lvl=15"}},
 				},
 			}
 
@@ -480,7 +480,7 @@ func TestFormalTACACSProtocolDecisionTable(t *testing.T) {
 					allowUnencrypted:   allowUnenc,
 					allowSingleConnect: allowSC,
 					users: map[string]userRecord{
-						"alice": {Password: "pw", AuthorArgs: []string{"service=shell"}, PrivLevel: 15, HasPrivLevel: true},
+						"alice": {Password: "pw", AuthorArgs: []string{"service=shell", "priv-lvl=15"}},
 					},
 				}
 
@@ -596,7 +596,7 @@ func FuzzServerCoreStep(f *testing.F) {
 			enablePassword:     "enpw",
 			hasEnablePassword:  true,
 			users: map[string]userRecord{
-				"alice": {Password: "pw", AuthorArgs: []string{"service=shell"}, PrivLevel: 15, HasPrivLevel: true},
+				"alice": {Password: "pw", AuthorArgs: []string{"service=shell", "priv-lvl=15"}},
 			},
 		}
 		state := newConnState()

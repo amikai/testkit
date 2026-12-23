@@ -13,10 +13,7 @@ func Example() {
 	srv := tacacstest.NewServer(secret)
 	defer srv.Close()
 
-	srv.SetUser("alice", "s3cr3t",
-		tacacstest.WithAuthorArgs("service=shell"),
-		tacacstest.WithPrivLevel(15),
-	)
+	srv.SetUser("alice", "s3cr3t", "service=shell", "priv-lvl=15")
 
 	conn, err := net.DialTimeout("tcp", srv.Addr, time.Second)
 	if err != nil {

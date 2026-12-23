@@ -2,7 +2,8 @@
 // 48-byte wire header codec for testing NTP and SNTP clients.
 //
 // Use [NewTestServer] in tests, [NewServer] without a [testing.TB], and
-// [NewUnstartedServer] to configure fields before [Server.Start]. Valid Mode 3
+// [NewUnstartedServer] to configure [Server.Conn], [Server.RequireAuth], or
+// runtime controls before [Server.Start]. Valid Mode 3
 // client requests are recorded for inspection via [Server.Requests],
 // [Server.ResetRequests], and [Server.WaitForRequest], while
 // [Server.RequestCount] counts all received datagrams (including discarded

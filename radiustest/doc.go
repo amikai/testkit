@@ -6,7 +6,9 @@
 // Use [NewTestServer], [NewTestTCPServer], [NewTestTLSServer], or
 // [NewTestMTLSServer] in tests, [NewServer], [NewTCPServer], [NewTLSServer], or
 // [NewMTLSServer] without a [testing.TB], and [NewUnstartedServer] to configure
-// fields before [Server.Start]. Verified requests are recorded for inspection
+// [Server.Conn], [Server.Listener], [Server.TLS], [Server.Secret],
+// [Server.RequireMessageAuthenticator], users, or runtime controls before
+// [Server.Start]. Verified requests are recorded for inspection
 // via [Server.Requests], [Server.ResetRequests], and [Server.WaitForRequest]
 // (including [RecordedRequest.TLS] on RadSec connections), while
 // [Server.RequestCount] counts all received packets/frames (including discarded

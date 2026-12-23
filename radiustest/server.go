@@ -214,22 +214,28 @@ type Server struct {
 	// [DefaultRadSecSecret]), and treated as read-only afterward.
 	Secret string
 
+	// RequireMessageAuthenticator discards Access-Request packets lacking a
+	// valid Message-Authenticator attribute when [Server.Start] is called (and
+	// may be toggled dynamically via [Server.SetRequireMessageAuthenticator]).
+	RequireMessageAuthenticator bool
+
 	t      testing.TB
 	useTCP bool
 
-	mu          sync.Mutex
-	started     bool
-	closed      bool
-	serveErr    error
-	ctx         context.Context
-	cancel      context.CancelFunc
-	closeDone   chan struct{}
-	notify      chan struct{}
-	wg          sync.WaitGroup
-	streamLn    net.Listener
-	streamConns map[net.Conn]struct{}
-	pki         *tlstest.PKI
-	core        serverCore
+	mu                    sync.Mutex
+	started               bool
+	closed                bool
+	serveErr              error
+	ctx                   context.Context
+	cancel                context.CancelFunc
+	closeDone             chan struct{}
+	notify                chan struct{}
+	wg                    sync.WaitGroup
+	streamLn              net.Listener
+	streamConns           map[net.Conn]struct{}
+	pki                   *tlstest.PKI
+	requireMessageAuthSet bool
+	core                  serverCore
 
 	reqCount atomic.Int64
 }
@@ -332,8 +338,9 @@ func NewTestMTLSServer(t testing.TB) *Server {
 }
 
 // NewUnstartedServer returns an unstarted [Server] with the given shared
-// secret. Configure [Server.Conn], [Server.Listener], [Server.TLS], users, or
-// runtime controls before calling [Server.Start].
+// secret. Configure [Server.Conn], [Server.Listener], [Server.TLS],
+// [Server.RequireMessageAuthenticator], users, or runtime controls before
+// calling [Server.Start].
 func NewUnstartedServer(secret string) *Server {
 	return &Server{
 		Secret: secret,
@@ -364,6 +371,9 @@ func (s *Server) Start() {
 	}
 	if s.notify == nil {
 		s.notify = make(chan struct{})
+	}
+	if !s.requireMessageAuthSet {
+		s.core.requireMessageAuth = s.RequireMessageAuthenticator
 	}
 
 	if s.Conn == nil && s.Listener == nil {
@@ -555,6 +565,7 @@ func (s *Server) SetDelay(d time.Duration) {
 func (s *Server) SetRequireMessageAuthenticator(require bool) {
 	s.mu.Lock()
 	s.core.requireMessageAuth = require
+	s.requireMessageAuthSet = true
 	s.mu.Unlock()
 }
 

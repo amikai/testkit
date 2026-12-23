@@ -62,6 +62,12 @@ type Server struct {
 	// extension. Zero means 10 MiB; negative values panic at [Server.Start].
 	MaxMessageSize int64
 
+	// RequireTLS rejects commands other than EHLO, HELO, NOOP, RSET, STARTTLS,
+	// and QUIT with 530 on plaintext sessions when [Server.Start] or
+	// [Server.StartTLS] is called (and may be toggled dynamically with
+	// [Server.SetRequireTLS]).
+	RequireTLS bool
+
 	t           testing.TB
 	transcripts *transcriptStore
 
@@ -81,11 +87,12 @@ type Server struct {
 	hostname    string
 	maxSize     int64
 
-	users       map[string]string
-	requireTLS  bool
-	onExchange  func(*Exchange)
-	connSeq     int
-	exchangeSeq int
+	users         map[string]string
+	requireTLS    bool
+	requireTLSSet bool
+	onExchange    func(*Exchange)
+	connSeq       int
+	exchangeSeq   int
 
 	msgs   []Message
 	seq    int
@@ -209,8 +216,8 @@ func (s *Server) closeTest() {
 }
 
 // NewUnstartedServer returns an unstarted [Server]. Configure [Server.Listener],
-// [Server.TLS], [Server.Hostname], and [Server.MaxMessageSize] before calling
-// [Server.Start] or [Server.StartTLS].
+// [Server.TLS], [Server.Hostname], [Server.MaxMessageSize], and
+// [Server.RequireTLS] before calling [Server.Start] or [Server.StartTLS].
 func NewUnstartedServer() *Server {
 	return &Server{
 		notify: make(chan struct{}),
@@ -250,6 +257,9 @@ func (s *Server) start(implicit bool) {
 	s.maxSize = s.MaxMessageSize
 	if s.maxSize == 0 {
 		s.maxSize = defaultMaxSize
+	}
+	if !s.requireTLSSet {
+		s.requireTLS = s.RequireTLS
 	}
 
 	if s.notify == nil {
@@ -418,6 +428,7 @@ func (s *Server) DeleteUser(username string) {
 func (s *Server) SetRequireTLS(require bool) {
 	s.mu.Lock()
 	s.requireTLS = require
+	s.requireTLSSet = true
 	s.mu.Unlock()
 }
 

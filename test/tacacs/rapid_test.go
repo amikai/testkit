@@ -77,10 +77,8 @@ const (
 )
 
 type modelTACACSUser struct {
-	password     string
-	authorArgs   []string
-	privLevel    uint8
-	hasPrivLevel bool
+	password   string
+	authorArgs []string
 }
 
 var rapidTACACSUsers = []string{"alice", "bob", "carol", "ops"}
@@ -141,12 +139,10 @@ func newTACACSStateMachine(rt *rapid.T) *tacacsStateMachine {
 	}
 
 	// Seed one initial user so early AAA actions hit both known and unknown paths.
-	srv.SetUser("alice", "init-pw", tacacstest.WithAuthorArgs("service=shell"), tacacstest.WithPrivLevel(15))
+	srv.SetUser("alice", "init-pw", "service=shell", "priv-lvl=15")
 	m.users["alice"] = modelTACACSUser{
-		password:     "init-pw",
-		authorArgs:   []string{"service=shell"},
-		privLevel:    15,
-		hasPrivLevel: true,
+		password:   "init-pw",
+		authorArgs: []string{"service=shell", "priv-lvl=15"},
 	}
 	srv.Start()
 	return m
@@ -277,18 +273,7 @@ func (m *tacacsStateMachine) modelAuthorArgs(user string) ([]string, bool) {
 	if !ok {
 		return nil, false
 	}
-	args := slices.Clone(u.authorArgs)
-	hasPriv := false
-	for _, a := range args {
-		if strings.HasPrefix(a, "priv-lvl=") || strings.HasPrefix(a, "priv-lvl*") {
-			hasPriv = true
-			break
-		}
-	}
-	if u.hasPrivLevel && !hasPriv {
-		args = append(args, fmt.Sprintf("priv-lvl=%d", u.privLevel))
-	}
-	return args, true
+	return slices.Clone(u.authorArgs), true
 }
 
 func (m *tacacsStateMachine) SetOrUpdateUser(rt *rapid.T) {
@@ -304,19 +289,16 @@ func (m *tacacsStateMachine) SetOrUpdateUser(rt *rapid.T) {
 	hasPriv := rapid.Bool().Draw(rt, "hasPriv")
 	priv := uint8(rapid.IntRange(0, 15).Draw(rt, "priv"))
 
-	var opts []tacacstest.UserOption
-	if len(argSet) > 0 {
-		opts = append(opts, tacacstest.WithAuthorArgs(argSet...))
+	args := slices.Clone(argSet)
+	if hasPriv && !slices.ContainsFunc(args, func(a string) bool {
+		return strings.HasPrefix(a, "priv-lvl=") || strings.HasPrefix(a, "priv-lvl*")
+	}) {
+		args = append(args, fmt.Sprintf("priv-lvl=%d", priv))
 	}
-	if hasPriv {
-		opts = append(opts, tacacstest.WithPrivLevel(priv))
-	}
-	m.srv.SetUser(user, pw, opts...)
+	m.srv.SetUser(user, pw, args...)
 	m.users[user] = modelTACACSUser{
-		password:     pw,
-		authorArgs:   slices.Clone(argSet),
-		privLevel:    priv,
-		hasPrivLevel: hasPriv,
+		password:   pw,
+		authorArgs: args,
 	}
 }
 
@@ -348,22 +330,22 @@ func (m *tacacsStateMachine) ConfigureDelayAndHook(rt *rapid.T) {
 	switch m.hookMode {
 	case tacHookNil:
 		m.hookDelay = 0
-		m.srv.SetOnPacket(nil)
+		m.srv.SetOnRequest(nil)
 	case tacHookDelayOnly:
 		hd := m.hookDelay
-		m.srv.SetOnPacket(func(ex *tacacstest.Exchange) {
-			ex.ProcessingDelay = hd
+		m.srv.SetOnRequest(func(ex *tacacstest.Exchange) {
+			ex.Delay = hd
 		})
 	case tacHookDrop:
 		m.hookDelay = 0
-		m.srv.SetOnPacket(func(ex *tacacstest.Exchange) {
-			ex.ProcessingDelay = time.Hour
+		m.srv.SetOnRequest(func(ex *tacacstest.Exchange) {
+			ex.Delay = time.Hour
 			ex.Drop()
 		})
 	case tacHookOverride:
 		hd := m.hookDelay
-		m.srv.SetOnPacket(func(ex *tacacstest.Exchange) {
-			ex.ProcessingDelay = hd
+		m.srv.SetOnRequest(func(ex *tacacstest.Exchange) {
+			ex.Delay = hd
 			switch ex.Header.Type {
 			case tacacstest.TypeAuthentication:
 				ex.Pass("hook-pass")
@@ -375,8 +357,8 @@ func (m *tacacsStateMachine) ConfigureDelayAndHook(rt *rapid.T) {
 		})
 	case tacHookSendRaw:
 		hd := m.hookDelay
-		m.srv.SetOnPacket(func(ex *tacacstest.Exchange) {
-			ex.ProcessingDelay = hd
+		m.srv.SetOnRequest(func(ex *tacacstest.Exchange) {
+			ex.Delay = hd
 			ex.SendRaw([]byte("RAW-ACK"))
 		})
 	}
@@ -813,9 +795,9 @@ func (m *tacacsStateMachine) InjectProtocolError(rt *rapid.T) {
 	}
 }
 
-func (m *tacacsStateMachine) ResetRecords(rt *rapid.T) {
+func (m *tacacsStateMachine) ResetRequests(rt *rapid.T) {
 	synctest.Wait()
-	m.srv.ResetRecords()
+	m.srv.ResetRequests()
 	m.resetBase = m.expectedRequests
 	m.lastValidSeq = 0
 }
@@ -826,22 +808,22 @@ func (m *tacacsStateMachine) Check(rt *rapid.T) {
 		rt.Fatalf("RequestCount() = %d, want %d", got, m.expectedRequests)
 	}
 	wantRecs := m.expectedRequests - m.resetBase
-	recs := m.srv.Records()
+	recs := m.srv.Requests()
 	if len(recs) != wantRecs || (wantRecs == 0 && recs != nil) {
-		rt.Fatalf("Records() len = %d (nil=%v), want %d", len(recs), recs == nil, wantRecs)
+		rt.Fatalf("Requests() len = %d (nil=%v), want %d", len(recs), recs == nil, wantRecs)
 	}
 	if wantRecs > 0 && (recs[0].Seq != m.resetBase+1 || recs[len(recs)-1].Seq != m.expectedRequests) {
-		rt.Fatalf("Records() Seq range = [%d..%d], want [%d..%d]", recs[0].Seq, recs[len(recs)-1].Seq, m.resetBase+1, m.expectedRequests)
+		rt.Fatalf("Requests() Seq range = [%d..%d], want [%d..%d]", recs[0].Seq, recs[len(recs)-1].Seq, m.resetBase+1, m.expectedRequests)
 	}
 	if m.lastValidSeq > 0 {
 		target := m.lastValidSeq
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Millisecond)
 		defer cancel()
-		rec, err := m.srv.WaitFor(ctx, func(r tacacstest.Record) bool {
+		rec, err := m.srv.WaitForRequest(ctx, func(r tacacstest.RecordedRequest) bool {
 			return r.Seq == target
 		})
 		if err != nil || rec.Seq != target {
-			rt.Fatalf("WaitFor(Seq=%d) = (%+v, %v)", target, rec, err)
+			rt.Fatalf("WaitForRequest(Seq=%d) = (%+v, %v)", target, rec, err)
 		}
 	}
 }

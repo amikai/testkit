@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"net/netip"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/amikai/testkit/internal/tlstest"
@@ -17,10 +16,8 @@ import (
 const chapMinDataLen = 1 + 16 // 1-byte PPP ID + 16-byte MD5 response (challenge may be 0+ bytes)
 
 type userRecord struct {
-	Password     string
-	PrivLevel    uint8
-	HasPrivLevel bool
-	AuthorArgs   []string
+	Password   string
+	AuthorArgs []string
 }
 
 func cloneUserRecord(u userRecord) userRecord {
@@ -68,8 +65,8 @@ const (
 	actionRaw
 )
 
-// Exchange describes a received TACACS+ packet and its mutable reply plan
-// passed to the hook registered with [Server.SetOnPacket].
+// Exchange describes a received TACACS+ request and its mutable reply plan
+// passed to the hook registered with [Server.SetOnRequest].
 //
 // Hooks must not block, must not call [Server.Close], and must not retain
 // [*Exchange] after returning.
@@ -85,13 +82,12 @@ type Exchange struct {
 	AcctRequest    *AcctRequest
 	User           string
 	Authenticated  bool
-	TLS            bool
-	TLSState       *tls.ConnectionState // non-nil on TLS connections
+	TLS            *tls.ConnectionState // non-nil on TLS connections
 
-	ResponseHeader  Header
-	ResponseSecret  string
-	ProcessingDelay time.Duration
-	CloseConn       bool
+	ResponseHeader Header
+	ResponseSecret string
+	Delay          time.Duration
+	CloseConn      bool
 
 	action     exchangeAction
 	authenResp *AuthenReply
@@ -255,9 +251,9 @@ func (e *Exchange) SendRaw(b []byte) {
 	e.rawResp = bytes.Clone(b)
 }
 
-// Record is an immutable snapshot of a processed packet returned by
-// [Server.Records] and [Server.WaitFor].
-type Record struct {
+// RecordedRequest is an immutable snapshot of a processed TACACS+ request
+// returned by [Server.Requests] and [Server.WaitForRequest].
+type RecordedRequest struct {
 	Seq           int
 	RemoteAddr    netip.AddrPort
 	TLS           *tls.ConnectionState // non-nil on TLS connections
@@ -273,7 +269,7 @@ type Record struct {
 	Status        uint8
 }
 
-func cloneRecord(r Record) Record {
+func cloneRecordedRequest(r RecordedRequest) RecordedRequest {
 	r.TLS = tlstest.CloneConnectionState(r.TLS)
 	r.Args = slices.Clone(r.Args)
 	return r
@@ -287,12 +283,12 @@ type coreConfig struct {
 	enablePassword     string
 	hasEnablePassword  bool
 	delay              time.Duration
-	onPacket           func(*Exchange)
+	onRequest          func(*Exchange)
 }
 
 type packetPlan struct {
 	exchange *Exchange
-	record   Record
+	request  RecordedRequest
 	err      error
 	sess     *sessionState
 }
@@ -312,25 +308,12 @@ func constantTimeEqualString(a, b string) bool {
 	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
 }
 
-func hasPrivLvlArg(args []string) bool {
-	for _, a := range args {
-		if strings.HasPrefix(a, "priv-lvl=") || strings.HasPrefix(a, "priv-lvl*") {
-			return true
-		}
-	}
-	return false
-}
-
 func (c *coreConfig) defaultAuthorArgs(username string) ([]string, bool) {
 	u, ok := c.users[username]
 	if !ok {
 		return nil, false
 	}
-	args := slices.Clone(u.AuthorArgs)
-	if u.HasPrivLevel && !hasPrivLvlArg(args) {
-		args = append(args, fmt.Sprintf("priv-lvl=%d", u.PrivLevel))
-	}
-	return args, true
+	return slices.Clone(u.AuthorArgs), true
 }
 
 func (c *coreConfig) processPacket(
@@ -341,25 +324,25 @@ func (c *coreConfig) processPacket(
 	wireRaw, bodyRaw []byte,
 	isTLS bool,
 ) packetPlan {
-	rec := Record{
+	rec := RecordedRequest{
 		Seq:        seq,
 		RemoteAddr: remote,
 		Header:     hdr,
 	}
 
 	if hdr.Major() != MajorVersion {
-		return packetPlan{record: rec, err: fmt.Errorf("%w: got %d", ErrBadVersion, hdr.Major())}
+		return packetPlan{request: rec, err: fmt.Errorf("%w: got %d", ErrBadVersion, hdr.Major())}
 	}
 	switch hdr.Type {
 	case TypeAuthentication, TypeAuthorization, TypeAccounting:
 	default:
-		return packetPlan{record: rec, err: fmt.Errorf("%w: %s", ErrBadPacketType, hdr.Type)}
+		return packetPlan{request: rec, err: fmt.Errorf("%w: %s", ErrBadPacketType, hdr.Type)}
 	}
 
 	// Client sequence numbers must be odd (1, 3, 5, ...). Reject >= 254 so
 	// reply seq_no = req.SeqNo + 1 never wraps uint8.
 	if hdr.SeqNo == 0 || hdr.SeqNo%2 == 0 || hdr.SeqNo >= 254 {
-		return packetPlan{record: rec, err: fmt.Errorf("%w: %d", ErrBadSequence, hdr.SeqNo)}
+		return packetPlan{request: rec, err: fmt.Errorf("%w: %d", ErrBadSequence, hdr.SeqNo)}
 	}
 
 	allowUnenc := isTLS || c.allowUnencrypted
@@ -391,13 +374,12 @@ func (c *coreConfig) processPacket(
 			Header:         hdr,
 			BodyRaw:        bytes.Clone(bodyRaw),
 			WireRaw:        bytes.Clone(wireRaw),
-			TLS:            true,
 			ResponseHeader: respHdr,
 			ResponseSecret: c.secret,
 			CloseConn:      true,
 		}
 		setProtocolError(ex, hdr.Type, ErrUnencryptedRequired.Error())
-		return packetPlan{exchange: ex, record: rec, err: ErrUnencryptedRequired}
+		return packetPlan{exchange: ex, request: rec, err: ErrUnencryptedRequired}
 	}
 
 	if hdr.Flags&FlagUnencrypted != 0 && !allowUnenc {
@@ -409,19 +391,18 @@ func (c *coreConfig) processPacket(
 			Header:         hdr,
 			BodyRaw:        bytes.Clone(bodyRaw),
 			WireRaw:        bytes.Clone(wireRaw),
-			TLS:            isTLS,
 			ResponseHeader: respHdr,
 			ResponseSecret: c.secret,
 			CloseConn:      true,
 		}
 		setProtocolError(ex, hdr.Type, ErrUnencryptedDisallowed.Error())
-		return packetPlan{exchange: ex, record: rec, err: ErrUnencryptedDisallowed}
+		return packetPlan{exchange: ex, request: rec, err: ErrUnencryptedDisallowed}
 	}
 
 	sess, exists := conn.sessions[hdr.SessionID]
 	if hdr.SeqNo == 1 {
 		if exists {
-			return packetPlan{record: rec, err: fmt.Errorf("%w: duplicate session start %d", ErrBadSequence, hdr.SessionID)}
+			return packetPlan{request: rec, err: fmt.Errorf("%w: duplicate session start %d", ErrBadSequence, hdr.SessionID)}
 		}
 		sess = &sessionState{
 			typ:           hdr.Type,
@@ -431,13 +412,13 @@ func (c *coreConfig) processPacket(
 		}
 	} else {
 		if !exists {
-			return packetPlan{record: rec, err: fmt.Errorf("%w: session %d seq %d", ErrSessionNotFound, hdr.SessionID, hdr.SeqNo)}
+			return packetPlan{request: rec, err: fmt.Errorf("%w: session %d seq %d", ErrSessionNotFound, hdr.SessionID, hdr.SeqNo)}
 		}
 		// Work on a copy so hook Drop rolls back all tentative session mutations.
 		cp := *sess
 		sess = &cp
 		if sess.typ != hdr.Type || hdr.SeqNo != sess.nextClientSeq {
-			return packetPlan{record: rec, err: fmt.Errorf("%w: got %d want %d", ErrBadSequence, hdr.SeqNo, sess.nextClientSeq)}
+			return packetPlan{request: rec, err: fmt.Errorf("%w: got %d want %d", ErrBadSequence, hdr.SeqNo, sess.nextClientSeq)}
 		}
 		if c.allowSingleConnect && hdr.Flags&FlagSingleConnect != 0 {
 			sess.singleConnect = true
@@ -450,7 +431,6 @@ func (c *coreConfig) processPacket(
 		Header:         hdr,
 		BodyRaw:        bytes.Clone(bodyRaw),
 		WireRaw:        bytes.Clone(wireRaw),
-		TLS:            isTLS,
 		ResponseHeader: respHdr,
 		ResponseSecret: c.secret,
 		action:         actionReply,
@@ -461,7 +441,7 @@ func (c *coreConfig) processPacket(
 		if hdr.SeqNo == 1 {
 			start, err := DecodeAuthenStart(bodyRaw)
 			if err != nil {
-				return packetPlan{record: rec, err: err}
+				return packetPlan{request: rec, err: err}
 			}
 			ex.AuthenStart = &start
 			ex.User = start.User
@@ -481,7 +461,7 @@ func (c *coreConfig) processPacket(
 		} else {
 			cont, err := DecodeAuthenContinue(bodyRaw)
 			if err != nil {
-				return packetPlan{record: rec, err: err}
+				return packetPlan{request: rec, err: err}
 			}
 			ex.AuthenContinue = &cont
 			ex.User = sess.user
@@ -497,11 +477,11 @@ func (c *coreConfig) processPacket(
 
 	case TypeAuthorization:
 		if hdr.SeqNo != 1 {
-			return packetPlan{record: rec, err: fmt.Errorf("%w: authorization expects seq 1, got %d", ErrBadSequence, hdr.SeqNo)}
+			return packetPlan{request: rec, err: fmt.Errorf("%w: authorization expects seq 1, got %d", ErrBadSequence, hdr.SeqNo)}
 		}
 		req, err := DecodeAuthorRequest(bodyRaw)
 		if err != nil {
-			return packetPlan{record: rec, err: err}
+			return packetPlan{request: rec, err: err}
 		}
 		ex.AuthorRequest = &req
 		ex.User = req.User
@@ -528,11 +508,11 @@ func (c *coreConfig) processPacket(
 
 	case TypeAccounting:
 		if hdr.SeqNo != 1 {
-			return packetPlan{record: rec, err: fmt.Errorf("%w: accounting expects seq 1, got %d", ErrBadSequence, hdr.SeqNo)}
+			return packetPlan{request: rec, err: fmt.Errorf("%w: accounting expects seq 1, got %d", ErrBadSequence, hdr.SeqNo)}
 		}
 		req, err := DecodeAcctRequest(bodyRaw)
 		if err != nil {
-			return packetPlan{record: rec, err: err}
+			return packetPlan{request: rec, err: err}
 		}
 		ex.AcctRequest = &req
 		ex.User = req.User
@@ -566,7 +546,7 @@ func (c *coreConfig) processPacket(
 
 	return packetPlan{
 		exchange: ex,
-		record:   rec,
+		request:  rec,
 		sess:     sess,
 	}
 }
@@ -675,11 +655,11 @@ func (c *coreConfig) handleAuthenContinue(ex *Exchange, sess *sessionState, cont
 }
 
 // commitPlan applies the final (possibly hook-modified) Exchange back to conn
-// and returns the encoded wire frame (nil if dropped), updated Record, and
-// whether the connection should be closed.
-func (c *coreConfig) commitPlan(conn *connState, plan packetPlan, defaultClose bool) ([]byte, Record, bool, error) {
+// and returns the encoded wire frame (nil if dropped), updated RecordedRequest,
+// and whether the connection should be closed.
+func (c *coreConfig) commitPlan(conn *connState, plan packetPlan, defaultClose bool) ([]byte, RecordedRequest, bool, error) {
 	ex := plan.exchange
-	rec := plan.record
+	rec := plan.request
 	if ex == nil {
 		return nil, rec, true, plan.err
 	}

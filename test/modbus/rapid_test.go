@@ -437,8 +437,8 @@ func (m *modbusStateMachine) MutateServerData(rt *rapid.T) {
 		m.srv.Unit(unitID).Clear()
 		m.unitShadowForWrite(unitID).clear()
 
-	default: // Server.ClearData()
-		m.srv.ClearData()
+	default: // Server.Clear()
+		m.srv.Clear()
 		m.defaultTbl.clear()
 		clear(m.unitTbls)
 	}

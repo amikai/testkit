@@ -120,8 +120,7 @@ type Exchange struct {
 
 	Helo     string               // accepted EHLO/HELO argument
 	AuthUser string               // authenticated user, if any
-	TLS      bool                 // connection is TLS-protected
-	TLSState *tls.ConnectionState // TLS connection state when TLS is true; nil on plaintext
+	TLS      *tls.ConnectionState // TLS connection state; nil on plaintext
 	From     string               // reverse-path of the open transaction
 	To       []string             // recipients accepted so far
 

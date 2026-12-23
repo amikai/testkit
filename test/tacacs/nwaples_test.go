@@ -34,10 +34,7 @@ func TestNwaplesClientInteropMuxAndSingleConn(t *testing.T) {
 
 	const secret = "testing123"
 	srv := tacacstest.NewTestServer(t, secret)
-	srv.SetUser("alice", "s3cr3t",
-		tacacstest.WithAuthorArgs("service=shell", "cmd=show"),
-		tacacstest.WithPrivLevel(15),
-	)
+	srv.SetUser("alice", "s3cr3t", "service=shell", "cmd=show", "priv-lvl=15")
 	srv.SetEnablePassword("enablepw")
 
 	for _, tc := range []struct {
@@ -221,7 +218,7 @@ func TestNwaplesClientRejectedOverTLS13WithoutUnencryptedFlag(t *testing.T) {
 	t.Parallel()
 
 	srv := tacacstest.NewTestTLSServer(t)
-	srv.SetUser("bob", "pw", tacacstest.WithAuthorArgs("service=shell"))
+	srv.SetUser("bob", "pw", "service=shell")
 
 	dialer := &tls.Dialer{
 		Config: srv.ClientTLSConfig(),
@@ -252,7 +249,7 @@ func TestNwaplesClientRejectedOverTLS13WithoutUnencryptedFlag(t *testing.T) {
 	})
 	require.EqualError(t, err, "bad secret or packet")
 
-	rec, waitErr := srv.WaitFor(ctx, func(r tacacstest.Record) bool {
+	rec, waitErr := srv.WaitForRequest(ctx, func(r tacacstest.RecordedRequest) bool {
 		return r.Header.Type == tacacstest.TypeAuthentication
 	})
 	require.NoError(t, waitErr)
