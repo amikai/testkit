@@ -174,4 +174,4 @@ synctest.Test(t, func(t *testing.T) {
 
 ## Bugs found
 
-Upstream bugs uncovered while testing third-party clients against `testkit` are tracked in [`BUGS_FOUND.txt`](./BUGS_FOUND.txt).
+Upstream bugs in third-party clients, either caught while testing against `testkit` or found during client audits and covered with `testkit` regression tests, are tracked in [`BUGS_FOUND.txt`](./BUGS_FOUND.txt).
