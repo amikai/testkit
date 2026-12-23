@@ -152,83 +152,60 @@ func TestConstructorsTLSCloningAndIdleTransportCleanup(t *testing.T) {
 
 	httpSrv := NewServer(t)
 	if !strings.HasPrefix(httpSrv.URL, "http://") || httpSrv.Addr == "" {
-		httpSrv.Close()
 		t.Fatalf("NewServer URL=%q Addr=%q", httpSrv.URL, httpSrv.Addr)
 	}
 	if httpSrv.Certificate() != nil || httpSrv.ClientTLSConfig() != nil {
-		httpSrv.Close()
 		t.Fatal("plaintext HTTP server must return nil Certificate and ClientTLSConfig")
 	}
 	httpCli := httpSrv.Client()
-	resp, err := httpCli.Get(httpSrv.URL + "/restconf/yang-library-version")
-	if err != nil {
-		httpSrv.Close()
-		t.Fatal(err)
-	}
-	_, _ = io.Copy(io.Discard, resp.Body)
-	resp.Body.Close()
-	if resp.StatusCode != 200 {
-		httpSrv.Close()
-		t.Fatalf("NewServer GET status = %d, want 200", resp.StatusCode)
+	for _, path := range []string{"/restconf/yang-library-version", "/restconf/data"} {
+		resp, err := httpCli.Get(httpSrv.URL + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != 200 {
+			t.Fatalf("NewServer GET %s status = %d, want 200", path, resp.StatusCode)
+		}
 	}
 	httpSrv.Close()
 	httpSrv.Close()
 	_ = httpSrv.Client()
 
-	testHTTPSrv := NewServer(t)
-	if testHTTPSrv.Certificate() != nil || testHTTPSrv.ClientTLSConfig() != nil {
-		t.Fatal("NewServer must return nil Certificate and ClientTLSConfig")
-	}
-	resp, err = testHTTPSrv.Client().Get(testHTTPSrv.URL + "/restconf/data")
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, _ = io.Copy(io.Discard, resp.Body)
-	resp.Body.Close()
-	if resp.StatusCode != 200 {
-		t.Fatalf("NewServer GET status = %d, want 200", resp.StatusCode)
-	}
-
 	tlsSrv := NewTLSServer(t)
 	if !strings.HasPrefix(tlsSrv.URL, "https://") || tlsSrv.Addr == "" {
-		tlsSrv.Close()
 		t.Fatalf("NewTLSServer URL=%q Addr=%q", tlsSrv.URL, tlsSrv.Addr)
 	}
 	cert1 := tlsSrv.Certificate()
 	if cert1 == nil || len(cert1.Raw) == 0 {
-		tlsSrv.Close()
 		t.Fatal("NewTLSServer returned nil or empty Certificate")
 	}
 	origFirstByte := cert1.Raw[0]
 	cert1.Raw[0] ^= 0xff
 	cert2 := tlsSrv.Certificate()
 	if cert2 == nil || cert2.Raw[0] != origFirstByte || bytes.Equal(cert1.Raw, cert2.Raw) {
-		tlsSrv.Close()
 		t.Fatal("Certificate() returned aliased DER slice")
 	}
 
 	cfg1 := tlsSrv.ClientTLSConfig()
 	cfg2 := tlsSrv.ClientTLSConfig()
 	if cfg1 == nil || cfg2 == nil || cfg1 == cfg2 || cfg1.RootCAs == cfg2.RootCAs {
-		tlsSrv.Close()
 		t.Fatal("ClientTLSConfig() did not return fresh defensive copies")
 	}
 	cfg1.ServerName = "mutated.invalid"
 	if tlsSrv.ClientTLSConfig().ServerName != "localhost" {
-		tlsSrv.Close()
 		t.Fatalf("ClientTLSConfig() ServerName mutated to %q", tlsSrv.ClientTLSConfig().ServerName)
 	}
 
 	tlsCli := tlsSrv.Client()
-	resp, err = tlsCli.Get(tlsSrv.URL + "/restconf/yang-library-version")
+	resp, err := tlsCli.Get(tlsSrv.URL + "/restconf/yang-library-version")
 	if err != nil {
-		tlsSrv.Close()
 		t.Fatal(err)
 	}
 	_, _ = io.Copy(io.Discard, resp.Body)
 	resp.Body.Close()
 	if resp.StatusCode != 200 {
-		tlsSrv.Close()
 		t.Fatalf("NewTLSServer GET status = %d, want 200", resp.StatusCode)
 	}
 	tlsSrv.Close()

@@ -48,14 +48,10 @@ func TestSMTPMTLSCertPoolIssueClientCertAndSTARTTLS(t *testing.T) {
 		t.Fatal("plaintext SMTP server must return nil CertPool")
 	}
 
-	standalone := smtptest.NewMTLSServer(t)
-	if standalone.CertPool() == nil {
-		standalone.Close()
+	srv := smtptest.NewMTLSServer(t)
+	if srv.CertPool() == nil {
 		t.Fatal("NewMTLSServer CertPool() returned nil")
 	}
-	standalone.Close()
-
-	srv := smtptest.NewMTLSServer(t)
 	var seenCNs []string
 	var mu sync.Mutex
 	srv.SetOnExchange(func(ex *smtptest.Exchange) {

@@ -51,14 +51,10 @@ func TestRESTCONFMTLSClientCertAuthSSEAndTLSRecording(t *testing.T) {
 	if NewServer(t).CertPool() != nil {
 		t.Fatal("plaintext HTTP server must return nil CertPool")
 	}
-	standalone := NewMTLSServer(t)
-	if standalone.CertPool() == nil {
-		standalone.Close()
+	srv := NewMTLSServer(t)
+	if srv.CertPool() == nil {
 		t.Fatal("NewMTLSServer CertPool() returned nil")
 	}
-	standalone.Close()
-
-	srv := NewMTLSServer(t)
 	srv.SetResource("ietf-system:system", []byte(`{"hostname":"mtls-core"}`))
 	srv.SetClientCertUser("alice")
 

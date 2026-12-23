@@ -48,14 +48,10 @@ func TestSyslogMTLSConstructorsOnMessageIsolationAndRejections(t *testing.T) {
 		t.Fatal("UDP syslog server must return nil CertPool")
 	}
 
-	standalone := NewMTLSServer(t)
-	if standalone.CertPool() == nil {
-		standalone.Close()
+	srv := NewMTLSServer(t)
+	if srv.CertPool() == nil {
 		t.Fatal("NewMTLSServer CertPool() returned nil")
 	}
-	standalone.Close()
-
-	srv := NewMTLSServer(t)
 
 	noCertCfg := srv.ClientTLSConfig()
 	noCertCfg.Certificates = nil

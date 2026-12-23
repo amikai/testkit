@@ -42,14 +42,10 @@ func assertTACACSMTLSRejected(t *testing.T, addr string, cfg *tls.Config) {
 func TestTACACSMTLSAndTLSConnectionStateRecording(t *testing.T) {
 	t.Parallel()
 
-	standalone := tacacstest.NewMTLSServer(t)
-	if standalone.CertPool() == nil {
-		standalone.Close()
+	srv := tacacstest.NewMTLSServer(t)
+	if srv.CertPool() == nil {
 		t.Fatal("NewMTLSServer CertPool() returned nil")
 	}
-	standalone.Close()
-
-	srv := tacacstest.NewMTLSServer(t)
 	srv.SetUser("alice", "pw", "priv-lvl=15")
 
 	var hookMu sync.Mutex

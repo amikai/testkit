@@ -41,12 +41,7 @@ func Example() {
 }
 
 func ExampleNewUnstartedServer_tls() {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		panic(err)
-	}
 	srv := syslogtest.NewUnstartedServer()
-	srv.Listener = ln
 	srv.TLS = &tls.Config{}
 	srv.Start()
 	defer srv.Close()
