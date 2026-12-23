@@ -663,7 +663,7 @@ func TestOnRequestPanicGoexitAndLifecycleGuards(t *testing.T) {
 		s.Close()
 		s.Start()
 	})
-	assertPanics("waitfor_nil", func() {
+	assertPanics("waitforrequest_nil", func() {
 		s := tacacstest.NewUnstartedServer()
 		_, _ = s.WaitForRequest(context.Background(), nil)
 	})
