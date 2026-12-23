@@ -4,8 +4,9 @@
 // Use [NewTestServer], [NewTestSTARTTLSServer], [NewTestTLSServer], or
 // [NewTestMTLSServer] in tests, [NewServer], [NewSTARTTLSServer],
 // [NewTLSServer], or [NewMTLSServer] without a [testing.TB], and
-// [NewUnstartedServer] to configure fields before [Server.Start] or
-// [Server.StartTLS].
+// [NewUnstartedServer] to configure [Server.Listener], [Server.TLS],
+// [Server.Hostname], [Server.MaxMessageSize], or [Server.RequireTLS] before
+// [Server.Start] or [Server.StartTLS].
 //
 // # Scope
 //

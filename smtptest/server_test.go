@@ -886,6 +886,17 @@ func TestHookReplyBoundariesGenericTextAndExchangeTLS(t *testing.T) {
 		w.cmd("EHLO secure.test", 250)
 		w.cmd("MAIL FROM:<a@example.com>", 250)
 		w.cmd("QUIT", 221)
+
+		// Pre-Start SetRequireTLS(false) must override RequireTLS = true.
+		srv2 := smtptest.NewUnstartedServer()
+		srv2.RequireTLS = true
+		srv2.SetRequireTLS(false)
+		srv2.Start()
+		t.Cleanup(srv2.Close)
+
+		w2 := greet(t, srv2)
+		w2.cmd("MAIL FROM:<a@example.com>", 250)
+		w2.cmd("QUIT", 221)
 	})
 }
 
