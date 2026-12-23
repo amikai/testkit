@@ -1,0 +1,3 @@
+# date      status                       repo                   issue                                               summary
+2026-12-23  found@b06d271/fixed@e6d8fed  nemith/netconf         https://github.com/nemith/netconf/issues/175        rpc.KillSession marshals <Operation> instead of <kill-session>
+2026-12-23  found@3f06843                netascode/go-restconf  https://github.com/netascode/go-restconf/issues/32  NewClient ignores insecure=false and hardcodes InsecureSkipVerify: true
