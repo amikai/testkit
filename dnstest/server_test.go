@@ -21,7 +21,7 @@ import (
 )
 
 func TestServerDualUDPAndTCPWithStdlibResolver(t *testing.T) {
-	srv := NewTestServer(t)
+	srv := NewServer(t)
 	srv.AddRecord(RecordA("web.example.com", "192.0.2.10", 60))
 	srv.AddRecord(RecordAAAA("web.example.com", "2001:db8::10", 60))
 	srv.AddRecord(RecordCNAME("www.example.com", "web.example.com", 60))
@@ -80,7 +80,7 @@ func TestServerDualUDPAndTCPWithStdlibResolver(t *testing.T) {
 }
 
 func TestServerDoTLifecycle(t *testing.T) {
-	srv := NewTestTLSServer(t)
+	srv := NewTLSServer(t)
 	srv.AddRecord(RecordA("secure.example.com", "192.0.2.99", 60))
 
 	conn, err := tls.Dial("tcp", srv.Addr, srv.ClientTLSConfig())
@@ -182,7 +182,7 @@ func TestSynctestVirtualDelayAndCloseCancellation(t *testing.T) {
 }
 
 func TestConstructorsZoneMutationsAndWaitForQuery(t *testing.T) {
-	sDual := NewServer()
+	sDual := NewServer(t)
 	if sDual.Addr == "" || sDual.Certificate() != nil || sDual.ClientTLSConfig() != nil {
 		sDual.Close()
 		t.Fatalf("NewServer plaintext TLS accessors should be nil: addr=%q", sDual.Addr)
@@ -190,19 +190,19 @@ func TestConstructorsZoneMutationsAndWaitForQuery(t *testing.T) {
 	sDual.Close()
 	sDual.Close()
 
-	sUDP := NewUDPServer()
+	sUDP := NewUDPServer(t)
 	sUDP.Close()
-	_ = NewTestUDPServer(t)
+	_ = NewUDPServer(t)
 
-	sTCP := NewTCPServer()
+	sTCP := NewTCPServer(t)
 	sTCP.Close()
-	tcpTestSrv := NewTestTCPServer(t)
+	tcpTestSrv := NewTCPServer(t)
 	tcpTestSrv.SetRecords("api.example.com", RecordA("api.example.com", "192.0.2.1", 60))
 	tcpTestSrv.SetRecords("api.example.com", RecordA("api.example.com", "192.0.2.2", 60))
 	tcpTestSrv.DeleteRecords("api.example.com")
 	tcpTestSrv.SetRecords("api.example.com")
 
-	sTLS := NewTLSServer()
+	sTLS := NewTLSServer(t)
 	if sTLS.Certificate() == nil || sTLS.ClientTLSConfig() == nil {
 		sTLS.Close()
 		t.Fatal("NewTLSServer missing Certificate or ClientTLSConfig")
@@ -426,14 +426,14 @@ func (b *dnsSyncBuf) String() string {
 
 func TestServerResolverModesTLSAndStandaloneHookGuards(t *testing.T) {
 	t.Run("tcp_only_and_dot_resolver_and_session_tickets_disabled", func(t *testing.T) {
-		tcpSrv := NewTestTCPServer(t)
+		tcpSrv := NewTCPServer(t)
 		tcpSrv.AddRecord(RecordA("tcp.only.test", "192.0.2.88", 60))
 		addrs, err := tcpSrv.Resolver().LookupHost(t.Context(), "tcp.only.test")
 		if err != nil || len(addrs) != 1 || addrs[0] != "192.0.2.88" {
 			t.Fatalf("TCP-only Resolver().LookupHost = (%v, %v)", addrs, err)
 		}
 
-		dotSrv := NewTestTLSServer(t)
+		dotSrv := NewTLSServer(t)
 		dotSrv.AddRecord(RecordA("dot.only.test", "192.0.2.77", 60))
 		addrs, err = dotSrv.Resolver().LookupHost(t.Context(), "dot.only.test")
 		if err != nil || len(addrs) != 1 || addrs[0] != "192.0.2.77" {

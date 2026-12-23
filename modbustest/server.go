@@ -101,8 +101,7 @@ func (u Unit) Clear() {
 
 // Server is an in-process Modbus TCP and Modbus/TCP Security (MBAPS) server.
 //
-// [NewServer], [NewTestServer], [NewTLSServer], [NewTestTLSServer],
-// [NewMTLSServer], [NewTestMTLSServer], and [Server.Start] with a nil
+// [NewServer], [NewTLSServer], [NewMTLSServer], and [Server.Start] with a nil
 // [Server.Listener] bind real OS sockets and must not be used inside a
 // [testing/synctest] bubble. See the package documentation for use inside a
 // bubble.
@@ -161,16 +160,9 @@ type Server struct {
 	reqCount atomic.Int64
 }
 
-// NewServer starts and returns a plain-TCP Modbus [Server] bound to loopback.
-func NewServer() *Server {
-	s := NewUnstartedServer()
-	s.Start()
-	return s
-}
-
-// NewTestServer starts a plain-TCP Modbus [Server] bound to t and registers
+// NewServer starts a plain-TCP Modbus [Server] bound to t and registers
 // [Server.Close] with t.Cleanup.
-func NewTestServer(t testing.TB) *Server {
+func NewServer(t testing.TB) *Server {
 	t.Helper()
 	s := NewUnstartedServer()
 	s.t = t
@@ -179,18 +171,9 @@ func NewTestServer(t testing.TB) *Server {
 	return s
 }
 
-// NewTLSServer starts and returns a Modbus/TCP Security (MBAPS) TLS [Server]
-// with an ephemeral self-signed loopback certificate.
-func NewTLSServer() *Server {
-	s := NewUnstartedServer()
-	s.TLS = &tls.Config{MinVersion: tls.VersionTLS12}
-	s.Start()
-	return s
-}
-
-// NewTestTLSServer starts a Modbus/TCP Security (MBAPS) TLS [Server] bound to t
+// NewTLSServer starts a Modbus/TCP Security (MBAPS) TLS [Server] bound to t
 // and registers [Server.Close] with t.Cleanup.
-func NewTestTLSServer(t testing.TB) *Server {
+func NewTLSServer(t testing.TB) *Server {
 	t.Helper()
 	s := NewUnstartedServer()
 	s.TLS = &tls.Config{MinVersion: tls.VersionTLS12}
@@ -200,22 +183,9 @@ func NewTestTLSServer(t testing.TB) *Server {
 	return s
 }
 
-// NewMTLSServer starts and returns a mutual-TLS Modbus/TCP Security (MBAPS)
-// [Server] requiring and verifying client certificates against an ephemeral
-// generated client CA.
-func NewMTLSServer() *Server {
-	s := NewUnstartedServer()
-	s.TLS = &tls.Config{
-		MinVersion: tls.VersionTLS12,
-		ClientAuth: tls.RequireAndVerifyClientCert,
-	}
-	s.Start()
-	return s
-}
-
-// NewTestMTLSServer starts a mutual-TLS Modbus/TCP Security (MBAPS) [Server]
+// NewMTLSServer starts a mutual-TLS Modbus/TCP Security (MBAPS) [Server]
 // bound to t requiring and verifying client certificates.
-func NewTestMTLSServer(t testing.TB) *Server {
+func NewMTLSServer(t testing.TB) *Server {
 	t.Helper()
 	s := NewUnstartedServer()
 	s.TLS = &tls.Config{

@@ -120,7 +120,7 @@ func startMemServer(t *testing.T, secret string) (*Server, *wiretest.PacketConn)
 
 func TestEndToEndPAPReplyAttributesProxyStateAndUserMutations(t *testing.T) {
 	const secret = "testing123"
-	srv := NewTestServer(t, secret)
+	srv := NewServer(t, secret)
 
 	replyBuf := []byte("admins")
 	srv.SetUser("alice", "s3cr3t",
@@ -191,7 +191,7 @@ func TestEndToEndPAPReplyAttributesProxyStateAndUserMutations(t *testing.T) {
 
 func TestEndToEndCHAPAndMSCHAPv2(t *testing.T) {
 	const secret = "radius-secret"
-	srv := NewTestServer(t, secret)
+	srv := NewServer(t, secret)
 	srv.SetUser("User", "clientPass", StringAttr(AttrReplyMessage, "authed"))
 
 	reqAuth := [16]byte{9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 1, 2, 3, 4, 5, 6}
@@ -261,7 +261,7 @@ func TestEndToEndCHAPAndMSCHAPv2(t *testing.T) {
 
 func TestAccountingAndRequireMessageAuthenticator(t *testing.T) {
 	const secret = "blast-secret"
-	srv := NewTestServer(t, secret)
+	srv := NewServer(t, secret)
 	srv.SetUser("alice", "pw")
 	srv.SetRequireMessageAuthenticator(true)
 
@@ -337,7 +337,7 @@ func TestAccountingAndRequireMessageAuthenticator(t *testing.T) {
 
 func TestOnPacketOverridesAndFaultInjection(t *testing.T) {
 	const secret = "hook-secret"
-	srv := NewTestServer(t, secret)
+	srv := NewServer(t, secret)
 	reqAuth := [16]byte{0xde, 0xad, 0xbe, 0xef, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}
 
 	srv.SetOnPacket(func(ex *Exchange) {
@@ -520,7 +520,7 @@ func TestOnPacketPanicAndGoexitRecovery(t *testing.T) {
 }
 
 func TestMalformedAndUnsupportedPacketsDiscardedAndCounted(t *testing.T) {
-	srv := NewTestServer(t, "secret")
+	srv := NewServer(t, "secret")
 
 	var (
 		mu      sync.Mutex
@@ -723,7 +723,7 @@ func TestSynctestWireFaultRetry(t *testing.T) {
 }
 
 func TestLifecycleAndEdgeCases(t *testing.T) {
-	srv := NewServer("secret")
+	srv := NewServer(t, "secret")
 	if srv.Addr == "" {
 		t.Fatal("Addr empty after Start")
 	}
@@ -749,10 +749,9 @@ func TestLifecycleAndEdgeCases(t *testing.T) {
 		})
 	}
 
-	assertPanics("empty_secret", func() { NewServer("") })
+	assertPanics("empty_secret", func() { NewServer(t, "") })
 	assertPanics("double_start", func() {
-		s := NewServer("secret")
-		defer s.Close()
+		s := NewServer(t, "secret")
 		s.Start()
 	})
 	assertPanics("start_after_close", func() {
@@ -810,7 +809,7 @@ func TestLifecycleAndEdgeCases(t *testing.T) {
 
 func TestConcurrentRequestsAndRequestRawIsolation(t *testing.T) {
 	const secret = "concurrent-secret"
-	srv := NewTestServer(t, secret)
+	srv := NewServer(t, secret)
 	srv.SetUser("alice", "pw")
 
 	var mismatches atomic.Int32
@@ -855,7 +854,7 @@ func TestNoGoroutineLeak(t *testing.T) {
 
 	reqAuth := [16]byte{3, 1, 4}
 	for range 5 {
-		srv := NewServer("secret")
+		srv := NewServer(t, "secret")
 		_ = exchangeUDP(t, srv.Addr, buildPAPWire(t, 1, reqAuth, "secret", "u", "p"))
 		srv.Close()
 	}
@@ -1418,7 +1417,7 @@ func TestRequestsResetAndWaitForRequest(t *testing.T) {
 		}
 
 		// Plaintext TCP server records Network="tcp".
-		tcpSrv := NewTestTCPServer(t, secret)
+		tcpSrv := NewTCPServer(t, secret)
 		tcpSrv.SetUser("bob", "pw2")
 		tcpConn, err := tcpSrv.Dial(t.Context())
 		if err != nil {

@@ -12,7 +12,8 @@ import (
 )
 
 func Example() {
-	srv := ntptest.NewServer()
+	srv := ntptest.NewUnstartedServer()
+	srv.Start()
 	defer srv.Close()
 
 	srv.SetOffset(5 * time.Second)
@@ -60,7 +61,8 @@ func Example() {
 }
 
 func ExampleServer_SetOnPacket() {
-	srv := ntptest.NewServer()
+	srv := ntptest.NewUnstartedServer()
+	srv.Start()
 	defer srv.Close()
 
 	srv.SetOnPacket(func(ex *ntptest.Exchange) {
@@ -137,7 +139,8 @@ func ExampleServer_SetOnPacket() {
 }
 
 func ExampleServer_WaitForRequest() {
-	srv := ntptest.NewServer()
+	srv := ntptest.NewUnstartedServer()
+	srv.Start()
 	defer srv.Close()
 
 	conn, err := net.DialTimeout("udp", srv.Addr, time.Second)

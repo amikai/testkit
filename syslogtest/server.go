@@ -21,9 +21,8 @@ import (
 // (RFC 5426), TCP (RFC 6587), TLS over TCP (RFC 5425), and injected
 // [net.PacketConn] or [net.Listener] endpoints.
 //
-// [NewUDPServer], [NewTCPServer], [NewTLSServer], [NewMTLSServer],
-// [NewTestUDPServer], [NewTestTCPServer], [NewTestTLSServer],
-// [NewTestMTLSServer], and [Server.Start] with no injected endpoint bind real
+// [NewUDPServer], [NewTCPServer], [NewTLSServer], [NewMTLSServer], and
+// [Server.Start] with no injected endpoint bind real
 // OS sockets and must not be used inside a [testing/synctest] bubble. See the
 // package documentation for use inside a bubble.
 type Server struct {
@@ -72,20 +71,12 @@ type Server struct {
 	notify chan struct{}
 }
 
-// NewUDPServer starts and returns a [Server] bound to a loopback UDP port.
-// Do not call inside a [testing/synctest] bubble.
-func NewUDPServer() *Server {
-	s := NewUnstartedServer()
-	s.Start()
-	return s
-}
-
-// NewTestUDPServer starts a loopback UDP [Server] bound to t, registers
+// NewUDPServer starts a loopback UDP [Server] bound to t, registers
 // [Server.Close] with t.Cleanup, reports unexpected errors and panics in the
 // hook set by [Server.SetOnMessage] via t.Errorf, and logs connection and
 // framing diagnostics via t.Logf. Do not call inside a [testing/synctest]
 // bubble.
-func NewTestUDPServer(t testing.TB) *Server {
+func NewUDPServer(t testing.TB) *Server {
 	t.Helper()
 	s := NewUnstartedServer()
 	s.t = t
@@ -94,21 +85,12 @@ func NewTestUDPServer(t testing.TB) *Server {
 	return s
 }
 
-// NewTCPServer starts and returns a [Server] bound to a loopback TCP port.
-// Do not call inside a [testing/synctest] bubble.
-func NewTCPServer() *Server {
-	s := NewUnstartedServer()
-	s.Listener = listenLoopbackTCP()
-	s.Start()
-	return s
-}
-
-// NewTestTCPServer starts a loopback TCP [Server] bound to t, registers
+// NewTCPServer starts a loopback TCP [Server] bound to t, registers
 // [Server.Close] with t.Cleanup, reports unexpected errors and panics in the
 // hook set by [Server.SetOnMessage] via t.Errorf, and logs connection and
 // framing diagnostics via t.Logf. Do not call inside a [testing/synctest]
 // bubble.
-func NewTestTCPServer(t testing.TB) *Server {
+func NewTCPServer(t testing.TB) *Server {
 	t.Helper()
 	s := NewUnstartedServer()
 	s.t = t
@@ -118,23 +100,12 @@ func NewTestTCPServer(t testing.TB) *Server {
 	return s
 }
 
-// NewTLSServer starts and returns a TLS [Server] bound to a loopback TCP port
-// with a generated self-signed loopback certificate. Do not call inside a
-// [testing/synctest] bubble.
-func NewTLSServer() *Server {
-	s := NewUnstartedServer()
-	s.Listener = listenLoopbackTCP()
-	s.TLS = &tls.Config{}
-	s.Start()
-	return s
-}
-
-// NewTestTLSServer starts a loopback TLS [Server] bound to t, registers
+// NewTLSServer starts a loopback TLS [Server] bound to t, registers
 // [Server.Close] with t.Cleanup, reports unexpected errors and panics in the
 // hook set by [Server.SetOnMessage] via t.Errorf, and logs connection and
 // framing diagnostics via t.Logf. Do not call inside a [testing/synctest]
 // bubble.
-func NewTestTLSServer(t testing.TB) *Server {
+func NewTLSServer(t testing.TB) *Server {
 	t.Helper()
 	s := NewUnstartedServer()
 	s.t = t
@@ -145,22 +116,10 @@ func NewTestTLSServer(t testing.TB) *Server {
 	return s
 }
 
-// NewMTLSServer starts and returns a mutual-TLS (RFC 5425) [Server] bound to a
-// loopback TCP port requiring and verifying client certificates against an
-// ephemeral generated client CA. Do not call inside a [testing/synctest]
-// bubble.
-func NewMTLSServer() *Server {
-	s := NewUnstartedServer()
-	s.Listener = listenLoopbackTCP()
-	s.TLS = &tls.Config{ClientAuth: tls.RequireAndVerifyClientCert}
-	s.Start()
-	return s
-}
-
-// NewTestMTLSServer starts a loopback mutual-TLS (RFC 5425) [Server] bound to t
+// NewMTLSServer starts a loopback mutual-TLS (RFC 5425) [Server] bound to t
 // requiring and verifying client certificates. Do not call inside a
 // [testing/synctest] bubble.
-func NewTestMTLSServer(t testing.TB) *Server {
+func NewMTLSServer(t testing.TB) *Server {
 	t.Helper()
 	s := NewUnstartedServer()
 	s.t = t

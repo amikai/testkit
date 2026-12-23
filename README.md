@@ -27,7 +27,7 @@ Go test doubles for network protocols, in the style of `net/http/httptest`, depe
 ### dnstest
 
 ```go
-srv := dnstest.NewTestServer(t) // UDP + TCP on the same port; or NewTestTLSServer for DoT
+srv := dnstest.NewServer(t) // UDP + TCP on the same port; or NewTLSServer for DoT
 srv.AddRecord(dnstest.RecordA("api.example.com", "192.0.2.10", 60))
 srv.AddRecord(dnstest.RecordTXT("api.example.com", 60, "v=test1"))
 
@@ -37,7 +37,7 @@ addrs, err := srv.Resolver().LookupHost(ctx, "api.example.com")
 ### modbustest
 
 ```go
-srv := modbustest.NewTestServer(t) // or NewTestTLSServer / NewTestMTLSServer for MBAPS
+srv := modbustest.NewServer(t) // or NewTLSServer / NewMTLSServer for MBAPS
 regs := modbustest.Float32Registers(modbustest.BigEndian, 24.5)
 srv.SetHoldingRegisters(100, regs[:]...)
 // Point your Modbus TCP client at srv.Addr, then:
@@ -50,7 +50,7 @@ req, err := srv.WaitForRequest(ctx, func(r modbustest.RecordedRequest) bool {
 ### netconftest
 
 ```go
-srv := netconftest.NewTestServer(t)
+srv := netconftest.NewServer(t)
 srv.SetUser("admin", "admin")
 srv.SetConfig(netconftest.Running, `<system xmlns="urn:example:sys"><hostname>r1</hostname></system>`)
 // Dial srv.Addr over SSH with srv.ClientConfig("admin", "admin"), then:
@@ -63,7 +63,7 @@ rpc, err := srv.WaitForRPC(ctx, func(r netconftest.RPC) bool {
 ### ntptest
 
 ```go
-srv := ntptest.NewTestServer(t)
+srv := ntptest.NewServer(t)
 srv.SetOffset(5 * time.Second)
 // Point your NTP client at srv.Addr and assert it measures +5s.
 ```
@@ -71,7 +71,7 @@ srv.SetOffset(5 * time.Second)
 ### radiustest
 
 ```go
-srv := radiustest.NewTestServer(t, "testing123")
+srv := radiustest.NewServer(t, "testing123")
 srv.SetUser("alice", "s3cr3t",
 	radiustest.StringAttr(radiustest.AttrFilterID, "admins"),
 )
@@ -81,7 +81,7 @@ srv.SetUser("alice", "s3cr3t",
 ### restconftest
 
 ```go
-srv := restconftest.NewTestTLSServer(t) // or NewTestServer for plaintext HTTP
+srv := restconftest.NewTLSServer(t) // or NewServer for plaintext HTTP
 srv.SetToken("secret-token")
 srv.SetResource("ietf-interfaces:interfaces/interface=eth0", []byte(`{"name":"eth0","enabled":true}`))
 
@@ -95,7 +95,7 @@ req, err := srv.WaitForRequest(ctx, func(r restconftest.RecordedRequest) bool {
 ### smtptest
 
 ```go
-srv := smtptest.NewTestServer(t) // or NewTestSTARTTLSServer / NewTestTLSServer
+srv := smtptest.NewServer(t) // or NewSTARTTLSServer / NewTLSServer
 srv.SetUser("alice", "s3cret")
 // Send mail via srv.Addr, then wait without time.Sleep:
 
@@ -107,7 +107,7 @@ msg, err := srv.WaitFor(ctx, func(m smtptest.Message) bool {
 ### snmptest
 
 ```go
-agent := snmptest.NewTestAgent(t)
+agent := snmptest.NewAgent(t)
 agent.Set("1.3.6.1.2.1.1.5.0", snmptest.OctetString("router-01"))
 agent.SetUser(snmptest.V3User{
 	Name:         "ops",
@@ -117,7 +117,7 @@ agent.SetUser(snmptest.V3User{
 	PrivPass:     "privpass123",
 })
 
-recv := snmptest.NewTestTrapReceiver(t)
+recv := snmptest.NewTrapReceiver(t)
 trap, err := recv.WaitFor(ctx, func(tr snmptest.Trap) bool {
 	return tr.TrapOID.String() == "1.3.6.1.6.3.1.1.5.3"
 })
@@ -126,7 +126,7 @@ trap, err := recv.WaitFor(ctx, func(tr snmptest.Trap) bool {
 ### syslogtest
 
 ```go
-srv := syslogtest.NewTestUDPServer(t) // or NewTestTCPServer / NewTestTLSServer
+srv := syslogtest.NewUDPServer(t) // or NewTCPServer / NewTLSServer
 msg, err := srv.WaitFor(ctx, func(m syslogtest.Message) bool {
 	return m.MsgID == "AUTH_LOGIN"
 })
@@ -135,7 +135,7 @@ msg, err := srv.WaitFor(ctx, func(m syslogtest.Message) bool {
 ### tacacstest
 
 ```go
-srv := tacacstest.NewTestServer(t, "testing123") // or NewTestTLSServer(t) for RFC 9887 TLS 1.3
+srv := tacacstest.NewServer(t, "testing123") // or NewTLSServer(t) for RFC 9887 TLS 1.3
 srv.SetUser("alice", "s3cr3t", "service=shell", "cmd=show", "priv-lvl=15")
 srv.SetEnablePassword("enablepw")
 // Point your TACACS+ client at srv.Addr with shared secret "testing123", then:
@@ -179,7 +179,7 @@ synctest.Test(t, func(t *testing.T) {
 ## Design notes
 
 - **Minimal dependencies**: the root module uses only the Go standard library and `golang.org/x` (`x/crypto/ssh` for `netconftest`).
-- **Automatic cleanup**: `NewTest*` constructors bind loopback ports and register `t.Cleanup`.
+- **Automatic cleanup**: `New*(t, ...)` constructors bind loopback ports and register `t.Cleanup` (use zero-arg `NewUnstarted*()` when you need to configure startup fields or run outside a `testing.TB`).
 - **Fault injection**: use `SetOnPacket` / `SetOnQuery` / `SetOnRequest` / `SetOnExchange` / `SetOnRPC` to drop packets, add latency, override replies, or send raw bytes.
 - **`testing/synctest` ready**: attach `NewUnstarted*` servers to `wiretest.NewNet` for multi-endpoint TCP and UDP routing, partitions (`SetPartition`, `Isolate`, `HealAll`), and seeded faults, or use `NewPacketPair`, `NewPipeListener`, `WrapPacketConn`, and `WrapListener` for point-to-point links.
 

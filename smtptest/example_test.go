@@ -2,6 +2,7 @@ package smtptest_test
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"net/smtp"
 	"strings"
@@ -11,7 +12,8 @@ import (
 )
 
 func Example() {
-	srv := smtptest.NewServer()
+	srv := smtptest.NewUnstartedServer()
+	srv.Start()
 	defer srv.Close()
 	srv.SetUser("alice", "s3cret")
 
@@ -35,8 +37,10 @@ func Example() {
 	// "Subject: Welcome\r\n\r\nHello, Bob.\r\n"
 }
 
-func ExampleNewSTARTTLSServer() {
-	srv := smtptest.NewSTARTTLSServer()
+func ExampleNewUnstartedServer_starttls() {
+	srv := smtptest.NewUnstartedServer()
+	srv.TLS = &tls.Config{}
+	srv.Start()
 	defer srv.Close()
 	srv.SetUser("alice", "s3cret")
 
@@ -85,7 +89,8 @@ func ExampleNewSTARTTLSServer() {
 }
 
 func ExampleServer_SetOnExchange() {
-	srv := smtptest.NewServer()
+	srv := smtptest.NewUnstartedServer()
+	srv.Start()
 	defer srv.Close()
 	srv.SetOnExchange(func(ex *smtptest.Exchange) {
 		switch {

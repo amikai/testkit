@@ -10,7 +10,9 @@ import (
 
 func Example() {
 	const secret = "testing123"
-	srv := tacacstest.NewServer(secret)
+	srv := tacacstest.NewUnstartedServer()
+	srv.Secret = secret
+	srv.Start()
 	defer srv.Close()
 
 	srv.SetUser("alice", "s3cr3t", "service=shell", "priv-lvl=15")

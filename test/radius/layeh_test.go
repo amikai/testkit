@@ -575,7 +575,7 @@ func TestLayehRadiusInterop(t *testing.T) {
 
 	t.Run("tcp_and_radsec_tls_rfc6614_interop", func(t *testing.T) {
 		// 1. Plaintext TCP via layeh.com/radius Client{Net: "tcp"}.
-		tcpSrv := radiustest.NewTestTCPServer(t, testSecret)
+		tcpSrv := radiustest.NewTCPServer(t, testSecret)
 		tcpSrv.SetUser(testUser, testPass, testReplyAttrs()...)
 		tcpClient := &radius.Client{
 			Net:             "tcp",
@@ -595,7 +595,7 @@ func TestLayehRadiusInterop(t *testing.T) {
 		assertStandardReplyAttrs(t, tcpResp)
 
 		// 2. RadSec TLS (RFC 6614) with default "radsec" shared secret over persistent TLS stream.
-		tlsSrv := radiustest.NewTestTLSServer(t)
+		tlsSrv := radiustest.NewTLSServer(t)
 		tlsSrv.SetUser(testUser, testPass, testReplyAttrs()...)
 
 		tlsConn, err := tlsSrv.DialTLS(t.Context())

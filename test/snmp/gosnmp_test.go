@@ -328,7 +328,7 @@ func TestGoSNMPAgentV2c(t *testing.T) {
 	})
 
 	t.Run("setfunc_dynamic_value", func(t *testing.T) {
-		agent := snmptest.NewTestAgent(t)
+		agent := snmptest.NewAgent(t)
 		var counter atomic.Uint32
 		agent.SetFunc(oidTypeCnt32, func() snmptest.Value {
 			return snmptest.Counter32(counter.Add(10))
@@ -700,7 +700,7 @@ func TestGoSNMPFaultInjectionAndCapture(t *testing.T) {
 
 func TestGoSNMPTrapReceiver(t *testing.T) {
 	t.Run("v1_generic_and_enterprise_traps", func(t *testing.T) {
-		recv := snmptest.NewTestTrapReceiver(t)
+		recv := snmptest.NewTrapReceiver(t)
 		sender := dialGoSNMP(t, &gosnmp.GoSNMP{
 			Target:    recv.Host(),
 			Port:      recv.Port(),
@@ -767,7 +767,7 @@ func TestGoSNMPTrapReceiver(t *testing.T) {
 	})
 
 	t.Run("v2c_trap", func(t *testing.T) {
-		recv := snmptest.NewTestTrapReceiver(t)
+		recv := snmptest.NewTrapReceiver(t)
 		sender := dialGoSNMP(t, &gosnmp.GoSNMP{
 			Target:    recv.Host(),
 			Port:      recv.Port(),
@@ -802,7 +802,7 @@ func TestGoSNMPTrapReceiver(t *testing.T) {
 	})
 
 	t.Run("v2c_inform_and_drop_retry", func(t *testing.T) {
-		recv := snmptest.NewTestTrapReceiver(t)
+		recv := snmptest.NewTrapReceiver(t)
 		sender := dialGoSNMP(t, &gosnmp.GoSNMP{
 			Target:    recv.Host(),
 			Port:      recv.Port(),
@@ -945,7 +945,7 @@ func TestGoSNMPTrapReceiver(t *testing.T) {
 
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
-				recv := snmptest.NewTestTrapReceiver(t)
+				recv := snmptest.NewTrapReceiver(t)
 				recv.SetUser(tc.user)
 
 				sender := newV3Client(t, recv.Host(), recv.Port(), tc.flags, tc.usm, 2*time.Second, 0)
@@ -980,7 +980,7 @@ func TestGoSNMPTrapReceiver(t *testing.T) {
 
 	t.Run("v3_informs", func(t *testing.T) {
 		t.Run("no_auth_no_priv", func(t *testing.T) {
-			recv := snmptest.NewTestTrapReceiver(t)
+			recv := snmptest.NewTrapReceiver(t)
 			recv.SetUser(snmptest.V3User{Name: "inf-none"})
 
 			sender := newV3Client(t, recv.Host(), recv.Port(), gosnmp.NoAuthNoPriv, &gosnmp.UsmSecurityParameters{
@@ -1015,7 +1015,7 @@ func TestGoSNMPTrapReceiver(t *testing.T) {
 		})
 
 		t.Run("auth_priv_sha256_aes", func(t *testing.T) {
-			recv := snmptest.NewTestTrapReceiver(t)
+			recv := snmptest.NewTrapReceiver(t)
 			recv.SetUser(snmptest.V3User{
 				Name:         "inf-priv",
 				AuthProtocol: snmptest.AuthSHA256,

@@ -99,7 +99,7 @@ func TestPythonNcclientInterop(t *testing.T) {
 // subsystem and hand-written base:1.0 messages, pinning the host key.
 func TestOpenSSHSubsystem(t *testing.T) {
 	sshBin := clitest.LookPath(t, "ssh")
-	srv := netconftest.NewTestServer(t)
+	srv := netconftest.NewServer(t)
 	srv.SetConfig(netconftest.Running, runningCfg)
 	host, port := hostPort(t, srv)
 

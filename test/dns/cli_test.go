@@ -24,7 +24,7 @@ import (
 func TestDigInterop(t *testing.T) {
 	dig := clitest.LookPath(t, "dig")
 
-	srv := dnstest.NewTestServer(t)
+	srv := dnstest.NewServer(t)
 	srv.AddRecord(dnstest.RecordA("svc.example.com", "192.0.2.55", 60))
 	srv.AddRecord(dnstest.RecordTXT("svc.example.com", 60, "dnstest-ok"))
 	srv.AddRecord(dnstest.RecordCAA("svc.example.com", 0, "issue", "letsencrypt.org", 60))
@@ -89,7 +89,7 @@ func TestDigInterop(t *testing.T) {
 func TestCurlDoHInterop(t *testing.T) {
 	curl := clitest.LookPath(t, "curl")
 
-	doh := dnstest.NewTestDoHServer(t)
+	doh := dnstest.NewDoHServer(t)
 	doh.AddRecord(dnstest.RecordA("web.example.test", "127.0.0.1", 60))
 	doh.AddRecord(dnstest.RecordCAA("web.example.test", 0, "issue", "letsencrypt.org", 60))
 	doh.AddRecord(dnstest.RecordHTTPS("web.example.test", 1, ".", 60, dnstest.SvcALPN("h2")))

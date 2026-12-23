@@ -58,7 +58,7 @@ func TestLoggenInterop(t *testing.T) {
 		{
 			name: "udp_rfc5424_sd",
 			setup: func(t *testing.T) (*syslogtest.Server, []string) {
-				srv := syslogtest.NewTestUDPServer(t)
+				srv := syslogtest.NewUDPServer(t)
 				host, port := splitAddr(t, srv)
 				// -F disables octet-counting framing, which loggen otherwise prepends even on UDP.
 				return srv, inetArgs(host, port, "-D", "-P", "-F", "-p", `[meta@32473 env="prod" tool="loggen"]`, "-n", "3", "-Q")
@@ -78,7 +78,7 @@ func TestLoggenInterop(t *testing.T) {
 		{
 			name: "tcp_rfc5424_octet_counting",
 			setup: func(t *testing.T) (*syslogtest.Server, []string) {
-				srv := syslogtest.NewTestTCPServer(t)
+				srv := syslogtest.NewTCPServer(t)
 				host, port := splitAddr(t, srv)
 				return srv, inetArgs(host, port, "-S", "-P", "-p", `[meta@32473 proto="tcp"]`, "-n", "3", "-Q")
 			},
@@ -94,7 +94,7 @@ func TestLoggenInterop(t *testing.T) {
 		{
 			name: "tcp_rfc5424_nontransparent",
 			setup: func(t *testing.T) (*syslogtest.Server, []string) {
-				srv := syslogtest.NewTestTCPServer(t)
+				srv := syslogtest.NewTCPServer(t)
 				host, port := splitAddr(t, srv)
 				return srv, inetArgs(host, port, "-S", "-P", "-F", "-n", "3", "-Q")
 			},
@@ -106,7 +106,7 @@ func TestLoggenInterop(t *testing.T) {
 		{
 			name: "tcp_rfc3164",
 			setup: func(t *testing.T) (*syslogtest.Server, []string) {
-				srv := syslogtest.NewTestTCPServer(t)
+				srv := syslogtest.NewTCPServer(t)
 				host, port := splitAddr(t, srv)
 				return srv, inetArgs(host, port, "-S", "-n", "3", "-Q")
 			},
@@ -120,7 +120,7 @@ func TestLoggenInterop(t *testing.T) {
 		{
 			name: "tls_rfc5425_octet_counting",
 			setup: func(t *testing.T) (*syslogtest.Server, []string) {
-				srv := syslogtest.NewTestTLSServer(t)
+				srv := syslogtest.NewTLSServer(t)
 				host, port := splitAddr(t, srv)
 				return srv, tlsArgs(host, port, "-P", "-p", `[meta@32473 proto="tls"]`, "-n", "3", "-Q")
 			},
@@ -137,7 +137,7 @@ func TestLoggenInterop(t *testing.T) {
 		{
 			name: "tls_concurrent_connections",
 			setup: func(t *testing.T) (*syslogtest.Server, []string) {
-				srv := syslogtest.NewTestTLSServer(t)
+				srv := syslogtest.NewTLSServer(t)
 				host, port := splitAddr(t, srv)
 				// loggen applies -n per active connection (4 * 20 = 80 messages).
 				return srv, tlsArgs(host, port, "-P", "--active-connections=4", "-n", "20", "-Q")
@@ -162,7 +162,7 @@ func TestLoggenInterop(t *testing.T) {
 		{
 			name: "tcp_large_octet_counting",
 			setup: func(t *testing.T) (*syslogtest.Server, []string) {
-				srv := syslogtest.NewTestTCPServer(t)
+				srv := syslogtest.NewTCPServer(t)
 				host, port := splitAddr(t, srv)
 				return srv, inetArgs(host, port, "-S", "-P", "-s", loggenMaxOctetPayloadArg, "-n", "5", "-Q")
 			},
@@ -175,7 +175,7 @@ func TestLoggenInterop(t *testing.T) {
 		{
 			name: "tls_large_octet_counting",
 			setup: func(t *testing.T) (*syslogtest.Server, []string) {
-				srv := syslogtest.NewTestTLSServer(t)
+				srv := syslogtest.NewTLSServer(t)
 				host, port := splitAddr(t, srv)
 				return srv, tlsArgs(host, port, "-P", "-s", loggenMaxOctetPayloadArg, "-n", "5", "-Q")
 			},

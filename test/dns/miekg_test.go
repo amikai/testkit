@@ -15,7 +15,7 @@ import (
 )
 
 func TestMiekgDNSInteropUDPAndTCP(t *testing.T) {
-	srv := dnstest.NewTestServer(t)
+	srv := dnstest.NewServer(t)
 	srv.AddRecord(dnstest.RecordA("api.example.com", "192.0.2.10", 60))
 	srv.AddRecord(dnstest.RecordAAAA("api.example.com", "2001:db8::10", 60))
 	srv.AddRecord(dnstest.RecordCNAME("www.example.com", "api.example.com", 60))
@@ -139,7 +139,7 @@ func TestMiekgDNSInteropUDPAndTCP(t *testing.T) {
 }
 
 func TestMiekgDNSInteropDoT(t *testing.T) {
-	srv := dnstest.NewTestTLSServer(t)
+	srv := dnstest.NewTLSServer(t)
 	srv.AddRecord(dnstest.RecordA("dot.example.com", "192.0.2.88", 60))
 
 	c := &dns.Client{
@@ -158,7 +158,7 @@ func TestMiekgDNSInteropDoT(t *testing.T) {
 }
 
 func TestMiekgDNSInteropDoH(t *testing.T) {
-	srv := dnstest.NewTestDoHServer(t)
+	srv := dnstest.NewDoHServer(t)
 	srv.AddRecord(dnstest.RecordHTTPS(
 		"app.example.com",
 		1,

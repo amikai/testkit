@@ -13,7 +13,9 @@ import (
 
 func Example() {
 	const secret = "testing123"
-	srv := radiustest.NewServer(secret)
+	srv := radiustest.NewUnstartedServer()
+	srv.Secret = secret
+	srv.Start()
 	defer srv.Close()
 
 	srv.SetUser("alice", "s3cr3t",
@@ -69,7 +71,9 @@ func Example() {
 
 func ExampleServer_SetOnPacket() {
 	const secret = "testing123"
-	srv := radiustest.NewServer(secret)
+	srv := radiustest.NewUnstartedServer()
+	srv.Secret = secret
+	srv.Start()
 	defer srv.Close()
 
 	srv.SetOnPacket(func(ex *radiustest.Exchange) {
@@ -157,7 +161,9 @@ func ExampleServer_SetOnPacket() {
 
 func ExampleServer_WaitForRequest() {
 	const secret = "testing123"
-	srv := radiustest.NewServer(secret)
+	srv := radiustest.NewUnstartedServer()
+	srv.Secret = secret
+	srv.Start()
 	defer srv.Close()
 
 	srv.SetUser("alice", "s3cr3t")

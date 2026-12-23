@@ -3,10 +3,10 @@
 // TCP, DNS-over-TLS (DoT), and DNS-over-HTTPS (DoH) for testing DNS clients and
 // resolvers.
 //
-// Use [NewTestServer] in tests (which binds UDP and TCP on the same loopback
+// Use [NewServer] in tests (which binds UDP and TCP on the same loopback
 // port so UDP-to-TCP truncation fallback works out of the box),
-// [NewTestUDPServer], [NewTestTCPServer], [NewTestTLSServer],
-// [NewTestMTLSServer], or [NewTestDoHServer] for a single transport, and
+// [NewUDPServer], [NewTCPServer], [NewTLSServer],
+// [NewMTLSServer], or [NewDoHServer] for a single transport, and
 // [NewUnstartedServer] to configure [Server.PacketConn], [Server.Listener],
 // [Server.TLS], [Server.DoH], [Server.DoHPath], [Server.UDPSizeLimit], records,
 // delays, or hooks before calling [Server.Start].

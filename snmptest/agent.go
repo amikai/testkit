@@ -84,7 +84,7 @@ func cloneRecordedRequest(r RecordedRequest) RecordedRequest {
 // Agent is an in-process SNMPv1/v2c/v3 Command Responder test double backed by
 // an ordered in-memory MIB store.
 //
-// [NewAgent], [NewTestAgent], and [Agent.Start] with a nil [Agent.Conn] bind
+// [NewAgent] and [Agent.Start] with a nil [Agent.Conn] bind
 // real UDP sockets and must not be used inside a [testing/synctest] bubble.
 // See the package documentation for use inside a bubble.
 type Agent struct {
@@ -112,19 +112,11 @@ type Agent struct {
 	core agentCore
 }
 
-// NewAgent starts and returns an [Agent] bound to a loopback UDP port.
-// Do not call inside a [testing/synctest] bubble.
-func NewAgent() *Agent {
-	a := NewUnstartedAgent()
-	a.Start()
-	return a
-}
-
-// NewTestAgent starts an [Agent] bound to t, registers [Agent.Close] with
+// NewAgent starts an [Agent] bound to t, registers [Agent.Close] with
 // t.Cleanup, reports panics in the hook set by [Agent.SetOnPacket] and
 // unexpected socket errors via t.Errorf, and logs discarded datagrams via
 // t.Logf. Do not call inside a [testing/synctest] bubble.
-func NewTestAgent(t testing.TB) *Agent {
+func NewAgent(t testing.TB) *Agent {
 	t.Helper()
 	a := NewUnstartedAgent()
 	a.t = t

@@ -22,7 +22,7 @@ func TestBlackboxExporterProbeDNSInterop(t *testing.T) {
 	discardLogger := slog.New(slog.NewTextHandler(io.Discard, nil))
 
 	t.Run("udp_and_tcp_answer_validation", func(t *testing.T) {
-		srv := dnstest.NewTestServer(t)
+		srv := dnstest.NewServer(t)
 		srv.AddRecord(dnstest.RecordA("probe.example.com", "192.0.2.55", 60))
 
 		for _, proto := range []string{"udp", "tcp"} {
@@ -52,7 +52,7 @@ func TestBlackboxExporterProbeDNSInterop(t *testing.T) {
 	})
 
 	t.Run("dot_tls_and_nxdomain_rcode", func(t *testing.T) {
-		srv := dnstest.NewTestTLSServer(t)
+		srv := dnstest.NewTLSServer(t)
 		srv.AddRecord(dnstest.RecordA("secure.example.com", "192.0.2.88", 60))
 
 		cert := srv.Certificate()

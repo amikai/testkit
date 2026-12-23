@@ -150,7 +150,7 @@ func TestGridXModbusInterop(t *testing.T) {
 	t.Run("mbaps_mtls_with_role_oid", func(t *testing.T) {
 		t.Parallel()
 
-		srv := modbustest.NewTestMTLSServer(t)
+		srv := modbustest.NewMTLSServer(t)
 		srv.SetHoldingRegisters(0, 0x4242)
 		srv.SetOnRequest(func(ex *modbustest.Exchange) {
 			if ex.Request.Function == modbustest.FuncWriteSingleRegister && ex.ClientRole() != "Operator" {

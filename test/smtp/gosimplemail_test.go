@@ -62,7 +62,7 @@ func TestGoSimpleMail(t *testing.T) {
 func TestGoSimpleMailRejected(t *testing.T) {
 	for _, v := range vetoes {
 		t.Run(v.name, func(t *testing.T) {
-			srv := newServer(t, smtptest.NewTestServer)
+			srv := newServer(t, smtptest.NewServer)
 			fired := v.arm(srv)
 			c := connectGoSimpleMail(t, srv, simplemail.EncryptionNone, simplemail.AuthPlain)
 
@@ -80,7 +80,7 @@ func TestGoSimpleMailSendTimeout(t *testing.T) {
 	if os.Getenv("TESTKIT_UPSTREAM_BUGS") == "" {
 		t.Skip("upstream bug: https://github.com/xhit/go-simple-mail/issues/128")
 	}
-	srv := newServer(t, smtptest.NewTestServer)
+	srv := newServer(t, smtptest.NewServer)
 	srv.SetOnExchange(func(ex *smtptest.Exchange) {
 		if ex.Stage == smtptest.StageCommand && ex.Verb == "MAIL" {
 			ex.Delay = 1500 * time.Millisecond

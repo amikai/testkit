@@ -522,7 +522,7 @@ func TestDiffModbusAllFunctionsAndWordOrders(t *testing.T) {
 	// Cross-check all 4 32/64-bit WordOrder modes against simonvetter/modbus over loopback.
 	t.Run("simonvetter_word_order_fuzz_vectors", func(t *testing.T) {
 		t.Parallel()
-		srv := modbustest.NewTestServer(t)
+		srv := modbustest.NewServer(t)
 		cli, err := svmodbus.NewClient(&svmodbus.ClientConfiguration{
 			URL:     "tcp://" + srv.Addr,
 			Timeout: 2 * time.Second,

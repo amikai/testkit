@@ -125,7 +125,7 @@ func (e *Exchange) SendRaw(b []byte) {
 
 // Server is an in-process NTPv4 server-mode UDP test double.
 //
-// [NewServer], [NewTestServer], and [Server.Start] with a nil [Server.Conn]
+// [NewServer] and [Server.Start] with a nil [Server.Conn]
 // bind real UDP sockets and must not be used inside a [testing/synctest]
 // bubble. See the package documentation for use inside a bubble.
 type Server struct {
@@ -161,19 +161,11 @@ type Server struct {
 	reqCount atomic.Int64
 }
 
-// NewServer starts and returns a [Server] bound to a loopback UDP port.
-// Do not call inside a [testing/synctest] bubble.
-func NewServer() *Server {
-	s := NewUnstartedServer()
-	s.Start()
-	return s
-}
-
-// NewTestServer starts a [Server] bound to t, registers [Server.Close] with
+// NewServer starts a [Server] bound to t, registers [Server.Close] with
 // t.Cleanup, reports panics in the hook set by [Server.SetOnPacket] and
 // unexpected socket errors via t.Errorf, and logs discarded datagrams via
 // t.Logf. Do not call inside a [testing/synctest] bubble.
-func NewTestServer(t testing.TB) *Server {
+func NewServer(t testing.TB) *Server {
 	t.Helper()
 	s := NewUnstartedServer()
 	s.t = t

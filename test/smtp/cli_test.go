@@ -122,7 +122,7 @@ func TestRubyNetSMTPInterop(t *testing.T) {
 	})
 	for _, v := range vetoes {
 		t.Run(v.name, func(t *testing.T) {
-			srv := newServer(t, smtptest.NewTestServer)
+			srv := newServer(t, smtptest.NewServer)
 			fired := v.arm(srv)
 			host, port := splitAddr(t, srv)
 			args := append([]string{"--disable=rubyopt", "-e", rubyNetSMTP, host, port, "plain", sender, user, pass, "", "plain"}, v.to...)
@@ -235,7 +235,7 @@ func TestSwaksInterop(t *testing.T) {
 	})
 	for _, v := range vetoes {
 		t.Run(v.name, func(t *testing.T) {
-			srv := newServer(t, smtptest.NewTestServer)
+			srv := newServer(t, smtptest.NewServer)
 			fired := v.arm(srv)
 			// swaks still delivers to the accepted recipients when only some
 			// are rejected, so give it just the rejected one.
@@ -328,7 +328,7 @@ func TestMSMTPInterop(t *testing.T) {
 	exitCodes := map[string]int{"rcpt-550": 65, "dataend-451": 69}
 	for _, v := range vetoes {
 		t.Run(v.name, func(t *testing.T) {
-			srv := newServer(t, smtptest.NewTestServer)
+			srv := newServer(t, smtptest.NewServer)
 			fired := v.arm(srv)
 			// msmtp still delivers to accepted recipients when only some are
 			// rejected, so give it just the rejected one.
@@ -342,7 +342,7 @@ func TestMSMTPInterop(t *testing.T) {
 func TestSMTPSpecialCLIEdges(t *testing.T) {
 	t.Run("swaks_helo_plain_no_auth", func(t *testing.T) {
 		swaks := clitest.LookPath(t, "swaks")
-		srv := smtptest.NewTestServer(t)
+		srv := smtptest.NewServer(t)
 		host, port := splitAddr(t, srv)
 		const want = "Subject: from swaks helo\r\n\r\nplain helo body\r\n"
 
@@ -367,7 +367,7 @@ func TestSMTPSpecialCLIEdges(t *testing.T) {
 
 	t.Run("swaks_null_reverse_path", func(t *testing.T) {
 		swaks := clitest.LookPath(t, "swaks")
-		srv := smtptest.NewTestServer(t)
+		srv := smtptest.NewServer(t)
 		host, port := splitAddr(t, srv)
 		const want = "Subject: bounce\r\n\r\nnull sender body\r\n"
 
@@ -388,7 +388,7 @@ func TestSMTPSpecialCLIEdges(t *testing.T) {
 
 	t.Run("swaks_require_tls_without_tls", func(t *testing.T) {
 		swaks := clitest.LookPath(t, "swaks")
-		srv := smtptest.NewTestSTARTTLSServer(t)
+		srv := smtptest.NewSTARTTLSServer(t)
 		srv.SetRequireTLS(true)
 		host, port := splitAddr(t, srv)
 

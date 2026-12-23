@@ -540,7 +540,7 @@ const (
 // across sessions. Do not block, do not call [Server.Close] or t.Fatal, and do
 // not retain [*Request] after the handler returns. Use Delay to postpone
 // replies. A panic in a handler is reported (through t.Errorf under
-// [NewTestServer]) and ends its session.
+// [NewServer]) and ends its session.
 type Request struct {
 	RPC
 

@@ -50,7 +50,7 @@ func TestUtilLinuxLoggerInterop(t *testing.T) {
 		{
 			name: "udp_rfc5424_sd",
 			setup: func(t *testing.T) (*syslogtest.Server, []string) {
-				srv := syslogtest.NewTestUDPServer(t)
+				srv := syslogtest.NewUDPServer(t)
 				host, port := splitAddr(t, srv)
 				return srv, []string{
 					"-d", "-n", host, "-P", port,
@@ -73,7 +73,7 @@ func TestUtilLinuxLoggerInterop(t *testing.T) {
 		{
 			name: "udp_rfc3164",
 			setup: func(t *testing.T) (*syslogtest.Server, []string) {
-				srv := syslogtest.NewTestUDPServer(t)
+				srv := syslogtest.NewUDPServer(t)
 				host, port := splitAddr(t, srv)
 				return srv, []string{
 					"-d", "-n", host, "-P", port,
@@ -92,7 +92,7 @@ func TestUtilLinuxLoggerInterop(t *testing.T) {
 		{
 			name: "tcp_nontransparent_rfc5424",
 			setup: func(t *testing.T) (*syslogtest.Server, []string) {
-				srv := syslogtest.NewTestTCPServer(t)
+				srv := syslogtest.NewTCPServer(t)
 				host, port := splitAddr(t, srv)
 				return srv, []string{
 					"-T", "-n", host, "-P", port,
@@ -112,7 +112,7 @@ func TestUtilLinuxLoggerInterop(t *testing.T) {
 		{
 			name: "tcp_octet_counting_rfc5424",
 			setup: func(t *testing.T) (*syslogtest.Server, []string) {
-				srv := syslogtest.NewTestTCPServer(t)
+				srv := syslogtest.NewTCPServer(t)
 				host, port := splitAddr(t, srv)
 				return srv, []string{
 					"-T", "--octet-count", "-n", host, "-P", port,
@@ -169,7 +169,7 @@ func TestUtilLinuxLoggerInterop(t *testing.T) {
 		{
 			name: "tcp_octet_counting_escaped_sd_and_large",
 			setup: func(t *testing.T) (*syslogtest.Server, []string) {
-				srv := syslogtest.NewTestTCPServer(t)
+				srv := syslogtest.NewTCPServer(t)
 				host, port := splitAddr(t, srv)
 				return srv, []string{
 					"-T", "--octet-count", "-n", host, "-P", port,

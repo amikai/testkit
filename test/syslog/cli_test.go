@@ -19,7 +19,7 @@ func TestPythonSysLogHandlerInterop(t *testing.T) {
 	py := clitest.LookPath(t, "python3")
 
 	t.Run("TCP_NUL_Framed_RFC3164_And_Default", func(t *testing.T) {
-		srv := syslogtest.NewTestTCPServer(t)
+		srv := syslogtest.NewTCPServer(t)
 		host, port := splitAddr(t, srv)
 
 		script := fmt.Sprintf(`
@@ -68,7 +68,7 @@ h2.close()
 	})
 
 	t.Run("TLS_RFC5425_OctetCounting_ViaPythonSSL", func(t *testing.T) {
-		srv := syslogtest.NewTestTLSServer(t)
+		srv := syslogtest.NewTLSServer(t)
 		host, port := splitAddr(t, srv)
 
 		caFile := clitest.WriteCAFile(t, srv.Certificate())
@@ -101,7 +101,7 @@ func TestPerlSysSyslogInterop(t *testing.T) {
 		clitest.SkipOrFailInCI(t, "perl Sys::Syslog module not available: %v\n%s", err, out)
 	}
 
-	srv := syslogtest.NewTestUDPServer(t)
+	srv := syslogtest.NewUDPServer(t)
 	host, port := splitAddr(t, srv)
 
 	script := fmt.Sprintf(`
@@ -129,7 +129,7 @@ closelog();
 func TestOpenSSLSClientTLSInterop(t *testing.T) {
 	openssl := clitest.LookPath(t, "openssl")
 
-	srv := syslogtest.NewTestTLSServer(t)
+	srv := syslogtest.NewTLSServer(t)
 	caFile := clitest.WriteCAFile(t, srv.Certificate())
 
 	payload := `<14>1 2026-12-02T19:45:00Z opensslhost sclient - OSSL1 - verified by openssl`

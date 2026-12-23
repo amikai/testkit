@@ -61,21 +61,21 @@ func assertModbusMTLSRejected(t *testing.T, addr string, cfg *tls.Config) {
 func TestModbusMTLSAndRoleAuthorization(t *testing.T) {
 	t.Parallel()
 
-	standalone := NewMTLSServer()
+	standalone := NewMTLSServer(t)
 	if standalone.CertPool() == nil {
 		standalone.Close()
 		t.Fatal("NewMTLSServer CertPool() returned nil")
 	}
 	standalone.Close()
 
-	oneWayStandalone := NewTLSServer()
+	oneWayStandalone := NewTLSServer(t)
 	if oneWayStandalone.Certificate() == nil {
 		oneWayStandalone.Close()
 		t.Fatal("NewTLSServer Certificate() returned nil")
 	}
 	oneWayStandalone.Close()
 
-	srv := NewTestMTLSServer(t)
+	srv := NewMTLSServer(t)
 	srv.SetHoldingRegisters(10, 0x1111)
 
 	var hookMu sync.Mutex
@@ -107,7 +107,7 @@ func TestModbusMTLSAndRoleAuthorization(t *testing.T) {
 	assertModbusMTLSRejected(t, srv.Addr, noCertCfg)
 
 	// 2. Client certificate signed by a different CA is rejected.
-	other := NewTestMTLSServer(t)
+	other := NewMTLSServer(t)
 	badCfg := srv.ClientTLSConfig()
 	badCfg.Certificates = []tls.Certificate{other.IssueClientCert("rogue-plc")}
 	assertModbusMTLSRejected(t, srv.Addr, badCfg)
@@ -177,7 +177,7 @@ func TestModbusMTLSAndRoleAuthorization(t *testing.T) {
 	}
 
 	// 6. Plaintext TCP records nil TLS and empty ClientRole().
-	plain := NewTestServer(t)
+	plain := NewServer(t)
 	plainConn, err := net.DialTimeout("tcp", plain.Addr, time.Second)
 	if err != nil {
 		t.Fatal(err)
@@ -250,10 +250,10 @@ func TestModbusIssueClientCertCustomServerCertAndPanicGuards(t *testing.T) {
 	assertPanics("unstarted", func() { _ = unstarted.IssueClientCert("x") })
 	assertPanics("unstarted_role", func() { _ = unstarted.IssueClientCertWithRole("x", "Viewer") })
 
-	plain := NewTestServer(t)
+	plain := NewServer(t)
 	assertPanics("plaintext", func() { _ = plain.IssueClientCert("x") })
 
-	oneWay := NewTestTLSServer(t)
+	oneWay := NewTLSServer(t)
 	assertPanics("one_way_tls", func() { _ = oneWay.IssueClientCert("x") })
 
 	anyAuth := NewUnstartedServer()
@@ -281,7 +281,7 @@ func TestModbusIssueClientCertCustomServerCertAndPanicGuards(t *testing.T) {
 func TestClientRoleRequiresVerifiedChains(t *testing.T) {
 	t.Parallel()
 
-	otherMTLS := NewTestMTLSServer(t)
+	otherMTLS := NewMTLSServer(t)
 	rogueCert := otherMTLS.IssueClientCertWithRole("unverified-operator", "Operator")
 
 	for _, mode := range []tls.ClientAuthType{tls.RequestClientCert, tls.RequireAnyClientCert} {

@@ -44,19 +44,19 @@ func assertDoTMTLSRejected(t *testing.T, addr string, cfg *tls.Config) {
 func TestDNSDoTAndDoHMTLSAndConnectionState(t *testing.T) {
 	t.Parallel()
 
-	plain := NewTestUDPServer(t)
+	plain := NewUDPServer(t)
 	if plain.CertPool() != nil {
 		t.Fatal("plaintext UDP server must return nil CertPool")
 	}
 
-	standaloneMTLS := NewMTLSServer()
+	standaloneMTLS := NewMTLSServer(t)
 	if standaloneMTLS.CertPool() == nil {
 		standaloneMTLS.Close()
 		t.Fatal("NewMTLSServer CertPool() returned nil")
 	}
 	standaloneMTLS.Close()
 
-	dot := NewTestMTLSServer(t)
+	dot := NewMTLSServer(t)
 	dot.AddRecord(RecordA("mtls.example.com", "192.0.2.200", 60))
 
 	addrs, err := dot.Resolver().LookupHost(t.Context(), "mtls.example.com")
@@ -68,7 +68,7 @@ func TestDNSDoTAndDoHMTLSAndConnectionState(t *testing.T) {
 	noCertCfg.Certificates = nil
 	assertDoTMTLSRejected(t, dot.Addr, noCertCfg)
 
-	otherSrv := NewTestMTLSServer(t)
+	otherSrv := NewMTLSServer(t)
 	untrustedCfg := dot.ClientTLSConfig()
 	untrustedCfg.Certificates = []tls.Certificate{otherSrv.IssueClientCert("mallory")}
 	assertDoTMTLSRejected(t, dot.Addr, untrustedCfg)
@@ -263,10 +263,10 @@ func TestDNSIssueClientCertCustomServerCertAndPanicGuards(t *testing.T) {
 	unstarted := NewUnstartedServer()
 	assertPanics("unstarted", func() { _ = unstarted.IssueClientCert("x") })
 
-	udp := NewTestUDPServer(t)
+	udp := NewUDPServer(t)
 	assertPanics("plaintext_udp", func() { _ = udp.IssueClientCert("x") })
 
-	oneWay := NewTestTLSServer(t)
+	oneWay := NewTLSServer(t)
 	assertPanics("one_way_tls", func() { _ = oneWay.IssueClientCert("x") })
 
 	anyAuth := NewUnstartedServer()

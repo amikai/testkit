@@ -29,7 +29,7 @@ import (
 )
 
 func TestNetSMTPSendMail(t *testing.T) {
-	srv := smtptest.NewTestServer(t)
+	srv := smtptest.NewServer(t)
 	body := "Subject: hi\r\n\r\nhello\r\n.dot line\r\n"
 	if err := smtp.SendMail(srv.Addr, nil, "a@example.com", []string{"b@example.com", "c@example.com"}, []byte(body)); err != nil {
 		t.Fatal(err)
@@ -51,7 +51,7 @@ func TestNetSMTPSendMail(t *testing.T) {
 }
 
 func TestNetSMTPSendMailUTF8(t *testing.T) {
-	srv := smtptest.NewTestServer(t)
+	srv := smtptest.NewServer(t)
 	const (
 		from = "寄件者@例子.測試"
 		to   = "收件者@例子.測試"
@@ -74,7 +74,7 @@ func TestNetSMTPSendMailUTF8(t *testing.T) {
 }
 
 func TestNetSMTPPlainAuth(t *testing.T) {
-	srv := smtptest.NewTestServer(t)
+	srv := smtptest.NewServer(t)
 	srv.SetUser("alice", "s3cret")
 
 	bad := smtp.PlainAuth("", "alice", "wrong", "127.0.0.1")
@@ -99,7 +99,7 @@ func TestNetSMTPPlainAuth(t *testing.T) {
 
 func TestNetSMTPCRAMMD5Auth(t *testing.T) {
 	skipCRAMMD5UnderFIPS(t)
-	srv := smtptest.NewTestServer(t)
+	srv := smtptest.NewServer(t)
 	srv.SetUser("bob", "hunter2")
 	auth := smtp.CRAMMD5Auth("bob", "hunter2")
 	if err := smtp.SendMail(srv.Addr, auth, "bob@example.com", []string{"c@example.com"}, []byte("x\r\n")); err != nil {
@@ -135,7 +135,7 @@ func deliver(t *testing.T, c *smtp.Client, from, to, body string) {
 }
 
 func TestNetSMTPStartTLS(t *testing.T) {
-	srv := smtptest.NewTestSTARTTLSServer(t)
+	srv := smtptest.NewSTARTTLSServer(t)
 	c, err := smtp.Dial(srv.Addr)
 	if err != nil {
 		t.Fatal(err)
@@ -165,7 +165,7 @@ func TestNetSMTPStartTLS(t *testing.T) {
 }
 
 func TestNetSMTPImplicitTLS(t *testing.T) {
-	srv := smtptest.NewTestTLSServer(t)
+	srv := smtptest.NewTLSServer(t)
 	srv.SetUser("alice", "s3cret")
 	conn, err := tls.Dial("tcp", srv.Addr, srv.ClientTLSConfig())
 	if err != nil {
@@ -194,7 +194,7 @@ func TestNetSMTPImplicitTLS(t *testing.T) {
 }
 
 func TestMessageTLSSnapshotIsDetached(t *testing.T) {
-	srv := smtptest.NewTestTLSServer(t)
+	srv := smtptest.NewTLSServer(t)
 	sendOverTLS := func() {
 		t.Helper()
 		conn, err := tls.Dial("tcp", srv.Addr, srv.ClientTLSConfig())
@@ -228,7 +228,7 @@ func TestMessageTLSSnapshotIsDetached(t *testing.T) {
 }
 
 func TestHookGreetingReject(t *testing.T) {
-	srv := smtptest.NewTestServer(t)
+	srv := smtptest.NewServer(t)
 	srv.SetOnExchange(func(ex *smtptest.Exchange) {
 		if ex.Stage == smtptest.StageGreeting {
 			ex.Respond(554, "5.3.2 No service")
@@ -242,7 +242,7 @@ func TestHookGreetingReject(t *testing.T) {
 }
 
 func TestHookRejectOneRecipient(t *testing.T) {
-	srv := smtptest.NewTestServer(t)
+	srv := smtptest.NewServer(t)
 	srv.SetOnExchange(func(ex *smtptest.Exchange) {
 		if ex.Verb == "RCPT" && strings.Contains(ex.Arg, "bad@") {
 			ex.Respond(550, "5.1.1 No such user")
@@ -289,7 +289,7 @@ func finishTransaction(t *testing.T, c *smtp.Client, to, body string) {
 }
 
 func TestHookDataEndTempFail(t *testing.T) {
-	srv := smtptest.NewTestServer(t)
+	srv := smtptest.NewServer(t)
 	var mu sync.Mutex
 	var seen *smtptest.Exchange
 	srv.SetOnExchange(func(ex *smtptest.Exchange) {
@@ -319,7 +319,7 @@ func TestHookDataEndTempFail(t *testing.T) {
 }
 
 func TestHookVetoKeepsState(t *testing.T) {
-	srv := smtptest.NewTestServer(t)
+	srv := smtptest.NewServer(t)
 	srv.SetOnExchange(func(ex *smtptest.Exchange) {
 		if ex.Verb == "MAIL" && strings.Contains(ex.Arg, "busy@") {
 			ex.Respond(451, "4.7.1 Greylisted")
@@ -373,7 +373,7 @@ func TestHookConnectionFaults(t *testing.T) {
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			srv := smtptest.NewTestServer(t)
+			srv := smtptest.NewServer(t)
 			w := greet(t, srv)
 			srv.SetOnExchange(tc.hook)
 			w.send(tc.line + "\r\n")
@@ -391,7 +391,7 @@ func TestHookConnectionFaults(t *testing.T) {
 }
 
 func TestHookMultilineReply(t *testing.T) {
-	srv := smtptest.NewTestServer(t)
+	srv := smtptest.NewServer(t)
 	srv.SetOnExchange(func(ex *smtptest.Exchange) {
 		if ex.Verb == "HELP" {
 			ex.Respond(214, "first", "second")
@@ -405,7 +405,7 @@ func TestHookMultilineReply(t *testing.T) {
 
 func TestHookInvalidReplyReported(t *testing.T) {
 	ft := newFakeTB(t)
-	srv := smtptest.NewTestServer(ft)
+	srv := smtptest.NewServer(ft)
 	srv.SetOnExchange(func(ex *smtptest.Exchange) {
 		if ex.Verb == "NOOP" {
 			ex.Respond(99)
@@ -421,7 +421,7 @@ func TestHookInvalidReplyReported(t *testing.T) {
 
 func TestHookPanicReported(t *testing.T) {
 	ft := newFakeTB(t)
-	srv := smtptest.NewTestServer(ft)
+	srv := smtptest.NewServer(ft)
 	srv.SetOnExchange(func(ex *smtptest.Exchange) {
 		if ex.Verb == "NOOP" {
 			panic("boom")
@@ -439,7 +439,7 @@ func TestHookPanicReported(t *testing.T) {
 }
 
 func TestHookAuthRedactionAndStageAuth(t *testing.T) {
-	srv := smtptest.NewTestServer(t)
+	srv := smtptest.NewServer(t)
 	srv.SetUser("alice", "s3cret")
 	var mu sync.Mutex
 	var got []smtptest.Exchange
@@ -498,7 +498,7 @@ func TestHookAuthRedactionSeparators(t *testing.T) {
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			srv := smtptest.NewTestServer(t)
+			srv := smtptest.NewServer(t)
 			srv.SetUser("alice", "s3cret")
 			var mu sync.Mutex
 			var got []smtptest.Exchange
@@ -528,7 +528,7 @@ func TestHookAuthRedactionSeparators(t *testing.T) {
 }
 
 func TestExchangeSeqAndConnID(t *testing.T) {
-	srv := smtptest.NewTestServer(t)
+	srv := smtptest.NewServer(t)
 	var mu sync.Mutex
 	var seqs []int
 	connIDs := map[int]bool{}
@@ -565,7 +565,7 @@ func TestExchangeSeqAndConnID(t *testing.T) {
 }
 
 func TestWaitResetAndClose(t *testing.T) {
-	srv := smtptest.NewTestServer(t)
+	srv := smtptest.NewServer(t)
 	send := func(subject string) {
 		t.Helper()
 		body := "Subject: " + subject + "\r\n\r\nx\r\n"
@@ -623,7 +623,7 @@ func TestWaitResetAndClose(t *testing.T) {
 func TestCloseIdempotentAndConcurrent(t *testing.T) {
 	smtptest.NewUnstartedServer().Close()
 
-	srv := smtptest.NewServer()
+	srv := smtptest.NewServer(t)
 	var wg sync.WaitGroup
 	for range 8 {
 		wg.Go(srv.Close)
@@ -636,7 +636,7 @@ func TestCloseIdempotentAndConcurrent(t *testing.T) {
 }
 
 func TestCloseInterruptsDelay(t *testing.T) {
-	srv := smtptest.NewServer()
+	srv := smtptest.NewServer(t)
 	entered := make(chan struct{})
 	srv.SetOnExchange(func(ex *smtptest.Exchange) {
 		ex.Delay = time.Hour
@@ -676,10 +676,10 @@ func TestStartPanics(t *testing.T) {
 }
 
 func TestCertificateOnlyForGeneratedTLS(t *testing.T) {
-	if c := smtptest.NewTestServer(t).ClientTLSConfig(); c != nil {
+	if c := smtptest.NewServer(t).ClientTLSConfig(); c != nil {
 		t.Fatal("plaintext server returned a ClientTLSConfig")
 	}
-	srv := smtptest.NewTestTLSServer(t)
+	srv := smtptest.NewTLSServer(t)
 	cert := srv.Certificate()
 	if cert == nil || cert.VerifyHostname("127.0.0.1") != nil || cert.VerifyHostname("localhost") != nil {
 		t.Fatalf("Certificate = %v", cert)
@@ -805,7 +805,7 @@ func TestHookReplyBoundariesGenericTextAndExchangeTLS(t *testing.T) {
 			{451, "Temporary failure", false},
 			{599, "Permanent failure", false},
 		} {
-			srv := smtptest.NewTestServer(t)
+			srv := smtptest.NewServer(t)
 			srv.SetOnExchange(func(ex *smtptest.Exchange) {
 				if ex.Verb == "NOOP" {
 					ex.Respond(tc.code)
@@ -833,7 +833,7 @@ func TestHookReplyBoundariesGenericTextAndExchangeTLS(t *testing.T) {
 			{func(ex *smtptest.Exchange) { ex.Respond(250, "bad\nline") }, "contains CR or LF"},
 		} {
 			ft := newFakeTB(t)
-			srv := smtptest.NewTestServer(ft)
+			srv := smtptest.NewServer(ft)
 			srv.SetOnExchange(func(ex *smtptest.Exchange) {
 				if ex.Verb == "NOOP" {
 					tc.fn(ex)
@@ -850,7 +850,7 @@ func TestHookReplyBoundariesGenericTextAndExchangeTLS(t *testing.T) {
 	})
 
 	t.Run("ExchangeTLSAcrossSTARTTLS", func(t *testing.T) {
-		srv := smtptest.NewTestSTARTTLSServer(t)
+		srv := smtptest.NewSTARTTLSServer(t)
 		var mu sync.Mutex
 		var tlsFlags []bool
 		srv.SetOnExchange(func(ex *smtptest.Exchange) {
@@ -1209,7 +1209,7 @@ func (b *smtpSyncBuf) String() string {
 
 func TestHookGoexitAndStandalonePanicRecovery(t *testing.T) {
 	ft := newFakeTB(t)
-	tbSrv := smtptest.NewTestServer(ft)
+	tbSrv := smtptest.NewServer(ft)
 	tbSrv.SetOnExchange(func(ex *smtptest.Exchange) {
 		if ex.Verb == "NOOP" {
 			runtime.Goexit()

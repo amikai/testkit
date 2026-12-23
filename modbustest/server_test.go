@@ -143,7 +143,7 @@ func TestServerAllFunctionCodesOverOneByteSegmentedStream(t *testing.T) {
 func TestStrictAddressingAtomicityAndMultiUnitGateway(t *testing.T) {
 	t.Parallel()
 
-	srv := NewTestServer(t)
+	srv := NewServer(t)
 	srv.SetStrictAddressing(true)
 	srv.SetHoldingRegisters(10, 0, 100) // address 10 mapped with explicit zero, 11 mapped with 100
 	srv.SetCoils(5, false, true)
@@ -515,7 +515,7 @@ func TestExternalListenerCloseWakesWaitForRequestInSynctest(t *testing.T) {
 func TestSetterOverflowPanicReleasesMutex(t *testing.T) {
 	t.Parallel()
 
-	srv := NewTestServer(t)
+	srv := NewServer(t)
 	srv.SetHoldingRegisters(0, 0x4321)
 
 	mustPanic := func(name string, fn func()) {

@@ -44,7 +44,7 @@ func TestLeodidoGoSyslogInterop(t *testing.T) {
 	}
 
 	t.Run("rfc5424_builder_to_udp_tcp_and_mtls", func(t *testing.T) {
-		udpSrv := syslogtest.NewTestUDPServer(t)
+		udpSrv := syslogtest.NewUDPServer(t)
 		rawUDP := buildRFC5424(t, "LEOUDP", "hello leodido udp")
 		uconn, err := net.Dial("udp", udpSrv.Addr)
 		require.NoError(t, err)
@@ -62,7 +62,7 @@ func TestLeodidoGoSyslogInterop(t *testing.T) {
 		assert.Equal(t, "LEOUDP", udpMsgs[0].MsgID)
 		assert.Equal(t, "hello leodido udp", udpMsgs[0].Msg)
 
-		tcpSrv := syslogtest.NewTestTCPServer(t)
+		tcpSrv := syslogtest.NewTCPServer(t)
 		rawTCP := buildRFC5424(t, "LEOTCP", "hello leodido tcp")
 		tconn, err := net.Dial("tcp", tcpSrv.Addr)
 		require.NoError(t, err)
@@ -76,7 +76,7 @@ func TestLeodidoGoSyslogInterop(t *testing.T) {
 		assert.Equal(t, syslogtest.FramingNonTransparent, tcpMsgs[0].Framing)
 		assert.Equal(t, "LEOTCP", tcpMsgs[0].MsgID)
 
-		mtlsSrv := syslogtest.NewTestMTLSServer(t)
+		mtlsSrv := syslogtest.NewMTLSServer(t)
 		tlsCfg := mtlsSrv.ClientTLSConfig()
 		tlsCfg.Certificates = []tls.Certificate{mtlsSrv.IssueClientCert("leodido-mtls-sender")}
 		rawTLS := buildRFC5424(t, "LEOMTLS", "hello leodido mtls")
@@ -125,7 +125,7 @@ func TestLeodidoGoSyslogInterop(t *testing.T) {
 		assert.Equal(t, "second segmented frame", *ntOut[1].Message)
 
 		const raw3164 = "<13>Apr  5 12:34:56 router01 sshd[1234]: Accepted publickey for admin"
-		udpSrv := syslogtest.NewTestUDPServer(t)
+		udpSrv := syslogtest.NewUDPServer(t)
 		uconn, err := net.Dial("udp", udpSrv.Addr)
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = uconn.Close() })

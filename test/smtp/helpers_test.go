@@ -45,9 +45,9 @@ func forEachMode[T any](t *testing.T, cases byMode[T], fn func(t *testing.T, srv
 		newServer func(testing.TB) *smtptest.Server
 		tc        T
 	}{
-		{"plain", smtptest.NewTestServer, cases.plain},
-		{"starttls", smtptest.NewTestSTARTTLSServer, cases.starttls},
-		{"smtps", smtptest.NewTestTLSServer, cases.smtps},
+		{"plain", smtptest.NewServer, cases.plain},
+		{"starttls", smtptest.NewSTARTTLSServer, cases.starttls},
+		{"smtps", smtptest.NewTLSServer, cases.smtps},
 	}
 	for _, md := range modes {
 		t.Run(md.name, func(t *testing.T) {

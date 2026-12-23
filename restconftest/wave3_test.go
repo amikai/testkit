@@ -19,7 +19,7 @@ import (
 func TestYANGPatchAtomicOperationsAndErrors(t *testing.T) {
 	t.Parallel()
 
-	srv := NewTestServer(t)
+	srv := NewServer(t)
 	cli := srv.Client()
 
 	// OPTIONS on writable vs read-only datastore advertises Accept-Patch per RFC 8040 §4.6 & RFC 8072 §2.1.1.
@@ -461,7 +461,7 @@ func TestYANGPatchAtomicOperationsAndErrors(t *testing.T) {
 func TestQueryParametersContentDepthAndFields(t *testing.T) {
 	t.Parallel()
 
-	srv := NewTestServer(t)
+	srv := NewServer(t)
 	cli := srv.Client()
 
 	srv.SetConfigResource("example:cfg", []byte(`{"hostname":"r1","bgp":{"asn":65001,"router-id":"192.0.2.1","timers":{"keepalive":10,"hold":30}}}`))
@@ -629,7 +629,7 @@ func TestQueryParametersContentDepthAndFields(t *testing.T) {
 func TestSSENotificationsDiscoveryLiveFilterAndReplay(t *testing.T) {
 	t.Parallel()
 
-	srv := NewTestTLSServer(t)
+	srv := NewTLSServer(t)
 	srv.SetToken("sse-token")
 	srv.AddStream("alarms", "Critical hardware alarms")
 	srv.AddStream("noc/alarms%1", "Escaped slash and percent stream")
@@ -931,7 +931,7 @@ func TestWave3Round2EdgeCases(t *testing.T) {
 
 	// 1. High 1: OnRequest hook edits (StatusCode, ResponseBody, lowercase standard headers, custom ETag, custom headers)
 	// survive reprepareDatastoreWrite when writeGen advances, and turn into clean error responses on conflict without duplicate headers.
-	srv := NewTestServer(t)
+	srv := NewServer(t)
 	cli := srv.Client()
 
 	srv.SetOnRequest(func(ex *Exchange) {

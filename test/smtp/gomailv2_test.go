@@ -58,7 +58,7 @@ func TestGomailV2(t *testing.T) {
 func TestGomailV2Rejected(t *testing.T) {
 	for _, v := range vetoes {
 		t.Run(v.name, func(t *testing.T) {
-			srv := newServer(t, smtptest.NewTestServer)
+			srv := newServer(t, smtptest.NewServer)
 			fired := v.arm(srv)
 			host, port := localhostPort(t, srv)
 			s, err := gomail.NewDialer(host, port, user, pass).Dial()

@@ -165,8 +165,8 @@ func assertRecordedQueriesEquivalent(tb metaDNSTB, a, b []dnstest.RecordedQuery)
 }
 
 func TestMetamorphicDNSCompressionCaseAndTransportEquivalence(t *testing.T) {
-	dualSrv := dnstest.NewTestServer(t)
-	tlsSrv := dnstest.NewTestTLSServer(t)
+	dualSrv := dnstest.NewServer(t)
+	tlsSrv := dnstest.NewTLSServer(t)
 
 	populate := func(s *dnstest.Server) {
 		s.AddRecord(dnstest.RecordA("api.example.com", "192.0.2.10", 60))

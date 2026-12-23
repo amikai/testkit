@@ -18,7 +18,7 @@ import (
 )
 
 func TestCommandSequencing(t *testing.T) {
-	srv := smtptest.NewTestServer(t)
+	srv := smtptest.NewServer(t)
 	w := dialWire(t, srv)
 	w.expect(220)
 
@@ -45,7 +45,7 @@ func TestCommandSequencing(t *testing.T) {
 }
 
 func TestUnknownAndUnimplementedCommands(t *testing.T) {
-	srv := smtptest.NewTestServer(t)
+	srv := smtptest.NewServer(t)
 	w := greet(t, srv)
 	w.cmd("FROB", 500)
 	w.cmd("", 500)
@@ -60,7 +60,7 @@ func TestUnknownAndUnimplementedCommands(t *testing.T) {
 }
 
 func TestTabIsNotACommandSeparator(t *testing.T) {
-	srv := smtptest.NewTestServer(t)
+	srv := smtptest.NewServer(t)
 	w := greet(t, srv)
 	w.cmd("NOOP\tx", 500)
 	w.cmd("EHLO host\t", 501)
@@ -69,7 +69,7 @@ func TestTabIsNotACommandSeparator(t *testing.T) {
 }
 
 func TestRSETClearsTransaction(t *testing.T) {
-	srv := smtptest.NewTestServer(t)
+	srv := smtptest.NewServer(t)
 	w := greet(t, srv)
 	w.cmd("MAIL FROM:<old@example.com>", 250)
 	w.cmd("RCPT TO:<dropped@example.com>", 250)
@@ -87,7 +87,7 @@ func TestRSETClearsTransaction(t *testing.T) {
 }
 
 func TestRecipientLimit(t *testing.T) {
-	srv := smtptest.NewTestServer(t)
+	srv := smtptest.NewServer(t)
 	w := greet(t, srv)
 	w.cmd("MAIL FROM:<a@example.com>", 250)
 	for i := range 1000 {
@@ -110,7 +110,7 @@ func TestRecipientLimit(t *testing.T) {
 }
 
 func TestMessageCapture(t *testing.T) {
-	srv := smtptest.NewTestServer(t)
+	srv := smtptest.NewServer(t)
 	w := greet(t, srv)
 	w.cmd("MAIL FROM:<> BODY=8BITMIME", 250)
 	w.cmd("RCPT TO:<one@example.com>", 250)
@@ -144,7 +144,7 @@ func TestMessageCapture(t *testing.T) {
 }
 
 func TestEmptyBody(t *testing.T) {
-	srv := smtptest.NewTestServer(t)
+	srv := smtptest.NewServer(t)
 	w := greet(t, srv)
 	w.sendMessage("a@example.com", "b@example.com", ".\r\n", 250)
 	msgs, err := srv.Wait(waitCtx(t), 1)
@@ -157,7 +157,7 @@ func TestEmptyBody(t *testing.T) {
 }
 
 func TestHELOSession(t *testing.T) {
-	srv := smtptest.NewTestServer(t)
+	srv := smtptest.NewServer(t)
 	w := dialWire(t, srv)
 	w.expect(220)
 	if msg := w.cmd("HELO old.client", 250); msg != "localhost" {
@@ -175,7 +175,7 @@ func TestHELOSession(t *testing.T) {
 }
 
 func TestHeloArgumentSyntax(t *testing.T) {
-	srv := smtptest.NewTestServer(t)
+	srv := smtptest.NewServer(t)
 	w := dialWire(t, srv)
 	w.expect(220)
 	for _, verb := range []string{"EHLO", "HELO"} {
@@ -229,7 +229,7 @@ func TestBareNewlineClosesConnection(t *testing.T) {
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			srv := smtptest.NewTestServer(t)
+			srv := smtptest.NewServer(t)
 			w := greet(t, srv)
 			if tc.before != nil {
 				tc.before(w)
@@ -267,7 +267,7 @@ func TestPendingCRAtEOF(t *testing.T) {
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			srv := smtptest.NewTestServer(t)
+			srv := smtptest.NewServer(t)
 			if tc.users {
 				srv.SetUser("alice", "s3cret")
 			}
@@ -286,7 +286,7 @@ func TestPendingCRAtEOF(t *testing.T) {
 }
 
 func TestCommandLineTooLongContinues(t *testing.T) {
-	srv := smtptest.NewTestServer(t)
+	srv := smtptest.NewServer(t)
 	w := greet(t, srv)
 	w.cmd("NOOP "+strings.Repeat("x", 600), 500)
 	w.cmd("NOOP "+strings.Repeat("x", 5000), 500)
@@ -350,7 +350,7 @@ func TestMailParameterAllowanceIgnoresQuotedLocalPart(t *testing.T) {
 	} {
 		t.Run(strings.TrimSpace(tc.param), func(t *testing.T) {
 			var mailExchanges atomic.Int32
-			srv := smtptest.NewTestServer(t)
+			srv := smtptest.NewServer(t)
 			srv.SetOnExchange(func(ex *smtptest.Exchange) {
 				if ex.Verb == "MAIL" {
 					mailExchanges.Add(1)
@@ -386,7 +386,7 @@ func TestDataLineLength(t *testing.T) {
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			srv := smtptest.NewTestServer(t)
+			srv := smtptest.NewServer(t)
 			w := greet(t, srv)
 			w.sendMessage("a@example.com", "b@example.com", tc.body, tc.want)
 			w.cmd("NOOP", 250)
@@ -434,7 +434,7 @@ func TestMessageSizeLimit(t *testing.T) {
 }
 
 func TestMailParameters(t *testing.T) {
-	srv := smtptest.NewTestServer(t)
+	srv := smtptest.NewServer(t)
 	w := greet(t, srv)
 	w.cmd("MAIL FROM:<a@example.com> FROB=1", 555)
 	w.cmd("MAIL FROM:<a@example.com> BODY=7BIT BODY=7BIT", 501)
@@ -466,7 +466,7 @@ func TestMailParameters(t *testing.T) {
 }
 
 func TestMailAuthParameterWhenOffered(t *testing.T) {
-	srv := smtptest.NewTestServer(t)
+	srv := smtptest.NewServer(t)
 	srv.SetUser("alice", "pw")
 	w := greet(t, srv)
 	w.cmd("AUTH PLAIN AGFsaWNlAHB3", 235)
@@ -520,11 +520,11 @@ func TestSTARTTLSInjectionDefense(t *testing.T) {
 }
 
 func TestSTARTTLSRules(t *testing.T) {
-	plain := smtptest.NewTestServer(t)
+	plain := smtptest.NewServer(t)
 	w := greet(t, plain)
 	w.cmd("STARTTLS", 502)
 
-	srv := smtptest.NewTestSTARTTLSServer(t)
+	srv := smtptest.NewSTARTTLSServer(t)
 	w = greet(t, srv)
 	w.cmd("STARTTLS now", 501)
 	w.cmd("MAIL FROM:<a@example.com>", 250)
@@ -540,7 +540,7 @@ func TestSTARTTLSRules(t *testing.T) {
 	}
 	w.cmd("STARTTLS", 503)
 
-	implicit := smtptest.NewTestTLSServer(t)
+	implicit := smtptest.NewTLSServer(t)
 	conn, err := tls.Dial("tcp", implicit.Addr, implicit.ClientTLSConfig())
 	if err != nil {
 		t.Fatal(err)
@@ -554,7 +554,7 @@ func TestSTARTTLSRules(t *testing.T) {
 }
 
 func TestRequireTLS(t *testing.T) {
-	srv := smtptest.NewTestSTARTTLSServer(t)
+	srv := smtptest.NewSTARTTLSServer(t)
 	srv.SetUser("alice", "pw")
 	srv.SetRequireTLS(true)
 
@@ -589,7 +589,7 @@ func TestRequireTLS(t *testing.T) {
 }
 
 func TestRequireTLSWithoutTLSConfigWithholdsAuth(t *testing.T) {
-	srv := smtptest.NewTestServer(t)
+	srv := smtptest.NewServer(t)
 	srv.SetUser("alice", "pw")
 	srv.SetRequireTLS(true)
 
@@ -601,7 +601,7 @@ func TestRequireTLSWithoutTLSConfigWithholdsAuth(t *testing.T) {
 }
 
 func TestAuthRequiredWhileUsersExist(t *testing.T) {
-	srv := smtptest.NewTestServer(t)
+	srv := smtptest.NewServer(t)
 	srv.SetUser("alice", "pw")
 	w := greet(t, srv)
 	if msg := w.cmd("MAIL FROM:<a@example.com>", 530); msg != "5.7.0 Authentication required" {
@@ -619,7 +619,7 @@ func TestAuthRequiredWhileUsersExist(t *testing.T) {
 }
 
 func TestNetSMTPWithoutAuthRejected(t *testing.T) {
-	srv := smtptest.NewTestServer(t)
+	srv := smtptest.NewServer(t)
 	srv.SetUser("alice", "s3cret")
 	err := smtp.SendMail(srv.Addr, nil, "a@example.com", []string{"b@example.com"}, []byte("x\r\n"))
 	var tpErr *textproto.Error
@@ -632,7 +632,7 @@ func TestNetSMTPWithoutAuthRejected(t *testing.T) {
 }
 
 func TestAuthOnlyAfterSTARTTLS(t *testing.T) {
-	srv := smtptest.NewTestSTARTTLSServer(t)
+	srv := smtptest.NewSTARTTLSServer(t)
 	srv.SetUser("alice", "pw")
 
 	w := greet(t, srv)
@@ -668,7 +668,7 @@ func TestAuthOnlyAfterSTARTTLS(t *testing.T) {
 }
 
 func TestAuthInTransactionBeforeRequireTLSGate(t *testing.T) {
-	srv := smtptest.NewTestSTARTTLSServer(t)
+	srv := smtptest.NewSTARTTLSServer(t)
 	w := greet(t, srv)
 	w.cmd("MAIL FROM:<a@example.com>", 250)
 	srv.SetUser("alice", "pw")
@@ -680,7 +680,7 @@ func TestAuthInTransactionBeforeRequireTLSGate(t *testing.T) {
 func TestTLSHandshakeFailureCloses(t *testing.T) {
 	t.Run("Implicit", func(t *testing.T) {
 		ft := newFakeTB(t)
-		srv := smtptest.NewTestTLSServer(ft)
+		srv := smtptest.NewTLSServer(ft)
 		w := dialWire(t, srv)
 		w.send("EHLO client.test\r\n")
 		w.expectClosed()
@@ -691,7 +691,7 @@ func TestTLSHandshakeFailureCloses(t *testing.T) {
 	})
 	t.Run("STARTTLS", func(t *testing.T) {
 		ft := newFakeTB(t)
-		srv := smtptest.NewTestSTARTTLSServer(ft)
+		srv := smtptest.NewSTARTTLSServer(ft)
 		w := greet(t, srv)
 		w.cmd("STARTTLS", 220)
 		w.send("EHLO client.test\r\n")
@@ -713,7 +713,7 @@ func slicesContainsSubstr(lines []string, sub string) bool {
 }
 
 func TestPipelining(t *testing.T) {
-	srv := smtptest.NewTestServer(t)
+	srv := smtptest.NewServer(t)
 	srv.SetOnExchange(func(ex *smtptest.Exchange) {
 		if ex.Verb == "RCPT" && strings.Contains(ex.Arg, "reject@") {
 			ex.Respond(550, "5.1.1 No such user")
@@ -760,7 +760,7 @@ func TestPipelining(t *testing.T) {
 }
 
 func TestSMTPUTF8(t *testing.T) {
-	srv := smtptest.NewTestServer(t)
+	srv := smtptest.NewServer(t)
 	w := greet(t, srv)
 
 	// Non-ASCII addresses without SMTPUTF8 return 553 5.6.7 (RFC 6531 §3.7).
@@ -962,7 +962,7 @@ func TestChunkingBDAT(t *testing.T) {
 
 func TestBDATOverlongLineAndRequireTLS(t *testing.T) {
 	// BDAT accepts lines longer than maxTextLine (1000 octets) up to MaxMessageSize.
-	srv := smtptest.NewTestSTARTTLSServer(t)
+	srv := smtptest.NewSTARTTLSServer(t)
 	srv.SetRequireTLS(true)
 
 	w := dialWire(t, srv)

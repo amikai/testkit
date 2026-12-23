@@ -26,7 +26,7 @@ const (
 )
 
 func TestHelloNegotiatesChunkedFraming(t *testing.T) {
-	srv := netconftest.NewTestServer(t)
+	srv := netconftest.NewServer(t)
 	srv.SetConfig(netconftest.Running, runningCfg)
 	c := dial(t, srv)
 	c.hello(bothBases...)
@@ -56,7 +56,7 @@ func TestHelloNegotiatesChunkedFraming(t *testing.T) {
 }
 
 func TestBase10UsesEndOfMessageFraming(t *testing.T) {
-	srv := netconftest.NewTestServer(t)
+	srv := netconftest.NewServer(t)
 	srv.SetConfig(netconftest.Running, runningCfg)
 	c := dial(t, srv)
 	c.hello(netconftest.CapBase10)
@@ -86,7 +86,7 @@ func TestBase11OnlyServerRejectsBase10Client(t *testing.T) {
 }
 
 func TestClientHelloWithSessionIDIsRejected(t *testing.T) {
-	srv := netconftest.NewTestServer(t)
+	srv := netconftest.NewServer(t)
 	c := dial(t, srv)
 	c.recv()
 	c.send(`<hello xmlns="` + baseNS + `"><capabilities><capability>` + netconftest.CapBase10 +
@@ -95,7 +95,7 @@ func TestClientHelloWithSessionIDIsRejected(t *testing.T) {
 }
 
 func TestReplyEchoesRPCAttributes(t *testing.T) {
-	srv := netconftest.NewTestServer(t)
+	srv := netconftest.NewServer(t)
 	srv.SetConfig(netconftest.Running, runningCfg)
 	c := open(t, srv)
 
@@ -115,7 +115,7 @@ func TestReplyEchoesRPCAttributes(t *testing.T) {
 }
 
 func TestUnprefixedReplyChildrenInheritBaseNamespace(t *testing.T) {
-	srv := netconftest.NewTestServer(t)
+	srv := netconftest.NewServer(t)
 	c := open(t, srv)
 	c.send(`<rpc xmlns="` + baseNS + `" message-id="3"><lock><target><running/></target></lock></rpc>`)
 	if got, want := c.recv(), `<rpc-reply xmlns="`+baseNS+`" message-id="3"><ok/></rpc-reply>`; got != want {
@@ -138,7 +138,7 @@ func TestMalformedRequests(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			srv := netconftest.NewTestServer(t)
+			srv := netconftest.NewServer(t)
 			c := open(t, srv)
 			c.send(tc.msg)
 			parseReply(t, c.recv()).err(t, tc.tag)
@@ -152,7 +152,7 @@ func TestMalformedRequests(t *testing.T) {
 }
 
 func TestUnknownOperation(t *testing.T) {
-	srv := netconftest.NewTestServer(t)
+	srv := netconftest.NewServer(t)
 	c := open(t, srv)
 	c.rpc(`<get-schema xmlns="urn:ietf:params:xml:ns:yang:ietf-netconf-monitoring"><identifier>x</identifier></get-schema>`).
 		err(t, "operation-not-supported")
@@ -160,7 +160,7 @@ func TestUnknownOperation(t *testing.T) {
 }
 
 func TestRPCMustBeOneCompleteOperation(t *testing.T) {
-	srv := netconftest.NewTestServer(t)
+	srv := netconftest.NewServer(t)
 	srv.SetConfig(netconftest.Candidate, otherCfg)
 	c := open(t, srv)
 	for _, tc := range []struct{ msg, tag string }{
@@ -187,7 +187,7 @@ func TestRPCMustBeOneCompleteOperation(t *testing.T) {
 }
 
 func TestGetReturnsRunningAndState(t *testing.T) {
-	srv := netconftest.NewTestServer(t)
+	srv := netconftest.NewServer(t)
 	srv.SetConfig(netconftest.Running, runningCfg)
 	srv.SetState(otherCfg)
 	c := open(t, srv)
@@ -197,7 +197,7 @@ func TestGetReturnsRunningAndState(t *testing.T) {
 }
 
 func TestCandidateTracksRunningUntilModified(t *testing.T) {
-	srv := netconftest.NewTestServer(t)
+	srv := netconftest.NewServer(t)
 	srv.SetConfig(netconftest.Running, runningCfg)
 	c := open(t, srv)
 
@@ -227,7 +227,7 @@ func TestCandidateTracksRunningUntilModified(t *testing.T) {
 }
 
 func TestCopyConfigBetweenDatastores(t *testing.T) {
-	srv := netconftest.NewTestServer(t)
+	srv := netconftest.NewServer(t)
 	srv.SetConfig(netconftest.Running, runningCfg)
 	c := open(t, srv)
 	c.rpc(`<copy-config><target><startup/></target><source><running/></source></copy-config>`).ok(t)
@@ -242,7 +242,7 @@ func TestCopyConfigBetweenDatastores(t *testing.T) {
 }
 
 func TestDeleteConfig(t *testing.T) {
-	srv := netconftest.NewTestServer(t)
+	srv := netconftest.NewServer(t)
 	srv.SetConfig(netconftest.Startup, runningCfg)
 	c := open(t, srv)
 	c.rpc(`<delete-config><target><running/></target></delete-config>`).err(t, "operation-not-supported")
@@ -253,7 +253,7 @@ func TestDeleteConfig(t *testing.T) {
 }
 
 func TestEditConfigChecksTargetOnly(t *testing.T) {
-	srv := netconftest.NewTestServer(t)
+	srv := netconftest.NewServer(t)
 	srv.SetConfig(netconftest.Running, runningCfg)
 	c := open(t, srv)
 	c.rpc(`<edit-config><target><running/></target><config>` + otherCfg + `</config></edit-config>`).ok(t)
@@ -298,7 +298,7 @@ func TestStartPanicsWithoutBaseCapability(t *testing.T) {
 }
 
 func TestLocks(t *testing.T) {
-	srv := netconftest.NewTestServer(t)
+	srv := netconftest.NewServer(t)
 	a := open(t, srv)
 	b := open(t, srv)
 	aID := a.serverHello.SessionID
@@ -323,7 +323,7 @@ func TestLocks(t *testing.T) {
 }
 
 func TestCandidateLockRules(t *testing.T) {
-	srv := netconftest.NewTestServer(t)
+	srv := netconftest.NewServer(t)
 	a := open(t, srv)
 	b := open(t, srv)
 
@@ -348,7 +348,7 @@ func TestCandidateLockRules(t *testing.T) {
 func TestReleasingCandidateLockDiscardsChanges(t *testing.T) {
 	for _, release := range []string{"unlock", "close-session", "kill-session"} {
 		t.Run(release, func(t *testing.T) {
-			srv := netconftest.NewTestServer(t)
+			srv := netconftest.NewServer(t)
 			srv.SetConfig(netconftest.Running, runningCfg)
 			a, b := open(t, srv), open(t, srv)
 			a.rpc(`<lock><target><candidate/></target></lock>`).ok(t)
@@ -370,7 +370,7 @@ func TestReleasingCandidateLockDiscardsChanges(t *testing.T) {
 }
 
 func TestCopyConfigKeepsInScopeNamespaces(t *testing.T) {
-	srv := netconftest.NewTestServer(t)
+	srv := netconftest.NewServer(t)
 	c := open(t, srv)
 	c.rpc(`<copy-config><target><running/></target><source><config xmlns:m="urn:model"><m:system><m:name>r1</m:name></m:system></config></source></copy-config>`).ok(t)
 	got := c.rpc(`<get-config><source><running/></source></get-config>`).data(t)
@@ -388,7 +388,7 @@ func TestCopyConfigKeepsInScopeNamespaces(t *testing.T) {
 }
 
 func TestKillSessionAbortsPendingWork(t *testing.T) {
-	srv := netconftest.NewTestServer(t)
+	srv := netconftest.NewServer(t)
 	srv.SetConfig(netconftest.Running, runningCfg)
 	srv.SetConfig(netconftest.Candidate, otherCfg)
 	entered := make(chan struct{})
@@ -414,7 +414,7 @@ func TestKillSessionAbortsPendingWork(t *testing.T) {
 }
 
 func TestWaitForRPCReturnsAfterStateApplied(t *testing.T) {
-	srv := netconftest.NewTestServer(t)
+	srv := netconftest.NewServer(t)
 	srv.SetOnRPC(func(r *netconftest.Request) {
 		if r.Operation == "edit-config" {
 			srv.SetConfig(netconftest.Running, otherCfg)
@@ -445,7 +445,7 @@ func TestWaitForRPCReturnsAfterStateApplied(t *testing.T) {
 
 func TestNotificationNeverPrecedesSubscriptionReply(t *testing.T) {
 	for range 20 {
-		srv := netconftest.NewTestServer(t)
+		srv := netconftest.NewServer(t)
 		c := open(t, srv)
 		stop := make(chan struct{})
 		var wg sync.WaitGroup
@@ -482,7 +482,7 @@ func TestServerLiteral(t *testing.T) {
 }
 
 func TestKillSessionReleasesLocks(t *testing.T) {
-	srv := netconftest.NewTestServer(t)
+	srv := netconftest.NewServer(t)
 	a := open(t, srv)
 	b := open(t, srv)
 	a.rpc(`<lock><target><candidate/></target></lock>`).ok(t)
@@ -495,7 +495,7 @@ func TestKillSessionReleasesLocks(t *testing.T) {
 }
 
 func TestNotifications(t *testing.T) {
-	srv := netconftest.NewTestServer(t)
+	srv := netconftest.NewServer(t)
 	c := open(t, srv)
 	open(t, srv)
 
@@ -526,7 +526,7 @@ func TestNotifications(t *testing.T) {
 }
 
 func TestRPCHandler(t *testing.T) {
-	srv := netconftest.NewTestServer(t)
+	srv := netconftest.NewServer(t)
 	srv.SetConfig(netconftest.Running, runningCfg)
 	srv.SetOnRPC(func(r *netconftest.Request) {
 		switch r.Operation {
@@ -579,14 +579,14 @@ func TestRPCHandler(t *testing.T) {
 
 func TestRPCHandlerFaults(t *testing.T) {
 	t.Run("Disconnect", func(t *testing.T) {
-		srv := netconftest.NewTestServer(t)
+		srv := netconftest.NewServer(t)
 		srv.SetOnRPC(func(r *netconftest.Request) { r.Disconnect() })
 		c := open(t, srv)
 		c.send(`<rpc xmlns="` + baseNS + `" message-id="1"><get/></rpc>`)
 		c.expectClosed()
 	})
 	t.Run("SendRaw", func(t *testing.T) {
-		srv := netconftest.NewTestServer(t)
+		srv := netconftest.NewServer(t)
 		srv.SetOnRPC(func(r *netconftest.Request) { r.SendRaw([]byte("\n#999\nshort")) })
 		c := open(t, srv)
 		c.send(`<rpc xmlns="` + baseNS + `" message-id="1"><get/></rpc>`)
@@ -596,7 +596,7 @@ func TestRPCHandlerFaults(t *testing.T) {
 		}
 	})
 	t.Run("Delay", func(t *testing.T) {
-		srv := netconftest.NewTestServer(t)
+		srv := netconftest.NewServer(t)
 		srv.SetOnRPC(func(r *netconftest.Request) { r.Delay = 50 * time.Millisecond })
 		c := open(t, srv)
 		start := time.Now()
@@ -606,7 +606,7 @@ func TestRPCHandlerFaults(t *testing.T) {
 		}
 	})
 	t.Run("CloseInterruptsDelay", func(t *testing.T) {
-		srv := netconftest.NewTestServer(t)
+		srv := netconftest.NewServer(t)
 		entered := make(chan struct{})
 		srv.SetOnRPC(func(r *netconftest.Request) {
 			r.Delay = time.Hour
@@ -641,7 +641,7 @@ func (r *recordingTB) Errorf(format string, args ...any) {
 
 func TestHandlerPanicIsReported(t *testing.T) {
 	rec := &recordingTB{TB: t}
-	srv := netconftest.NewTestServer(rec)
+	srv := netconftest.NewServer(rec)
 	srv.SetOnRPC(func(*netconftest.Request) { panic("boom") })
 	c := open(t, srv)
 	c.send(`<rpc xmlns="` + baseNS + `" message-id="1"><get/></rpc>`)
@@ -654,7 +654,7 @@ func TestHandlerPanicIsReported(t *testing.T) {
 }
 
 func TestPasswordAuthentication(t *testing.T) {
-	srv := netconftest.NewTestServer(t)
+	srv := netconftest.NewServer(t)
 	srv.SetUser("alice", "s3cret")
 
 	if _, err := ssh.Dial("tcp", srv.Addr, srv.ClientConfig("alice", "wrong")); err == nil {
@@ -674,7 +674,7 @@ func TestPasswordAuthentication(t *testing.T) {
 }
 
 func TestWaitForRPC(t *testing.T) {
-	srv := netconftest.NewTestServer(t)
+	srv := netconftest.NewServer(t)
 	c := open(t, srv)
 	go func() {
 		time.Sleep(10 * time.Millisecond)
@@ -700,7 +700,7 @@ func TestWaitForRPC(t *testing.T) {
 }
 
 func TestNonNetconfRequestsRefused(t *testing.T) {
-	srv := netconftest.NewTestServer(t)
+	srv := netconftest.NewServer(t)
 	conn, err := ssh.Dial("tcp", srv.Addr, srv.ClientConfig("admin", "admin"))
 	if err != nil {
 		t.Fatal(err)
@@ -730,7 +730,7 @@ func waitFor(t *testing.T, cond func() bool) {
 }
 
 func TestElementNamesFollowEncodingXML(t *testing.T) {
-	srv := netconftest.NewTestServer(t)
+	srv := netconftest.NewServer(t)
 	c := open(t, srv)
 	c.rpc(`<copy-config><target><running/></target><source><config><élan/></config></source></copy-config>`).ok(t)
 	c.send("<rpc xmlns=\"" + baseNS + "\" message-id=\"fifth\"><get><filter><a\u200c/></filter></get></rpc>")
@@ -749,7 +749,7 @@ func TestBadElementQNameNamespaces(t *testing.T) {
 		{"missing_notification_parameter", `<create-subscription xmlns="` + notifNS + `"><stopTime>2025-01-01T00:00:00Z</stopTime></create-subscription>`, "missing-element", xml.Name{Space: notifNS, Local: "startTime"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			srv := netconftest.NewTestServer(t)
+			srv := netconftest.NewServer(t)
 			c := open(t, srv)
 			r := c.rpc(tc.op)
 			r.err(t, tc.tag)
@@ -767,7 +767,7 @@ func TestBadElementQNameNamespaces(t *testing.T) {
 }
 
 func TestReplyEchoesRawAttributes(t *testing.T) {
-	srv := netconftest.NewTestServer(t)
+	srv := netconftest.NewServer(t)
 	c := open(t, srv)
 	const attrs = ` xmlns:nc="` + baseNS + `" nc:message-id="qualified" other='a>b' message-id='a&quot;b&amp;lt;'`
 	c.send(`<nc:rpc` + attrs + `><nc:get/></nc:rpc>`)
@@ -783,7 +783,7 @@ func TestReplyEchoesRawAttributes(t *testing.T) {
 
 func TestProtocolErrorDetails(t *testing.T) {
 	t.Run("missing_operation_error_info", func(t *testing.T) {
-		srv := netconftest.NewTestServer(t)
+		srv := netconftest.NewServer(t)
 		c := open(t, srv)
 		got := c.rpc("").err(t, "missing-element")
 		if got.Type != "protocol" || got.Info.Inner != "<bad-element>rpc</bad-element>" {
@@ -802,7 +802,7 @@ func TestProtocolErrorDetails(t *testing.T) {
 }
 
 func TestHelloRejectsRepeatedCapabilities(t *testing.T) {
-	srv := netconftest.NewTestServer(t)
+	srv := netconftest.NewServer(t)
 	c := dial(t, srv)
 	c.recv()
 	caps := `<capabilities><capability>` + netconftest.CapBase10 + `</capability></capabilities>`
@@ -815,7 +815,7 @@ func TestHelloRejectsRepeatedCapabilities(t *testing.T) {
 }
 
 func TestUnknownElementIdentifiesExpandedName(t *testing.T) {
-	srv := netconftest.NewTestServer(t)
+	srv := netconftest.NewServer(t)
 	c := open(t, srv)
 	got := c.rpc(`<get/><ext:bogus xmlns:ext="urn:example:extra"/>`)
 	got.err(t, "unknown-element")
@@ -941,7 +941,7 @@ func TestConfirmedCommitCapabilities(t *testing.T) {
 }
 
 func TestConfirmedCommitParameterValidation(t *testing.T) {
-	srv := netconftest.NewTestServer(t)
+	srv := netconftest.NewServer(t)
 	srv.SetConfig(netconftest.Running, runningCfg)
 	srv.SetConfig(netconftest.Candidate, otherCfg)
 	c := open(t, srv)
@@ -993,7 +993,7 @@ func TestConfirmedCommitParameterValidation(t *testing.T) {
 }
 
 func TestConfirmedCommitCancelAndLocks(t *testing.T) {
-	srv := netconftest.NewTestServer(t)
+	srv := netconftest.NewServer(t)
 	srv.SetConfig(netconftest.Running, runningCfg)
 	a := open(t, srv)
 	b := open(t, srv)
@@ -1071,7 +1071,7 @@ func TestConfirmedCommitFollowUpPersistTransitions(t *testing.T) {
 	const thirdCfg = `<system xmlns="urn:example:sys"><hostname>r2</hostname></system>`
 
 	t.Run("preserve_existing_persist", func(t *testing.T) {
-		srv := netconftest.NewTestServer(t)
+		srv := netconftest.NewServer(t)
 		srv.SetConfig(netconftest.Running, runningCfg)
 		a := open(t, srv)
 		a.rpc(`<copy-config><target><candidate/></target><source><config>` + otherCfg + `</config></source></copy-config>`).ok(t)
@@ -1099,7 +1099,7 @@ func TestConfirmedCommitFollowUpPersistTransitions(t *testing.T) {
 	})
 
 	t.Run("rotate_to_new_persist", func(t *testing.T) {
-		srv := netconftest.NewTestServer(t)
+		srv := netconftest.NewServer(t)
 		srv.SetConfig(netconftest.Running, runningCfg)
 		a := open(t, srv)
 		a.rpc(`<copy-config><target><candidate/></target><source><config>` + otherCfg + `</config></source></copy-config>`).ok(t)
@@ -1123,7 +1123,7 @@ func TestConfirmedCommitFollowUpPersistTransitions(t *testing.T) {
 	})
 
 	t.Run("upgrade_ephemeral_to_persistent", func(t *testing.T) {
-		srv := netconftest.NewTestServer(t)
+		srv := netconftest.NewServer(t)
 		srv.SetConfig(netconftest.Running, runningCfg)
 		a := open(t, srv)
 		a.rpc(`<copy-config><target><candidate/></target><source><config>` + otherCfg + `</config></source></copy-config>`).ok(t)

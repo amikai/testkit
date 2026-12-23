@@ -227,7 +227,7 @@ func testReplyAttrs() []radiustest.Attribute {
 
 func newTestServer(t *testing.T) *radiustest.Server {
 	t.Helper()
-	srv := radiustest.NewTestServer(t, testSecret)
+	srv := radiustest.NewServer(t, testSecret)
 	reply := testReplyAttrs()
 	srv.SetUser(testUser, testPass, reply...)
 	srv.SetUser(`CORP\`+testUser, testPass, reply...)

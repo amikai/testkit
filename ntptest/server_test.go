@@ -147,17 +147,13 @@ func startMemServer(t *testing.T) (*Server, *wiretest.PacketConn) {
 	return srv, cliConn
 }
 
-func TestDefaultsNewServerAndNewTestServer(t *testing.T) {
+func TestDefaultsNewServer(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		make func(*testing.T) (*Server, func())
 	}{
-		{"NewServer", func(*testing.T) (*Server, func()) {
-			s := NewServer()
-			return s, s.Close
-		}},
-		{"NewTestServer", func(t *testing.T) (*Server, func()) {
-			return NewTestServer(t), func() {}
+		{"NewServer", func(t *testing.T) (*Server, func()) {
+			return NewServer(t), func() {}
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -193,7 +189,7 @@ func TestDefaultsNewServerAndNewTestServer(t *testing.T) {
 }
 
 func TestOriginTimeNonceAndZeroTransmitTime(t *testing.T) {
-	srv := NewTestServer(t)
+	srv := NewServer(t)
 	const nonce Timestamp = 0xdeadbeefcafebabe
 
 	res := queryNTP(t, srv.Addr, Packet{Version: 4, Mode: ModeClient, TransmitTime: nonce})
@@ -245,7 +241,7 @@ func TestOriginTimeNonceAndZeroTransmitTime(t *testing.T) {
 }
 
 func TestLiveSetOffsetAndSetTimeRollover(t *testing.T) {
-	srv := NewTestServer(t)
+	srv := NewServer(t)
 
 	for _, want := range []time.Duration{5 * time.Second, -10 * time.Second, 0} {
 		srv.SetOffset(want)
@@ -523,7 +519,7 @@ func (r *recordingTB) Cleanup(fn func()) { r.TB.Cleanup(fn) }
 
 func TestOnPacketPanicRecoveryWithTestTB(t *testing.T) {
 	rec := &recordingTB{TB: t}
-	srv := NewTestServer(rec)
+	srv := NewServer(rec)
 	srv.SetOnPacket(func(ex *Exchange) {
 		switch ex.Seq {
 		case 1:
@@ -564,7 +560,7 @@ func TestOnPacketPanicRecoveryWithTestTB(t *testing.T) {
 
 func TestTrailingBytesAndMalformedDiscard(t *testing.T) {
 	rec := &recordingTB{TB: t}
-	srv := NewTestServer(rec)
+	srv := NewServer(rec)
 
 	var mu sync.Mutex
 	var gotRaw []byte
@@ -641,7 +637,7 @@ func TestTrailingBytesAndMalformedDiscard(t *testing.T) {
 }
 
 func TestConcurrencyAndRequestRawIsolation(t *testing.T) {
-	srv := NewTestServer(t)
+	srv := NewServer(t)
 
 	var mismatches atomic.Int32
 	srv.SetOnPacket(func(ex *Exchange) {
@@ -689,8 +685,7 @@ func TestLifecycleCloseEdgeCasesAndZeroValue(t *testing.T) {
 
 	// Double Start panics.
 	t.Run("double_start_panics", func(t *testing.T) {
-		srv := NewServer()
-		defer srv.Close()
+		srv := NewServer(t)
 		defer func() {
 			if recover() == nil {
 				t.Fatal("second Start did not panic")
@@ -796,7 +791,7 @@ func TestNoGoroutineLeak(t *testing.T) {
 	base := runtime.NumGoroutine()
 
 	for range 5 {
-		srv := NewServer()
+		srv := NewServer(t)
 		_ = queryNTP(t, srv.Addr, Packet{Version: 4, Mode: ModeClient})
 		srv.Close()
 	}
@@ -899,7 +894,7 @@ func (a customStringAddr) Network() string { return "custom" }
 func (a customStringAddr) String() string  { return string(a) }
 
 func TestVersion1AddrBoundariesAndTransportErrors(t *testing.T) {
-	srv := NewTestServer(t)
+	srv := NewServer(t)
 	resV1 := queryNTP(t, srv.Addr, Packet{Version: 1, Mode: ModeClient, TransmitTime: 0x42})
 	validateNormalReply(t, resV1)
 	if resV1.resp.Version != 1 {
@@ -1086,7 +1081,7 @@ func TestRequestsResetAndWaitForRequest(t *testing.T) {
 
 	t.Run("hook_actions_discards_auth_and_deep_copy", func(t *testing.T) {
 		recTB := &recordingTB{TB: t}
-		srv := NewTestServer(recTB)
+		srv := NewServer(recTB)
 		if got := srv.Requests(); got != nil {
 			t.Fatalf("initial Requests() = %v, want nil", got)
 		}

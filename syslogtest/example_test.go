@@ -11,7 +11,8 @@ import (
 )
 
 func Example() {
-	srv := syslogtest.NewUDPServer()
+	srv := syslogtest.NewUnstartedServer()
+	srv.Start()
 	defer srv.Close()
 
 	conn, err := net.Dial("udp", srv.Addr)
@@ -39,8 +40,15 @@ func Example() {
 	// auth crit authd alice ok
 }
 
-func ExampleNewTLSServer() {
-	srv := syslogtest.NewTLSServer()
+func ExampleNewUnstartedServer_tls() {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		panic(err)
+	}
+	srv := syslogtest.NewUnstartedServer()
+	srv.Listener = ln
+	srv.TLS = &tls.Config{}
+	srv.Start()
 	defer srv.Close()
 
 	conn, err := tls.Dial("tcp", srv.Addr, srv.ClientTLSConfig())

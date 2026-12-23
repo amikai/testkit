@@ -3,9 +3,8 @@
 // authentication, accounting, and dynamic authorization (CoA / Disconnect)
 // clients.
 //
-// Use [NewTestServer], [NewTestTCPServer], [NewTestTLSServer], or
-// [NewTestMTLSServer] in tests, [NewServer], [NewTCPServer], [NewTLSServer], or
-// [NewMTLSServer] without a [testing.TB], and [NewUnstartedServer] to configure
+// Use [NewServer], [NewTCPServer], [NewTLSServer], or [NewMTLSServer] in tests,
+// or [NewUnstartedServer] to configure
 // [Server.Conn], [Server.Listener], [Server.TLS], [Server.Secret],
 // [Server.RequireMessageAuthenticator], users, or runtime controls before
 // [Server.Start]. Verified requests are recorded for inspection

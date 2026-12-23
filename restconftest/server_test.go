@@ -26,7 +26,7 @@ import (
 
 func TestServerHTTPAndHTTPSLifecycle(t *testing.T) {
 	t.Run("https_crud_auth_and_wait", func(t *testing.T) {
-		srv := NewTestTLSServer(t)
+		srv := NewTLSServer(t)
 		srv.SetToken("secret-token")
 		srv.SetOperation("example:ping", func(body []byte) ([]byte, int, *Error) {
 			return []byte(`{"example:pong":true}`), 200, nil
@@ -150,7 +150,7 @@ func TestConstructorsTLSCloningAndIdleTransportCleanup(t *testing.T) {
 		t.Fatalf("PipeListener.Accept after unstarted Close = %v, want net.ErrClosed", err)
 	}
 
-	httpSrv := NewServer()
+	httpSrv := NewServer(t)
 	if !strings.HasPrefix(httpSrv.URL, "http://") || httpSrv.Addr == "" {
 		httpSrv.Close()
 		t.Fatalf("NewServer URL=%q Addr=%q", httpSrv.URL, httpSrv.Addr)
@@ -175,9 +175,9 @@ func TestConstructorsTLSCloningAndIdleTransportCleanup(t *testing.T) {
 	httpSrv.Close()
 	_ = httpSrv.Client()
 
-	testHTTPSrv := NewTestServer(t)
+	testHTTPSrv := NewServer(t)
 	if testHTTPSrv.Certificate() != nil || testHTTPSrv.ClientTLSConfig() != nil {
-		t.Fatal("NewTestServer must return nil Certificate and ClientTLSConfig")
+		t.Fatal("NewServer must return nil Certificate and ClientTLSConfig")
 	}
 	resp, err = testHTTPSrv.Client().Get(testHTTPSrv.URL + "/restconf/data")
 	if err != nil {
@@ -186,10 +186,10 @@ func TestConstructorsTLSCloningAndIdleTransportCleanup(t *testing.T) {
 	_, _ = io.Copy(io.Discard, resp.Body)
 	resp.Body.Close()
 	if resp.StatusCode != 200 {
-		t.Fatalf("NewTestServer GET status = %d, want 200", resp.StatusCode)
+		t.Fatalf("NewServer GET status = %d, want 200", resp.StatusCode)
 	}
 
-	tlsSrv := NewTLSServer()
+	tlsSrv := NewTLSServer(t)
 	if !strings.HasPrefix(tlsSrv.URL, "https://") || tlsSrv.Addr == "" {
 		tlsSrv.Close()
 		t.Fatalf("NewTLSServer URL=%q Addr=%q", tlsSrv.URL, tlsSrv.Addr)
@@ -405,7 +405,7 @@ func (b *syncBuffer) String() string {
 
 func TestCallbackPanicAndGoexitInterception(t *testing.T) {
 	ft := &fakeTB{TB: t}
-	srv := NewTestServer(ft)
+	srv := NewServer(ft)
 	client := srv.Client()
 
 	srv.SetOperation("example:act", func(body []byte) ([]byte, int, *Error) {
@@ -495,7 +495,8 @@ func TestCallbackPanicAndGoexitInterception(t *testing.T) {
 		log.SetOutput(origLogOut)
 	})
 
-	standalone := NewServer()
+	standalone := NewUnstartedServer()
+	standalone.Start()
 	defer standalone.Close()
 	standalone.SetOnRequest(func(ex *Exchange) {
 		if firstHeader(ex.Headers, "X-Log-Panic") == "1" {
@@ -529,7 +530,7 @@ func TestCallbackPanicAndGoexitInterception(t *testing.T) {
 }
 
 func TestResetRequestsWakesWaitForRequestAndPreservesMonotonicSeq(t *testing.T) {
-	srv := NewTestServer(t)
+	srv := NewServer(t)
 	client := srv.Client()
 
 	for range 2 {
@@ -597,7 +598,7 @@ func TestResetRequestsWakesWaitForRequestAndPreservesMonotonicSeq(t *testing.T) 
 }
 
 func TestDatastoreHelpersAuthAndExchangeOverrides(t *testing.T) {
-	srv := NewTestServer(t)
+	srv := NewServer(t)
 	client := srv.Client()
 
 	etagRun := srv.SetResource("example:run", []byte(`{"mode":"running"}`))

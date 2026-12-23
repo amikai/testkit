@@ -11,7 +11,8 @@ import (
 )
 
 func Example() {
-	srv := dnstest.NewServer()
+	srv := dnstest.NewUnstartedServer()
+	srv.Start()
 	defer srv.Close()
 
 	srv.AddRecord(dnstest.RecordA("api.example.com", "192.0.2.10", 60))
@@ -46,7 +47,8 @@ func Example() {
 }
 
 func ExampleServer_SetOnQuery() {
-	srv := dnstest.NewServer()
+	srv := dnstest.NewUnstartedServer()
+	srv.Start()
 	defer srv.Close()
 
 	srv.AddRecord(dnstest.RecordTXT("dynamic.example.com", 60, "static"))

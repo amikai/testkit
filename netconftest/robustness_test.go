@@ -24,7 +24,7 @@ import (
 const subscribe = `<create-subscription xmlns="urn:ietf:params:xml:ns:netconf:notification:1.0"/>`
 
 func TestNotifyDoesNotWaitForStalledSubscriber(t *testing.T) {
-	srv := netconftest.NewTestServer(t)
+	srv := netconftest.NewServer(t)
 	stalled, live := open(t, srv), open(t, srv)
 	stalled.rpc(subscribe).ok(t)
 	live.rpc(subscribe).ok(t)
@@ -55,7 +55,7 @@ func TestNotifyDoesNotWaitForStalledSubscriber(t *testing.T) {
 
 func TestNoNotificationAfterCloseSessionReply(t *testing.T) {
 	for range 20 {
-		srv := netconftest.NewTestServer(t)
+		srv := netconftest.NewServer(t)
 		c := open(t, srv)
 		c.rpc(subscribe).ok(t)
 		stop := make(chan struct{})
@@ -96,7 +96,7 @@ func TestNoNotificationAfterCloseSessionReply(t *testing.T) {
 func TestAppliedRPCIsAlwaysRecorded(t *testing.T) {
 	for _, interrupt := range []string{"close", "kill-session", "disconnect"} {
 		t.Run(interrupt, func(t *testing.T) {
-			srv := netconftest.NewTestServer(t)
+			srv := netconftest.NewServer(t)
 			a, b := open(t, srv), open(t, srv)
 			srv.SetConfig(netconftest.Running, runningCfg)
 			srv.SetConfig(netconftest.Candidate, otherCfg)
@@ -129,7 +129,7 @@ func TestAppliedRPCIsAlwaysRecorded(t *testing.T) {
 }
 
 func TestBase10SessionNeverGetsMalformedMessage(t *testing.T) {
-	srv := netconftest.NewTestServer(t)
+	srv := netconftest.NewServer(t)
 	c := dial(t, srv)
 	c.hello(netconftest.CapBase10)
 	c.rpc(`<get/><commit/>`).err(t, "unknown-element")
@@ -138,14 +138,14 @@ func TestBase10SessionNeverGetsMalformedMessage(t *testing.T) {
 }
 
 func TestCopyConfigOntoItself(t *testing.T) {
-	srv := netconftest.NewTestServer(t)
+	srv := netconftest.NewServer(t)
 	c := open(t, srv)
 	c.rpc(`<copy-config><target><candidate/></target><source><candidate/></source></copy-config>`).err(t, "invalid-value")
 	c.rpc(`<lock><target><candidate/></target></lock>`).ok(t)
 }
 
 func TestParametersMatchByNamespace(t *testing.T) {
-	srv := netconftest.NewTestServer(t)
+	srv := netconftest.NewServer(t)
 	c := open(t, srv)
 	c.rpc(`<copy-config xmlns:f="urn:foreign"><f:target><candidate/></f:target><source><running/></source></copy-config>`).
 		err(t, "missing-element")
@@ -157,7 +157,7 @@ func TestParametersMatchByNamespace(t *testing.T) {
 }
 
 func TestCreateSubscriptionReplayParameters(t *testing.T) {
-	srv := netconftest.NewTestServer(t)
+	srv := netconftest.NewServer(t)
 	c := open(t, srv)
 	const ns = `xmlns="urn:ietf:params:xml:ns:netconf:notification:1.0"`
 	c.rpc(`<create-subscription `+ns+`><stopTime>2030-01-01T00:00:00Z</stopTime></create-subscription>`).err(t, "missing-element")
@@ -169,7 +169,7 @@ func TestCreateSubscriptionReplayParameters(t *testing.T) {
 
 func TestKillSessionAcceptsUnsignedIntLexicalForms(t *testing.T) {
 	for _, form := range []string{"\n  %s\n", "+%s"} {
-		srv := netconftest.NewTestServer(t)
+		srv := netconftest.NewServer(t)
 		a, b := open(t, srv), open(t, srv)
 		id := strings.Replace(form, "%s", a.serverHello.SessionID, 1)
 		b.rpc(`<kill-session><session-id>` + id + `</session-id></kill-session>`).ok(t)
@@ -179,7 +179,7 @@ func TestKillSessionAcceptsUnsignedIntLexicalForms(t *testing.T) {
 
 func TestBase10ReportsUnframableComment(t *testing.T) {
 	rec := &recordingTB{TB: t}
-	srv := netconftest.NewTestServer(rec)
+	srv := netconftest.NewServer(rec)
 	srv.SetConfig(netconftest.Running, `<!-- ]]>]]> --><a xmlns="urn:x"/>`)
 	c := dial(t, srv)
 	c.hello(netconftest.CapBase10)
@@ -203,7 +203,7 @@ func TestCloseUnstartedClosesListener(t *testing.T) {
 }
 
 func TestLeadingBOMAndWhiteSpaceAreAccepted(t *testing.T) {
-	srv := netconftest.NewTestServer(t)
+	srv := netconftest.NewServer(t)
 	c := dial(t, srv)
 	c.hello(netconftest.CapBase10)
 	for _, prefix := range []string{"\xef\xbb\xbf", "\n", "\r\n  "} {
@@ -213,7 +213,7 @@ func TestLeadingBOMAndWhiteSpaceAreAccepted(t *testing.T) {
 }
 
 func TestCommitRespectsRunningLock(t *testing.T) {
-	srv := netconftest.NewTestServer(t)
+	srv := netconftest.NewServer(t)
 	srv.SetConfig(netconftest.Candidate, otherCfg)
 	a, b := open(t, srv), open(t, srv)
 	a.rpc(`<lock><target><running/></target></lock>`).ok(t)
@@ -225,7 +225,7 @@ func TestCommitRespectsRunningLock(t *testing.T) {
 
 func TestFaultsAreRecorded(t *testing.T) {
 	for _, fault := range []string{"disconnect", "raw"} {
-		srv := netconftest.NewTestServer(t)
+		srv := netconftest.NewServer(t)
 		srv.SetOnRPC(func(r *netconftest.Request) {
 			if fault == "disconnect" {
 				r.Disconnect()
@@ -243,7 +243,7 @@ func TestFaultsAreRecorded(t *testing.T) {
 }
 
 func TestDeleteConfigRejectsCandidate(t *testing.T) {
-	srv := netconftest.NewTestServer(t)
+	srv := netconftest.NewServer(t)
 	srv.SetConfig(netconftest.Running, runningCfg)
 	srv.SetConfig(netconftest.Candidate, otherCfg)
 	c := open(t, srv)
@@ -254,7 +254,7 @@ func TestDeleteConfigRejectsCandidate(t *testing.T) {
 }
 
 func TestValidateInlineConfig(t *testing.T) {
-	srv := netconftest.NewTestServer(t)
+	srv := netconftest.NewServer(t)
 	c := open(t, srv)
 	c.rpc(`<validate><source><config>` + otherCfg + `</config></source></validate>`).ok(t)
 }
@@ -267,7 +267,7 @@ func TestExitStatusOnlyForCleanEnd(t *testing.T) {
 		{"<close-session/>", true},
 		{"<get/>", false},
 	} {
-		srv := netconftest.NewTestServer(t)
+		srv := netconftest.NewServer(t)
 		srv.SetOnRPC(func(r *netconftest.Request) {
 			if r.Operation == "get" {
 				r.Disconnect()
@@ -366,7 +366,7 @@ func TestSynctestUnframableNotificationIsDroppedAlone(t *testing.T) {
 }
 
 func TestInlineConfigScopeComesFromBaseSource(t *testing.T) {
-	srv := netconftest.NewTestServer(t)
+	srv := netconftest.NewServer(t)
 	c := open(t, srv)
 	c.rpc(`<copy-config xmlns:f="urn:foreign"><target><candidate/></target>` +
 		`<f:source xmlns:p="urn:wrong"><f:config/></f:source>` +
@@ -382,14 +382,14 @@ func TestInlineConfigScopeComesFromBaseSource(t *testing.T) {
 }
 
 func TestEmptyMessageIDIsValid(t *testing.T) {
-	srv := netconftest.NewTestServer(t)
+	srv := netconftest.NewServer(t)
 	c := open(t, srv)
 	c.send(`<rpc xmlns="` + baseNS + `" message-id=""><get/></rpc>`)
 	parseReply(t, c.recv()).data(t)
 }
 
 func TestSameDatastoreCopyCheckedBeforeLocks(t *testing.T) {
-	srv := netconftest.NewTestServer(t)
+	srv := netconftest.NewServer(t)
 	a, b := open(t, srv), open(t, srv)
 	a.rpc(`<lock><target><candidate/></target></lock>`).ok(t)
 	b.rpc(`<copy-config><target><candidate/></target><source><candidate/></source></copy-config>`).err(t, "invalid-value")
@@ -423,7 +423,7 @@ func TestConcurrentCloseWaitsForFirst(t *testing.T) {
 }
 
 func TestHelloMustBeOneDocument(t *testing.T) {
-	srv := netconftest.NewTestServer(t)
+	srv := netconftest.NewServer(t)
 	c := dial(t, srv)
 	c.recv()
 	c.send(`<hello xmlns="` + baseNS + `"><capabilities><capability>` + netconftest.CapBase10 + `</capability></capabilities></hello><extra/>`)
@@ -518,7 +518,7 @@ func TestHelloMatchesByExpandedName(t *testing.T) {
 		{"prefixed hello with foreign sibling", `<n:hello xmlns:n="` + baseNS + `" xmlns:f="urn:foreign"><n:capabilities><n:capability>` + netconftest.CapBase10 + `</n:capability></n:capabilities><f:session-id>7</f:session-id></n:hello>`, true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			s := netconftest.NewTestServer(t)
+			s := netconftest.NewServer(t)
 			c := dial(t, s)
 			c.recv()
 			c.send(tt.hello)
@@ -595,7 +595,7 @@ func TestInterleaveRefusalIsRecorded(t *testing.T) {
 
 func TestNothingFollowsSendRaw(t *testing.T) {
 	for range 20 {
-		srv := netconftest.NewTestServer(t)
+		srv := netconftest.NewServer(t)
 		srv.SetOnRPC(func(r *netconftest.Request) {
 			if r.Operation == "get" {
 				r.SendRaw([]byte("RAW_PAYLOAD"))
@@ -627,7 +627,7 @@ func TestNothingFollowsSendRaw(t *testing.T) {
 }
 
 func TestKillSessionTwiceRejectsSecond(t *testing.T) {
-	srv := netconftest.NewTestServer(t)
+	srv := netconftest.NewServer(t)
 	a, b := open(t, srv), open(t, srv)
 	kill := `<rpc xmlns="` + baseNS + `" message-id="k"><kill-session><session-id>` + a.serverHello.SessionID + `</session-id></kill-session></rpc>`
 	b.send(kill)
@@ -637,14 +637,14 @@ func TestKillSessionTwiceRejectsSecond(t *testing.T) {
 }
 
 func TestKillSessionParameterRules(t *testing.T) {
-	srv := netconftest.NewTestServer(t)
+	srv := netconftest.NewServer(t)
 	a, b := open(t, srv), open(t, srv)
 	b.rpc(`<kill-session/>`).err(t, "missing-element")
 	b.rpc("<kill-session><session-id>\u00a0"+a.serverHello.SessionID+"</session-id></kill-session>").err(t, "invalid-value")
 }
 
 func TestDisconnectClosesChannelDespiteStalledNotification(t *testing.T) {
-	srv := netconftest.NewTestServer(t)
+	srv := netconftest.NewServer(t)
 	transport := open(t, srv)
 	ch, requests, err := transport.conn.OpenChannel("session", nil)
 	if err != nil {
@@ -686,7 +686,7 @@ func TestDisconnectClosesChannelDespiteStalledNotification(t *testing.T) {
 }
 
 func TestCloseSessionTearsDownBeforeRecorded(t *testing.T) {
-	srv := netconftest.NewTestServer(t)
+	srv := netconftest.NewServer(t)
 	srv.SetConfig(netconftest.Running, runningCfg)
 	a, b := open(t, srv), open(t, srv)
 
@@ -714,7 +714,7 @@ func TestCloseSessionTearsDownBeforeRecorded(t *testing.T) {
 }
 
 func TestSendRawTearsDownBeforeRecorded(t *testing.T) {
-	srv := netconftest.NewTestServer(t)
+	srv := netconftest.NewServer(t)
 	srv.SetConfig(netconftest.Running, runningCfg)
 	a, b := open(t, srv), open(t, srv)
 
@@ -746,7 +746,7 @@ func TestSendRawTearsDownBeforeRecorded(t *testing.T) {
 }
 
 func TestURLIsUnsupportedNotSameDatastore(t *testing.T) {
-	srv := netconftest.NewTestServer(t)
+	srv := netconftest.NewServer(t)
 	c := open(t, srv)
 	r := c.rpc(`<copy-config><target><url>file:///b</url></target><source><url>file:///a</url></source></copy-config>`)
 	if len(r.Errors) != 1 || r.Errors[0].Tag != "operation-not-supported" {
@@ -757,7 +757,8 @@ func TestURLIsUnsupportedNotSameDatastore(t *testing.T) {
 func TestAbortEndsSessionDespiteStalledNotification(t *testing.T) {
 	for _, fault := range []string{"disconnect", "panic"} {
 		t.Run(fault, func(t *testing.T) {
-			srv := netconftest.NewServer()
+			srv := netconftest.NewUnstartedServer()
+			srv.Start()
 			t.Cleanup(srv.Close)
 			a, b := open(t, srv), open(t, srv)
 			a.rpc(`<lock><target><running/></target></lock>`).ok(t)
@@ -817,8 +818,7 @@ func TestUnspecifiedIPv6ListenerRewritesToIPv6Loopback(t *testing.T) {
 }
 
 func TestReplyErrorValidationAndProtocolEdgeCases(t *testing.T) {
-	srv := netconftest.NewServer()
-	t.Cleanup(srv.Close)
+	srv := netconftest.NewServer(t)
 
 	badHello := dial(t, srv)
 	_ = badHello.recv()

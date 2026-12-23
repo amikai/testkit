@@ -24,9 +24,8 @@ import (
 // continuation lines bypass the hook; an over-long message line is reported at
 // [StageDataEnd].
 //
-// [NewServer], [NewTestServer], [NewSTARTTLSServer], [NewTestSTARTTLSServer],
-// [NewTLSServer], [NewTestTLSServer], [NewMTLSServer], [NewTestMTLSServer],
-// and [Server.Start] or [Server.StartTLS] with a nil [Server.Listener], bind
+// [NewServer], [NewSTARTTLSServer], [NewTLSServer], [NewMTLSServer], and
+// [Server.Start] or [Server.StartTLS] with a nil [Server.Listener] bind
 // real OS sockets and must not be used inside a [testing/synctest] bubble.
 // See the package documentation for use inside a bubble.
 type Server struct {
@@ -118,20 +117,12 @@ type Message struct {
 	Data       []byte   // message content: dot-unstuffed CRLF lines without terminator for DATA, or raw chunk octets for BDAT
 }
 
-// NewServer starts and returns a plaintext [Server] bound to a loopback TCP
-// port. Do not call inside a [testing/synctest] bubble.
-func NewServer() *Server {
-	s := NewUnstartedServer()
-	s.Start()
-	return s
-}
-
-// NewTestServer starts a plaintext loopback [Server] bound to t, registers
+// NewServer starts a plaintext loopback [Server] bound to t, registers
 // [Server.Close] with t.Cleanup, reports panics in the hook set by
 // [Server.SetOnExchange] and unexpected errors via t.Errorf, and logs
 // per-connection failure transcripts via t.Logf if the test fails. Do not call
 // inside a [testing/synctest] bubble.
-func NewTestServer(t testing.TB) *Server {
+func NewServer(t testing.TB) *Server {
 	t.Helper()
 	s := newTestServer(t)
 	s.Start()
@@ -139,19 +130,9 @@ func NewTestServer(t testing.TB) *Server {
 	return s
 }
 
-// NewSTARTTLSServer starts and returns a loopback [Server] that advertises
-// STARTTLS with a generated self-signed loopback certificate. Do not call
-// inside a [testing/synctest] bubble.
-func NewSTARTTLSServer() *Server {
-	s := NewUnstartedServer()
-	s.TLS = &tls.Config{}
-	s.Start()
-	return s
-}
-
-// NewTestSTARTTLSServer starts a STARTTLS loopback [Server] bound to t like
-// [NewTestServer]. Do not call inside a [testing/synctest] bubble.
-func NewTestSTARTTLSServer(t testing.TB) *Server {
+// NewSTARTTLSServer starts a STARTTLS loopback [Server] bound to t like
+// [NewServer]. Do not call inside a [testing/synctest] bubble.
+func NewSTARTTLSServer(t testing.TB) *Server {
 	t.Helper()
 	s := newTestServer(t)
 	s.TLS = &tls.Config{}
@@ -160,18 +141,9 @@ func NewTestSTARTTLSServer(t testing.TB) *Server {
 	return s
 }
 
-// NewTLSServer starts and returns an implicit-TLS ("smtps") loopback [Server]
-// with a generated self-signed loopback certificate. Do not call inside a
-// [testing/synctest] bubble.
-func NewTLSServer() *Server {
-	s := NewUnstartedServer()
-	s.StartTLS()
-	return s
-}
-
-// NewTestTLSServer starts an implicit-TLS loopback [Server] bound to t like
-// [NewTestServer]. Do not call inside a [testing/synctest] bubble.
-func NewTestTLSServer(t testing.TB) *Server {
+// NewTLSServer starts an implicit-TLS loopback [Server] bound to t like
+// [NewServer]. Do not call inside a [testing/synctest] bubble.
+func NewTLSServer(t testing.TB) *Server {
 	t.Helper()
 	s := newTestServer(t)
 	s.StartTLS()
@@ -179,20 +151,10 @@ func NewTestTLSServer(t testing.TB) *Server {
 	return s
 }
 
-// NewMTLSServer starts and returns an implicit-TLS ("smtps") loopback [Server]
-// requiring and verifying client certificates against an ephemeral generated
-// client CA. Do not call inside a [testing/synctest] bubble.
-func NewMTLSServer() *Server {
-	s := NewUnstartedServer()
-	s.TLS = &tls.Config{ClientAuth: tls.RequireAndVerifyClientCert}
-	s.StartTLS()
-	return s
-}
-
-// NewTestMTLSServer starts a mutual-TLS implicit-TLS loopback [Server] bound to
+// NewMTLSServer starts a mutual-TLS implicit-TLS loopback [Server] bound to
 // t requiring and verifying client certificates. Do not call inside a
 // [testing/synctest] bubble.
-func NewTestMTLSServer(t testing.TB) *Server {
+func NewMTLSServer(t testing.TB) *Server {
 	t.Helper()
 	s := newTestServer(t)
 	s.TLS = &tls.Config{ClientAuth: tls.RequireAndVerifyClientCert}

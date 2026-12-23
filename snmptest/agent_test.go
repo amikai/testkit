@@ -123,7 +123,7 @@ func TestAgentLifecycleAndAddrHelpers(t *testing.T) {
 	unstarted.Close()
 	unstarted.Close() // idempotent
 
-	agent := NewTestAgent(t)
+	agent := NewAgent(t)
 	if agent.Host() != "127.0.0.1" && agent.Host() != "::1" {
 		t.Fatalf("Host() = %q, want loopback", agent.Host())
 	}
@@ -135,7 +135,7 @@ func TestAgentLifecycleAndAddrHelpers(t *testing.T) {
 }
 
 func TestAgentV1GetGetNextSetAndCommunity(t *testing.T) {
-	agent := NewTestAgent(t)
+	agent := NewAgent(t)
 	agent.Set("1.3.6.1.2.1.1.1.0", OctetString("router-v1"))
 	agent.SetReadOnly("1.3.6.1.2.1.1.2.0", ObjectID("1.3.6.1.4.1.8072"))
 	agent.Set("1.3.6.1.2.1.1.10.0", Integer(10))
@@ -290,7 +290,7 @@ func TestAgentV1GetGetNextSetAndCommunity(t *testing.T) {
 }
 
 func TestAgentV2cGetExceptionsAndDynamicFunc(t *testing.T) {
-	agent := NewTestAgent(t)
+	agent := NewAgent(t)
 	agent.Set("1.3.6.1.2.1.1.1.0", OctetString("sysdescr"))
 	agent.Set("1.3.6.1.2.1.2.2.1.10.1", Counter32(100))
 	agent.Set("1.3.6.1.2.1.1.8.0", NoSuchObject())
@@ -382,7 +382,7 @@ func TestAgentV2cGetExceptionsAndDynamicFunc(t *testing.T) {
 }
 
 func TestAgentV2cGetNextAndGetBulk(t *testing.T) {
-	agent := NewTestAgent(t)
+	agent := NewAgent(t)
 	agent.Set("1.3.6.1.2.1.1.1.0", OctetString("descr"))
 	agent.Set("1.3.6.1.2.1.2.2.1.1.1", Integer(1))
 	agent.Set("1.3.6.1.2.1.2.2.1.1.2", Integer(2))
@@ -458,7 +458,7 @@ func TestAgentV2cGetNextAndGetBulk(t *testing.T) {
 }
 
 func TestAgentV3USMDiscoveryAuthPrivAndReports(t *testing.T) {
-	agent := NewTestAgent(t)
+	agent := NewAgent(t)
 	agent.Set("1.3.6.1.2.1.1.1.0", OctetString("v3-device"))
 	agent.SetEngineBoots(7)
 
@@ -689,7 +689,7 @@ func TestAgentV3USMDiscoveryAuthPrivAndReports(t *testing.T) {
 }
 
 func TestAgentOnPacketFaultInjectionAndSetVeto(t *testing.T) {
-	agent := NewTestAgent(t)
+	agent := NewAgent(t)
 	agent.Set("1.3.6.1.2.1.1.1.0", OctetString("initial"))
 	conn := dialUDP(t, agent.Addr)
 
@@ -764,7 +764,7 @@ func TestAgentOnPacketFaultInjectionAndSetVeto(t *testing.T) {
 }
 
 func TestAgentWaitForRequestAndReset(t *testing.T) {
-	agent := NewTestAgent(t)
+	agent := NewAgent(t)
 	agent.Set("1.3.6.1.2.1.1.1.0", OctetString("ok"))
 	conn := dialUDP(t, agent.Addr)
 
@@ -840,7 +840,7 @@ func TestAgentWaitForRequestAndReset(t *testing.T) {
 
 func TestAgentOnPacketPanicReported(t *testing.T) {
 	spy := &spyTB{TB: t}
-	agent := NewTestAgent(spy)
+	agent := NewAgent(spy)
 	agent.Set("1.3.6.1.2.1.1.1.0", OctetString("x"))
 	agent.SetOnPacket(func(*Exchange) {
 		panic("boom")
@@ -865,7 +865,7 @@ func TestAgentOnPacketPanicReported(t *testing.T) {
 }
 
 func TestAgentConcurrentClients(t *testing.T) {
-	agent := NewTestAgent(t)
+	agent := NewAgent(t)
 	agent.Set("1.3.6.1.2.1.1.1.0", OctetString("concurrent"))
 	u := V3User{
 		Name:         "worker",
@@ -1035,7 +1035,7 @@ func TestAgentV3OperationsEngineIDAndTransportErrors(t *testing.T) {
 		wg.Wait()
 	})
 
-	agent := NewTestAgent(t)
+	agent := NewAgent(t)
 	agent.SetEngineID(customEngine)
 	agent.Set("1.3.6.1.4.1.50.1", OctetString(strings.Repeat("A", 110)))
 	agent.Set("1.3.6.1.4.1.50.2", OctetString(strings.Repeat("B", 110)))

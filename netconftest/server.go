@@ -56,7 +56,7 @@ const (
 // Server is an in-process NETCONF server (RFC 6241) reached over the SSH
 // "netconf" subsystem (RFC 6242), for testing NETCONF clients.
 //
-// [NewServer], [NewTestServer], and [Server.Start] with a nil [Server.Listener]
+// [NewServer] and [Server.Start] with a nil [Server.Listener]
 // bind real OS sockets and must not be used inside a [testing/synctest] bubble.
 // See the package documentation for use inside a bubble.
 type Server struct {
@@ -135,18 +135,10 @@ type RPC struct {
 	ReceivedAt time.Time
 }
 
-// NewServer starts and returns a [Server] bound to a loopback TCP port. Do not
-// call inside a [testing/synctest] bubble.
-func NewServer() *Server {
-	s := NewUnstartedServer()
-	s.Start()
-	return s
-}
-
-// NewTestServer starts a loopback [Server] bound to t, registers [Server.Close]
+// NewServer starts a loopback [Server] bound to t, registers [Server.Close]
 // with t.Cleanup, reports handler panics via t.Errorf, and logs protocol
 // violations via t.Logf. Do not call inside a [testing/synctest] bubble.
-func NewTestServer(t testing.TB) *Server {
+func NewServer(t testing.TB) *Server {
 	t.Helper()
 	s := NewUnstartedServer()
 	s.t = t

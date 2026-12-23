@@ -10,7 +10,7 @@ import (
 
 func TestPlainPatch(t *testing.T) {
 	t.Parallel()
-	srv := NewTestServer(t)
+	srv := NewServer(t)
 	client := srv.Client()
 	url := srv.URL + "/restconf/data/example:config"
 	do := func(t *testing.T, method, media, body, etag string, wantStatus int) (string, string) {

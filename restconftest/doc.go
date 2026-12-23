@@ -2,8 +2,7 @@
 // NMDA datastore extensions (RFC 8527) over HTTP or HTTPS for testing RESTCONF
 // clients.
 //
-// Use [NewTestServer], [NewTestTLSServer], or [NewTestMTLSServer] in tests,
-// [NewServer], [NewTLSServer], or [NewMTLSServer] without a [testing.TB], and
+// Use [NewServer], [NewTLSServer], or [NewMTLSServer] in tests, or
 // [NewUnstartedServer] to configure
 // [Server.Listener], [Server.TLS], [Server.RootPath], resources, credentials,
 // or hooks before calling [Server.Start].

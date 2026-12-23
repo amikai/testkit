@@ -1,8 +1,8 @@
 // Package netconftest provides an in-process NETCONF server (RFC 6241) over the
 // SSH "netconf" subsystem (RFC 6242) for testing NETCONF clients.
 //
-// Use [NewTestServer] in tests, [NewServer] without a [testing.TB], and
-// [NewUnstartedServer] to configure fields before [Server.Start].
+// Use [NewServer] in tests, or [NewUnstartedServer] to configure fields before
+// [Server.Start].
 //
 // # Sessions and framing
 //

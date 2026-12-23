@@ -43,7 +43,7 @@ func exchangeFrame(t *testing.T, conn net.Conn, secret string, hdr tacacstest.He
 func TestServerTCPASCIIAuthorAcctAndSingleConnect(t *testing.T) {
 	t.Parallel()
 	const secret = "testing123"
-	srv := tacacstest.NewTestServer(t, secret)
+	srv := tacacstest.NewServer(t, secret)
 	srv.SetUser("alice", "s3cr3t", "service=shell", "priv-lvl=15")
 
 	conn, err := net.DialTimeout("tcp", srv.Addr, time.Second)
@@ -136,7 +136,7 @@ func TestServerTCPASCIIAuthorAcctAndSingleConnect(t *testing.T) {
 
 func TestServerTLS13UnencryptedFlag(t *testing.T) {
 	t.Parallel()
-	srv := tacacstest.NewTestTLSServer(t)
+	srv := tacacstest.NewTLSServer(t)
 	srv.SetUser("bob", "hunter2")
 
 	conn, err := tls.Dial("tcp", srv.Addr, srv.ClientTLSConfig())
@@ -220,7 +220,7 @@ func TestServerTLSMinVersionEnforcesTLS13(t *testing.T) {
 func TestServerHooksDropSendRawAndNonSingleConnectClose(t *testing.T) {
 	t.Parallel()
 	const secret = "hooksecret"
-	srv := tacacstest.NewTestServer(t, secret)
+	srv := tacacstest.NewServer(t, secret)
 	srv.DisableSingleConnect = true
 
 	// Non-single-connect closes connection after session completes.
@@ -438,7 +438,7 @@ func TestServerSynctestDisconnectAndCloseCancellation(t *testing.T) {
 
 func TestServerWaitForRequestCanceledOnClose(t *testing.T) {
 	t.Parallel()
-	srv := tacacstest.NewServer("k")
+	srv := tacacstest.NewServer(t, "k")
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 
@@ -497,7 +497,7 @@ func TestOnRequestPanicGoexitAndLifecycleGuards(t *testing.T) {
 
 	// 1. OnRequest panic and runtime.Goexit() recovery without killing accept loop.
 	ft := &tacacsFakeTB{TB: t}
-	srv := tacacstest.NewTestServer(ft, "guard-secret")
+	srv := tacacstest.NewServer(ft, "guard-secret")
 	srv.SetUser("alice", "pw")
 	srv.SetOnRequest(func(ex *tacacstest.Exchange) {
 		switch ex.Header.SessionID {
@@ -559,9 +559,9 @@ func TestOnRequestPanicGoexitAndLifecycleGuards(t *testing.T) {
 		t.Fatalf("expected Goexit reported via Errorf, got %v", ft.errors)
 	}
 
-	// 2. Non-TB constructors (NewServer, NewTLSServer), Certificate() isolation,
+	// 2. TLS constructors (NewTLSServer), Certificate() isolation,
 	// DeleteUser, AllowUnencrypted plain TCP, and MaxBodyLength enforcement.
-	tlsSrv := tacacstest.NewTLSServer()
+	tlsSrv := tacacstest.NewTLSServer(t)
 	cert1 := tlsSrv.Certificate()
 	if cert1 == nil || tlsSrv.CertPool() == nil {
 		tlsSrv.Close()
@@ -653,8 +653,7 @@ func TestOnRequestPanicGoexitAndLifecycleGuards(t *testing.T) {
 		fn()
 	}
 	assertPanics("double_start", func() {
-		s := tacacstest.NewServer("k")
-		defer s.Close()
+		s := tacacstest.NewServer(t, "k")
 		s.Start()
 	})
 	assertPanics("start_after_close", func() {
@@ -766,13 +765,13 @@ func TestClientTLSConfigIsolationAndCustomCertNil(t *testing.T) {
 	}
 
 	// Plaintext TCP server returns nil.
-	plain := tacacstest.NewTestServer(t, "plain-secret")
+	plain := tacacstest.NewServer(t, "plain-secret")
 	if plain.ClientTLSConfig() != nil {
 		t.Fatal("plaintext server must return nil ClientTLSConfig")
 	}
 
 	// Generated loopback TLS server returns fresh defensive TLS 1.3 configs.
-	tlsSrv := tacacstest.NewTestTLSServer(t)
+	tlsSrv := tacacstest.NewTLSServer(t)
 	cfg1 := tlsSrv.ClientTLSConfig()
 	cfg2 := tlsSrv.ClientTLSConfig()
 	if cfg1 == nil || cfg2 == nil || cfg1 == cfg2 || cfg1.RootCAs == cfg2.RootCAs {
@@ -935,9 +934,9 @@ func TestRequestsResetRequestsAndExternalListenerClose(t *testing.T) {
 		}
 	})
 
-	// Also verify external Listener.Close on a NewTestServer does not call t.Errorf.
+	// Also verify external Listener.Close on a NewServer does not call t.Errorf.
 	ft := &tacacsFakeTB{TB: t}
-	realSrv := tacacstest.NewTestServer(ft, "ext-close-secret")
+	realSrv := tacacstest.NewServer(ft, "ext-close-secret")
 	waitErrCh := make(chan error, 1)
 	go func() {
 		_, err := realSrv.WaitForRequest(t.Context(), func(tacacstest.RecordedRequest) bool { return false })
