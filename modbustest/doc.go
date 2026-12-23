@@ -1,8 +1,7 @@
 // Package modbustest provides an in-process Modbus TCP and Modbus/TCP Security
 // (MBAPS) test double for testing industrial and network management clients.
 //
-// Use [NewTestServer], [NewTestTLSServer], or [NewTestMTLSServer] in tests,
-// [NewServer], [NewTLSServer], or [NewMTLSServer] without a [testing.TB], and
+// Use [NewServer], [NewTLSServer], or [NewMTLSServer] in tests, or
 // [NewUnstartedServer] to configure [Server.Listener], [Server.TLS],
 // [Server.StrictAddressing], [Server.MaxPDULength], [Server.ErrorLog], data
 // tables, delays, or hooks before calling [Server.Start].
@@ -32,7 +31,7 @@
 //   - Fault injection and inspection: [Server.CertPool],
 //     [Server.ClientTLSConfig], [Server.IssueClientCert], [Server.SetDelay],
 //     [Server.SetOnRequest] ([Exchange.Drop], [Exchange.ReplyException],
-//     [Exchange.ReplyPDU], [Exchange.SendRaw], [Exchange.ProcessingDelay],
+//     [Exchange.ReplyPDU], [Exchange.SendRaw], [Exchange.Delay],
 //     [Exchange.CloseConn]), [Server.RequestCount], [Server.Requests],
 //     [Server.ResetRequests], and [Server.WaitForRequest].
 //

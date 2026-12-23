@@ -24,14 +24,15 @@ func TestCloseInterruptsDelayedPacketNoLeak(t *testing.T) {
 	base := leaktest.Snapshot()
 
 	srvConn, cliConn := wiretest.NewPacketPair(1812, 51000)
-	srv := NewUnstartedServer("shared-secret")
+	srv := NewUnstartedServer()
+	srv.Secret = "shared-secret"
 	srv.t = t
 	srv.Conn = srvConn
 	srv.SetDelay(time.Hour)
 
 	entered := make(chan struct{}, 4)
 	srv.SetOnPacket(func(ex *Exchange) {
-		ex.ProcessingDelay = time.Hour
+		ex.Delay = time.Hour
 		entered <- struct{}{}
 	})
 	srv.Start()
@@ -157,14 +158,15 @@ func TestRadSecAbruptDisconnectAndCloseNoLeak(t *testing.T) {
 	base := leaktest.Snapshot()
 
 	ln := wiretest.NewPipeListener()
-	srv := NewUnstartedServer(DefaultRadSecSecret)
+	srv := NewUnstartedServer()
+	srv.Secret = DefaultRadSecSecret
 	srv.t = t
 	srv.Listener = ln
 	srv.TLS = &tls.Config{}
 
 	entered := make(chan struct{}, 2)
 	srv.SetOnPacket(func(ex *Exchange) {
-		ex.ProcessingDelay = time.Hour
+		ex.Delay = time.Hour
 		entered <- struct{}{}
 	})
 	srv.Start()
@@ -225,7 +227,8 @@ func TestRadSecAbruptDisconnectAndCloseNoLeak(t *testing.T) {
 func TestSynctestRadSecMultiplexingDisconnectCancelAndVirtualUDP(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ln := wiretest.NewPipeListener()
-		srv := NewUnstartedServer(DefaultRadSecSecret)
+		srv := NewUnstartedServer()
+		srv.Secret = DefaultRadSecSecret
 		srv.t = t
 		srv.Listener = ln
 		srv.TLS = &tls.Config{}
@@ -243,12 +246,12 @@ func TestSynctestRadSecMultiplexingDisconnectCancelAndVirtualUDP(t *testing.T) {
 		srv.SetOnPacket(func(ex *Exchange) {
 			switch ex.Request.Identifier {
 			case 1:
-				ex.ProcessingDelay = 5 * time.Second
+				ex.Delay = 5 * time.Second
 			case 2:
-				ex.ProcessingDelay = 0
+				ex.Delay = 0
 				ex.DisconnectACK(StringAttr(AttrReplyMessage, "disconnected"))
 			case 3:
-				ex.ProcessingDelay = time.Hour
+				ex.Delay = time.Hour
 				entered1h <- struct{}{}
 			}
 		})
@@ -361,7 +364,8 @@ func TestSynctestRadSecMultiplexingDisconnectCancelAndVirtualUDP(t *testing.T) {
 		vnet := wiretest.NewNet(7)
 		defer vnet.Close()
 
-		udpSrv := NewUnstartedServer("vnet-udp-secret")
+		udpSrv := NewUnstartedServer()
+		udpSrv.Secret = "vnet-udp-secret"
 		udpSrv.t = t
 		udpSrv.Conn = vnet.MustListenPacket("udp", "10.0.0.1:1812")
 		udpSrv.Start()

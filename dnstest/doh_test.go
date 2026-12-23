@@ -166,7 +166,7 @@ func TestRecordCAASVCBAndHTTPSWireValidation(t *testing.T) {
 func TestDoHServerHTTP2GETPOSTAndErrorHandling(t *testing.T) {
 	base := leaktest.Snapshot()
 
-	srv := NewDoHServer()
+	srv := NewDoHServer(t)
 	if srv.URL == "" || !strings.HasSuffix(srv.URL, "/dns-query") {
 		srv.Close()
 		t.Fatalf("unexpected DoH URL %q", srv.URL)
@@ -453,9 +453,9 @@ func TestDoHSynctestVirtualNetDropAndDelay(t *testing.T) {
 		_ = context.Background()
 	})
 
-	tDoh := NewTestDoHServer(t)
+	tDoh := NewDoHServer(t)
 	if tDoh.Certificate() == nil {
-		t.Fatal("NewTestDoHServer missing generated certificate")
+		t.Fatal("NewDoHServer missing generated certificate")
 	}
 }
 
@@ -471,7 +471,7 @@ func TestDoHHTTP2ConcurrentCloseNoWaitGroupRace(t *testing.T) {
 	}
 
 	for range 20 {
-		srv := NewDoHServer()
+		srv := NewDoHServer(t)
 		srv.AddRecord(RecordA("race.doh.test", "192.0.2.88", 60))
 		cli := srv.HTTPClient()
 

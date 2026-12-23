@@ -268,7 +268,7 @@ func TestServerCoreSansIOStep(t *testing.T) {
 			},
 		}, secret, true)
 		core.onPacket = func(ex *Exchange) {
-			ex.ProcessingDelay = 20 * time.Millisecond
+			ex.Delay = 20 * time.Millisecond
 			ex.Challenge([]byte("state-1"), StringAttr(AttrReplyMessage, "otp"))
 		}
 		res = core.step(peer, signed)
@@ -285,7 +285,7 @@ func TestServerCoreSansIOStep(t *testing.T) {
 	})
 
 	t.Run("delay_saturates_on_overflow", func(t *testing.T) {
-		got := radiusResponseDelay(&Exchange{ProcessingDelay: 10 * time.Millisecond}, time.Duration(math.MaxInt64))
+		got := radiusResponseDelay(&Exchange{Delay: 10 * time.Millisecond}, time.Duration(math.MaxInt64))
 		if got != time.Duration(math.MaxInt64) {
 			t.Fatalf("radiusResponseDelay overflow = %v, want MaxInt64", got)
 		}
@@ -346,14 +346,15 @@ func TestSynctestCloseCancelsDelayedUnsignableReply(t *testing.T) {
 		defer cliConn.Close()
 
 		const secret = "testing123"
-		srv := NewUnstartedServer(secret)
+		srv := NewUnstartedServer()
+		srv.Secret = secret
 		srv.t = t
 		srv.Conn = srvConn
 		srv.SetUser("alice", "s3cr3t")
 
 		hookRan := make(chan struct{})
 		srv.SetOnPacket(func(ex *Exchange) {
-			ex.ProcessingDelay = 10 * time.Second
+			ex.Delay = 10 * time.Second
 			// Attribute value > 253 bytes makes SignResponse fail if reached.
 			ex.Response.Add(Attribute{Type: AttrReplyMessage, Value: make([]byte, 300)})
 			close(hookRan)

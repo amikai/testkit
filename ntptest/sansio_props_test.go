@@ -25,7 +25,7 @@ func TestNTPCoreStatefulRandomWalk(t *testing.T) {
 			core.toServerDelay = time.Duration(rng.IntN(100)) * time.Millisecond
 			core.toClientDelay = time.Duration(rng.IntN(100)) * time.Millisecond
 			procDelay := time.Duration(rng.IntN(50)) * time.Millisecond
-			core.onPacket = func(ex *Exchange) { ex.ProcessingDelay = procDelay }
+			core.onPacket = func(ex *Exchange) { ex.Delay = procDelay }
 
 			ver := uint8(1 + rng.IntN(4))
 			reqPkt := Packet{
@@ -79,7 +79,7 @@ func TestNTPCoreMetamorphicTimeShiftAndDelaySymmetry(t *testing.T) {
 			offset:        off,
 			toServerDelay: toSrv,
 			toClientDelay: toCli,
-			onPacket:      func(ex *Exchange) { ex.ProcessingDelay = proc },
+			onPacket:      func(ex *Exchange) { ex.Delay = proc },
 		}
 		raw, err := (Packet{Version: 4, Mode: ModeClient, TransmitTime: TimestampFromTime(base)}).MarshalBinary()
 		if err != nil {
@@ -123,7 +123,7 @@ func TestNTPCoreGoldenWireVector(t *testing.T) {
 		offset:        2 * time.Second,
 		toServerDelay: 30 * time.Millisecond,
 		toClientDelay: 10 * time.Millisecond,
-		onPacket:      func(ex *Exchange) { ex.ProcessingDelay = 20 * time.Millisecond },
+		onPacket:      func(ex *Exchange) { ex.Delay = 20 * time.Millisecond },
 	}
 	raw, err := (Packet{Version: 4, Mode: ModeClient, Poll: 6, TransmitTime: TimestampFromTime(t1)}).MarshalBinary()
 	if err != nil {

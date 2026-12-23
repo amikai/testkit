@@ -44,24 +44,20 @@ func assertSyslogMTLSRejected(t *testing.T, addr string, cfg *tls.Config) {
 func TestSyslogMTLSConstructorsOnMessageIsolationAndRejections(t *testing.T) {
 	t.Parallel()
 
-	if NewTestUDPServer(t).CertPool() != nil {
+	if NewUDPServer(t).CertPool() != nil {
 		t.Fatal("UDP syslog server must return nil CertPool")
 	}
 
-	standalone := NewMTLSServer()
-	if standalone.CertPool() == nil {
-		standalone.Close()
+	srv := NewMTLSServer(t)
+	if srv.CertPool() == nil {
 		t.Fatal("NewMTLSServer CertPool() returned nil")
 	}
-	standalone.Close()
-
-	srv := NewTestMTLSServer(t)
 
 	noCertCfg := srv.ClientTLSConfig()
 	noCertCfg.Certificates = nil
 	assertSyslogMTLSRejected(t, srv.Addr, noCertCfg)
 
-	other := NewTestMTLSServer(t)
+	other := NewMTLSServer(t)
 	badCfg := srv.ClientTLSConfig()
 	badCfg.Certificates = []tls.Certificate{other.IssueClientCert("rogue-sensor")}
 	assertSyslogMTLSRejected(t, srv.Addr, badCfg)
@@ -207,10 +203,10 @@ func TestSyslogNilAddrOrderingCustomServerCertAndPanicGuards(t *testing.T) {
 	unstarted := NewUnstartedServer()
 	assertPanics("unstarted", func() { _ = unstarted.IssueClientCert("x") })
 
-	udp := NewTestUDPServer(t)
+	udp := NewUDPServer(t)
 	assertPanics("plaintext_udp", func() { _ = udp.IssueClientCert("x") })
 
-	oneWay := NewTestTLSServer(t)
+	oneWay := NewTLSServer(t)
 	assertPanics("one_way_tls", func() { _ = oneWay.IssueClientCert("x") })
 
 	anyAuth := NewUnstartedServer()

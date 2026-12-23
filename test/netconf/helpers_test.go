@@ -53,7 +53,7 @@ func newServer(t *testing.T, caps []string) *netconftest.Server {
 	srv.SetUser(user, pass)
 	srv.SetConfig(netconftest.Running, runningCfg)
 	srv.SetState(stateData)
-	srv.SetRPCHandler(applyEdits(srv))
+	srv.SetOnRPC(applyEdits(srv))
 	return srv
 }
 
@@ -93,7 +93,7 @@ func waitOp(t *testing.T, srv *netconftest.Server, op string) netconftest.RPC {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	r, err := srv.WaitRPC(ctx, func(r netconftest.RPC) bool { return r.Operation == op })
+	r, err := srv.WaitForRPC(ctx, func(r netconftest.RPC) bool { return r.Operation == op })
 	require.NoError(t, err, "waiting for %s", op)
 	return r
 }

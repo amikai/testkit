@@ -19,7 +19,7 @@ import (
 
 func TestAdguardDNSProxyUpstreamInterop(t *testing.T) {
 	t.Run("plain_udp_and_tc1_tcp_fallback", func(t *testing.T) {
-		srv := dnstest.NewTestServer(t)
+		srv := dnstest.NewServer(t)
 		srv.AddRecord(dnstest.RecordA("api.example.com", "192.0.2.10", 60))
 		srv.AddRecord(dnstest.RecordTXT("big.example.com", 60,
 			"chunk-1-abcdefghijklmnopqrstuvwxyz",
@@ -101,7 +101,7 @@ func TestAdguardDNSProxyUpstreamInterop(t *testing.T) {
 	})
 
 	t.Run("doh_http2_and_http11", func(t *testing.T) {
-		srv := dnstest.NewTestDoHServer(t)
+		srv := dnstest.NewDoHServer(t)
 		srv.AddRecord(dnstest.RecordA("doh.example.com", "192.0.2.99", 60))
 
 		for _, ver := range []upstream.HTTPVersion{upstream.HTTPVersion2, upstream.HTTPVersion11} {
@@ -129,11 +129,11 @@ func TestAdguardDNSProxyUpstreamInterop(t *testing.T) {
 	})
 
 	t.Run("exchange_parallel_and_all", func(t *testing.T) {
-		slowSrv := dnstest.NewTestServer(t)
+		slowSrv := dnstest.NewServer(t)
 		slowSrv.SetDelay(120 * time.Millisecond)
 		slowSrv.AddRecord(dnstest.RecordA("race.example.com", "192.0.2.1", 60))
 
-		fastSrv := dnstest.NewTestServer(t)
+		fastSrv := dnstest.NewServer(t)
 		fastSrv.AddRecord(dnstest.RecordA("race.example.com", "192.0.2.2", 60))
 
 		uSlow, err := upstream.AddressToUpstream(slowSrv.Addr, &upstream.Options{Timeout: 2 * time.Second})
@@ -165,7 +165,7 @@ func TestAdguardDNSProxyDoTZeroTimeoutDisablesDeadline(t *testing.T) {
 	if os.Getenv("TESTKIT_UPSTREAM_BUGS") == "" {
 		t.Skip("upstream bug: https://github.com/AdguardTeam/dnsproxy/issues/564")
 	}
-	srv := dnstest.NewTestTLSServer(t)
+	srv := dnstest.NewTLSServer(t)
 	srv.AddRecord(dnstest.RecordA("slow-dot.example", "192.0.2.123", 60))
 	srv.SetDelay(11 * time.Second)
 

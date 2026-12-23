@@ -2,8 +2,7 @@
 // ([Agent] and [TrapReceiver]) and an ASN.1 BER wire codec using only the Go
 // standard library.
 //
-// Use [NewTestAgent] and [NewTestTrapReceiver] in tests, [NewAgent] and
-// [NewTrapReceiver] without a [testing.TB], and [NewUnstartedAgent] or
+// Use [NewAgent] and [NewTrapReceiver] in tests, or [NewUnstartedAgent] and
 // [NewUnstartedTrapReceiver] to configure fields before [Agent.Start] or
 // [TrapReceiver.Start].
 //

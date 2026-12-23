@@ -312,7 +312,7 @@ func TestRadclientInterop(t *testing.T) {
 		if !strings.Contains(help.Output, "-P") {
 			t.Skip("radclient build does not advertise -P tcp flag")
 		}
-		srv := radiustest.NewTestTCPServer(t, testSecret)
+		srv := radiustest.NewTCPServer(t, testSecret)
 		srv.SetUser(testUser, testPass, testReplyAttrs()...)
 		res := rc.run(t, srv.Addr, "auth", papAttrs, "-P", "tcp")
 		assert.Equal(t, 0, res.ExitCode, res.Output)

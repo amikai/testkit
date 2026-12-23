@@ -44,7 +44,7 @@ func TestCrewjamRFC5424Interop(t *testing.T) {
 	}{
 		{
 			name:      "udp_rfc5424_sd",
-			newServer: syslogtest.NewTestUDPServer,
+			newServer: syslogtest.NewUDPServer,
 			msg:       newMsg(rfc5424.User|rfc5424.Warning, "worker", "4201", "ID47", "hello crewjam udp"),
 			send: func(t *testing.T, srv *syslogtest.Server, m rfc5424.Message) {
 				t.Helper()
@@ -62,7 +62,7 @@ func TestCrewjamRFC5424Interop(t *testing.T) {
 		},
 		{
 			name:      "tcp_octet_counting",
-			newServer: syslogtest.NewTestTCPServer,
+			newServer: syslogtest.NewTCPServer,
 			msg:       newMsg(rfc5424.Cron|rfc5424.Error, "api", "8100", "OCT5424", "hello crewjam octet"),
 			send: func(t *testing.T, srv *syslogtest.Server, m rfc5424.Message) {
 				t.Helper()
@@ -78,7 +78,7 @@ func TestCrewjamRFC5424Interop(t *testing.T) {
 		},
 		{
 			name:      "tcp_nontransparent",
-			newServer: syslogtest.NewTestTCPServer,
+			newServer: syslogtest.NewTCPServer,
 			msg:       newMsg(rfc5424.Daemon|rfc5424.Notice, "scheduler", "9012", "LF5424", "hello crewjam nontransparent"),
 			send: func(t *testing.T, srv *syslogtest.Server, m rfc5424.Message) {
 				t.Helper()
@@ -96,7 +96,7 @@ func TestCrewjamRFC5424Interop(t *testing.T) {
 		},
 		{
 			name:      "tls_rfc5425_octet_counting",
-			newServer: syslogtest.NewTestTLSServer,
+			newServer: syslogtest.NewTLSServer,
 			useTLS:    true,
 			msg:       newMsg(rfc5424.Authpriv|rfc5424.Info, "gateway", "5501", "TLS5425", "hello crewjam tls"),
 			send: func(t *testing.T, srv *syslogtest.Server, m rfc5424.Message) {
@@ -184,8 +184,8 @@ func TestCrewjamRFC5424EdgeCases(t *testing.T) {
 		newServer func(testing.TB) *syslogtest.Server
 		useTLS    bool
 	}{
-		{name: "tcp", newServer: syslogtest.NewTestTCPServer, useTLS: false},
-		{name: "tls", newServer: syslogtest.NewTestTLSServer, useTLS: true},
+		{name: "tcp", newServer: syslogtest.NewTCPServer, useTLS: false},
+		{name: "tls", newServer: syslogtest.NewTLSServer, useTLS: true},
 	}
 
 	for _, tr := range streamTransports {
@@ -330,7 +330,7 @@ func TestCrewjamRFC5424EdgeCases(t *testing.T) {
 
 	for _, uc := range udpCases {
 		t.Run("large_udp_datagram/"+uc.name, func(t *testing.T) {
-			srv := syslogtest.NewTestUDPServer(t)
+			srv := syslogtest.NewUDPServer(t)
 			payload := strings.Repeat("0123456789abcdef", uc.size/16)
 			require.Len(t, payload, uc.size)
 

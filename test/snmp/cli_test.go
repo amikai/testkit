@@ -454,7 +454,7 @@ func TestNetSNMPTrapAndInformInterop(t *testing.T) {
 	informBin := clitest.LookPath(t, "snmpinform")
 
 	t.Run("snmptrap_v1", func(t *testing.T) {
-		recv := snmptest.NewTestTrapReceiver(t)
+		recv := snmptest.NewTrapReceiver(t)
 		res := runSNMPCmd(t, trapBin,
 			"-v", "1", "-c", "cli-v1-trap",
 			snmpTarget(recv.Addr),
@@ -481,7 +481,7 @@ func TestNetSNMPTrapAndInformInterop(t *testing.T) {
 	})
 
 	t.Run("snmptrap_v2c", func(t *testing.T) {
-		recv := snmptest.NewTestTrapReceiver(t)
+		recv := snmptest.NewTrapReceiver(t)
 		res := runSNMPCmd(t, trapBin,
 			"-v", "2c", "-c", "cli-v2-trap",
 			snmpTarget(recv.Addr),
@@ -506,7 +506,7 @@ func TestNetSNMPTrapAndInformInterop(t *testing.T) {
 	})
 
 	t.Run("snmptrap_v3_authPriv", func(t *testing.T) {
-		recv := snmptest.NewTestTrapReceiver(t)
+		recv := snmptest.NewTrapReceiver(t)
 		senderEngineID := []byte{0x80, 0x00, 0x1f, 0x88, 0x04, 0x63, 0x6c, 0x69, 0x74, 0x72, 0x61, 0x70}
 		recv.SetUser(snmptest.V3User{
 			Name:         "cli-v3trap",
@@ -546,7 +546,7 @@ func TestNetSNMPTrapAndInformInterop(t *testing.T) {
 	})
 
 	t.Run("snmpinform_v2c_and_drop_retry", func(t *testing.T) {
-		recv := snmptest.NewTestTrapReceiver(t)
+		recv := snmptest.NewTrapReceiver(t)
 
 		okRes := runSNMPCmd(t, informBin,
 			"-v", "2c", "-c", "cli-v2-inform",
@@ -582,7 +582,7 @@ func TestNetSNMPTrapAndInformInterop(t *testing.T) {
 	})
 
 	t.Run("snmpinform_v3_authPriv", func(t *testing.T) {
-		recv := snmptest.NewTestTrapReceiver(t)
+		recv := snmptest.NewTrapReceiver(t)
 		recv.SetUser(snmptest.V3User{
 			Name:         "cli-v3inform",
 			AuthProtocol: snmptest.AuthSHA1,

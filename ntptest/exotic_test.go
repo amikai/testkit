@@ -36,7 +36,7 @@ func TestNTPYear2036EraRollover(t *testing.T) {
 				offset:        off,
 				toServerDelay: 20 * time.Millisecond,
 				toClientDelay: 10 * time.Millisecond,
-				onPacket:      func(ex *Exchange) { ex.ProcessingDelay = 15 * time.Millisecond },
+				onPacket:      func(ex *Exchange) { ex.Delay = 15 * time.Millisecond },
 			}
 			reqPkt := Packet{
 				Version:      4,

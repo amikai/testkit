@@ -143,7 +143,7 @@ func TestServerAllFunctionCodesOverOneByteSegmentedStream(t *testing.T) {
 func TestStrictAddressingAtomicityAndMultiUnitGateway(t *testing.T) {
 	t.Parallel()
 
-	srv := NewTestServer(t)
+	srv := NewServer(t)
 	srv.SetStrictAddressing(true)
 	srv.SetHoldingRegisters(10, 0, 100) // address 10 mapped with explicit zero, 11 mapped with 100
 	srv.SetCoils(5, false, true)
@@ -259,8 +259,8 @@ func TestRequestsResetWaitForRequestAndHookIsolation(t *testing.T) {
 
 			switch txID {
 			case 1:
-				// Long ProcessingDelay: WaitForRequest must wake BEFORE this 5s sleep finishes!
-				ex.ProcessingDelay = 5 * time.Second
+				// Long Delay: WaitForRequest must wake BEFORE this 5s sleep finishes!
+				ex.Delay = 5 * time.Second
 				ex.Response.Header.TransactionID = 1001
 			case 2:
 				ex.Drop()
@@ -290,7 +290,7 @@ func TestRequestsResetWaitForRequestAndHookIsolation(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		// Tx 1: write register 0 = 55 with 5s ProcessingDelay + TransactionID override 1001.
+		// Tx 1: write register 0 = 55 with 5s Delay + TransactionID override 1001.
 		w1, _ := EncodeFrame(Frame{
 			Header:   MBAPHeader{TransactionID: 1, UnitID: 1},
 			Function: FuncWriteSingleRegister,
@@ -301,7 +301,7 @@ func TestRequestsResetWaitForRequestAndHookIsolation(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		// WaitForRequest wakes at t=0 (before the 5s ProcessingDelay elapses) and
+		// WaitForRequest wakes at t=0 (before the 5s Delay elapses) and
 		// re-entrantly calls srv.Requests() inside pred without deadlocking.
 		rec1, err := srv.WaitForRequest(t.Context(), func(r RecordedRequest) bool {
 			all := srv.Requests()
@@ -311,7 +311,7 @@ func TestRequestsResetWaitForRequestAndHookIsolation(t *testing.T) {
 			t.Fatalf("WaitForRequest(tx=1): %v", err)
 		}
 		if elapsed := time.Since(startVirtual); elapsed >= 5*time.Second {
-			t.Fatalf("WaitForRequest blocked on ProcessingDelay: elapsed=%v", elapsed)
+			t.Fatalf("WaitForRequest blocked on Delay: elapsed=%v", elapsed)
 		}
 		if rec1.Seq != 1 || rec1.Request.Header.UnitID != 1 || !bytes.Equal(rec1.Request.Data, u16Pair(0, 55)) || !bytes.Equal(rec1.Raw, w1) {
 			t.Fatalf("pre-hook mutation leaked into RecordedRequest: %+v", rec1)
@@ -326,7 +326,7 @@ func TestRequestsResetWaitForRequestAndHookIsolation(t *testing.T) {
 			t.Fatalf("ReadFrame(tx=1) = (%+v, %v)", resp1, err)
 		}
 		if elapsed := time.Since(startVirtual); elapsed < 5*time.Second {
-			t.Fatalf("expected 5s ProcessingDelay before wire reply, got %v", elapsed)
+			t.Fatalf("expected 5s Delay before wire reply, got %v", elapsed)
 		}
 
 		// Tx 2 (Drop), Tx 3 (ReplyException), Tx 4 (ReplyPDU), Tx 5 (SendRaw): none may mutate register 0!
@@ -515,7 +515,7 @@ func TestExternalListenerCloseWakesWaitForRequestInSynctest(t *testing.T) {
 func TestSetterOverflowPanicReleasesMutex(t *testing.T) {
 	t.Parallel()
 
-	srv := NewTestServer(t)
+	srv := NewServer(t)
 	srv.SetHoldingRegisters(0, 0x4321)
 
 	mustPanic := func(name string, fn func()) {

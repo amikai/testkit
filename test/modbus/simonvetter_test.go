@@ -162,7 +162,7 @@ func TestSimonVetterModbusInterop(t *testing.T) {
 	t.Run("mbaps_mtls_tcp_plus_tls_and_role_rbac", func(t *testing.T) {
 		t.Parallel()
 
-		srv := modbustest.NewTestMTLSServer(t)
+		srv := modbustest.NewMTLSServer(t)
 		srv.SetHoldingRegisters(0, 0x1111)
 		srv.SetOnRequest(func(ex *modbustest.Exchange) {
 			if ex.Request.Function == modbustest.FuncWriteSingleRegister && ex.ClientRole() != "Operator" {
@@ -220,7 +220,7 @@ func TestSimonVetterWriteBytesMutatesCallerSlice(t *testing.T) {
 		t.Skip("upstream bug in github.com/simonvetter/modbus (client.go:879-896): WriteBytes and WriteRawBytes mutate caller's input byte slice and spare capacity in place")
 	}
 
-	srv := modbustest.NewTestServer(t)
+	srv := modbustest.NewServer(t)
 	cli, err := svmodbus.NewClient(&svmodbus.ClientConfiguration{
 		URL:     "tcp://" + srv.Addr,
 		Timeout: 2 * time.Second,
@@ -259,7 +259,7 @@ func TestSimonVetterReadUint32sQuantityUint16Overflow(t *testing.T) {
 		t.Skip("upstream bug in github.com/simonvetter/modbus (client.go:440,468,496,524): ReadUint32s/ReadFloat32s/ReadUint64s/ReadFloat64s overflow uint16 quantity multiplication and bypass >125 check")
 	}
 
-	srv := modbustest.NewTestServer(t)
+	srv := modbustest.NewServer(t)
 	srv.SetHoldingRegisters(0, 0x1122, 0x3344)
 
 	cli, err := svmodbus.NewClient(&svmodbus.ClientConfiguration{

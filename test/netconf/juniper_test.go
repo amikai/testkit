@@ -99,7 +99,7 @@ func TestJuniperRPCErrors(t *testing.T) {
 
 func TestJuniperHandlerError(t *testing.T) {
 	srv := newServer(t, nil)
-	srv.SetRPCHandler(func(r *netconftest.Request) {
+	srv.SetOnRPC(func(r *netconftest.Request) {
 		if r.Operation == "commit" {
 			r.ReplyError(
 				netconftest.RPCError{Type: netconftest.ErrorTypeApplication, Tag: netconftest.ErrorTagOperationFailed, Message: "first"},
@@ -118,7 +118,7 @@ func TestJuniperHandlerError(t *testing.T) {
 
 func TestJuniperServerDisconnect(t *testing.T) {
 	srv := newServer(t, nil)
-	srv.SetRPCHandler(func(r *netconftest.Request) {
+	srv.SetOnRPC(func(r *netconftest.Request) {
 		if r.Operation == "get" {
 			r.Disconnect()
 		}

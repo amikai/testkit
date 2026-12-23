@@ -17,7 +17,7 @@ import (
 func TestCurlRestconfInterop(t *testing.T) {
 	curl := clitest.LookPath(t, "curl")
 
-	srv := restconftest.NewTestTLSServer(t)
+	srv := restconftest.NewTLSServer(t)
 	srv.SetUser("admin", "s3cret")
 	srv.SetToken("tok-xyz")
 	srv.SetDatastoreResource(restconftest.DatastoreOperational, "ietf-system:system-state", []byte(`{"clock":"utc"}`))
@@ -164,7 +164,7 @@ print("python-restconf-ok")
 func TestPythonUrllibRestconfInterop(t *testing.T) {
 	py := clitest.LookPath(t, "python3")
 
-	srv := restconftest.NewTestTLSServer(t)
+	srv := restconftest.NewTLSServer(t)
 	srv.SetToken("py-tok")
 	caFile := clitest.WriteCAFile(t, srv.Certificate())
 
@@ -176,7 +176,7 @@ func TestPythonUrllibRestconfInterop(t *testing.T) {
 func TestCurlYANGPatchQueryAndSSEInterop(t *testing.T) {
 	curl := clitest.LookPath(t, "curl")
 
-	srv := restconftest.NewTestTLSServer(t)
+	srv := restconftest.NewTLSServer(t)
 	srv.SetToken("tok-w3")
 	srv.SetResource("ietf-interfaces:interfaces", []byte(`{"interface":[{"name":"eth0","mtu":1500,"enabled":true}]}`))
 	caFile := clitest.WriteCAFile(t, srv.Certificate())

@@ -1,8 +1,7 @@
 // Package tacacstest provides an in-process TACACS+ server (RFC 8907) and
 // TACACS+ over TLS server (RFC 9887) for testing AAA clients.
 //
-// Use [NewTestServer], [NewTestTLSServer], or [NewTestMTLSServer] in tests,
-// [NewServer], [NewTLSServer], or [NewMTLSServer] without a [testing.TB], and
+// Use [NewServer], [NewTLSServer], or [NewMTLSServer] in tests, or
 // [NewUnstartedServer] to configure
 // [Server.Listener], [Server.TLS], [Server.Secret], users, delays, or hooks
 // before calling [Server.Start].

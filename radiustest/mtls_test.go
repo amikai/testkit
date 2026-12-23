@@ -40,14 +40,10 @@ func assertRadSecHandshakeRejected(t *testing.T, addr string, cfg *tls.Config) {
 func TestRadSecMTLSAndConnectionStateRecording(t *testing.T) {
 	t.Parallel()
 
-	standalone := NewMTLSServer()
-	if standalone.CertPool() == nil {
-		standalone.Close()
+	srv := NewMTLSServer(t)
+	if srv.CertPool() == nil {
 		t.Fatal("NewMTLSServer CertPool() returned nil")
 	}
-	standalone.Close()
-
-	srv := NewTestMTLSServer(t)
 	var hookMu sync.Mutex
 	var hookSawCN string
 	srv.SetOnPacket(func(ex *Exchange) {
@@ -84,7 +80,7 @@ func TestRadSecMTLSAndConnectionStateRecording(t *testing.T) {
 	noCertCfg.Certificates = nil
 	assertRadSecHandshakeRejected(t, srv.Addr, noCertCfg)
 
-	other := NewTestMTLSServer(t)
+	other := NewMTLSServer(t)
 	badCfg := srv.ClientTLSConfig()
 	badCfg.Certificates = []tls.Certificate{other.IssueClientCert("rogue-proxy")}
 	assertRadSecHandshakeRejected(t, srv.Addr, badCfg)
@@ -117,7 +113,7 @@ func TestRadSecMTLSAndConnectionStateRecording(t *testing.T) {
 		t.Fatal("mutating Requests()[0].TLS mutated stored RecordedRequest")
 	}
 
-	udpSrv := NewTestServer(t, "udp-sec")
+	udpSrv := NewServer(t, "udp-sec")
 	_ = exchangeUDP(t, udpSrv.Addr, stWireForSecret(t, "udp-sec", 3, stAuth))
 	if uReqs := udpSrv.Requests(); len(uReqs) != 1 || uReqs[0].TLS != nil {
 		t.Fatalf("expected nil TLS on UDP RecordedRequest, got %+v", uReqs)
@@ -131,7 +127,8 @@ func TestRadSecIssueClientCertCustomServerCertAndPanicGuards(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	customMTLS := NewUnstartedServer(DefaultRadSecSecret)
+	customMTLS := NewUnstartedServer()
+	customMTLS.Secret = DefaultRadSecSecret
 	customMTLS.TLS = &tls.Config{
 		Certificates: []tls.Certificate{customSrvCert},
 		ClientAuth:   tls.RequireAndVerifyClientCert,
@@ -182,22 +179,25 @@ func TestRadSecIssueClientCertCustomServerCertAndPanicGuards(t *testing.T) {
 		fn()
 	}
 
-	unstarted := NewUnstartedServer("sec")
+	unstarted := NewUnstartedServer()
+	unstarted.Secret = "sec"
 	assertPanics("unstarted", func() { _ = unstarted.IssueClientCert("x") })
 
-	udp := NewTestServer(t, "sec")
+	udp := NewServer(t, "sec")
 	assertPanics("plaintext_udp", func() { _ = udp.IssueClientCert("x") })
 
-	oneWay := NewTestTLSServer(t)
+	oneWay := NewTLSServer(t)
 	assertPanics("one_way_tls", func() { _ = oneWay.IssueClientCert("x") })
 
-	anyAuth := NewUnstartedServer(DefaultRadSecSecret)
+	anyAuth := NewUnstartedServer()
+	anyAuth.Secret = DefaultRadSecSecret
 	anyAuth.TLS = &tls.Config{ClientAuth: tls.RequireAnyClientCert}
 	anyAuth.Start()
 	t.Cleanup(anyAuth.Close)
 	assertPanics("require_any_client_cert", func() { _ = anyAuth.IssueClientCert("x") })
 
-	customCA := NewUnstartedServer(DefaultRadSecSecret)
+	customCA := NewUnstartedServer()
+	customCA.Secret = DefaultRadSecSecret
 	customCA.TLS = &tls.Config{
 		ClientAuth: tls.RequireAndVerifyClientCert,
 		ClientCAs:  rootPool,

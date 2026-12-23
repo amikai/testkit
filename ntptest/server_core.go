@@ -183,8 +183,8 @@ func buildNTPExchange(seq int, remoteAP netip.AddrPort, req Packet, raw []byte, 
 }
 
 func applyNTPProcessingDelay(ex *Exchange, t2 time.Time, defaultT3 Timestamp) {
-	if ex.ProcessingDelay > 0 && (ex.action == actionReply || ex.action == actionCryptoNAK) && ex.Response.TransmitTime == defaultT3 {
-		ex.Response.TransmitTime = nonZeroWireTimestamp(t2.Add(ex.ProcessingDelay))
+	if ex.Delay > 0 && (ex.action == actionReply || ex.action == actionCryptoNAK) && ex.Response.TransmitTime == defaultT3 {
+		ex.Response.TransmitTime = nonZeroWireTimestamp(t2.Add(ex.Delay))
 	}
 }
 
@@ -285,7 +285,7 @@ func (c *serverCore) step(arrivalNow time.Time, remoteAP netip.AddrPort, raw []b
 		exchange:        ex,
 		wire:            wire,
 		toServerDelay:   snap.toServerDelay,
-		processingDelay: max(ex.ProcessingDelay, 0),
+		processingDelay: max(ex.Delay, 0),
 		toClientDelay:   snap.toClientDelay,
 		send:            send,
 		encodeErr:       err,

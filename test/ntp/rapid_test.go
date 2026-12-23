@@ -91,7 +91,7 @@ func (m *ntpStateMachine) installHook() {
 		m.lastSeq = ex.Seq
 		m.hookMu.Unlock()
 
-		ex.ProcessingDelay = procDelay
+		ex.Delay = procDelay
 		switch mode {
 		case ntpHookDrop:
 			ex.Drop()

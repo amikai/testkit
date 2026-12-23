@@ -30,7 +30,7 @@ func shortSocketDir(t *testing.T) string {
 
 func TestGoStdlibLogSyslogInterop(t *testing.T) {
 	t.Run("UDP", func(t *testing.T) {
-		srv := syslogtest.NewTestUDPServer(t)
+		srv := syslogtest.NewUDPServer(t)
 
 		w, err := syslog.Dial("udp", srv.Addr, syslog.LOG_DAEMON|syslog.LOG_WARNING, "go-udp-app")
 		if err != nil {
@@ -61,7 +61,7 @@ func TestGoStdlibLogSyslogInterop(t *testing.T) {
 	})
 
 	t.Run("TCP", func(t *testing.T) {
-		srv := syslogtest.NewTestTCPServer(t)
+		srv := syslogtest.NewTCPServer(t)
 
 		w, err := syslog.Dial("tcp", srv.Addr, syslog.LOG_LOCAL0|syslog.LOG_ERR, "go-tcp-app")
 		if err != nil {

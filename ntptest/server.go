@@ -40,7 +40,7 @@ type Exchange struct {
 	Authenticated bool           // true if request carried a valid symmetric MAC
 
 	// Response is pre-filled with an RFC 5905 Mode 4 reply. Mutate fields freely.
-	// Changing Response.TransmitTime without ProcessingDelay skips the wait and
+	// Changing Response.TransmitTime without Delay skips the wait and
 	// only tests client subtraction formulas (RTT may shrink or go negative).
 	Response Packet
 
@@ -49,9 +49,9 @@ type Exchange struct {
 	// unsigned 48-byte reply.
 	ResponseKeyID uint32
 
-	// ProcessingDelay adds a close-aware wait before replying. When Response.TransmitTime
-	// is untouched on a normal reply, it advances by ProcessingDelay after the wait.
-	ProcessingDelay time.Duration
+	// Delay adds a close-aware wait before replying. When Response.TransmitTime
+	// is untouched on a normal reply, it advances by Delay after the wait.
+	Delay time.Duration
 
 	origReq       Packet
 	defaultResp   Packet
@@ -62,7 +62,7 @@ type Exchange struct {
 	rawResp       []byte
 }
 
-// Drop discards the request and skips ProcessingDelay and the toClient delay
+// Drop discards the request and skips Delay and the toClient delay
 // set by [Server.SetNetworkDelay]. The last call among Drop, [Exchange.Kiss],
 // [Exchange.CryptoNAK], and [Exchange.SendRaw] wins.
 func (e *Exchange) Drop() {
@@ -125,7 +125,7 @@ func (e *Exchange) SendRaw(b []byte) {
 
 // Server is an in-process NTPv4 server-mode UDP test double.
 //
-// [NewServer], [NewTestServer], and [Server.Start] with a nil [Server.Conn]
+// [NewServer] and [Server.Start] with a nil [Server.Conn]
 // bind real UDP sockets and must not be used inside a [testing/synctest]
 // bubble. See the package documentation for use inside a bubble.
 type Server struct {
@@ -161,19 +161,11 @@ type Server struct {
 	reqCount atomic.Int64
 }
 
-// NewServer starts and returns a [Server] bound to a loopback UDP port.
-// Do not call inside a [testing/synctest] bubble.
-func NewServer() *Server {
-	s := NewUnstartedServer()
-	s.Start()
-	return s
-}
-
-// NewTestServer starts a [Server] bound to t, registers [Server.Close] with
+// NewServer starts a [Server] bound to t, registers [Server.Close] with
 // t.Cleanup, reports panics in the hook set by [Server.SetOnPacket] and
 // unexpected socket errors via t.Errorf, and logs discarded datagrams via
 // t.Logf. Do not call inside a [testing/synctest] bubble.
-func NewTestServer(t testing.TB) *Server {
+func NewServer(t testing.TB) *Server {
 	t.Helper()
 	s := NewUnstartedServer()
 	s.t = t
@@ -517,8 +509,8 @@ func (s *Server) handlePacket(ctx context.Context, conn net.PacketConn, addr net
 	if ex.action == actionDrop {
 		return
 	}
-	if ex.ProcessingDelay > 0 {
-		if !sleepContext(ctx, ex.ProcessingDelay) {
+	if ex.Delay > 0 {
+		if !sleepContext(ctx, ex.Delay) {
 			return
 		}
 	}

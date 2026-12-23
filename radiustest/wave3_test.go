@@ -185,13 +185,13 @@ func TestRadSecTLSAndTCPTransportsAndDualMode(t *testing.T) {
 	t.Parallel()
 
 	// 1. RadSec TLS Server constructors, defensive certificate copies, and bad-frame teardown.
-	srv := NewTestTLSServer(t)
+	srv := NewTLSServer(t)
 	if srv.Secret != DefaultRadSecSecret {
-		t.Fatalf("NewTestTLSServer Secret = %q, want %q", srv.Secret, DefaultRadSecSecret)
+		t.Fatalf("NewTLSServer Secret = %q, want %q", srv.Secret, DefaultRadSecSecret)
 	}
 	cert1 := srv.Certificate()
 	if cert1 == nil {
-		t.Fatal("Certificate() returned nil on NewTestTLSServer")
+		t.Fatal("Certificate() returned nil on NewTLSServer")
 	}
 	origByte := cert1.Raw[0]
 	cert1.Raw[0] ^= 0xff
@@ -271,9 +271,9 @@ func TestRadSecTLSAndTCPTransportsAndDualMode(t *testing.T) {
 		t.Fatalf("expected RadSec TLS connection EOF after unsigned Status-Server, got %v", err)
 	}
 
-	// 2. Plaintext TCP server (NewTCPServer & NewTestTCPServer) + TCP half-close (CloseWrite)
+	// 2. Plaintext TCP server (NewTCPServer) + TCP half-close (CloseWrite)
 	// and client disconnect without triggering t.Errorf.
-	tcpSrv := NewTestTCPServer(t, "tcp-secret")
+	tcpSrv := NewTCPServer(t, "tcp-secret")
 	if tcpSrv.Certificate() != nil || tcpSrv.ClientTLSConfig() != nil {
 		t.Fatal("plaintext TCP server must return nil Certificate and ClientTLSConfig")
 	}
@@ -282,10 +282,10 @@ func TestRadSecTLSAndTCPTransportsAndDualMode(t *testing.T) {
 
 	tcpSrv.SetOnPacket(func(ex *Exchange) {
 		if ex.Request.Identifier == 77 {
-			ex.ProcessingDelay = 25 * time.Millisecond
+			ex.Delay = 25 * time.Millisecond
 		}
 		if ex.Request.Identifier == 78 {
-			ex.ProcessingDelay = 30 * time.Millisecond
+			ex.Delay = 30 * time.Millisecond
 		}
 	})
 
@@ -312,7 +312,7 @@ func TestRadSecTLSAndTCPTransportsAndDualMode(t *testing.T) {
 		t.Fatalf("TCP half-close Status-Server reply = (%v, id=%d)", stReply.Code, stReply.Identifier)
 	}
 
-	// Abrupt client close before reply write must NOT trigger t.Errorf on NewTestTCPServer.
+	// Abrupt client close before reply write must NOT trigger t.Errorf on NewTCPServer.
 	abruptConn, err := tcpSrv.Dial(t.Context())
 	if err != nil {
 		t.Fatal(err)
@@ -338,17 +338,14 @@ func TestRadSecTLSAndTCPTransportsAndDualMode(t *testing.T) {
 				t.Fatal("expected Start() to panic when Conn != nil && TLS != nil && Listener == nil")
 			}
 		}()
-		bad := NewUnstartedServer("")
+		bad := NewUnstartedServer()
 		bad.Conn = udpOnly
 		bad.TLS = &tls.Config{}
 		bad.Start()
 	}()
 
-	// 4. Standalone NewTLSServer + empty-Secret TLS fallback to "radsec".
-	standaloneTLS := NewTLSServer()
-	standaloneTLS.Close()
-
-	emptySecretTLS := NewUnstartedServer("")
+	// 4. Empty-Secret TLS fallback to "radsec".
+	emptySecretTLS := NewUnstartedServer()
 	emptySecretTLS.TLS = &tls.Config{}
 	emptySecretTLS.Start()
 	if emptySecretTLS.Secret != DefaultRadSecSecret {
@@ -367,7 +364,8 @@ func TestRadSecTLSAndTCPTransportsAndDualMode(t *testing.T) {
 		_ = udpConn.Close()
 		t.Fatal(err)
 	}
-	dual := NewUnstartedServer(DefaultRadSecSecret)
+	dual := NewUnstartedServer()
+	dual.Secret = DefaultRadSecSecret
 	dual.t = t
 	dual.Conn = udpConn
 	dual.Listener = tcpLn
@@ -406,7 +404,8 @@ func TestRadSecTLSAndTCPTransportsAndDualMode(t *testing.T) {
 		_ = udpConn2.Close()
 		t.Fatal(err)
 	}
-	dualTCP := NewUnstartedServer("dual-tcp-secret")
+	dualTCP := NewUnstartedServer()
+	dualTCP.Secret = "dual-tcp-secret"
 	dualTCP.t = t
 	dualTCP.Conn = udpConn2
 	dualTCP.Listener = tcpLn2
@@ -519,7 +518,8 @@ func TestDialAndDialTLSUnstartedAndClosedLifecycle(t *testing.T) {
 	t.Parallel()
 
 	// 1. Unstarted UDP, TCP, and RadSec TLS servers return "not started" error.
-	uUnstarted := NewUnstartedServer("sec")
+	uUnstarted := NewUnstartedServer()
+	uUnstarted.Secret = "sec"
 	if _, err := uUnstarted.Dial(t.Context()); err == nil || err.Error() != "radiustest: Server is not started" {
 		t.Fatalf("unstarted UDP Dial err = %v, want not started", err)
 	}
@@ -527,7 +527,7 @@ func TestDialAndDialTLSUnstartedAndClosedLifecycle(t *testing.T) {
 		t.Fatalf("unstarted UDP DialTLS err = %v, want not started", err)
 	}
 
-	tlsUnstarted := NewUnstartedServer("")
+	tlsUnstarted := NewUnstartedServer()
 	tlsUnstarted.TLS = &tls.Config{}
 	if _, err := tlsUnstarted.Dial(t.Context()); err == nil || err.Error() != "radiustest: Server is not started" {
 		t.Fatalf("unstarted TLS Dial err = %v, want not started", err)
@@ -537,7 +537,7 @@ func TestDialAndDialTLSUnstartedAndClosedLifecycle(t *testing.T) {
 	}
 
 	// 2. Closed UDP server returns net.ErrClosed instead of opening an unconnected UDP socket.
-	uStarted := NewServer("sec")
+	uStarted := NewServer(t, "sec")
 	uStarted.Close()
 	if conn, err := uStarted.Dial(t.Context()); !errors.Is(err, net.ErrClosed) {
 		if conn != nil {
@@ -550,7 +550,7 @@ func TestDialAndDialTLSUnstartedAndClosedLifecycle(t *testing.T) {
 	}
 
 	// 3. Closed RadSec TLS server returns net.ErrClosed from both Dial and DialTLS.
-	tlsStarted := NewTLSServer()
+	tlsStarted := NewTLSServer(t)
 	tlsStarted.Close()
 	if _, err := tlsStarted.Dial(t.Context()); !errors.Is(err, net.ErrClosed) {
 		t.Fatalf("closed TLS Dial err = %v, want net.ErrClosed", err)

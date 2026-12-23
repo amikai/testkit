@@ -31,7 +31,7 @@ func TestSrslogInterop(t *testing.T) {
 	}{
 		{
 			name:         "udp_rfc3164",
-			newServer:    syslogtest.NewTestUDPServer,
+			newServer:    syslogtest.NewUDPServer,
 			network:      "udp",
 			priority:     srslog.LOG_LOCAL1 | srslog.LOG_INFO,
 			formatter:    srslog.RFC3164Formatter,
@@ -45,7 +45,7 @@ func TestSrslogInterop(t *testing.T) {
 		},
 		{
 			name:         "udp_rfc5424",
-			newServer:    syslogtest.NewTestUDPServer,
+			newServer:    syslogtest.NewUDPServer,
 			network:      "udp",
 			priority:     srslog.LOG_LOCAL1 | srslog.LOG_WARNING,
 			formatter:    srslog.RFC5424Formatter,
@@ -59,7 +59,7 @@ func TestSrslogInterop(t *testing.T) {
 		},
 		{
 			name:         "tcp_nontransparent",
-			newServer:    syslogtest.NewTestTCPServer,
+			newServer:    syslogtest.NewTCPServer,
 			network:      "tcp",
 			priority:     srslog.LOG_LOCAL2 | srslog.LOG_NOTICE,
 			formatter:    srslog.RFC3164Formatter,
@@ -73,7 +73,7 @@ func TestSrslogInterop(t *testing.T) {
 		},
 		{
 			name:         "tcp_octet_counting",
-			newServer:    syslogtest.NewTestTCPServer,
+			newServer:    syslogtest.NewTCPServer,
 			network:      "tcp",
 			priority:     srslog.LOG_LOCAL2 | srslog.LOG_ERR,
 			formatter:    srslog.RFC5424Formatter,
@@ -88,7 +88,7 @@ func TestSrslogInterop(t *testing.T) {
 		},
 		{
 			name:         "tls_rfc5425_octet_counting",
-			newServer:    syslogtest.NewTestTLSServer,
+			newServer:    syslogtest.NewTLSServer,
 			network:      "tcp+tls",
 			useTLS:       true,
 			priority:     srslog.LOG_LOCAL3 | srslog.LOG_INFO,
@@ -104,7 +104,7 @@ func TestSrslogInterop(t *testing.T) {
 		},
 		{
 			name:         "tls_nontransparent",
-			newServer:    syslogtest.NewTestTLSServer,
+			newServer:    syslogtest.NewTLSServer,
 			network:      "tcp+tls",
 			useTLS:       true,
 			priority:     srslog.LOG_LOCAL3 | srslog.LOG_WARNING,

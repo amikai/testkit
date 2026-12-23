@@ -53,7 +53,7 @@ func TestTranscriptLoggedOnFailure(t *testing.T) {
 		forbidden []string
 	}{
 		"Session": {
-			newServer: smtptest.NewTestServer,
+			newServer: smtptest.NewServer,
 			drive: func(t *testing.T, srv *smtptest.Server) {
 				w := greet(t, srv)
 				w.cmd("AUTH PLAIN "+ir, 235)
@@ -90,7 +90,7 @@ func TestTranscriptLoggedOnFailure(t *testing.T) {
 			forbidden: []string{ir, "s3cret", "alice+40example.com", "private body"},
 		},
 		"AuthContinuation": {
-			newServer: smtptest.NewTestServer,
+			newServer: smtptest.NewServer,
 			drive: func(t *testing.T, srv *smtptest.Server) {
 				w := greet(t, srv)
 				w.cmd("AUTH LOGIN", 334)
@@ -111,7 +111,7 @@ func TestTranscriptLoggedOnFailure(t *testing.T) {
 			forbidden: []string{b64("alice"), b64("s3cret"), "XTOKEN", "dG9rZW4="},
 		},
 		"QuarantineAfterRejectedAuth": {
-			newServer: smtptest.NewTestSTARTTLSServer,
+			newServer: smtptest.NewSTARTTLSServer,
 			drive: func(t *testing.T, srv *smtptest.Server) {
 				w := greet(t, srv)
 				w.cmd("AUTH LOGIN", 504)
@@ -132,7 +132,7 @@ func TestTranscriptLoggedOnFailure(t *testing.T) {
 			forbidden: []string{b64("alice"), b64("yzg"), b64("xyh")},
 		},
 		"QuarantineAfterOverlongAuthLine": {
-			newServer: smtptest.NewTestServer,
+			newServer: smtptest.NewServer,
 			drive: func(t *testing.T, srv *smtptest.Server) {
 				w := greet(t, srv)
 				w.cmd("AUTH LOGIN", 334)
@@ -148,7 +148,7 @@ func TestTranscriptLoggedOnFailure(t *testing.T) {
 			forbidden: []string{b64("yzg")},
 		},
 		"QuarantineAfterRejectedData": {
-			newServer: smtptest.NewTestServer,
+			newServer: smtptest.NewServer,
 			drive: func(t *testing.T, srv *smtptest.Server) {
 				w := greet(t, srv)
 				w.cmd("AUTH PLAIN "+ir, 235)
@@ -169,7 +169,7 @@ func TestTranscriptLoggedOnFailure(t *testing.T) {
 			forbidden: []string{"review-sentinel"},
 		},
 		"BDATChunkRedaction": {
-			newServer: smtptest.NewTestServer,
+			newServer: smtptest.NewServer,
 			drive: func(t *testing.T, srv *smtptest.Server) {
 				w := greet(t, srv)
 				w.cmd("AUTH PLAIN "+ir, 235)
@@ -195,7 +195,7 @@ func TestTranscriptLoggedOnFailure(t *testing.T) {
 			forbidden: []string{"bdat-secret-1", "bdat-secret-2"},
 		},
 		"QuarantineAfterMalformedBDAT": {
-			newServer: smtptest.NewTestServer,
+			newServer: smtptest.NewServer,
 			drive: func(t *testing.T, srv *smtptest.Server) {
 				w := greet(t, srv)
 				w.cmd("AUTH PLAIN "+ir, 235)
@@ -214,7 +214,7 @@ func TestTranscriptLoggedOnFailure(t *testing.T) {
 			forbidden: []string{"bdat-sentinel"},
 		},
 		"UnimplementedVerb": {
-			newServer: smtptest.NewTestServer,
+			newServer: smtptest.NewServer,
 			drive: func(t *testing.T, srv *smtptest.Server) {
 				w := greet(t, srv)
 				w.cmd("EXPN review-sentinel", 502)
@@ -224,7 +224,7 @@ func TestTranscriptLoggedOnFailure(t *testing.T) {
 			forbidden: []string{"review-sentinel"},
 		},
 		"STARTTLS": {
-			newServer: smtptest.NewTestSTARTTLSServer,
+			newServer: smtptest.NewSTARTTLSServer,
 			drive: func(t *testing.T, srv *smtptest.Server) {
 				w := greet(t, srv)
 				w.cmd("STARTTLS", 220)
@@ -239,7 +239,7 @@ func TestTranscriptLoggedOnFailure(t *testing.T) {
 			},
 		},
 		"ImplicitTLSHandshakeFailure": {
-			newServer: smtptest.NewTestTLSServer,
+			newServer: smtptest.NewTLSServer,
 			drive: func(t *testing.T, srv *smtptest.Server) {
 				w := dialWire(t, srv)
 				w.send("EHLO client.test\r\n")
@@ -248,7 +248,7 @@ func TestTranscriptLoggedOnFailure(t *testing.T) {
 			want: []string{"[TLS handshake failed: ", "[connection closed]"},
 		},
 		"HookSendRaw": {
-			newServer: smtptest.NewTestServer,
+			newServer: smtptest.NewServer,
 			drive: func(t *testing.T, srv *smtptest.Server) {
 				srv.SetOnExchange(func(ex *smtptest.Exchange) {
 					if ex.Verb == "NOOP" {
@@ -266,7 +266,7 @@ func TestTranscriptLoggedOnFailure(t *testing.T) {
 			forbidden: []string{"unterminated"},
 		},
 		"HookDisconnect": {
-			newServer: smtptest.NewTestServer,
+			newServer: smtptest.NewServer,
 			drive: func(t *testing.T, srv *smtptest.Server) {
 				srv.SetOnExchange(func(ex *smtptest.Exchange) {
 					if ex.Verb == "RSET" {
@@ -280,7 +280,7 @@ func TestTranscriptLoggedOnFailure(t *testing.T) {
 			want: []string{"C: RSET", "[hook disconnect]", "[connection closed]"},
 		},
 		"AbortedData": {
-			newServer: smtptest.NewTestServer,
+			newServer: smtptest.NewServer,
 			drive: func(t *testing.T, srv *smtptest.Server) {
 				w := greet(t, srv)
 				w.cmd("AUTH PLAIN "+ir, 235)
@@ -297,7 +297,7 @@ func TestTranscriptLoggedOnFailure(t *testing.T) {
 			forbidden: []string{"partial"},
 		},
 		"AbortedDataPartialLine": {
-			newServer: smtptest.NewTestServer,
+			newServer: smtptest.NewServer,
 			drive: func(t *testing.T, srv *smtptest.Server) {
 				w := greet(t, srv)
 				w.cmd("AUTH PLAIN "+ir, 235)
@@ -314,7 +314,7 @@ func TestTranscriptLoggedOnFailure(t *testing.T) {
 			forbidden: []string{"partial"},
 		},
 		"BareNewlineInData": {
-			newServer: smtptest.NewTestServer,
+			newServer: smtptest.NewServer,
 			drive: func(t *testing.T, srv *smtptest.Server) {
 				w := greet(t, srv)
 				w.cmd("AUTH PLAIN "+ir, 235)
@@ -333,7 +333,7 @@ func TestTranscriptLoggedOnFailure(t *testing.T) {
 			forbidden: []string{"first", "sec"},
 		},
 		"LineTooLong": {
-			newServer: smtptest.NewTestServer,
+			newServer: smtptest.NewServer,
 			drive: func(t *testing.T, srv *smtptest.Server) {
 				w := greet(t, srv)
 				w.cmd("NOOP "+strings.Repeat("x", 600), 500)
@@ -371,7 +371,7 @@ func TestTranscriptLoggedOnFailure(t *testing.T) {
 
 func TestTranscriptNotLoggedWhenPassing(t *testing.T) {
 	ft := newFakeTB(t)
-	srv := smtptest.NewTestServer(ft)
+	srv := smtptest.NewServer(ft)
 	w := greet(t, srv)
 	w.sendMessage("a@example.com", "b@example.com", "x\r\n.\r\n", 250)
 	w.cmd("QUIT", 221)
@@ -389,7 +389,7 @@ func TestTranscriptTruncated(t *testing.T) {
 		ok       = "S: 250 2.0.0 OK\n"
 	)
 	ft := newFakeTB(t)
-	srv := smtptest.NewTestServer(ft)
+	srv := smtptest.NewServer(ft)
 	w := dialWire(t, srv)
 	w.expect(220)
 
@@ -417,7 +417,7 @@ func TestTranscriptTruncated(t *testing.T) {
 	}
 
 	ft2 := newFakeTB(t)
-	srv2 := smtptest.NewTestServer(ft2)
+	srv2 := smtptest.NewServer(ft2)
 	w2 := dialWire(t, srv2)
 	w2.expect(220)
 	room2 := limit - len(marker+"\n") - len(greeting)
@@ -441,7 +441,7 @@ func TestTranscriptTruncated(t *testing.T) {
 
 func TestTranscriptKeepsRecentConnections(t *testing.T) {
 	ft := newFakeTB(t)
-	srv := smtptest.NewTestServer(ft)
+	srv := smtptest.NewServer(ft)
 	first := greet(t, srv)
 	for range 32 {
 		w := greet(t, srv)
@@ -465,7 +465,7 @@ func TestTranscriptKeepsRecentConnections(t *testing.T) {
 
 func TestTranscriptMasksMailAuthValues(t *testing.T) {
 	ft := newFakeTB(t)
-	srv := smtptest.NewTestServer(ft)
+	srv := smtptest.NewServer(ft)
 	w := greet(t, srv)
 	w.cmd(`MAIL FROM:<"x  AUTH=quoted-sentinel"@example.com> auth=alice+40example.com`, 501)
 	w.cmd("MAIL FROM:<a@example.com>\tAUTH=review-sentinel", 501)
@@ -504,7 +504,7 @@ func failAndAssertHidden(t *testing.T, ft *fakeTB, secrets ...string) string {
 func TestTranscriptQuarantineRedactsReplyText(t *testing.T) {
 	t.Run("HookRejectedData", func(t *testing.T) {
 		ft := newFakeTB(t)
-		srv := smtptest.NewTestServer(ft)
+		srv := smtptest.NewServer(ft)
 		srv.SetOnExchange(func(ex *smtptest.Exchange) {
 			if ex.Stage == smtptest.StageCommand && ex.Verb == "DATA" {
 				ex.Respond(451, "4.3.0 try later")
@@ -522,7 +522,7 @@ func TestTranscriptQuarantineRedactsReplyText(t *testing.T) {
 	})
 	t.Run("HookRejectedAuth", func(t *testing.T) {
 		ft := newFakeTB(t)
-		srv := smtptest.NewTestServer(ft)
+		srv := smtptest.NewServer(ft)
 		srv.SetUser("alice", "s3cret")
 		srv.SetOnExchange(func(ex *smtptest.Exchange) {
 			if ex.Stage == smtptest.StageAuth {
@@ -538,7 +538,7 @@ func TestTranscriptQuarantineRedactsReplyText(t *testing.T) {
 	})
 	t.Run("AcrossSTARTTLS", func(t *testing.T) {
 		ft := newFakeTB(t)
-		srv := smtptest.NewTestSTARTTLSServer(ft)
+		srv := smtptest.NewSTARTTLSServer(ft)
 		w := greet(t, srv)
 		w.cmd("AUTH LOGIN", 504)
 		w.cmd("STARTTLS", 220)
@@ -555,7 +555,7 @@ func TestTranscriptQuarantineAfterOverlongLine(t *testing.T) {
 	for _, n := range []int{550, 4500} {
 		t.Run(fmt.Sprintf("AUTH/%d", n), func(t *testing.T) {
 			ft := newFakeTB(t)
-			srv := smtptest.NewTestServer(ft)
+			srv := smtptest.NewServer(ft)
 			srv.SetUser("alice", "s3cret")
 			w := greet(t, srv)
 			w.cmd("AUTH LOGIN "+strings.Repeat("A", n), 500)
@@ -566,7 +566,7 @@ func TestTranscriptQuarantineAfterOverlongLine(t *testing.T) {
 		})
 		t.Run(fmt.Sprintf("DATA/%d", n), func(t *testing.T) {
 			ft := newFakeTB(t)
-			srv := smtptest.NewTestServer(ft)
+			srv := smtptest.NewServer(ft)
 			w := greet(t, srv)
 			w.send("DATA " + strings.Repeat("a", n) + "\r\nNOOP overlong-sentinel\r\n")
 			w.expect(500)
@@ -578,7 +578,7 @@ func TestTranscriptQuarantineAfterOverlongLine(t *testing.T) {
 
 func TestTranscriptQuarantineIgnoresHookVerbRewrite(t *testing.T) {
 	ft := newFakeTB(t)
-	srv := smtptest.NewTestServer(ft)
+	srv := smtptest.NewServer(ft)
 	srv.SetOnExchange(func(ex *smtptest.Exchange) {
 		if ex.Verb == "DATA" {
 			ex.Verb = ""
@@ -599,7 +599,7 @@ func TestTranscriptQuarantineMalformedAuthAndData(t *testing.T) {
 	for _, verb := range []string{"DATA\t", "DATA\t ", "dataX", "DATA\u00a0", "AUTHX", " DATA", "\tDATA", " AUTH", " AUTH LOGIN", " BDAT", "BDAT\t", "bdatX"} {
 		t.Run(fmt.Sprintf("%q", verb), func(t *testing.T) {
 			ft := newFakeTB(t)
-			srv := smtptest.NewTestServer(ft)
+			srv := smtptest.NewServer(ft)
 			w := greet(t, srv)
 			w.cmd("MAIL FROM:<a@example.com>", 250)
 			w.cmd("RCPT TO:<b@example.com>", 250)
@@ -631,7 +631,7 @@ func TestTranscriptQuarantineOverlongMessageLine(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			ft := newFakeTB(t)
-			srv := smtptest.NewTestServer(ft)
+			srv := smtptest.NewServer(ft)
 			w := greet(t, srv)
 			w.cmd("MAIL FROM:<a@example.com>", 250)
 			w.cmd("RCPT TO:<b@example.com>", 250)

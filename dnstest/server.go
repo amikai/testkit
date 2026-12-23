@@ -33,10 +33,9 @@ const (
 // Server is an in-process DNS server supporting UDP, TCP, DNS-over-TLS (DoT,
 // RFC 7858), and DNS-over-HTTPS (DoH, RFC 8484).
 //
-// [NewServer], [NewTestServer], [NewUDPServer], [NewTestUDPServer],
-// [NewTCPServer], [NewTestTCPServer], [NewTLSServer], [NewTestTLSServer],
-// [NewMTLSServer], [NewTestMTLSServer], [NewDoHServer], [NewTestDoHServer],
-// and [Server.Start] with nil [Server.PacketConn] and [Server.Listener] bind
+// [NewServer], [NewUDPServer], [NewTCPServer], [NewTLSServer],
+// [NewMTLSServer], [NewDoHServer], and [Server.Start] with nil
+// [Server.PacketConn] and [Server.Listener] bind
 // real OS sockets and must not be used inside a [testing/synctest] bubble.
 type Server struct {
 	// Addr is the dialable host:port populated by [Server.Start].
@@ -102,35 +101,20 @@ type Server struct {
 	core serverCore
 }
 
-// NewServer starts and returns a dual UDP+TCP DNS [Server] on the same loopback
-// port.
-func NewServer() *Server {
+// NewServer starts a dual UDP+TCP DNS [Server] on the same loopback port bound
+// to t and registers [Server.Close] with t.Cleanup.
+func NewServer(t testing.TB) *Server {
+	t.Helper()
 	s := NewUnstartedServer()
+	s.t = t
 	s.Start()
+	t.Cleanup(s.Close)
 	return s
 }
 
-// NewTestServer starts a dual UDP+TCP DNS [Server] bound to t and registers
+// NewUDPServer starts a UDP-only DNS [Server] bound to t and registers
 // [Server.Close] with t.Cleanup.
-func NewTestServer(t testing.TB) *Server {
-	t.Helper()
-	s := NewUnstartedServer()
-	s.t = t
-	s.Start()
-	t.Cleanup(s.Close)
-	return s
-}
-
-// NewUDPServer starts and returns a UDP-only DNS [Server].
-func NewUDPServer() *Server {
-	s := NewUnstartedServer()
-	s.mode = modeUDP
-	s.Start()
-	return s
-}
-
-// NewTestUDPServer starts a UDP-only DNS [Server] bound to t.
-func NewTestUDPServer(t testing.TB) *Server {
+func NewUDPServer(t testing.TB) *Server {
 	t.Helper()
 	s := NewUnstartedServer()
 	s.mode = modeUDP
@@ -140,16 +124,9 @@ func NewTestUDPServer(t testing.TB) *Server {
 	return s
 }
 
-// NewTCPServer starts and returns a TCP-only DNS [Server].
-func NewTCPServer() *Server {
-	s := NewUnstartedServer()
-	s.mode = modeTCP
-	s.Start()
-	return s
-}
-
-// NewTestTCPServer starts a TCP-only DNS [Server] bound to t.
-func NewTestTCPServer(t testing.TB) *Server {
+// NewTCPServer starts a TCP-only DNS [Server] bound to t and registers
+// [Server.Close] with t.Cleanup.
+func NewTCPServer(t testing.TB) *Server {
 	t.Helper()
 	s := NewUnstartedServer()
 	s.mode = modeTCP
@@ -159,18 +136,10 @@ func NewTestTCPServer(t testing.TB) *Server {
 	return s
 }
 
-// NewTLSServer starts and returns a DNS-over-TLS (DoT) [Server] with an
-// ephemeral self-signed loopback certificate.
-func NewTLSServer() *Server {
-	s := NewUnstartedServer()
-	s.mode = modeTLS
-	s.TLS = &tls.Config{}
-	s.Start()
-	return s
-}
-
-// NewTestTLSServer starts a DNS-over-TLS (DoT) [Server] bound to t.
-func NewTestTLSServer(t testing.TB) *Server {
+// NewTLSServer starts a DNS-over-TLS (DoT) [Server] with an ephemeral
+// self-signed loopback certificate bound to t and registers [Server.Close] with
+// t.Cleanup.
+func NewTLSServer(t testing.TB) *Server {
 	t.Helper()
 	s := NewUnstartedServer()
 	s.mode = modeTLS
@@ -181,20 +150,10 @@ func NewTestTLSServer(t testing.TB) *Server {
 	return s
 }
 
-// NewMTLSServer starts and returns a mutual-TLS DNS-over-TLS (DoT) [Server]
+// NewMTLSServer starts a mutual-TLS DNS-over-TLS (DoT) [Server] bound to t,
 // requiring and verifying client certificates against an ephemeral generated
-// client CA.
-func NewMTLSServer() *Server {
-	s := NewUnstartedServer()
-	s.mode = modeTLS
-	s.TLS = &tls.Config{ClientAuth: tls.RequireAndVerifyClientCert}
-	s.Start()
-	return s
-}
-
-// NewTestMTLSServer starts a mutual-TLS DNS-over-TLS (DoT) [Server] bound to t
-// requiring and verifying client certificates.
-func NewTestMTLSServer(t testing.TB) *Server {
+// client CA, and registers [Server.Close] with t.Cleanup.
+func NewMTLSServer(t testing.TB) *Server {
 	t.Helper()
 	s := NewUnstartedServer()
 	s.mode = modeTLS
@@ -205,21 +164,10 @@ func NewTestMTLSServer(t testing.TB) *Server {
 	return s
 }
 
-// NewDoHServer starts and returns a DNS-over-HTTPS (DoH, RFC 8484) [Server]
-// over HTTPS (HTTP/2 and HTTP/1.1) with an ephemeral self-signed loopback
-// certificate at "/dns-query".
-func NewDoHServer() *Server {
-	s := NewUnstartedServer()
-	s.mode = modeDoH
-	s.DoH = true
-	s.TLS = &tls.Config{}
-	s.Start()
-	return s
-}
-
-// NewTestDoHServer starts a DNS-over-HTTPS (DoH, RFC 8484) [Server] bound to t
-// and registers [Server.Close] with t.Cleanup.
-func NewTestDoHServer(t testing.TB) *Server {
+// NewDoHServer starts a DNS-over-HTTPS (DoH, RFC 8484) [Server] over HTTPS
+// (HTTP/2 and HTTP/1.1) with an ephemeral self-signed loopback certificate at
+// "/dns-query" bound to t and registers [Server.Close] with t.Cleanup.
+func NewDoHServer(t testing.TB) *Server {
 	t.Helper()
 	s := NewUnstartedServer()
 	s.mode = modeDoH

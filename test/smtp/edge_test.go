@@ -45,7 +45,7 @@ func wrappedMessageWithinLineLimit(subject string, lines int) string {
 
 func TestRequireTLSEnforcement(t *testing.T) {
 	t.Run("emersion_go_smtp", func(t *testing.T) {
-		srv := smtptest.NewTestSTARTTLSServer(t)
+		srv := smtptest.NewSTARTTLSServer(t)
 		srv.SetRequireTLS(true)
 
 		c, err := smtp.Dial(srv.Addr)
@@ -72,7 +72,7 @@ func TestRequireTLSEnforcement(t *testing.T) {
 	// emersion/go-smtp keeps startTLS unexported on *smtp.Client, so use
 	// net/smtp to exercise upgrading the same connection after a 530 rejection.
 	t.Run("same_connection_upgrade", func(t *testing.T) {
-		srv := smtptest.NewTestSTARTTLSServer(t)
+		srv := smtptest.NewSTARTTLSServer(t)
 		srv.SetRequireTLS(true)
 
 		c, err := netsmtp.Dial(srv.Addr)
@@ -105,7 +105,7 @@ func TestRequireTLSEnforcement(t *testing.T) {
 }
 
 func TestConnectionReuseRSET(t *testing.T) {
-	srv := smtptest.NewTestServer(t)
+	srv := smtptest.NewServer(t)
 	c, err := smtp.Dial(srv.Addr)
 	require.NoError(t, err)
 	defer c.Close()
@@ -138,7 +138,7 @@ func TestConnectionReuseRSET(t *testing.T) {
 }
 
 func TestNullReversePath(t *testing.T) {
-	srv := smtptest.NewTestServer(t)
+	srv := smtptest.NewServer(t)
 	c, err := smtp.Dial(srv.Addr)
 	require.NoError(t, err)
 	defer c.Close()
@@ -186,7 +186,7 @@ func TestMaxMessageSizeEnforcement(t *testing.T) {
 }
 
 func TestGreeting421Rejection(t *testing.T) {
-	srv := smtptest.NewTestServer(t)
+	srv := smtptest.NewServer(t)
 	srv.SetOnExchange(func(ex *smtptest.Exchange) {
 		if ex.Stage == smtptest.StageGreeting {
 			ex.Respond(421, "4.3.2 Service not available")
@@ -203,7 +203,7 @@ func TestGreeting421Rejection(t *testing.T) {
 }
 
 func TestMultiRecipientPartialRejection(t *testing.T) {
-	srv := smtptest.NewTestServer(t)
+	srv := smtptest.NewServer(t)
 	srv.SetOnExchange(func(ex *smtptest.Exchange) {
 		if ex.Verb == "RCPT" && strings.Contains(ex.Arg, "<"+goneRcpt+">") {
 			ex.Respond(550, "5.1.1 User unknown")
@@ -233,7 +233,7 @@ func TestMultiRecipientPartialRejection(t *testing.T) {
 
 func TestAuthRequirementAndCRAMMD5(t *testing.T) {
 	t.Run("no_users_allows_unauthenticated", func(t *testing.T) {
-		srv := smtptest.NewTestServer(t)
+		srv := smtptest.NewServer(t)
 		c, err := smtp.Dial(srv.Addr)
 		require.NoError(t, err)
 		defer c.Close()
@@ -247,7 +247,7 @@ func TestAuthRequirementAndCRAMMD5(t *testing.T) {
 	})
 
 	t.Run("users_set_rejects_unauthenticated", func(t *testing.T) {
-		srv := newServer(t, smtptest.NewTestServer)
+		srv := newServer(t, smtptest.NewServer)
 		c, err := smtp.Dial(srv.Addr)
 		require.NoError(t, err)
 		defer c.Close()
@@ -259,7 +259,7 @@ func TestAuthRequirementAndCRAMMD5(t *testing.T) {
 
 	t.Run("cram_md5", func(t *testing.T) {
 		skipCRAMMD5UnderFIPS(t)
-		srv := newServer(t, smtptest.NewTestServer)
+		srv := newServer(t, smtptest.NewServer)
 		msg := newGoMailMsg(t, rcpt)
 		c := newGoMailClient(t, srv, gomail.WithTLSPolicy(gomail.NoTLS), gomail.WithSMTPAuth(gomail.SMTPAuthCramMD5))
 		require.NoError(t, c.DialAndSend(msg))
@@ -271,7 +271,7 @@ func TestAuthRequirementAndCRAMMD5(t *testing.T) {
 
 func TestExtensionsInterop(t *testing.T) {
 	t.Run("emersion_extensions_and_smtputf8", func(t *testing.T) {
-		srv := smtptest.NewTestServer(t)
+		srv := smtptest.NewServer(t)
 		c, err := smtp.Dial(srv.Addr)
 		require.NoError(t, err)
 		defer c.Close()
@@ -297,7 +297,7 @@ func TestExtensionsInterop(t *testing.T) {
 	})
 
 	t.Run("wneessen_gomail_negotiates_smtputf8", func(t *testing.T) {
-		srv := newServer(t, smtptest.NewTestServer)
+		srv := newServer(t, smtptest.NewServer)
 		msg := newGoMailMsg(t, rcpt)
 		c := newGoMailClient(t, srv, gomail.WithTLSPolicy(gomail.NoTLS), gomail.WithSMTPAuth(gomail.SMTPAuthPlainNoEnc))
 		require.NoError(t, c.DialAndSend(msg))

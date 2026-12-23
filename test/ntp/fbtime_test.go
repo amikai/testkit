@@ -28,7 +28,7 @@ func dialFacebookNTPUDP(t *testing.T, addr string) *net.UDPConn {
 
 func TestFacebookTimeNTPInterop(t *testing.T) {
 	t.Run("offset_delay_and_correct_time", func(t *testing.T) {
-		srv := ntptest.NewTestServer(t)
+		srv := ntptest.NewServer(t)
 		srv.SetOffset(4 * time.Second)
 		srv.SetNetworkDelay(20*time.Millisecond, 20*time.Millisecond)
 
@@ -70,7 +70,7 @@ func TestFacebookTimeNTPInterop(t *testing.T) {
 	})
 
 	t.Run("rfc4330_era_2036_rollover_and_kod", func(t *testing.T) {
-		srv := ntptest.NewTestServer(t)
+		srv := ntptest.NewServer(t)
 		rolloverTarget := time.Date(2036, 2, 8, 12, 0, 0, 0, time.UTC)
 		srv.SetTime(rolloverTarget)
 
@@ -109,7 +109,7 @@ func TestFacebookTimeNTPInterop(t *testing.T) {
 	})
 
 	t.Run("mode6_control_client_truncated_header_defense", func(t *testing.T) {
-		srv := ntptest.NewTestServer(t)
+		srv := ntptest.NewServer(t)
 		srv.SetOnPacket(func(ex *ntptest.Exchange) {
 			// Inject a truncated 6-byte Mode 6 control reply (< 12-byte NTPControlMsgHead).
 			ex.SendRaw([]byte{0x1e, 0x81, 0x00, 0x01, 0x00, 0x00})

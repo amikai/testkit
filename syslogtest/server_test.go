@@ -30,7 +30,7 @@ import (
 )
 
 func TestServerUDP(t *testing.T) {
-	srv := NewTestUDPServer(t)
+	srv := NewUDPServer(t)
 
 	conn, err := net.Dial("udp", srv.Addr)
 	if err != nil {
@@ -67,7 +67,7 @@ func TestServerUDP(t *testing.T) {
 }
 
 func TestServerTCPFraming(t *testing.T) {
-	srv := NewTestTCPServer(t)
+	srv := NewTCPServer(t)
 
 	conn, err := net.Dial("tcp", srv.Addr)
 	if err != nil {
@@ -105,7 +105,7 @@ func TestServerTCPFraming(t *testing.T) {
 
 func TestServerTLSAndMTLS(t *testing.T) {
 	t.Run("DefaultSelfSignedTLS", func(t *testing.T) {
-		srv := NewTestTLSServer(t)
+		srv := NewTLSServer(t)
 		cert := srv.Certificate()
 		cliCfg := srv.ClientTLSConfig()
 		if cert == nil || cliCfg == nil || cliCfg.ServerName != "127.0.0.1" {
@@ -274,7 +274,7 @@ func TestServerUnixSockets(t *testing.T) {
 }
 
 func TestServerEmptyUDPDatagramIgnored(t *testing.T) {
-	srv := NewTestUDPServer(t)
+	srv := NewUDPServer(t)
 
 	conn, err := net.Dial("udp", srv.Addr)
 	if err != nil {
@@ -301,7 +301,7 @@ func TestServerEmptyUDPDatagramIgnored(t *testing.T) {
 }
 
 func TestOnMessageConcurrentAcrossTCPConns(t *testing.T) {
-	srv := NewTestTCPServer(t)
+	srv := NewTCPServer(t)
 
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
@@ -416,7 +416,7 @@ func (f failingPacketConn) ReadFrom([]byte) (int, net.Addr, error) { return 0, n
 func (f failingPacketConn) Close() error                           { return nil }
 
 func TestWaitWaitForResetAndOnMessage(t *testing.T) {
-	srv := NewTestUDPServer(t)
+	srv := NewUDPServer(t)
 
 	conn, err := net.Dial("udp", srv.Addr)
 	if err != nil {
@@ -493,7 +493,7 @@ func TestWaitWaitForResetAndOnMessage(t *testing.T) {
 
 func TestOnMessagePanicReportedToTestingTB(t *testing.T) {
 	ft := &fakeTB{TB: t}
-	srv := NewTestUDPServer(ft)
+	srv := NewUDPServer(ft)
 	srv.SetOnMessage(func(Message) {
 		panic("boom")
 	})
@@ -551,8 +551,7 @@ func TestServerMisconfigurationAndCloseSafety(t *testing.T) {
 	})
 
 	assertPanics("double_start", func() {
-		s := NewUDPServer()
-		defer s.Close()
+		s := NewUDPServer(t)
 		s.Start()
 	})
 
@@ -562,7 +561,7 @@ func TestServerMisconfigurationAndCloseSafety(t *testing.T) {
 		s.Start()
 	})
 
-	srv := NewTCPServer()
+	srv := NewTCPServer(t)
 	keepAlive, err := net.Dial("tcp", srv.Addr)
 	if err != nil {
 		t.Fatal(err)
@@ -601,7 +600,7 @@ func TestServerMisconfigurationAndCloseSafety(t *testing.T) {
 func TestServerMismatchedProtocolLogsWithoutFailing(t *testing.T) {
 	ft := &fakeTB{TB: t}
 
-	tcpSrv := NewTestTCPServer(ft)
+	tcpSrv := NewTCPServer(ft)
 	c1, err := tls.Dial("tcp", tcpSrv.Addr, &tls.Config{InsecureSkipVerify: true})
 	if err == nil {
 		_ = c1.Close()
@@ -609,7 +608,7 @@ func TestServerMismatchedProtocolLogsWithoutFailing(t *testing.T) {
 	}
 	tcpSrv.Close()
 
-	tlsSrv := NewTestTLSServer(ft)
+	tlsSrv := NewTLSServer(ft)
 	c2, err := net.Dial("tcp", tlsSrv.Addr)
 	if err != nil {
 		t.Fatal(err)

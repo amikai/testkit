@@ -86,7 +86,7 @@ func TestScrapligoNetconf(t *testing.T) {
 
 func TestScrapligoNetconfRPCError(t *testing.T) {
 	srv := newServer(t, nil)
-	srv.SetRPCHandler(func(r *netconftest.Request) {
+	srv.SetOnRPC(func(r *netconftest.Request) {
 		if r.Operation == "edit-config" {
 			r.ReplyError(netconftest.RPCError{
 				Type:    netconftest.ErrorTypeApplication,

@@ -104,7 +104,7 @@ func (e *TrapExchange) SetError(status ErrorStatus, index int32) {
 // double. It automatically acknowledges v2c and v3 InformRequests (including
 // SNMPv3 engine discovery and USM authentication/encryption).
 //
-// [NewTrapReceiver], [NewTestTrapReceiver], and [TrapReceiver.Start] with a nil
+// [NewTrapReceiver] and [TrapReceiver.Start] with a nil
 // [TrapReceiver.Conn] bind real UDP sockets and must not be used inside a
 // [testing/synctest] bubble. See the package documentation for use inside a
 // bubble.
@@ -134,19 +134,11 @@ type TrapReceiver struct {
 	core trapCore
 }
 
-// NewTrapReceiver starts and returns a [TrapReceiver] bound to a loopback UDP
-// port. Do not call inside a [testing/synctest] bubble.
-func NewTrapReceiver() *TrapReceiver {
-	r := NewUnstartedTrapReceiver()
-	r.Start()
-	return r
-}
-
-// NewTestTrapReceiver starts a [TrapReceiver] bound to t, registers
+// NewTrapReceiver starts a [TrapReceiver] bound to t, registers
 // [TrapReceiver.Close] with t.Cleanup, and reports panics in the hook set by
 // [TrapReceiver.SetOnTrap] and unexpected socket errors via t.Errorf. Do not
 // call inside a [testing/synctest] bubble.
-func NewTestTrapReceiver(t testing.TB) *TrapReceiver {
+func NewTrapReceiver(t testing.TB) *TrapReceiver {
 	t.Helper()
 	r := NewUnstartedTrapReceiver()
 	r.t = t

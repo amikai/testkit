@@ -48,17 +48,13 @@ func makeSelfSignedRESTCONFClientCert(t *testing.T, cn string) tls.Certificate {
 func TestRESTCONFMTLSClientCertAuthSSEAndTLSRecording(t *testing.T) {
 	t.Parallel()
 
-	if NewTestServer(t).CertPool() != nil {
+	if NewServer(t).CertPool() != nil {
 		t.Fatal("plaintext HTTP server must return nil CertPool")
 	}
-	standalone := NewMTLSServer()
-	if standalone.CertPool() == nil {
-		standalone.Close()
+	srv := NewMTLSServer(t)
+	if srv.CertPool() == nil {
 		t.Fatal("NewMTLSServer CertPool() returned nil")
 	}
-	standalone.Close()
-
-	srv := NewTestMTLSServer(t)
 	srv.SetResource("ietf-system:system", []byte(`{"hostname":"mtls-core"}`))
 	srv.SetClientCertUser("alice")
 
@@ -201,7 +197,7 @@ func TestRESTCONFMTLSClientCertAuthSSEAndTLSRecording(t *testing.T) {
 		r.Body.Close()
 		t.Fatal("expected mTLS GET without client cert to fail handshake")
 	}
-	otherSrv := NewTestMTLSServer(t)
+	otherSrv := NewMTLSServer(t)
 	badCACfg := srv.ClientTLSConfig()
 	badCACfg.Certificates = []tls.Certificate{otherSrv.IssueClientCert("bob")}
 	if r, err := makeClient(badCACfg).Get(srv.URL + "/restconf/data"); err == nil {
@@ -360,10 +356,10 @@ func TestRESTCONFIssueClientCertCustomServerCertAndPanicGuards(t *testing.T) {
 	unstarted := NewUnstartedServer()
 	assertPanics("unstarted", func() { _ = unstarted.IssueClientCert("x") })
 
-	httpSrv := NewTestServer(t)
+	httpSrv := NewServer(t)
 	assertPanics("plaintext_http", func() { _ = httpSrv.IssueClientCert("x") })
 
-	oneWay := NewTestTLSServer(t)
+	oneWay := NewTLSServer(t)
 	assertPanics("one_way_https", func() { _ = oneWay.IssueClientCert("x") })
 
 	anyAuth := NewUnstartedServer()

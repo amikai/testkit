@@ -11,7 +11,8 @@ import (
 )
 
 func Example() {
-	agent := snmptest.NewAgent()
+	agent := snmptest.NewUnstartedAgent()
+	agent.Start()
 	defer agent.Close()
 
 	agent.Set("1.3.6.1.2.1.1.1.0", snmptest.OctetString("testkit-agent"))
@@ -56,7 +57,8 @@ func Example() {
 }
 
 func ExampleAgent_SetUser() {
-	agent := snmptest.NewAgent()
+	agent := snmptest.NewUnstartedAgent()
+	agent.Start()
 	defer agent.Close()
 
 	agent.Set("1.3.6.1.2.1.1.5.0", snmptest.OctetString("edge-router-1"))
@@ -117,8 +119,9 @@ func ExampleAgent_SetUser() {
 	// SNMPv3 ops edge-router-1
 }
 
-func ExampleNewTrapReceiver() {
-	recv := snmptest.NewTrapReceiver()
+func ExampleNewUnstartedTrapReceiver() {
+	recv := snmptest.NewUnstartedTrapReceiver()
+	recv.Start()
 	defer recv.Close()
 
 	conn, err := net.DialTimeout("udp", recv.Addr, time.Second)

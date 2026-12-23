@@ -30,7 +30,7 @@ func unb64(t *testing.T, s string) string {
 
 func newAuthServer(t *testing.T) (*smtptest.Server, *wire) {
 	t.Helper()
-	srv := smtptest.NewTestServer(t)
+	srv := smtptest.NewServer(t)
 	srv.SetUser("alice", "s3cret")
 	return srv, greet(t, srv)
 }
@@ -101,7 +101,7 @@ func TestAuthPLAIN(t *testing.T) {
 }
 
 func TestSetUserEmptyUsernamePanics(t *testing.T) {
-	srv := smtptest.NewTestServer(t)
+	srv := smtptest.NewServer(t)
 	defer func() {
 		if recover() == nil {
 			t.Fatal("SetUser with an empty username did not panic")
@@ -191,7 +191,7 @@ func TestAuthCRAMMD5UnderFIPS140Only(t *testing.T) {
 
 func TestAuthCommandErrors(t *testing.T) {
 	t.Run("NotOfferedWithoutUsers", func(t *testing.T) {
-		srv := smtptest.NewTestServer(t)
+		srv := smtptest.NewServer(t)
 		w := greet(t, srv)
 		w.cmd("AUTH PLAIN "+b64("\x00alice\x00s3cret"), 502)
 
@@ -203,7 +203,7 @@ func TestAuthCommandErrors(t *testing.T) {
 		w.cmd("AUTH PLAIN "+b64("\x00alice\x00s3cret"), 235)
 	})
 	t.Run("NotOfferedAfterHELO", func(t *testing.T) {
-		srv := smtptest.NewTestServer(t)
+		srv := smtptest.NewServer(t)
 		srv.SetUser("alice", "s3cret")
 		w := dialWire(t, srv)
 		w.expect(220)
@@ -215,7 +215,7 @@ func TestAuthCommandErrors(t *testing.T) {
 		w.cmd("AUTH GSSAPI", 504)
 	})
 	t.Run("DuringTransaction", func(t *testing.T) {
-		srv := smtptest.NewTestServer(t)
+		srv := smtptest.NewServer(t)
 		w := greet(t, srv)
 		w.cmd("MAIL FROM:<a@example.com>", 250)
 		srv.SetUser("alice", "s3cret")
@@ -259,7 +259,7 @@ func TestAuthCommandErrors(t *testing.T) {
 }
 
 func TestAuthBeforeEHLOOnSTARTTLSServer(t *testing.T) {
-	srv := smtptest.NewTestSTARTTLSServer(t)
+	srv := smtptest.NewSTARTTLSServer(t)
 	srv.SetUser("alice", "s3cret")
 	w := dialWire(t, srv)
 	w.expect(220)

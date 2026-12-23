@@ -154,7 +154,7 @@ func TestServerCoreSansIODeterministicStep(t *testing.T) {
 	var previewSaw []byte
 	core.onRequest = func(ex *Exchange) {
 		previewSaw = bytes.Clone(ex.Response.Data)
-		ex.ProcessingDelay = time.Duration(math.MaxInt64) // tests duration clamp without overflow
+		ex.Delay = time.Duration(math.MaxInt64) // tests duration clamp without overflow
 	}
 	rwData := make([]byte, 9+4)
 	binary.BigEndian.PutUint16(rwData[0:2], 100) // read 100..102

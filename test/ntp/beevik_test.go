@@ -47,7 +47,7 @@ func TestBeevikNTPInterop(t *testing.T) {
 	for _, ver := range []int{3, 4} {
 		t.Run(fmt.Sprintf("version_%d", ver), func(t *testing.T) {
 			t.Parallel()
-			srv := ntptest.NewTestServer(t)
+			srv := ntptest.NewServer(t)
 
 			resp, err := ntp.QueryWithOptions(srv.Addr, ntp.QueryOptions{
 				Version: ver,
@@ -63,7 +63,7 @@ func TestBeevikNTPInterop(t *testing.T) {
 
 	t.Run("version_2_rejected_by_client", func(t *testing.T) {
 		t.Parallel()
-		srv := ntptest.NewTestServer(t)
+		srv := ntptest.NewServer(t)
 
 		// beevik/ntp restricts QueryOptions.Version to 3..5.
 		_, err := ntp.QueryWithOptions(srv.Addr, ntp.QueryOptions{
@@ -83,7 +83,7 @@ func TestBeevikNTPInterop(t *testing.T) {
 	for _, tc := range offsetCases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			srv := ntptest.NewTestServer(t)
+			srv := ntptest.NewServer(t)
 			srv.SetOffset(tc.offset)
 
 			resp, err := ntp.QueryWithOptions(srv.Addr, ntp.QueryOptions{Timeout: 2 * time.Second})
@@ -95,7 +95,7 @@ func TestBeevikNTPInterop(t *testing.T) {
 
 	t.Run("era_2036_rollover", func(t *testing.T) {
 		t.Parallel()
-		srv := ntptest.NewTestServer(t)
+		srv := ntptest.NewServer(t)
 		target := time.Date(2036, 2, 8, 12, 0, 0, 0, time.UTC)
 		srv.SetTime(target)
 
@@ -109,10 +109,10 @@ func TestBeevikNTPInterop(t *testing.T) {
 
 	t.Run("network_delay_and_processing", func(t *testing.T) {
 		t.Parallel()
-		srv := ntptest.NewTestServer(t)
+		srv := ntptest.NewServer(t)
 		srv.SetNetworkDelay(30*time.Millisecond, 40*time.Millisecond)
 		srv.SetOnPacket(func(ex *ntptest.Exchange) {
-			ex.ProcessingDelay = 25 * time.Millisecond
+			ex.Delay = 25 * time.Millisecond
 		})
 
 		start := time.Now()
@@ -165,7 +165,7 @@ func TestBeevikNTPInterop(t *testing.T) {
 	for _, tc := range rejectCases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			srv := ntptest.NewTestServer(t)
+			srv := ntptest.NewServer(t)
 			srv.SetOnPacket(tc.hook)
 
 			resp, err := ntp.QueryWithOptions(srv.Addr, ntp.QueryOptions{Timeout: 2 * time.Second})
@@ -183,7 +183,7 @@ func TestBeevikNTPInterop(t *testing.T) {
 
 	t.Run("drop_timeout", func(t *testing.T) {
 		t.Parallel()
-		srv := ntptest.NewTestServer(t)
+		srv := ntptest.NewServer(t)
 		srv.SetOnPacket(func(ex *ntptest.Exchange) {
 			ex.Drop()
 		})
@@ -202,7 +202,7 @@ func TestBeevikNTPInterop(t *testing.T) {
 
 	t.Run("rfc7822_extension_non_reflection", func(t *testing.T) {
 		t.Parallel()
-		srv := ntptest.NewTestServer(t)
+		srv := ntptest.NewServer(t)
 		reqCh := make(chan []byte, 1)
 		srv.SetOnPacket(func(ex *ntptest.Exchange) {
 			select {
@@ -233,7 +233,7 @@ func TestBeevikNTPInterop(t *testing.T) {
 
 	t.Run("era_2036_exact_boundary", func(t *testing.T) {
 		t.Parallel()
-		srv := ntptest.NewTestServer(t)
+		srv := ntptest.NewServer(t)
 		rollover := time.Date(2036, 2, 7, 6, 28, 16, 0, time.UTC)
 		srv.SetTime(rollover)
 
@@ -282,7 +282,7 @@ func TestBeevikNTPInterop(t *testing.T) {
 	t.Run("concurrent_queries", func(t *testing.T) {
 		t.Parallel()
 		const workers = 16
-		srv := ntptest.NewTestServer(t)
+		srv := ntptest.NewServer(t)
 		srv.SetOffset(3 * time.Second)
 
 		type result struct {
@@ -314,7 +314,7 @@ func TestBeevikNTPInterop(t *testing.T) {
 
 	t.Run("sendraw_malformed_truncated", func(t *testing.T) {
 		t.Parallel()
-		srv := ntptest.NewTestServer(t)
+		srv := ntptest.NewServer(t)
 		srv.SetOnPacket(func(ex *ntptest.Exchange) {
 			ex.SendRaw([]byte{0x24, 0x01})
 		})
@@ -341,7 +341,7 @@ func TestBeevikNTPInterop(t *testing.T) {
 			0x16, 0x27, 0x3a, 0x63, 0x25, 0x9a, 0x75, 0x8a,
 		}
 
-		srv := ntptest.NewTestServer(t)
+		srv := ntptest.NewServer(t)
 		srv.SetOffset(3 * time.Second)
 		srv.SetRequireAuth(true)
 		srv.SetKey(1, ntptest.AuthMD5, []byte("cvuZyN4C8HX8hNcAWDWp"))

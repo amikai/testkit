@@ -56,7 +56,7 @@ const (
 // Server is an in-process NETCONF server (RFC 6241) reached over the SSH
 // "netconf" subsystem (RFC 6242), for testing NETCONF clients.
 //
-// [NewServer], [NewTestServer], and [Server.Start] with a nil [Server.Listener]
+// [NewServer] and [Server.Start] with a nil [Server.Listener]
 // bind real OS sockets and must not be used inside a [testing/synctest] bubble.
 // See the package documentation for use inside a bubble.
 type Server struct {
@@ -135,18 +135,10 @@ type RPC struct {
 	ReceivedAt time.Time
 }
 
-// NewServer starts and returns a [Server] bound to a loopback TCP port. Do not
-// call inside a [testing/synctest] bubble.
-func NewServer() *Server {
-	s := NewUnstartedServer()
-	s.Start()
-	return s
-}
-
-// NewTestServer starts a loopback [Server] bound to t, registers [Server.Close]
+// NewServer starts a loopback [Server] bound to t, registers [Server.Close]
 // with t.Cleanup, reports handler panics via t.Errorf, and logs protocol
 // violations via t.Logf. Do not call inside a [testing/synctest] bubble.
-func NewTestServer(t testing.TB) *Server {
+func NewServer(t testing.TB) *Server {
 	t.Helper()
 	s := NewUnstartedServer()
 	s.t = t
@@ -205,7 +197,7 @@ func (s *Server) Start() {
 }
 
 // Close stops accepting connections, closes every connection, interrupts
-// handler delays, wakes [Server.WaitRPC] callers, and waits for all server
+// handler delays, wakes [Server.WaitForRPC] callers, and waits for all server
 // goroutines to exit. Close is idempotent.
 func (s *Server) Close() {
 	s.mu.Lock()
@@ -397,7 +389,7 @@ func (s *Server) startConfirmTimerLocked(cc *confirmedCommit, timeout time.Durat
 	})
 }
 
-// SetRPCHandler installs h, which sees every parsed <rpc> before the built-in
+// SetOnRPC installs h, which sees every parsed <rpc> before the built-in
 // operations. If h calls [Request.ReplyOK], [Request.ReplyData],
 // [Request.ReplyError], [Request.Reply], [Request.Disconnect], or
 // [Request.SendRaw], the built-in operation does not run, so locks and
@@ -406,7 +398,7 @@ func (s *Server) startConfirmTimerLocked(cc *confirmedCommit, timeout time.Durat
 // level before any operation runs (RPCs other than close-session on a
 // subscribed session without :interleave) skip the handler but are recorded.
 // Pass nil to remove the handler. See [Request] for the contract.
-func (s *Server) SetRPCHandler(h func(*Request)) {
+func (s *Server) SetOnRPC(h func(*Request)) {
 	s.mu.Lock()
 	s.handler = h
 	s.mu.Unlock()
@@ -471,7 +463,7 @@ func (s *Server) RPCs() []RPC {
 
 // ResetRPCs clears recorded RPCs while keeping [RPC.Seq] monotonically
 // increasing and leaving datastores, locks, and [Server.Sessions] intact.
-// Active [Server.WaitRPC] callers are woken.
+// Active [Server.WaitForRPC] callers are woken.
 func (s *Server) ResetRPCs() {
 	s.mu.Lock()
 	s.rpcs = nil
@@ -480,17 +472,17 @@ func (s *Server) ResetRPCs() {
 	s.mu.Unlock()
 }
 
-// WaitRPC blocks until a recorded RPC satisfies match and returns it, or
+// WaitForRPC blocks until a recorded RPC satisfies match and returns it, or
 // returns an error wrapping ctx.Err() or [net.ErrClosed]. RPCs already
 // recorded are checked first. Calling [Server.ResetRPCs] concurrently with
-// WaitRPC may still return an RPC snapshotted before the reset; call
-// [Server.ResetRPCs] before starting the next WaitRPC to separate test phases.
+// WaitForRPC may still return an RPC snapshotted before the reset; call
+// [Server.ResetRPCs] before starting the next WaitForRPC to separate test phases.
 // Because an RPC is recorded together with its effect (see [Server.RPCs]),
 // state such as [Server.Config] and [Server.Notify] subscriptions is up to
-// date when WaitRPC returns.
-func (s *Server) WaitRPC(ctx context.Context, match func(RPC) bool) (RPC, error) {
+// date when WaitForRPC returns.
+func (s *Server) WaitForRPC(ctx context.Context, match func(RPC) bool) (RPC, error) {
 	if match == nil {
-		panic("netconftest: WaitRPC match is nil")
+		panic("netconftest: WaitForRPC match is nil")
 	}
 	next := 0
 	var gen uint64
@@ -522,12 +514,12 @@ func (s *Server) WaitRPC(ctx context.Context, match func(RPC) bool) (RPC, error)
 			}
 		}
 		if closed {
-			return RPC{}, fmt.Errorf("netconftest: WaitRPC: %w", net.ErrClosed)
+			return RPC{}, fmt.Errorf("netconftest: WaitForRPC: %w", net.ErrClosed)
 		}
 		select {
 		case <-ch:
 		case <-ctx.Done():
-			return RPC{}, fmt.Errorf("netconftest: WaitRPC: %w", ctx.Err())
+			return RPC{}, fmt.Errorf("netconftest: WaitForRPC: %w", ctx.Err())
 		}
 	}
 }

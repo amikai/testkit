@@ -25,7 +25,7 @@ func TestCloseInterruptsDelayedPacketNoLeak(t *testing.T) {
 
 	entered := make(chan struct{}, 4)
 	srv.SetOnPacket(func(ex *Exchange) {
-		ex.ProcessingDelay = time.Hour
+		ex.Delay = time.Hour
 		entered <- struct{}{}
 	})
 	srv.Start()

@@ -26,7 +26,7 @@ func TestTrapReceiverLifecycleAndAddrHelpers(t *testing.T) {
 	unstarted.Close()
 	unstarted.Close()
 
-	recv := NewTestTrapReceiver(t)
+	recv := NewTrapReceiver(t)
 	if recv.Host() != "127.0.0.1" && recv.Host() != "::1" {
 		t.Fatalf("Host() = %q, want loopback", recv.Host())
 	}
@@ -38,7 +38,7 @@ func TestTrapReceiverLifecycleAndAddrHelpers(t *testing.T) {
 }
 
 func TestTrapReceiverV1GenericAndEnterpriseSpecific(t *testing.T) {
-	recv := NewTestTrapReceiver(t)
+	recv := NewTrapReceiver(t)
 	conn := dialUDP(t, recv.Addr)
 
 	// Generic linkDown (generic=2) -> 1.3.6.1.6.3.1.1.5.3.
@@ -106,7 +106,7 @@ func TestTrapReceiverV1GenericAndEnterpriseSpecific(t *testing.T) {
 }
 
 func TestTrapReceiverV2cTrapAndInformWithOnTrap(t *testing.T) {
-	recv := NewTestTrapReceiver(t)
+	recv := NewTrapReceiver(t)
 	conn := dialUDP(t, recv.Addr)
 
 	// Unacknowledged v2c Trap: recorded, no reply.
@@ -182,7 +182,7 @@ func TestTrapReceiverV2cTrapAndInformWithOnTrap(t *testing.T) {
 }
 
 func TestTrapReceiverV3TrapsWildcardAndPinnedEngineID(t *testing.T) {
-	recv := NewTestTrapReceiver(t)
+	recv := NewTrapReceiver(t)
 
 	senderA := []byte{0x80, 0x00, 0x1f, 0x88, 0x01, 0xAA, 0xAA}
 	senderB := []byte{0x80, 0x00, 0x1f, 0x88, 0x01, 0xBB, 0xBB}
@@ -270,7 +270,7 @@ func TestTrapReceiverV3TrapsWildcardAndPinnedEngineID(t *testing.T) {
 }
 
 func TestTrapReceiverV3InformDiscoveryAndAck(t *testing.T) {
-	recv := NewTestTrapReceiver(t)
+	recv := NewTrapReceiver(t)
 	recv.SetEngineBoots(3)
 	user := V3User{
 		Name:         "informer",
@@ -356,7 +356,7 @@ func TestTrapReceiverV3InformDiscoveryAndAck(t *testing.T) {
 
 func TestTrapReceiverMalformedResetWaitForAndPanic(t *testing.T) {
 	spy := &spyTB{TB: t}
-	recv := NewTestTrapReceiver(spy)
+	recv := NewTrapReceiver(spy)
 	recv.SetUser(V3User{
 		Name:         "sec",
 		AuthProtocol: AuthSHA1,
@@ -494,7 +494,7 @@ func TestTrapReceiverEdgeCasesAndTransportErrors(t *testing.T) {
 		wg.Wait()
 	})
 
-	recv := NewTestTrapReceiver(t)
+	recv := NewTrapReceiver(t)
 	recv.SetEngineID(customEngine)
 	pinnedEngine := []byte{0x80, 0x00, 0x1f, 0x88, 0x04, 0x11, 0x11}
 	pinnedNoAuth := V3User{Name: "pinned-plain", EngineID: pinnedEngine}

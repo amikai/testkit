@@ -14,7 +14,8 @@ import (
 )
 
 func Example() {
-	srv := netconftest.NewServer()
+	srv := netconftest.NewUnstartedServer()
+	srv.Start()
 	defer srv.Close()
 	srv.SetUser("admin", "admin")
 	srv.SetConfig(netconftest.Running, `<system xmlns="urn:example:sys"><hostname>r1</hostname></system>`)
@@ -73,7 +74,7 @@ func Example() {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	rpc, err := srv.WaitRPC(ctx, func(r netconftest.RPC) bool {
+	rpc, err := srv.WaitForRPC(ctx, func(r netconftest.RPC) bool {
 		return r.Operation == "get-config"
 	})
 	if err != nil {
@@ -84,11 +85,12 @@ func Example() {
 	// get-config true
 }
 
-func ExampleServer_SetRPCHandler() {
-	srv := netconftest.NewServer()
+func ExampleServer_SetOnRPC() {
+	srv := netconftest.NewUnstartedServer()
+	srv.Start()
 	defer srv.Close()
 	srv.SetUser("admin", "admin")
-	srv.SetRPCHandler(func(r *netconftest.Request) {
+	srv.SetOnRPC(func(r *netconftest.Request) {
 		switch {
 		case r.Operation == "edit-config" && strings.Contains(string(r.Body), "<hostname>r2</hostname>"):
 			// Model the edit, since the built-in edit-config does not mutate datastore content.
@@ -163,7 +165,8 @@ func ExampleServer_SetRPCHandler() {
 }
 
 func ExampleServer_Notify() {
-	srv := netconftest.NewServer()
+	srv := netconftest.NewUnstartedServer()
+	srv.Start()
 	defer srv.Close()
 	srv.SetUser("admin", "admin")
 

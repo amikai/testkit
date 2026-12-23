@@ -63,7 +63,7 @@ func TestWneessenGoMail(t *testing.T) {
 func TestWneessenGoMailRejected(t *testing.T) {
 	for _, v := range vetoes {
 		t.Run(v.name, func(t *testing.T) {
-			srv := newServer(t, smtptest.NewTestServer)
+			srv := newServer(t, smtptest.NewServer)
 			fired := v.arm(srv)
 			c := newGoMailClient(t, srv, gomail.WithTLSPolicy(gomail.NoTLS), gomail.WithSMTPAuth(gomail.SMTPAuthPlainNoEnc))
 
@@ -81,7 +81,7 @@ func TestWneessenGoMailOpportunisticAuthConcurrent(t *testing.T) {
 	if os.Getenv("TESTKIT_UPSTREAM_BUGS") == "" {
 		t.Skip("upstream bug: https://github.com/wneessen/go-mail/issues/691")
 	}
-	srv := newServer(t, smtptest.NewTestSTARTTLSServer)
+	srv := newServer(t, smtptest.NewSTARTTLSServer)
 	c := newGoMailClient(t, srv,
 		gomail.WithTLSPolicy(gomail.TLSMandatory),
 		gomail.WithTLSConfig(srv.ClientTLSConfig()),

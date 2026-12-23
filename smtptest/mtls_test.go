@@ -44,18 +44,14 @@ func assertSMTPImplicitMTLSRejected(t *testing.T, addr string, cfg *tls.Config) 
 func TestSMTPMTLSCertPoolIssueClientCertAndSTARTTLS(t *testing.T) {
 	t.Parallel()
 
-	if smtptest.NewTestServer(t).CertPool() != nil {
+	if smtptest.NewServer(t).CertPool() != nil {
 		t.Fatal("plaintext SMTP server must return nil CertPool")
 	}
 
-	standalone := smtptest.NewMTLSServer()
-	if standalone.CertPool() == nil {
-		standalone.Close()
+	srv := smtptest.NewMTLSServer(t)
+	if srv.CertPool() == nil {
 		t.Fatal("NewMTLSServer CertPool() returned nil")
 	}
-	standalone.Close()
-
-	srv := smtptest.NewTestMTLSServer(t)
 	var seenCNs []string
 	var mu sync.Mutex
 	srv.SetOnExchange(func(ex *smtptest.Exchange) {
@@ -72,7 +68,7 @@ func TestSMTPMTLSCertPoolIssueClientCertAndSTARTTLS(t *testing.T) {
 	noCertCfg.Certificates = nil
 	assertSMTPImplicitMTLSRejected(t, srv.Addr, noCertCfg)
 
-	other := smtptest.NewTestMTLSServer(t)
+	other := smtptest.NewMTLSServer(t)
 	badCfg := srv.ClientTLSConfig()
 	badCfg.Certificates = []tls.Certificate{other.IssueClientCert("mallory")}
 	assertSMTPImplicitMTLSRejected(t, srv.Addr, badCfg)
@@ -189,7 +185,7 @@ func TestSMTPMTLSFailureTranscriptNilAddrOrderingAndPanicGuards(t *testing.T) {
 	t.Parallel()
 
 	ft := newFakeTB(t)
-	tsrv := smtptest.NewTestMTLSServer(ft)
+	tsrv := smtptest.NewMTLSServer(ft)
 	conn, err := tls.Dial("tcp", tsrv.Addr, tsrv.ClientTLSConfig())
 	if err != nil {
 		t.Fatal(err)
@@ -203,7 +199,7 @@ func TestSMTPMTLSFailureTranscriptNilAddrOrderingAndPanicGuards(t *testing.T) {
 	ft.Fail()
 	ft.runCleanups()
 	if !slices.ContainsFunc(ft.logged(), func(l string) bool { return strings.Contains(l, "NOOP") }) {
-		t.Fatalf("expected NewTestMTLSServer failure transcript containing NOOP, got %v", ft.logged())
+		t.Fatalf("expected NewMTLSServer failure transcript containing NOOP, got %v", ft.logged())
 	}
 
 	badLnSrv := smtptest.NewUnstartedServer()
@@ -272,10 +268,10 @@ func TestSMTPMTLSFailureTranscriptNilAddrOrderingAndPanicGuards(t *testing.T) {
 	unstarted := smtptest.NewUnstartedServer()
 	assertPanics("unstarted", func() { _ = unstarted.IssueClientCert("x") })
 
-	plain := smtptest.NewTestServer(t)
+	plain := smtptest.NewServer(t)
 	assertPanics("plaintext", func() { _ = plain.IssueClientCert("x") })
 
-	oneWay := smtptest.NewTestTLSServer(t)
+	oneWay := smtptest.NewTLSServer(t)
 	assertPanics("one_way_tls", func() { _ = oneWay.IssueClientCert("x") })
 
 	anyAuth := smtptest.NewUnstartedServer()

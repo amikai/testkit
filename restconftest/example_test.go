@@ -15,7 +15,9 @@ import (
 )
 
 func Example() {
-	srv := restconftest.NewTLSServer()
+	srv := restconftest.NewUnstartedServer()
+	srv.TLS = &tls.Config{}
+	srv.Start()
 	defer srv.Close()
 
 	srv.SetToken("secret-token")
@@ -59,7 +61,8 @@ func Example() {
 }
 
 func ExampleServer_SetDatastoreResource() {
-	srv := restconftest.NewServer()
+	srv := restconftest.NewUnstartedServer()
+	srv.Start()
 	defer srv.Close()
 
 	srv.SetDatastoreResource(

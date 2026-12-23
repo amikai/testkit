@@ -60,7 +60,7 @@ var (
 
 func newPopulatedAgent(t *testing.T) *snmptest.Agent {
 	t.Helper()
-	agent := snmptest.NewTestAgent(t)
+	agent := snmptest.NewAgent(t)
 	agent.SetReadCommunity(testReadCommunity)
 	agent.SetWriteCommunity(testWriteCommunity)
 

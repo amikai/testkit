@@ -33,7 +33,7 @@ func TestNwaplesClientInteropMuxAndSingleConn(t *testing.T) {
 	t.Parallel()
 
 	const secret = "testing123"
-	srv := tacacstest.NewTestServer(t, secret)
+	srv := tacacstest.NewServer(t, secret)
 	srv.SetUser("alice", "s3cr3t", "service=shell", "cmd=show", "priv-lvl=15")
 	srv.SetEnablePassword("enablepw")
 
@@ -217,7 +217,7 @@ func TestNwaplesClientInteropMuxAndSingleConn(t *testing.T) {
 func TestNwaplesClientRejectedOverTLS13WithoutUnencryptedFlag(t *testing.T) {
 	t.Parallel()
 
-	srv := tacacstest.NewTestTLSServer(t)
+	srv := tacacstest.NewTLSServer(t)
 	srv.SetUser("bob", "pw", "service=shell")
 
 	dialer := &tls.Dialer{

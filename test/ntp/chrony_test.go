@@ -175,7 +175,7 @@ func TestChronyInterop(t *testing.T) {
 			setup: func(s *ntptest.Server) {
 				s.SetNetworkDelay(asymmetricToServer, asymmetricToClient)
 				s.SetOnPacket(func(ex *ntptest.Exchange) {
-					ex.ProcessingDelay = asymmetricProcessing
+					ex.Delay = asymmetricProcessing
 				})
 			},
 			maxSamples:  2,
@@ -251,7 +251,7 @@ func TestChronyInterop(t *testing.T) {
 				srv.Start()
 				t.Cleanup(srv.Close)
 			} else {
-				srv = ntptest.NewTestServer(t)
+				srv = ntptest.NewServer(t)
 			}
 			if tc.setup != nil {
 				tc.setup(srv)
@@ -294,7 +294,7 @@ func TestChronyInterop(t *testing.T) {
 		)
 		require.NoError(t, os.WriteFile(keysPath, []byte(keysContent), 0o600))
 
-		srv := ntptest.NewTestServer(t)
+		srv := ntptest.NewServer(t)
 		srv.SetOffset(4 * time.Second)
 		srv.SetRequireAuth(true)
 		srv.SetKey(1, ntptest.AuthSHA1, sha1Secret)

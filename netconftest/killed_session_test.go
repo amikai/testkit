@@ -94,7 +94,7 @@ func TestSessionKilledBeforeHelloIsNeverServed(t *testing.T) {
 	var handlerRanAfterKill atomic.Bool
 	var killCompleted atomic.Bool
 
-	srv.SetRPCHandler(func(r *netconftest.Request) {
+	srv.SetOnRPC(func(r *netconftest.Request) {
 		if r.Operation == "edit-config" {
 			if killCompleted.Load() {
 				handlerRanAfterKill.Store(true)
@@ -171,7 +171,7 @@ func TestKilledSessionDoesNotServeBufferedRPC(t *testing.T) {
 	var handlerRanAfterKill atomic.Bool
 	var killCompleted atomic.Bool
 
-	srv.SetRPCHandler(func(r *netconftest.Request) {
+	srv.SetOnRPC(func(r *netconftest.Request) {
 		if r.Operation == "edit-config" {
 			if killCompleted.Load() {
 				handlerRanAfterKill.Store(true)
@@ -209,7 +209,7 @@ func TestKilledSessionDoesNotServeBufferedRPC(t *testing.T) {
 
 func TestDuplicateParameterCheckedAfterSupport(t *testing.T) {
 	t.Run("unsupported_operation_is_operation-not-supported", func(t *testing.T) {
-		srv := netconftest.NewTestServer(t)
+		srv := netconftest.NewServer(t)
 		c := open(t, srv)
 		r := c.rpc(`<reboot><source/><source/></reboot>`)
 		if len(r.Errors) != 1 || r.Errors[0].Tag != "operation-not-supported" {
@@ -243,9 +243,9 @@ func TestDuplicateParameterCheckedAfterSupport(t *testing.T) {
 	})
 
 	t.Run("duplicate_parameter_reaches_handler_and_is_recorded", func(t *testing.T) {
-		srv := netconftest.NewTestServer(t)
+		srv := netconftest.NewServer(t)
 		var handlerSaw bool
-		srv.SetRPCHandler(func(r *netconftest.Request) {
+		srv.SetOnRPC(func(r *netconftest.Request) {
 			handlerSaw = true
 			r.ReplyOK()
 		})
@@ -270,7 +270,7 @@ func TestCreateSubscriptionCapabilityCheckedFirst(t *testing.T) {
 }
 
 func TestCreateSubscriptionExplicitEmptyStream(t *testing.T) {
-	srv := netconftest.NewTestServer(t)
+	srv := netconftest.NewServer(t)
 	c := open(t, srv)
 	r := c.rpc(`<create-subscription xmlns="urn:ietf:params:xml:ns:netconf:notification:1.0"><stream/></create-subscription>`)
 	if len(r.Errors) != 1 || r.Errors[0].Tag != "invalid-value" {
@@ -279,7 +279,7 @@ func TestCreateSubscriptionExplicitEmptyStream(t *testing.T) {
 }
 
 func TestEditConfigURLNotSupported(t *testing.T) {
-	srv := netconftest.NewTestServer(t)
+	srv := netconftest.NewServer(t)
 	c := open(t, srv)
 	r := c.rpc(`<edit-config><target><running/></target><url>file:///tmp/cfg.xml</url></edit-config>`)
 	if len(r.Errors) != 1 || r.Errors[0].Tag != "operation-not-supported" {

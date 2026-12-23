@@ -63,15 +63,15 @@ type Exchange struct {
 	// to emit draft-ietf-radext-deprecating-radius replies for unsigned requests.
 	SignMessageAuth bool
 
-	// ProcessingDelay adds a close-aware wait before transmitting the reply.
-	ProcessingDelay time.Duration
+	// Delay adds a close-aware wait before transmitting the reply.
+	Delay time.Duration
 
 	proxyStates []Attribute
 	action      exchangeAction
 	rawResp     []byte
 }
 
-// Drop discards the request and skips ProcessingDelay and the delay set by
+// Drop discards the request and skips Delay and the delay set by
 // [Server.SetDelay]. The last response-selecting call on [Exchange] wins.
 func (e *Exchange) Drop() {
 	e.action = actionDrop
@@ -176,8 +176,7 @@ func (e *Exchange) setResponse(code Code, attrs []Attribute) {
 // Server is an in-process RADIUS server test double supporting UDP (RFC 2865 /
 // RFC 2866 / RFC 5176), TCP (RFC 6613), and RadSec TLS (RFC 6614).
 //
-// [NewServer], [NewTestServer], [NewTCPServer], [NewTestTCPServer],
-// [NewTLSServer], [NewTestTLSServer], [NewMTLSServer], [NewTestMTLSServer], and
+// [NewServer], [NewTCPServer], [NewTLSServer], [NewMTLSServer], and
 // [Server.Start] with nil [Server.Conn] and [Server.Listener] bind real OS
 // sockets and must not be used inside a [testing/synctest] bubble. See the
 // package documentation for use inside a bubble.
@@ -189,7 +188,7 @@ type Server struct {
 
 	// Conn is an optional UDP [net.PacketConn] configured before [Server.Start].
 	// If both Conn and Listener are nil and TLS is nil, [Server.Start] binds
-	// loopback UDP (unless constructed via [NewTCPServer] / [NewTestTCPServer]).
+	// loopback UDP (unless constructed via [NewTCPServer]).
 	Conn net.PacketConn
 
 	// Listener is an optional stream [net.Listener] for TCP (RFC 6613) or
@@ -240,42 +239,27 @@ type Server struct {
 	reqCount atomic.Int64
 }
 
-// NewServer starts and returns a [Server] bound to a loopback UDP port.
-// Do not call inside a [testing/synctest] bubble.
-func NewServer(secret string) *Server {
-	s := NewUnstartedServer(secret)
-	s.Start()
-	return s
-}
-
-// NewTestServer starts a UDP [Server] bound to t, registers [Server.Close] with
+// NewServer starts a UDP [Server] bound to t, registers [Server.Close] with
 // t.Cleanup, reports panics in the hook set by [Server.SetOnPacket] and
 // unexpected socket errors via t.Errorf, and logs discarded packets via t.Logf.
 // Do not call inside a [testing/synctest] bubble.
-func NewTestServer(t testing.TB, secret string) *Server {
+func NewServer(t testing.TB, secret string) *Server {
 	t.Helper()
-	s := NewUnstartedServer(secret)
+	s := NewUnstartedServer()
+	s.Secret = secret
 	s.t = t
 	s.Start()
 	t.Cleanup(s.Close)
 	return s
 }
 
-// NewTCPServer starts and returns a plaintext TCP RADIUS [Server] (RFC 6613)
-// bound to a loopback TCP port. Do not call inside a [testing/synctest] bubble.
-func NewTCPServer(secret string) *Server {
-	s := NewUnstartedServer(secret)
-	s.useTCP = true
-	s.Start()
-	return s
-}
-
-// NewTestTCPServer starts a plaintext TCP RADIUS [Server] (RFC 6613) bound to t
+// NewTCPServer starts a plaintext TCP RADIUS [Server] (RFC 6613) bound to t
 // and registers [Server.Close] with t.Cleanup.
 // Do not call inside a [testing/synctest] bubble.
-func NewTestTCPServer(t testing.TB, secret string) *Server {
+func NewTCPServer(t testing.TB, secret string) *Server {
 	t.Helper()
-	s := NewUnstartedServer(secret)
+	s := NewUnstartedServer()
+	s.Secret = secret
 	s.t = t
 	s.useTCP = true
 	s.Start()
@@ -283,24 +267,14 @@ func NewTestTCPServer(t testing.TB, secret string) *Server {
 	return s
 }
 
-// NewTLSServer starts and returns a RadSec (RADIUS over TLS, RFC 6614) [Server]
-// bound to a loopback TCP port with shared secret [DefaultRadSecSecret]
-// ("radsec") and an ephemeral self-signed loopback certificate.
-// Do not call inside a [testing/synctest] bubble.
-func NewTLSServer() *Server {
-	s := NewUnstartedServer(DefaultRadSecSecret)
-	s.TLS = &tls.Config{MinVersion: tls.VersionTLS12}
-	s.Start()
-	return s
-}
-
-// NewTestTLSServer starts a RadSec (RADIUS over TLS, RFC 6614) [Server] bound
-// to t with shared secret [DefaultRadSecSecret] ("radsec") and registers
-// [Server.Close] with t.Cleanup.
-// Do not call inside a [testing/synctest] bubble.
-func NewTestTLSServer(t testing.TB) *Server {
+// NewTLSServer starts a RadSec (RADIUS over TLS, RFC 6614) [Server] bound to t
+// with shared secret [DefaultRadSecSecret] ("radsec") and an ephemeral
+// self-signed loopback certificate, and registers [Server.Close] with
+// t.Cleanup. Do not call inside a [testing/synctest] bubble.
+func NewTLSServer(t testing.TB) *Server {
 	t.Helper()
-	s := NewUnstartedServer(DefaultRadSecSecret)
+	s := NewUnstartedServer()
+	s.Secret = DefaultRadSecSecret
 	s.t = t
 	s.TLS = &tls.Config{MinVersion: tls.VersionTLS12}
 	s.Start()
@@ -308,25 +282,15 @@ func NewTestTLSServer(t testing.TB) *Server {
 	return s
 }
 
-// NewMTLSServer starts and returns a mutual-TLS RadSec (RFC 6614) [Server]
-// requiring and verifying client certificates against an ephemeral generated
-// client CA. Do not call inside a [testing/synctest] bubble.
-func NewMTLSServer() *Server {
-	s := NewUnstartedServer(DefaultRadSecSecret)
-	s.TLS = &tls.Config{
-		MinVersion: tls.VersionTLS12,
-		ClientAuth: tls.RequireAndVerifyClientCert,
-	}
-	s.Start()
-	return s
-}
-
-// NewTestMTLSServer starts a mutual-TLS RadSec (RFC 6614) [Server] bound to t
-// requiring and verifying client certificates.
-// Do not call inside a [testing/synctest] bubble.
-func NewTestMTLSServer(t testing.TB) *Server {
+// NewMTLSServer starts a mutual-TLS RadSec (RFC 6614) [Server] bound to t with
+// shared secret [DefaultRadSecSecret] ("radsec"), requiring and verifying
+// client certificates against an ephemeral generated client CA, and registers
+// [Server.Close] with t.Cleanup. Do not call inside a [testing/synctest]
+// bubble.
+func NewMTLSServer(t testing.TB) *Server {
 	t.Helper()
-	s := NewUnstartedServer(DefaultRadSecSecret)
+	s := NewUnstartedServer()
+	s.Secret = DefaultRadSecSecret
 	s.t = t
 	s.TLS = &tls.Config{
 		MinVersion: tls.VersionTLS12,
@@ -337,13 +301,12 @@ func NewTestMTLSServer(t testing.TB) *Server {
 	return s
 }
 
-// NewUnstartedServer returns an unstarted [Server] with the given shared
-// secret. Configure [Server.Conn], [Server.Listener], [Server.TLS],
+// NewUnstartedServer returns an unstarted [Server]. Configure [Server.Secret],
+// [Server.Conn], [Server.Listener], [Server.TLS],
 // [Server.RequireMessageAuthenticator], users, or runtime controls before
 // calling [Server.Start].
-func NewUnstartedServer(secret string) *Server {
+func NewUnstartedServer() *Server {
 	return &Server{
-		Secret: secret,
 		notify: make(chan struct{}),
 	}
 }

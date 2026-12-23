@@ -239,11 +239,11 @@ func newLoopbackTranscriptMachine(tb testing.TB, rt *rapid.T) *smtpSessionMachin
 	var srv *smtptest.Server
 	switch mode {
 	case modePlaintext:
-		srv = smtptest.NewTestServer(ft)
+		srv = smtptest.NewServer(ft)
 	case modeSTARTTLS, modeSTARTTLSRequired:
-		srv = smtptest.NewTestSTARTTLSServer(ft)
+		srv = smtptest.NewSTARTTLSServer(ft)
 	case modeImplicitTLS:
-		srv = smtptest.NewTestTLSServer(ft)
+		srv = smtptest.NewTLSServer(ft)
 	}
 	requireTLS := mode == modeSTARTTLSRequired
 	if requireTLS {

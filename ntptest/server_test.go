@@ -147,53 +147,36 @@ func startMemServer(t *testing.T) (*Server, *wiretest.PacketConn) {
 	return srv, cliConn
 }
 
-func TestDefaultsNewServerAndNewTestServer(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		make func(*testing.T) (*Server, func())
-	}{
-		{"NewServer", func(*testing.T) (*Server, func()) {
-			s := NewServer()
-			return s, s.Close
-		}},
-		{"NewTestServer", func(t *testing.T) (*Server, func()) {
-			return NewTestServer(t), func() {}
-		}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			srv, cleanup := tc.make(t)
-			defer cleanup()
-
-			if srv.Addr == "" {
-				t.Fatal("Addr is empty after Start")
-			}
-			res := queryNTP(t, srv.Addr, Packet{Version: 4, Mode: ModeClient, Poll: 6})
-			validateNormalReply(t, res)
-			if res.resp.Leap != LeapNoWarning || res.resp.Stratum != 1 || res.resp.Poll != 6 || res.resp.Precision != -20 {
-				t.Fatalf("unexpected header: %+v", res.resp)
-			}
-			if res.resp.RootDelay != 0 || res.resp.RootDispersion != ShortFormatFromDuration(time.Millisecond) {
-				t.Fatalf("RootDelay=%v RootDispersion=%v", res.resp.RootDelay, res.resp.RootDispersion)
-			}
-			if res.resp.ReferenceID != defaultRefID {
-				t.Fatalf("ReferenceID = %q, want LOCL", res.resp.ReferenceID)
-			}
-			t2 := res.resp.ReceiveTime.Time(res.t1)
-			if diff := t2.Sub(res.resp.ReferenceTime.Time(t2)); diff != 64*time.Second {
-				t.Fatalf("T2 - ReferenceTime = %v, want 64s", diff)
-			}
-			if absDuration(res.theta) > 100*time.Millisecond {
-				t.Fatalf("theta = %v, want near 0", res.theta)
-			}
-			if srv.RequestCount() != 1 {
-				t.Fatalf("RequestCount = %d, want 1", srv.RequestCount())
-			}
-		})
+func TestDefaultsNewServer(t *testing.T) {
+	srv := NewServer(t)
+	if srv.Addr == "" {
+		t.Fatal("Addr is empty after Start")
+	}
+	res := queryNTP(t, srv.Addr, Packet{Version: 4, Mode: ModeClient, Poll: 6})
+	validateNormalReply(t, res)
+	if res.resp.Leap != LeapNoWarning || res.resp.Stratum != 1 || res.resp.Poll != 6 || res.resp.Precision != -20 {
+		t.Fatalf("unexpected header: %+v", res.resp)
+	}
+	if res.resp.RootDelay != 0 || res.resp.RootDispersion != ShortFormatFromDuration(time.Millisecond) {
+		t.Fatalf("RootDelay=%v RootDispersion=%v", res.resp.RootDelay, res.resp.RootDispersion)
+	}
+	if res.resp.ReferenceID != defaultRefID {
+		t.Fatalf("ReferenceID = %q, want LOCL", res.resp.ReferenceID)
+	}
+	t2 := res.resp.ReceiveTime.Time(res.t1)
+	if diff := t2.Sub(res.resp.ReferenceTime.Time(t2)); diff != 64*time.Second {
+		t.Fatalf("T2 - ReferenceTime = %v, want 64s", diff)
+	}
+	if absDuration(res.theta) > 100*time.Millisecond {
+		t.Fatalf("theta = %v, want near 0", res.theta)
+	}
+	if srv.RequestCount() != 1 {
+		t.Fatalf("RequestCount = %d, want 1", srv.RequestCount())
 	}
 }
 
 func TestOriginTimeNonceAndZeroTransmitTime(t *testing.T) {
-	srv := NewTestServer(t)
+	srv := NewServer(t)
 	const nonce Timestamp = 0xdeadbeefcafebabe
 
 	res := queryNTP(t, srv.Addr, Packet{Version: 4, Mode: ModeClient, TransmitTime: nonce})
@@ -245,7 +228,7 @@ func TestOriginTimeNonceAndZeroTransmitTime(t *testing.T) {
 }
 
 func TestLiveSetOffsetAndSetTimeRollover(t *testing.T) {
-	srv := NewTestServer(t)
+	srv := NewServer(t)
 
 	for _, want := range []time.Duration{5 * time.Second, -10 * time.Second, 0} {
 		srv.SetOffset(want)
@@ -284,9 +267,9 @@ func TestSynctestProcessingAndAsymmetricNetworkDelay(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		srv, cli := startMemServer(t)
 
-		// Honest ProcessingDelay: preserves 0 offset and 0 network RTT while advancing T3.
+		// Honest Delay: preserves 0 offset and 0 network RTT while advancing T3.
 		srv.SetOnPacket(func(ex *Exchange) {
-			ex.ProcessingDelay = 40 * time.Millisecond
+			ex.Delay = 40 * time.Millisecond
 		})
 		res := queryConn(t, cli, Packet{Version: 4, Mode: ModeClient})
 		validateNormalReply(t, res)
@@ -294,13 +277,13 @@ func TestSynctestProcessingAndAsymmetricNetworkDelay(t *testing.T) {
 			t.Fatalf("elapsed = %v, want 40ms", res.t4.Sub(res.t1))
 		}
 		if res.theta != 0 || res.delta != 0 {
-			t.Fatalf("ProcessingDelay(40ms): theta=%v delta=%v, want (0, 0)", res.theta, res.delta)
+			t.Fatalf("Delay(40ms): theta=%v delta=%v, want (0, 0)", res.theta, res.delta)
 		}
 
-		// Manual Response.TransmitTime override must not be clobbered by ProcessingDelay.
+		// Manual Response.TransmitTime override must not be clobbered by Delay.
 		const customT3 Timestamp = 0xabcdef0123456789
 		srv.SetOnPacket(func(ex *Exchange) {
-			ex.ProcessingDelay = 10 * time.Millisecond
+			ex.Delay = 10 * time.Millisecond
 			ex.Response.TransmitTime = customT3
 		})
 		resCustom := queryConn(t, cli, Packet{Version: 4, Mode: ModeClient})
@@ -327,10 +310,10 @@ func TestSynctestProcessingAndAsymmetricNetworkDelay(t *testing.T) {
 			t.Fatalf("clamped delays: theta=%v delta=%v, want (0, 0)", resClamp.theta, resClamp.delta)
 		}
 
-		// Drop skips ProcessingDelay and toClientDelay (no lingering timer after drop).
+		// Drop skips Delay and toClientDelay (no lingering timer after drop).
 		srv.SetNetworkDelay(0, 5*time.Second)
 		srv.SetOnPacket(func(ex *Exchange) {
-			ex.ProcessingDelay = 5 * time.Second
+			ex.Delay = 5 * time.Second
 			ex.Drop()
 		})
 		wire, _ := (Packet{Version: 4, Mode: ModeClient, TransmitTime: 1}).MarshalBinary()
@@ -523,7 +506,7 @@ func (r *recordingTB) Cleanup(fn func()) { r.TB.Cleanup(fn) }
 
 func TestOnPacketPanicRecoveryWithTestTB(t *testing.T) {
 	rec := &recordingTB{TB: t}
-	srv := NewTestServer(rec)
+	srv := NewServer(rec)
 	srv.SetOnPacket(func(ex *Exchange) {
 		switch ex.Seq {
 		case 1:
@@ -564,7 +547,7 @@ func TestOnPacketPanicRecoveryWithTestTB(t *testing.T) {
 
 func TestTrailingBytesAndMalformedDiscard(t *testing.T) {
 	rec := &recordingTB{TB: t}
-	srv := NewTestServer(rec)
+	srv := NewServer(rec)
 
 	var mu sync.Mutex
 	var gotRaw []byte
@@ -641,7 +624,7 @@ func TestTrailingBytesAndMalformedDiscard(t *testing.T) {
 }
 
 func TestConcurrencyAndRequestRawIsolation(t *testing.T) {
-	srv := NewTestServer(t)
+	srv := NewServer(t)
 
 	var mismatches atomic.Int32
 	srv.SetOnPacket(func(ex *Exchange) {
@@ -689,8 +672,7 @@ func TestLifecycleCloseEdgeCasesAndZeroValue(t *testing.T) {
 
 	// Double Start panics.
 	t.Run("double_start_panics", func(t *testing.T) {
-		srv := NewServer()
-		defer srv.Close()
+		srv := NewServer(t)
 		defer func() {
 			if recover() == nil {
 				t.Fatal("second Start did not panic")
@@ -796,7 +778,7 @@ func TestNoGoroutineLeak(t *testing.T) {
 	base := runtime.NumGoroutine()
 
 	for range 5 {
-		srv := NewServer()
+		srv := NewServer(t)
 		_ = queryNTP(t, srv.Addr, Packet{Version: 4, Mode: ModeClient})
 		srv.Close()
 	}
@@ -899,7 +881,7 @@ func (a customStringAddr) Network() string { return "custom" }
 func (a customStringAddr) String() string  { return string(a) }
 
 func TestVersion1AddrBoundariesAndTransportErrors(t *testing.T) {
-	srv := NewTestServer(t)
+	srv := NewServer(t)
 	resV1 := queryNTP(t, srv.Addr, Packet{Version: 1, Mode: ModeClient, TransmitTime: 0x42})
 	validateNormalReply(t, resV1)
 	if resV1.resp.Version != 1 {
@@ -1086,7 +1068,7 @@ func TestRequestsResetAndWaitForRequest(t *testing.T) {
 
 	t.Run("hook_actions_discards_auth_and_deep_copy", func(t *testing.T) {
 		recTB := &recordingTB{TB: t}
-		srv := NewTestServer(recTB)
+		srv := NewServer(recTB)
 		if got := srv.Requests(); got != nil {
 			t.Fatalf("initial Requests() = %v, want nil", got)
 		}
@@ -1232,7 +1214,7 @@ func TestRequestsResetAndWaitForRequest(t *testing.T) {
 			srv, cli := startMemServer(t)
 			srv.SetNetworkDelay(30*time.Millisecond, 200*time.Millisecond)
 			srv.SetOnPacket(func(ex *Exchange) {
-				ex.ProcessingDelay = 5 * time.Second
+				ex.Delay = 5 * time.Second
 			})
 
 			t0 := time.Now()
@@ -1242,7 +1224,7 @@ func TestRequestsResetAndWaitForRequest(t *testing.T) {
 			}
 
 			// WaitForRequest must return right after toServerDelay (30ms) without waiting
-			// for ProcessingDelay (5s) or toClientDelay (200ms), while already capturing
+			// for Delay (5s) or toClientDelay (200ms), while already capturing
 			// the +5s TransmitTime advance.
 			got1, err := srv.WaitForRequest(t.Context(), func(r RecordedRequest) bool {
 				return r.Packet.TransmitTime == 0x101
@@ -1251,7 +1233,7 @@ func TestRequestsResetAndWaitForRequest(t *testing.T) {
 				t.Fatalf("WaitForRequest: %v", err)
 			}
 			if elapsed := time.Since(t0); elapsed != 30*time.Millisecond {
-				t.Fatalf("WaitForRequest woke at %v, want 30ms (before ProcessingDelay)", elapsed)
+				t.Fatalf("WaitForRequest woke at %v, want 30ms (before Delay)", elapsed)
 			}
 			if !got1.ReceivedAt.Equal(t0.Add(30 * time.Millisecond).UTC()) {
 				t.Fatalf("ReceivedAt = %v, want %v", got1.ReceivedAt, t0.Add(30*time.Millisecond).UTC())

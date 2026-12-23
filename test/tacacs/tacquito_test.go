@@ -187,7 +187,7 @@ func TestTacquitoClientInterop(t *testing.T) {
 	})
 
 	t.Run("rfc9887_tls13_and_mtls", func(t *testing.T) {
-		srv := tacacstest.NewTestMTLSServer(t)
+		srv := tacacstest.NewMTLSServer(t)
 		srv.SetUser("bob", "tls-pw")
 
 		tlsCfg := srv.ClientTLSConfig()
@@ -232,7 +232,7 @@ func TestTacquitoSetClientDialerWithLocalAddrRejectsInvalidAddr(t *testing.T) {
 	if os.Getenv("TESTKIT_UPSTREAM_BUGS") == "" {
 		t.Skip("upstream bug: https://github.com/facebookincubator/tacquito/issues/26")
 	}
-	srv := tacacstest.NewTestServer(t, "testing123")
+	srv := tacacstest.NewServer(t, "testing123")
 	cli, err := tacquito.NewClient(
 		tacquito.SetClientDialerWithLocalAddr("tcp", srv.Addr, "invalid-local-addr-without-port", []byte("testing123")),
 	)

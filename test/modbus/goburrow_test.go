@@ -91,7 +91,7 @@ func TestGoburrowReadHoldingRegistersShortByteCountAccepted(t *testing.T) {
 		t.Skip("dormant upstream bug in github.com/goburrow/modbus v0.1.0 (client.go:116-122): ReadHoldingRegisters does not verify response ByteCount == 2*quantity")
 	}
 
-	srv := modbustest.NewTestServer(t)
+	srv := modbustest.NewServer(t)
 	srv.SetOnRequest(func(ex *modbustest.Exchange) {
 		// Client requests 4 registers (8 bytes), server returns ByteCount=2 (1 register).
 		ex.ReplyPDU(modbustest.FuncReadHoldingRegisters, []byte{2, 0x12, 0x34})

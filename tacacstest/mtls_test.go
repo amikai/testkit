@@ -42,14 +42,10 @@ func assertTACACSMTLSRejected(t *testing.T, addr string, cfg *tls.Config) {
 func TestTACACSMTLSAndTLSConnectionStateRecording(t *testing.T) {
 	t.Parallel()
 
-	standalone := tacacstest.NewMTLSServer()
-	if standalone.CertPool() == nil {
-		standalone.Close()
+	srv := tacacstest.NewMTLSServer(t)
+	if srv.CertPool() == nil {
 		t.Fatal("NewMTLSServer CertPool() returned nil")
 	}
-	standalone.Close()
-
-	srv := tacacstest.NewTestMTLSServer(t)
 	srv.SetUser("alice", "pw", "priv-lvl=15")
 
 	var hookMu sync.Mutex
@@ -69,7 +65,7 @@ func TestTACACSMTLSAndTLSConnectionStateRecording(t *testing.T) {
 	noCertCfg.Certificates = nil
 	assertTACACSMTLSRejected(t, srv.Addr, noCertCfg)
 
-	other := tacacstest.NewTestMTLSServer(t)
+	other := tacacstest.NewMTLSServer(t)
 	badCfg := srv.ClientTLSConfig()
 	badCfg.Certificates = []tls.Certificate{other.IssueClientCert("rogue-nas")}
 	assertTACACSMTLSRejected(t, srv.Addr, badCfg)
@@ -208,7 +204,7 @@ func TestTACACSIssueClientCertCustomServerCertAndPanicGuards(t *testing.T) {
 	t.Cleanup(plain.Close)
 	assertPanics("plaintext", func() { _ = plain.IssueClientCert("x") })
 
-	oneWay := tacacstest.NewTestTLSServer(t)
+	oneWay := tacacstest.NewTLSServer(t)
 	assertPanics("one_way_tls", func() { _ = oneWay.IssueClientCert("x") })
 
 	anyAuth := tacacstest.NewUnstartedServer()

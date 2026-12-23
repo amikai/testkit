@@ -9,8 +9,9 @@ import (
 	"time"
 )
 
-func ExampleNewServer() {
-	srv := NewServer()
+func Example() {
+	srv := NewUnstartedServer()
+	srv.Start()
 	defer srv.Close()
 
 	regs := Float32Registers(BigEndian, 24.5)
@@ -49,7 +50,8 @@ func ExampleNewServer() {
 }
 
 func ExampleServer_WaitForRequest() {
-	srv := NewServer()
+	srv := NewUnstartedServer()
+	srv.Start()
 	defer srv.Close()
 
 	conn, err := net.Dial("tcp", srv.Addr)
@@ -82,8 +84,13 @@ func ExampleServer_WaitForRequest() {
 	// fn=WriteSingleRegister(0x06) reg=0xCAFE
 }
 
-func ExampleNewMTLSServer() {
-	srv := NewMTLSServer()
+func ExampleNewUnstartedServer_mtls() {
+	srv := NewUnstartedServer()
+	srv.TLS = &tls.Config{
+		MinVersion: tls.VersionTLS12,
+		ClientAuth: tls.RequireAndVerifyClientCert,
+	}
+	srv.Start()
 	defer srv.Close()
 	srv.SetHoldingRegisters(0, 9001)
 	srv.SetOnRequest(func(ex *Exchange) {

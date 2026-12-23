@@ -1731,7 +1731,7 @@ func TestRapidGosnmpInterop(t *testing.T) {
 	})
 
 	t.Run("live_agent_v2c_and_v3_interop", func(t *testing.T) {
-		agent := snmptest.NewTestAgent(t)
+		agent := snmptest.NewAgent(t)
 		agent.SetCommunity(testWriteCommunity)
 
 		users := []struct {

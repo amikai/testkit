@@ -48,7 +48,7 @@ func (se *session) builtinLocked(p *parsedRPC) (reply, builtinEffect) {
 
 	case "edit-config":
 		// Applying an edit needs the YANG schema (list keys, operations), so
-		// the built-in only checks the target. Use SetRPCHandler and
+		// the built-in only checks the target. Use SetOnRPC and
 		// SetConfig to model the resulting datastore.
 		if p.params.URL != nil {
 			return errorReply(urlNotSupported()), effectNone
