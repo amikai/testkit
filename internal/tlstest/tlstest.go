@@ -146,10 +146,18 @@ func (p *PKI) ClientTLSConfig(serverName string, minVersion uint16) *tls.Config 
 // set to commonName, signed by the generated client CA. Panics with a
 // pkg-prefixed message if no client CA was generated.
 func (p *PKI) IssueClientCert(pkg, commonName string) tls.Certificate {
+	return p.IssueClientCertWithExtensions(pkg, commonName)
+}
+
+// IssueClientCertWithExtensions mints a fresh client tls.Certificate with
+// Subject.CommonName set to commonName and extraExts attached to the leaf
+// certificate, signed by the generated client CA. Panics with a pkg-prefixed
+// message if no client CA was generated.
+func (p *PKI) IssueClientCertWithExtensions(pkg, commonName string, extraExts ...pkix.Extension) tls.Certificate {
 	if p == nil || p.clientCACert == nil {
 		panic(pkg + ": IssueClientCert requires started mTLS server with generated ClientCAs")
 	}
-	cert, err := issueClientCertFromCA(pkg, p.clientCACert, p.clientCAKey, commonName)
+	cert, err := issueClientCertFromCA(pkg, p.clientCACert, p.clientCAKey, commonName, extraExts...)
 	if err != nil {
 		panic(err)
 	}
@@ -232,7 +240,7 @@ func generateClientCA(pkg string) (*x509.Certificate, *ecdsa.PrivateKey, error) 
 	return caCert, priv, nil
 }
 
-func issueClientCertFromCA(pkg string, caCert *x509.Certificate, caKey *ecdsa.PrivateKey, commonName string) (tls.Certificate, error) {
+func issueClientCertFromCA(pkg string, caCert *x509.Certificate, caKey *ecdsa.PrivateKey, commonName string, extraExts ...pkix.Extension) (tls.Certificate, error) {
 	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return tls.Certificate{}, fmt.Errorf("%s: generate client TLS key: %w", pkg, err)
@@ -249,6 +257,7 @@ func issueClientCertFromCA(pkg string, caCert *x509.Certificate, caKey *ecdsa.Pr
 		NotAfter:              CertNotAfter,
 		KeyUsage:              x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+		ExtraExtensions:       clonePKIXExtensions(extraExts),
 		BasicConstraintsValid: true,
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, caCert, &priv.PublicKey, caKey)

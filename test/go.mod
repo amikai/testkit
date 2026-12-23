@@ -15,7 +15,9 @@ require (
 	github.com/emersion/go-smtp v0.26.0
 	github.com/facebook/time v0.0.0-20261221171452-67b6fa86f303
 	github.com/facebookincubator/tacquito v0.0.0-20261222151048-580a1b9e9b48
+	github.com/goburrow/modbus v0.1.0
 	github.com/gosnmp/gosnmp v1.47.0
+	github.com/grid-x/modbus v1.5.1
 	github.com/leodido/go-syslog/v4 v4.6.0
 	github.com/miekg/dns v1.1.74
 	github.com/nwaples/tacplus v0.0.3
@@ -23,6 +25,7 @@ require (
 	github.com/prometheus/client_golang v1.25.0
 	github.com/prometheus/common v0.74.0
 	github.com/scrapli/scrapligo v1.4.5
+	github.com/simonvetter/modbus v1.6.4
 	github.com/stretchr/testify v1.12.1
 	github.com/wneessen/go-mail v0.8.2
 	github.com/xhit/go-simple-mail/v2 v2.17.0
@@ -46,9 +49,11 @@ require (
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
 	github.com/creack/pty v1.1.23 // indirect
 	github.com/go-test/deep v1.1.2 // indirect
+	github.com/goburrow/serial v0.1.0 // indirect
 	github.com/golang-jwt/jwt/v5 v5.3.1 // indirect
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/gorilla/websocket v1.5.4-0.20240701034025-d67f41855da4 // indirect
+	github.com/grid-x/serial v0.0.0-20211107191517-583c7356b3aa // indirect
 	github.com/jpillora/backoff v1.0.0 // indirect
 	github.com/leodido/ragel-machinery v0.0.0-20190525184631-5f46317e436b // indirect
 	github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822 // indirect

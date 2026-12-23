@@ -11,6 +11,7 @@ Go test doubles for network protocols, in the style of `net/http/httptest`, depe
 | Package | Protocol | Highlights |
 | --- | --- | --- |
 | [`dnstest`](./dnstest) | DNS (UDP/TCP/DoT/DoH) | Dual UDP+TCP on one port for `TC=1` fallback, DoT & RFC 8484 DoH (`HTTPClient()`), mTLS (`NewMTLSServer`, `IssueClientCert`), `CertPool()`, `TLS` state recording, A/AAAA/CNAME/PTR/NS/TXT/MX/SRV/SOA/CAA/SVCB/HTTPS/EDNS0, `Resolver()`, fault hooks, `WaitForQuery` |
+| [`modbustest`](./modbustest) | Modbus TCP / MBAPS | MBAP framing over TCP & TLS 1.2+ / mTLS (`NewMTLSServer`, `IssueClientCert`, `IssueClientCertWithRole`, `CertRole` for Role OID `1.3.6.1.4.1.50316.802.1`), `TLS` state recording, FC `0x01`–`0x06`/`0x0F`/`0x10`/`0x16`/`0x17` & MEI `0x2B`/`0x0E` Device ID, `StrictAddressing`, per-`Unit` gateway tables & `SetAllowedUnits`, 32/64-bit `WordOrder` codecs, fault hooks, `WaitForRequest` |
 | [`netconftest`](./netconftest) | NETCONF over SSH | base:1.0 & 1.1 framing, running/candidate/startup datastores, confirmed commit & rollback, locks, notifications, RPC handler & fault hooks, `WaitRPC` |
 | [`ntptest`](./ntptest) | NTP v1–v4 (UDP) | Clock offset / time jump, propagation delay, symmetric key auth (MD5/SHA-1/SHA-2/AES-CMAC) & crypto-NAK, Kiss-o'-Death, packet fault hooks, `WaitForRequest` |
 | [`radiustest`](./radiustest) | RADIUS (UDP/TCP/RadSec TLS) | PAP, CHAP, MS-CHAPv2, Accounting, RFC 5176 CoA & Disconnect (`Error-Cause`), RFC 6614 RadSec TLS/mTLS & TCP (`DialTLS()`, `IssueClientCert`), `TLS` state recording, `Status-Server`, `Message-Authenticator`, challenge & fault hooks, `WaitForRequest` |
@@ -31,6 +32,19 @@ srv.AddRecord(dnstest.RecordA("api.example.com", "192.0.2.10", 60))
 srv.AddRecord(dnstest.RecordTXT("api.example.com", 60, "v=test1"))
 
 addrs, err := srv.Resolver().LookupHost(ctx, "api.example.com")
+```
+
+### modbustest
+
+```go
+srv := modbustest.NewTestServer(t) // or NewTestTLSServer / NewTestMTLSServer for MBAPS
+regs := modbustest.Float32Registers(modbustest.BigEndian, 24.5)
+srv.SetHoldingRegisters(100, regs[:]...)
+// Point your Modbus TCP client at srv.Addr, then:
+
+req, err := srv.WaitForRequest(ctx, func(r modbustest.RecordedRequest) bool {
+	return r.Request.Function == modbustest.FuncWriteMultipleRegisters
+})
 ```
 
 ### netconftest

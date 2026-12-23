@@ -378,3 +378,33 @@ func TestCloneConnectionStateDeepCopiesCertsAndSlices(t *testing.T) {
 		t.Fatal("byte slice mutation on cloned ConnectionState mutated original")
 	}
 }
+
+func TestIssueClientCertWithExtensions(t *testing.T) {
+	t.Parallel()
+
+	cfg := &tls.Config{ClientAuth: tls.RequireAndVerifyClientCert}
+	pki, err := SetupServer("pkgtest", cfg)
+	if err != nil || pki == nil {
+		t.Fatalf("SetupServer: (%v, %v)", pki, err)
+	}
+	roleOID := asn1.ObjectIdentifier{1, 3, 6, 1, 4, 1, 50316, 802, 1}
+	roleDER, err := asn1.MarshalWithParams("Operator", "utf8")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ext := pkix.Extension{Id: roleOID, Value: bytes.Clone(roleDER)}
+	cert := pki.IssueClientCertWithExtensions("pkgtest", "plc-hmi-01", ext)
+	ext.Value[0] ^= 0xff // mutating input slice after call must not affect issued cert
+	if cert.Leaf == nil || cert.Leaf.Subject.CommonName != "plc-hmi-01" {
+		t.Fatalf("unexpected Leaf: %+v", cert.Leaf)
+	}
+	found := false
+	for _, e := range cert.Leaf.Extensions {
+		if e.Id.Equal(roleOID) && bytes.Equal(e.Value, roleDER) {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("missing role extension on issued client cert: %+v", cert.Leaf.Extensions)
+	}
+}
