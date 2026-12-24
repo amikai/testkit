@@ -9,6 +9,7 @@ import (
 	"github.com/scrapli/scrapligo/driver/options"
 	"github.com/scrapli/scrapligo/response"
 	"github.com/scrapli/scrapligo/transport"
+	"github.com/scrapli/scrapligo/util"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -17,18 +18,18 @@ import (
 
 type netconfResponse = response.NetconfResponse
 
-func openScrapli(t *testing.T, srv *netconftest.Server, version string) *netconf.Driver {
+func openScrapli(t *testing.T, srv *netconftest.Server, version string, opts ...util.Option) *netconf.Driver {
 	t.Helper()
 	host, port := hostPort(t, srv)
-	d, err := netconf.NewDriver(host,
+	d, err := netconf.NewDriver(host, append([]util.Option{
 		options.WithPort(port),
 		options.WithTransportType(transport.StandardTransport),
 		options.WithAuthUsername(user),
 		options.WithAuthPassword(pass),
 		options.WithAuthNoStrictKey(),
 		options.WithNetconfPreferredVersion(version),
-		options.WithTimeoutOps(10*time.Second),
-	)
+		options.WithTimeoutOps(10 * time.Second),
+	}, opts...)...)
 	require.NoError(t, err)
 	require.NoError(t, d.Open())
 	t.Cleanup(func() { _ = d.Close() })
@@ -106,17 +107,22 @@ func TestScrapligoNetconfRPCError(t *testing.T) {
 	assert.Contains(t, r.ErrorMessages[0], "MTU out of range")
 }
 
+// doubleHashCfg holds a line that is only "##", the NETCONF 1.1 end-of-chunks
+// marker. Inside chunk data it is plain content (RFC 6242, section 4.2).
+const doubleHashCfg = `<interfaces xmlns="` + ifNS + `"><interface><name>eth0</name><description>` + "\n##\nuplink" + `</description></interface></interfaces>`
+
 func TestScrapligoNetconfV1Dot1DoubleHashLine(t *testing.T) {
 	if os.Getenv("TESTKIT_UPSTREAM_BUGS") == "" {
 		t.Skip("upstream bug: https://github.com/scrapli/scrapligo/issues/266")
 	}
 	srv := newServer(t, nil)
-	const cfgWithDoubleHash = `<interfaces xmlns="` + ifNS + `"><interface><name>eth0</name><description>` + "\n##\nuplink" + `</description></interface></interfaces>`
-	srv.SetConfig(netconftest.Running, cfgWithDoubleHash)
+	srv.SetConfig(netconftest.Running, doubleHashCfg)
 
-	d := openScrapli(t, srv, netconf.V1Dot1)
+	// The bug needs a read that ends right after "##". Reading one byte at a
+	// time guarantees one.
+	d := openScrapli(t, srv, netconf.V1Dot1, options.WithTransportReadSize(1))
 	r, err := d.GetConfig("running")
 	require.NoError(t, err)
 	require.NoError(t, r.Failed)
-	assert.Contains(t, r.Result, "<description>\n##\nuplink</description>")
+	assert.Contains(t, r.Result, doubleHashCfg)
 }
