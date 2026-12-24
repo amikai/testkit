@@ -719,3 +719,11 @@ func decodeV3Message(raw []byte, lookup v3UserLookup) (Packet, error) {
 func encodeV3Message(pkt Packet, user *V3User) ([]byte, error) {
 	return defaultUSM.encodeV3Message(pkt, user)
 }
+
+// userIf returns &u if ok, or nil for an unknown user.
+func userIf(u V3User, ok bool) *V3User {
+	if !ok {
+		return nil
+	}
+	return &u
+}

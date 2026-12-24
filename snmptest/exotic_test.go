@@ -124,7 +124,7 @@ func TestAgentCoreAmplificationAndBombGuards(t *testing.T) {
 		nested = append(hdr, nested...)
 	}
 	bombRes := core.step(t0, peer, nested)
-	if bombRes.send || bombRes.discardReason == "" {
+	if bombRes.send || bombRes.discardErr == nil {
 		t.Fatalf("deeply nested BER bomb was not rejected: %+v", bombRes)
 	}
 }

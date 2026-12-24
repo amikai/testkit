@@ -1113,10 +1113,7 @@ func (c *serverCore) commitMutation(now time.Time, m *pendingMutation, ex *Excha
 	}
 }
 
-func (c *serverCore) recordRequest(now time.Time, store bool, ex *Exchange) {
-	if !store {
-		return
-	}
+func (c *serverCore) recordRequest(now time.Time, ex *Exchange) {
 	c.requests = append(c.requests, RecordedRequest{
 		Seq:           ex.Seq,
 		ReceivedAt:    now.UTC(),
@@ -1152,7 +1149,7 @@ func (c *serverCore) step(now time.Time, req coreRequest) coreResponse {
 	if !prep.ex.dropConn {
 		c.commitMutation(now, prep.mutation, prep.ex)
 	}
-	c.recordRequest(now, true, prep.ex)
+	c.recordRequest(now, prep.ex)
 
 	delay := responseDelay(prep.serverDelay, prep.ex.Delay)
 	if prep.ex.dropConn {

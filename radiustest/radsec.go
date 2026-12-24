@@ -8,7 +8,6 @@ import (
 	"errors"
 	"io"
 	"net"
-	"net/netip"
 	"sync"
 	"time"
 
@@ -278,11 +277,11 @@ func (s *Server) serveStreamConn(ctx context.Context, conn net.Conn, secret, net
 		}
 
 		seq := int(s.reqCount.Add(1))
-		parsed, discard := parseRadiusDatagram(raw, secret)
-		if discard != "" {
+		parsed, err := parseRadiusDatagram(raw, secret)
+		if err != nil {
 			// Per RFC 6614 §2.4 / RFC 6613, framing or authenticator errors on a
 			// stream connection close the transport connection.
-			s.logDiscard("seq=%d stream from=%v: %s", seq, remoteAddr, discard)
+			s.logDiscard("seq=%d stream from=%v: %v", seq, remoteAddr, err)
 			return
 		}
 
@@ -296,16 +295,18 @@ func (s *Server) serveStreamConn(ctx context.Context, conn net.Conn, secret, net
 		}
 
 		in := streamPacketInput{
+			radiusInput: radiusInput{
+				seq:      seq,
+				remoteAP: remoteAP,
+				network:  network,
+				parsed:   parsed,
+				raw:      raw,
+				secret:   secret,
+				snap:     snap,
+			},
 			writer:     writer,
 			remoteAddr: remoteAddr,
-			remoteAP:   remoteAP,
-			network:    network,
 			tlsState:   tlsState,
-			seq:        seq,
-			parsed:     parsed,
-			raw:        raw,
-			secret:     secret,
-			snap:       snap,
 		}
 		connWG.Add(1)
 		s.wg.Add(1)
@@ -317,16 +318,10 @@ func (s *Server) serveStreamConn(ctx context.Context, conn net.Conn, secret, net
 }
 
 type streamPacketInput struct {
+	radiusInput
 	writer     *chanWriter
 	remoteAddr net.Addr
-	remoteAP   netip.AddrPort
-	network    string
 	tlsState   *tls.ConnectionState
-	seq        int
-	parsed     radiusParsedDatagram
-	raw        []byte
-	secret     string
-	snap       radiusSnapshot
 }
 
 func (s *Server) handleStreamPacket(ctx context.Context, in streamPacketInput) {
@@ -339,9 +334,9 @@ func (s *Server) handleStreamPacket(ctx context.Context, in streamPacketInput) {
 		origReq = clonePacket(in.parsed.req)
 		origRaw = bytes.Clone(in.raw)
 	}
-	ex, discard := buildRadiusExchange(in.seq, in.remoteAP, in.network, in.parsed, in.raw, in.secret, in.snap)
-	if discard != "" {
-		s.logDiscard("seq=%d stream from=%v: %s", in.seq, in.remoteAddr, discard)
+	ex, err := buildRadiusExchange(in.radiusInput)
+	if err != nil {
+		s.logDiscard("seq=%d stream from=%v: %v", in.seq, in.remoteAddr, err)
 		return
 	}
 	if in.snap.onPacket != nil {

@@ -458,14 +458,14 @@ func (a *Agent) failServe(err error) {
 	a.mu.Unlock()
 }
 
-func (a *Agent) recordRequest(remoteAP netip.AddrPort, pkt Packet, raw []byte, authenticated, isDiscovery bool) int {
-	now := time.Now()
+func (a *Agent) recordRequest(r RecordedRequest) int {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	seq := a.core.recordRequest(now, !a.closed, remoteAP, pkt, raw, authenticated, isDiscovery)
-	if !a.closed {
-		a.broadcastLocked()
+	if a.closed {
+		return a.core.nextSeq()
 	}
+	seq := a.core.recordRequest(r)
+	a.broadcastLocked()
 	return seq
 }
 
@@ -493,9 +493,9 @@ func (a *Agent) serve(ctx context.Context, conn net.PacketConn) {
 func (a *Agent) handleDatagram(ctx context.Context, conn net.PacketConn, raw []byte, addr net.Addr) {
 	defer a.wg.Done()
 
-	parsed, discard := parseAgentDatagram(raw)
-	if discard != "" {
-		a.logDiscard("from=%v: %s", addr, discard)
+	parsed, err := parseAgentDatagram(raw)
+	if err != nil {
+		a.logDiscard("from=%v: %v", addr, err)
 		return
 	}
 
@@ -505,15 +505,15 @@ func (a *Agent) handleDatagram(ctx context.Context, conn net.PacketConn, raw []b
 	a.mu.Unlock()
 
 	ev := evalAgentDatagram(&a.core.stats, parsed, snap, raw)
-	if ev.discardReason != "" {
-		a.logDiscard("from=%v: %s", addr, ev.discardReason)
+	if ev.discardErr != nil {
+		a.logDiscard("from=%v: %v", addr, ev.discardErr)
 		return
 	}
 
 	remoteAP, _ := addrToAddrPort(addr)
 	var seq int
 	if ev.record {
-		seq = a.recordRequest(remoteAP, ev.req, raw, ev.authenticated, ev.isDiscovery)
+		seq = a.recordRequest(ev.recordedRequest(time.Now(), remoteAP, raw))
 	}
 	if !ev.hasExchange {
 		return

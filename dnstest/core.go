@@ -360,10 +360,7 @@ func encodeDNSReply(prep preparedDNS) (coreReply, error) {
 	}, nil
 }
 
-func (c *serverCore) recordQuery(now time.Time, store bool, prep preparedDNS, reply coreReply) {
-	if !store {
-		return
-	}
+func (c *serverCore) recordQuery(now time.Time, prep preparedDNS, reply coreReply) {
 	ex := prep.ex
 	c.queries = append(c.queries, RecordedQuery{
 		Seq:           ex.Seq,
@@ -386,7 +383,7 @@ func (c *serverCore) step(now time.Time, req coreQuery) coreReply {
 		prep.onQuery(prep.ex)
 	}
 	reply, _ := encodeDNSReply(prep) // on error reply.Drop is set
-	c.recordQuery(now, true, prep, reply)
+	c.recordQuery(now, prep, reply)
 	return reply
 }
 

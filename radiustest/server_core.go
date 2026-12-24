@@ -3,6 +3,7 @@ package radiustest
 import (
 	"bytes"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"math"
 	"net/netip"
@@ -124,10 +125,7 @@ func finishRecordedRadiusRequest(orig radiusOrigRequest, ex *Exchange) RecordedR
 	return rec
 }
 
-func (c *serverCore) recordRequest(store bool, rec RecordedRequest) {
-	if !store {
-		return
-	}
+func (c *serverCore) recordRequest(rec RecordedRequest) {
 	c.requests = append(c.requests, rec)
 }
 
@@ -168,16 +166,16 @@ func isSupportedRequestCode(c Code) bool {
 	}
 }
 
-func parseRadiusDatagram(data []byte, secret string) (radiusParsedDatagram, string) {
+func parseRadiusDatagram(data []byte, secret string) (radiusParsedDatagram, error) {
 	req, err := ParsePacket(data)
 	if err != nil {
-		return radiusParsedDatagram{}, fmt.Sprintf("%v (len=%d)", err, len(data))
+		return radiusParsedDatagram{}, fmt.Errorf("%w (len=%d)", err, len(data))
 	}
 	if !isSupportedRequestCode(req.Code) {
-		return radiusParsedDatagram{}, fmt.Sprintf("unsupported RADIUS code %v", req.Code)
+		return radiusParsedDatagram{}, fmt.Errorf("unsupported RADIUS code %v", req.Code)
 	}
 	if err := VerifyRequest(data, secret); err != nil {
-		return radiusParsedDatagram{}, err.Error()
+		return radiusParsedDatagram{}, err
 	}
 	userName, _ := req.GetString(AttrUserName)
 	_, hasMA := req.Get(AttrMessageAuthenticator)
@@ -185,15 +183,28 @@ func parseRadiusDatagram(data []byte, secret string) (radiusParsedDatagram, stri
 		req:      req,
 		userName: userName,
 		hasMA:    hasMA,
-	}, ""
+	}, nil
 }
 
-func buildRadiusExchange(seq int, remoteAP netip.AddrPort, network string, parsed radiusParsedDatagram, raw []byte, secret string, snap radiusSnapshot) (*Exchange, string) {
+// radiusInput is one parsed request together with the server state it is
+// evaluated against.
+type radiusInput struct {
+	seq      int
+	remoteAP netip.AddrPort
+	network  string
+	parsed   radiusParsedDatagram
+	raw      []byte
+	secret   string
+	snap     radiusSnapshot
+}
+
+func buildRadiusExchange(in radiusInput) (*Exchange, error) {
+	parsed, snap, network := in.parsed, in.snap, in.network
 	if parsed.req.Code == CodeStatusServer && !parsed.hasMA {
-		return nil, "missing required Message-Authenticator on Status-Server"
+		return nil, errors.New("missing required Message-Authenticator on Status-Server")
 	}
 	if snap.requireMessageAuth && parsed.req.Code == CodeAccessRequest && !parsed.hasMA {
-		return nil, "missing required Message-Authenticator"
+		return nil, errors.New("missing required Message-Authenticator")
 	}
 	if network == "" {
 		network = "udp"
@@ -207,13 +218,13 @@ func buildRadiusExchange(seq int, remoteAP netip.AddrPort, network string, parse
 	}
 
 	ex := &Exchange{
-		Seq:             seq,
-		RemoteAddr:      remoteAP,
+		Seq:             in.seq,
+		RemoteAddr:      in.remoteAP,
 		Network:         network,
 		Request:         parsed.req,
-		RequestRaw:      raw,
+		RequestRaw:      in.raw,
 		UserName:        parsed.userName,
-		ResponseSecret:  secret,
+		ResponseSecret:  in.secret,
 		SignMessageAuth: parsed.hasMA || parsed.req.Code == CodeStatusServer || (snap.requireMessageAuth && parsed.req.Code == CodeAccessRequest),
 		proxyStates:     proxyStates,
 		Response: Packet{
@@ -223,7 +234,7 @@ func buildRadiusExchange(seq int, remoteAP netip.AddrPort, network string, parse
 
 	switch parsed.req.Code {
 	case CodeAccessRequest:
-		res := authenticateRequest(parsed.req, secret, parsed.userName, snap.user, snap.hasUser)
+		res := authenticateRequest(parsed.req, in.secret, parsed.userName, snap.user, snap.hasUser)
 		ex.AuthMethod = res.method
 		ex.Password = res.password
 		ex.Authenticated = res.authenticated
@@ -253,7 +264,7 @@ func buildRadiusExchange(seq int, remoteAP netip.AddrPort, network string, parse
 		ex.Response.Attributes = cloneAttrs(proxyStates)
 	}
 
-	return ex, ""
+	return ex, nil
 }
 
 func radiusResponseDelay(ex *Exchange, serverDelay time.Duration) time.Duration {
@@ -273,13 +284,13 @@ func encodeRadiusExchange(reqAuth [16]byte, ex *Exchange) ([]byte, error) {
 }
 
 type radiusStepResult struct {
-	seq           int
-	discardReason string
-	exchange      *Exchange
-	wire          []byte
-	delay         time.Duration
-	send          bool
-	encodeErr     error
+	seq        int
+	discardErr error
+	exchange   *Exchange
+	wire       []byte
+	delay      time.Duration
+	send       bool
+	encodeErr  error
 }
 
 func (c *serverCore) step(remoteAP netip.AddrPort, raw []byte) radiusStepResult {
@@ -290,16 +301,24 @@ func (c *serverCore) stepAt(now time.Time, remoteAP netip.AddrPort, network stri
 	c.reqCount++
 	seq := c.reqCount
 
-	parsed, discard := parseRadiusDatagram(raw, c.secret)
-	if discard != "" {
-		return radiusStepResult{seq: seq, discardReason: discard}
+	parsed, err := parseRadiusDatagram(raw, c.secret)
+	if err != nil {
+		return radiusStepResult{seq: seq, discardErr: err}
 	}
 
 	snap := c.snapshotFor(parsed.userName)
 	origPkt := clonePacket(parsed.req)
-	ex, discard := buildRadiusExchange(seq, remoteAP, network, parsed, bytes.Clone(raw), c.secret, snap)
-	if discard != "" {
-		return radiusStepResult{seq: seq, discardReason: discard}
+	ex, err := buildRadiusExchange(radiusInput{
+		seq:      seq,
+		remoteAP: remoteAP,
+		network:  network,
+		parsed:   parsed,
+		raw:      bytes.Clone(raw),
+		secret:   c.secret,
+		snap:     snap,
+	})
+	if err != nil {
+		return radiusStepResult{seq: seq, discardErr: err}
 	}
 	orig := radiusOrigRequest{
 		seq:           seq,
@@ -316,7 +335,7 @@ func (c *serverCore) stepAt(now time.Time, remoteAP netip.AddrPort, network stri
 	if snap.onPacket != nil {
 		snap.onPacket(ex)
 	}
-	c.recordRequest(true, finishRecordedRadiusRequest(orig, ex))
+	c.recordRequest(finishRecordedRadiusRequest(orig, ex))
 	if ex.action == actionDrop {
 		return radiusStepResult{seq: seq, exchange: ex}
 	}

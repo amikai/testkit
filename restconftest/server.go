@@ -629,8 +629,8 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		if !prep.ex.dropConn {
 			s.core.commitMutation(now, prep.mutation, prep.ex)
 		}
-		s.core.recordRequest(now, !s.closed, prep.ex)
 		if !s.closed {
+			s.core.recordRequest(now, prep.ex)
 			s.broadcastLocked()
 		}
 		s.mu.Unlock()
@@ -665,8 +665,8 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		if !prep.ex.dropConn {
 			s.core.commitMutation(now, prep.mutation, prep.ex)
 		}
-		s.core.recordRequest(now, !s.closed, prep.ex)
 		if !s.closed {
+			s.core.recordRequest(now, prep.ex)
 			s.broadcastLocked()
 		}
 		s.mu.Unlock()

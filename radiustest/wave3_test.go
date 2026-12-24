@@ -52,7 +52,7 @@ func TestCoADisconnectAndStatusServerRFC5176(t *testing.T) {
 	copy(discReqAuth[:], discWire[4:20])
 
 	res := core.step(peer, discWire)
-	if !res.send || res.discardReason != "" {
+	if !res.send || res.discardErr != nil {
 		t.Fatalf("default Disconnect-Request failed: %+v", res)
 	}
 	discResp := verifySignedResponse(t, res.wire, discReqAuth, secret, true)
@@ -158,7 +158,7 @@ func TestCoADisconnectAndStatusServerRFC5176(t *testing.T) {
 	if err := VerifyRequest(unsignedStatusWire, secret); !errors.Is(err, ErrBadMessageAuthenticator) {
 		t.Fatalf("VerifyRequest(unsigned Status-Server) = %v, want ErrBadMessageAuthenticator", err)
 	}
-	if resUnsigned := core.step(peer, unsignedStatusWire); resUnsigned.send || resUnsigned.discardReason == "" {
+	if resUnsigned := core.step(peer, unsignedStatusWire); resUnsigned.send || resUnsigned.discardErr == nil {
 		t.Fatalf("unsigned Status-Server must be discarded per RFC 5997 §4.1, got %+v", resUnsigned)
 	}
 

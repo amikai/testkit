@@ -312,7 +312,7 @@ func FuzzV3MessageDecode(f *testing.F) {
 				hasUser = false
 			}
 			var stats usmStats
-			res := fuzzUSM.verifyAuthoritativeV3(raw, parsed, authEngine, 3, 200, u, hasUser, &stats)
+			res := fuzzUSM.verifyAuthoritativeV3(raw, parsed, usmEngine{id: authEngine, boots: 3, time: 200}, userIf(u, hasUser), &stats)
 			if !res.ok && !res.malformed {
 				repWire, err := fuzzUSM.encodeV3Message(res.report, res.reportUser)
 				if err != nil {
@@ -401,7 +401,7 @@ func FuzzV3MessageDecode(f *testing.F) {
 			t.Fatalf("parseV3Raw(encoded) failed: %v", err)
 		}
 		var stats usmStats
-		authRes := fuzzUSM.verifyAuthoritativeV3(encoded, parsedEnc, authEngine, boots, engTime, u, true, &stats)
+		authRes := fuzzUSM.verifyAuthoritativeV3(encoded, parsedEnc, usmEngine{id: authEngine, boots: boots, time: engTime}, &u, &stats)
 		if !authRes.ok || !authRes.packet.VarBinds[0].Value.Equal(Bytes(payload)) {
 			t.Fatalf("verifyAuthoritativeV3(%s) failed: ok=%v err=%v", u.Name, authRes.ok, authRes.err)
 		}

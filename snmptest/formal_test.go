@@ -646,7 +646,7 @@ func TestFormalUSMAuthoritativeDecisionTable(t *testing.T) {
 									parsed.header = baseParsed.header.Clone()
 
 									var stats usmStats
-									res := proc.verifyAuthoritativeV3(raw, parsed, agentEngineID, agentBoots, formalEngTime, user, hu, &stats)
+									res := proc.verifyAuthoritativeV3(raw, parsed, usmEngine{id: agentEngineID, boots: agentBoots, time: formalEngTime}, userIf(user, hu), &stats)
 									gotOutcome := assertFormalUSMDecision(t, in, reqEngineID, agentEngineID, agentBoots, formalEngTime, formalReqID, user, res, &stats)
 									outcomeCounts[gotOutcome]++
 								}
@@ -1158,7 +1158,7 @@ func TestFormalMIBSetAtomicityBFS(t *testing.T) {
 
 			step := core.step(now, peerAP, pdu.rawWire)
 			if !step.send || len(step.wire) == 0 {
-				t.Fatalf("state=%s ver=%s vbs=%+v: Agent core produced no response (discard=%q err=%v)", st, pdu.ver, pdu.vbs, step.discardReason, step.encodeErr)
+				t.Fatalf("state=%s ver=%s vbs=%+v: Agent core produced no response (discard=%v err=%v)", st, pdu.ver, pdu.vbs, step.discardErr, step.encodeErr)
 			}
 
 			resp, err := UnmarshalPacket(step.wire)

@@ -69,21 +69,17 @@ func (c *agentCore) resetRequests() {
 	c.reqGen++
 }
 
-func (c *agentCore) recordRequest(now time.Time, store bool, remoteAP netip.AddrPort, pkt Packet, raw []byte, authenticated, isDiscovery bool) int {
-	c.seq++
-	seq := c.seq
-	if store {
-		c.requests = append(c.requests, RecordedRequest{
-			Seq:           seq,
-			ReceivedAt:    now.UTC(),
-			RemoteAddr:    remoteAP,
-			Packet:        pkt.Clone(),
-			Raw:           bytes.Clone(raw),
-			Authenticated: authenticated,
-			IsDiscovery:   isDiscovery,
-		})
-	}
+func (c *agentCore) recordRequest(r RecordedRequest) int {
+	seq := c.nextSeq()
+	r = cloneRecordedRequest(r)
+	r.Seq = seq
+	c.requests = append(c.requests, r)
 	return seq
+}
+
+func (c *agentCore) nextSeq() int {
+	c.seq++
+	return c.seq
 }
 
 func (c *agentCore) commitSet(req Packet, ex *Exchange) {
@@ -104,37 +100,34 @@ type agentParsedDatagram struct {
 	v3      parsedV3Raw
 }
 
-func parseAgentDatagram(raw []byte) (agentParsedDatagram, string) {
+func parseAgentDatagram(raw []byte) (agentParsedDatagram, error) {
 	ver, err := peekPacketVersion(raw)
 	if err != nil {
-		return agentParsedDatagram{}, fmt.Sprintf("%v (len=%d)", err, len(raw))
+		return agentParsedDatagram{}, fmt.Errorf("%w (len=%d)", err, len(raw))
 	}
 	switch ver {
 	case Version1, Version2c:
 		req, err := UnmarshalPacket(raw)
 		if err != nil {
-			return agentParsedDatagram{}, fmt.Sprintf("%v (len=%d)", err, len(raw))
+			return agentParsedDatagram{}, fmt.Errorf("%w (len=%d)", err, len(raw))
 		}
-		return agentParsedDatagram{version: ver, v1v2: req}, ""
+		return agentParsedDatagram{version: ver, v1v2: req}, nil
 	case Version3:
 		parsed, err := parseV3Raw(raw)
 		if err != nil {
-			return agentParsedDatagram{}, fmt.Sprintf("%v (len=%d)", err, len(raw))
+			return agentParsedDatagram{}, fmt.Errorf("%w (len=%d)", err, len(raw))
 		}
-		return agentParsedDatagram{version: Version3, v3: parsed}, ""
+		return agentParsedDatagram{version: Version3, v3: parsed}, nil
 	default:
-		return agentParsedDatagram{}, fmt.Sprintf("unsupported SNMP version %d", ver)
+		return agentParsedDatagram{}, fmt.Errorf("unsupported SNMP version %d", ver)
 	}
 }
 
 type agentSnapshot struct {
 	readCommunity  string
 	writeCommunity string
-	engineID       []byte
-	engineBoots    int32
-	engTime        int32
-	user           V3User
-	hasUser        bool
+	engine         usmEngine
+	user           *V3User // nil when the user name is unknown
 	delay          time.Duration
 	onPacket       func(*Exchange)
 	entries        []mibEntry
@@ -149,12 +142,14 @@ func (c *agentCore) snapshotFor(now time.Time, p agentParsedDatagram) agentSnaps
 		usm:      c.usm,
 	}
 	if p.version == Version3 {
-		snap.engineID = bytes.Clone(c.engineID)
-		snap.engineBoots = c.engineBoots
-		snap.engTime = elapsedEngineTime(c.startTime, now)
+		snap.engine = usmEngine{
+			id:    bytes.Clone(c.engineID),
+			boots: c.engineBoots,
+			time:  elapsedEngineTime(c.startTime, now),
+		}
 		if u, ok := c.users[p.v3.header.UserName]; ok {
-			snap.user = u.Clone()
-			snap.hasUser = true
+			u = u.Clone()
+			snap.user = &u
 		}
 	} else {
 		snap.readCommunity = c.readCommunity
@@ -164,7 +159,7 @@ func (c *agentCore) snapshotFor(now time.Time, p agentParsedDatagram) agentSnaps
 }
 
 type agentEvalResult struct {
-	discardReason string
+	discardErr    error
 	record        bool
 	hasExchange   bool
 	req           Packet
@@ -174,6 +169,17 @@ type agentEvalResult struct {
 	action        exchangeAction
 	respUser      *V3User
 	setValid      bool
+}
+
+func (ev agentEvalResult) recordedRequest(now time.Time, remoteAP netip.AddrPort, raw []byte) RecordedRequest {
+	return RecordedRequest{
+		ReceivedAt:    now.UTC(),
+		RemoteAddr:    remoteAP,
+		Packet:        ev.req,
+		Raw:           raw,
+		Authenticated: ev.authenticated,
+		IsDiscovery:   ev.isDiscovery,
+	}
 }
 
 func evalAgentDatagram(stats *usmStats, p agentParsedDatagram, snap agentSnapshot, raw []byte) agentEvalResult {
@@ -191,7 +197,7 @@ func evalAgentV1V2c(req Packet, snap agentSnapshot) agentEvalResult {
 	case PDUSetRequest:
 		authenticated = req.Community == snap.writeCommunity
 	default:
-		return agentEvalResult{discardReason: fmt.Sprintf("unsupported request PDU %v", req.PDUType)}
+		return agentEvalResult{discardErr: fmt.Errorf("unsupported request PDU %v", req.PDUType)}
 	}
 
 	if req.Version == Version1 && req.PDUType == PDUGetBulkRequest {
@@ -240,9 +246,9 @@ func evalAgentV1V2c(req Packet, snap agentSnapshot) agentEvalResult {
 
 func evalAgentV3(stats *usmStats, parsed parsedV3Raw, snap agentSnapshot, raw []byte) agentEvalResult {
 	reportable := parsed.header.Flags&v3FlagReportable != 0
-	res := snap.usm.verifyAuthoritativeV3(raw, parsed, snap.engineID, snap.engineBoots, snap.engTime, snap.user, snap.hasUser, stats)
+	res := snap.usm.verifyAuthoritativeV3(raw, parsed, snap.engine, snap.user, stats)
 	if res.malformed {
-		return agentEvalResult{discardReason: res.err.Error()}
+		return agentEvalResult{discardErr: res.err}
 	}
 	if !res.ok {
 		action := actionReply
@@ -272,7 +278,7 @@ func evalAgentV3(stats *usmStats, parsed parsedV3Raw, snap agentSnapshot, raw []
 
 	ctxEngineID := req.V3.ContextEngineID
 	if len(ctxEngineID) == 0 {
-		ctxEngineID = snap.engineID
+		ctxEngineID = snap.engine.id
 	}
 	resp := Packet{
 		Version:   Version3,
@@ -284,9 +290,9 @@ func evalAgentV3(stats *usmStats, parsed parsedV3Raw, snap agentSnapshot, raw []
 			MaxSize:         v3DefaultMaxSize,
 			Flags:           req.V3.Flags & (v3FlagAuth | v3FlagPriv),
 			SecurityModel:   v3SecurityUSM,
-			EngineID:        bytes.Clone(snap.engineID),
-			EngineBoots:     snap.engineBoots,
-			EngineTime:      snap.engTime,
+			EngineID:        bytes.Clone(snap.engine.id),
+			EngineBoots:     snap.engine.boots,
+			EngineTime:      snap.engine.time,
 			UserName:        res.user.Name,
 			ContextEngineID: bytes.Clone(ctxEngineID),
 			ContextName:     req.V3.ContextName,
@@ -362,27 +368,27 @@ func encodeAgentExchange(usm *usmProcessor, ex *Exchange, respUser *V3User) ([]b
 }
 
 type agentStepResult struct {
-	discardReason string
-	recorded      bool
-	wire          []byte
-	delay         time.Duration
-	send          bool
-	encodeErr     error
+	discardErr error
+	recorded   bool
+	wire       []byte
+	delay      time.Duration
+	send       bool
+	encodeErr  error
 }
 
 func (c *agentCore) step(now time.Time, remoteAP netip.AddrPort, raw []byte) agentStepResult {
-	parsed, discard := parseAgentDatagram(raw)
-	if discard != "" {
-		return agentStepResult{discardReason: discard}
+	parsed, err := parseAgentDatagram(raw)
+	if err != nil {
+		return agentStepResult{discardErr: err}
 	}
 	snap := c.snapshotFor(now, parsed)
 	ev := evalAgentDatagram(&c.stats, parsed, snap, raw)
-	if ev.discardReason != "" {
-		return agentStepResult{discardReason: ev.discardReason}
+	if ev.discardErr != nil {
+		return agentStepResult{discardErr: ev.discardErr}
 	}
 	var seq int
 	if ev.record {
-		seq = c.recordRequest(now, true, remoteAP, ev.req, raw, ev.authenticated, ev.isDiscovery)
+		seq = c.recordRequest(ev.recordedRequest(now, remoteAP, raw))
 	}
 	if !ev.hasExchange {
 		return agentStepResult{recorded: ev.record}

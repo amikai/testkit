@@ -61,7 +61,7 @@ func FuzzServerCoreStep(f *testing.F) {
 		core.defaultData.setHoldingRegisters(4, []uint16{0x1111, 0x2222})
 
 		res := core.step(now, peer, nil, raw)
-		if res.discardReason != "" {
+		if res.discardErr != nil {
 			if res.send || len(core.requests) != 0 {
 				t.Fatalf("discarded frame still sent or recorded: %+v", res)
 			}

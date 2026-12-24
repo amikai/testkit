@@ -131,7 +131,7 @@ func TestAgentCoreSansIODeterministicStep(t *testing.T) {
 		}
 
 		res := core.step(t0.Add(5*time.Second), peer, getWire)
-		if !res.send || res.encodeErr != nil || res.discardReason != "" {
+		if !res.send || res.encodeErr != nil || res.discardErr != nil {
 			t.Fatalf("unexpected step result: %+v", res)
 		}
 		if res.delay != 25*time.Millisecond {
@@ -241,7 +241,7 @@ func TestAgentCoreSansIODeterministicStep(t *testing.T) {
 	t.Run("hook_drop_and_sendraw_and_discard", func(t *testing.T) {
 		core := newCore()
 		disc := core.step(t0, peer, []byte{0x01, 0x02})
-		if disc.send || disc.recorded || disc.discardReason == "" {
+		if disc.send || disc.recorded || disc.discardErr == nil {
 			t.Fatalf("expected malformed discard, got %+v", disc)
 		}
 

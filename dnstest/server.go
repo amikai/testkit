@@ -835,8 +835,8 @@ func (s *Server) processQuery(ctx context.Context, req coreQuery) (coreReply, bo
 	}
 
 	s.mu.Lock()
-	s.core.recordQuery(now, !s.closed, prep, reply)
 	if !s.closed {
+		s.core.recordQuery(now, prep, reply)
 		s.broadcastLocked()
 	}
 	s.mu.Unlock()

@@ -897,7 +897,7 @@ func hookOverrodePDU(ex *Exchange) bool {
 	return ex.Response.Function != ex.defaultFunction || !bytes.Equal(ex.Response.Data, ex.defaultData)
 }
 
-func (c *serverCore) commit(prep preparedModbus, store bool) modbusCommitResult {
+func (c *serverCore) commit(prep preparedModbus) modbusCommitResult {
 	// Zero-hook fast path: execute atomically once under lock with minimal copies.
 	if prep.ex == nil {
 		resp := c.evaluateRequest(prep.orig.request, true)
@@ -912,9 +912,7 @@ func (c *serverCore) commit(prep preparedModbus, store bool) modbusCommitResult 
 			Response:   cloneFrame(resp),
 			Exception:  resp.Exception(),
 		}
-		if store {
-			c.recordCommitted(rec)
-		}
+		c.recordCommitted(rec)
 		return modbusCommitResult{
 			wire:       wire,
 			send:       err == nil,
@@ -939,9 +937,7 @@ func (c *serverCore) commit(prep preparedModbus, store bool) modbusCommitResult 
 	switch {
 	case ex.action == actionDrop:
 		rec.Dropped = true
-		if store {
-			c.recordCommitted(rec)
-		}
+		c.recordCommitted(rec)
 		return modbusCommitResult{
 			send:      false,
 			closeConn: ex.CloseConn,
@@ -953,9 +949,7 @@ func (c *serverCore) commit(prep preparedModbus, store bool) modbusCommitResult 
 			rec.Response = cloneFrame(parsed)
 			rec.Exception = parsed.Exception()
 		}
-		if store {
-			c.recordCommitted(rec)
-		}
+		c.recordCommitted(rec)
 		return modbusCommitResult{
 			wire:       ex.rawResp,
 			send:       true,
@@ -976,9 +970,7 @@ func (c *serverCore) commit(prep preparedModbus, store bool) modbusCommitResult 
 		}
 		rec.Response = cloneFrame(finalResp)
 		rec.Exception = finalResp.Exception()
-		if store {
-			c.recordCommitted(rec)
-		}
+		c.recordCommitted(rec)
 		return modbusCommitResult{
 			wire:       wire,
 			send:       err == nil,
@@ -1004,9 +996,7 @@ func (c *serverCore) commit(prep preparedModbus, store bool) modbusCommitResult 
 		wire, err := EncodeFrame(finalResp)
 		rec.Response = cloneFrame(finalResp)
 		rec.Exception = finalResp.Exception()
-		if store {
-			c.recordCommitted(rec)
-		}
+		c.recordCommitted(rec)
 		return modbusCommitResult{
 			wire:       wire,
 			send:       err == nil,
@@ -1019,14 +1009,14 @@ func (c *serverCore) commit(prep preparedModbus, store bool) modbusCommitResult 
 }
 
 type modbusStepResult struct {
-	seq           int
-	discardReason string
-	wire          []byte
-	send          bool
-	closeConn     bool
-	delay         time.Duration
-	encodeErr     error
-	recorded      RecordedRequest
+	seq        int
+	discardErr error
+	wire       []byte
+	send       bool
+	closeConn  bool
+	delay      time.Duration
+	encodeErr  error
+	recorded   RecordedRequest
 }
 
 // step runs a single complete deterministic Sans-I/O transaction against c.
@@ -1037,16 +1027,16 @@ func (c *serverCore) step(arrivalNow time.Time, remoteAP netip.AddrPort, tlsStat
 	req, err := ParseFrame(raw)
 	if err != nil {
 		return modbusStepResult{
-			seq:           seq,
-			discardReason: err.Error(),
-			closeConn:     true,
+			seq:        seq,
+			discardErr: err,
+			closeConn:  true,
 		}
 	}
 	if 1+len(req.Data) > c.effectiveMaxPDU() {
 		return modbusStepResult{
-			seq:           seq,
-			discardReason: ErrFrameTooLarge.Error(),
-			closeConn:     true,
+			seq:        seq,
+			discardErr: ErrFrameTooLarge,
+			closeConn:  true,
 		}
 	}
 
@@ -1054,7 +1044,7 @@ func (c *serverCore) step(arrivalNow time.Time, remoteAP netip.AddrPort, tlsStat
 	if prep.onRequest != nil {
 		prep.onRequest(prep.ex)
 	}
-	res := c.commit(prep, true)
+	res := c.commit(prep)
 	return modbusStepResult{
 		seq:       seq,
 		wire:      res.wire,

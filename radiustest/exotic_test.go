@@ -35,7 +35,7 @@ func TestRadiusCoreBitFlipAndTruncationSweep(t *testing.T) {
 			core := &serverCore{secret: secret, requireMessageAuth: true}
 			core.setUser("alice", "pw", nil)
 			res := core.step(peer, mutated)
-			if res.send || res.discardReason == "" {
+			if res.send || res.discardErr == nil {
 				t.Fatalf("%s (%s): mutated signed packet bypassed verification! res=%+v", name, kind, res)
 			}
 		}
@@ -151,7 +151,7 @@ func FuzzRadiusCoreAuthenticatedStructured(f *testing.F) {
 		}
 
 		res := core.step(peer, raw)
-		if !res.send || res.encodeErr != nil || res.discardReason != "" {
+		if !res.send || res.encodeErr != nil || res.discardErr != nil {
 			t.Fatalf("structured signed RADIUS step failed: %+v", res)
 		}
 		resp := verifySignedResponse(t, res.wire, reqAuth, secret, withMA)

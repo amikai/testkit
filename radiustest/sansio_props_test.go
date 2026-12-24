@@ -64,7 +64,7 @@ func TestRadiusCoreStatefulRandomWalk(t *testing.T) {
 
 				res := core.step(peer, raw)
 				if requireMA && !withMA {
-					if res.send || res.discardReason == "" {
+					if res.send || res.discardErr == nil {
 						t.Fatalf("seed=%d step=%d expected missing MA discard, got %+v", seed, stepIdx, res)
 					}
 					continue

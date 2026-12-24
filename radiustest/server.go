@@ -650,7 +650,7 @@ func (s *Server) failServe(err error) {
 func (s *Server) recordRequest(rec RecordedRequest) {
 	s.mu.Lock()
 	if !s.closed {
-		s.core.recordRequest(true, rec)
+		s.core.recordRequest(rec)
 		s.broadcastLocked()
 	}
 	s.mu.Unlock()
@@ -677,9 +677,9 @@ func (s *Server) serve(ctx context.Context, conn net.PacketConn, secret string) 
 
 func (s *Server) dispatch(ctx context.Context, conn net.PacketConn, secret string, data []byte, addr net.Addr) {
 	seq := int(s.reqCount.Add(1))
-	parsed, discard := parseRadiusDatagram(data, secret)
-	if discard != "" {
-		s.logDiscard("seq=%d from=%v: %s", seq, addr, discard)
+	parsed, err := parseRadiusDatagram(data, secret)
+	if err != nil {
+		s.logDiscard("seq=%d from=%v: %v", seq, addr, err)
 		return
 	}
 
@@ -692,33 +692,28 @@ func (s *Server) dispatch(ctx context.Context, conn net.PacketConn, secret strin
 		return
 	}
 
-	raw := make([]byte, len(data))
-	copy(raw, data)
-
 	remoteAP, _ := addrToAddrPort(addr)
 	in := packetInput{
-		conn:     conn,
-		addr:     addr,
-		remoteAP: remoteAP,
-		seq:      seq,
-		parsed:   parsed,
-		raw:      raw,
-		secret:   secret,
-		snap:     snap,
+		radiusInput: radiusInput{
+			seq:      seq,
+			remoteAP: remoteAP,
+			network:  "udp",
+			parsed:   parsed,
+			raw:      bytes.Clone(data),
+			secret:   secret,
+			snap:     snap,
+		},
+		conn: conn,
+		addr: addr,
 	}
 	s.wg.Add(1)
 	go s.handlePacket(ctx, in)
 }
 
 type packetInput struct {
-	conn     net.PacketConn
-	addr     net.Addr
-	remoteAP netip.AddrPort
-	seq      int
-	parsed   radiusParsedDatagram
-	raw      []byte
-	secret   string
-	snap     radiusSnapshot
+	radiusInput
+	conn net.PacketConn
+	addr net.Addr
 }
 
 func (s *Server) handlePacket(ctx context.Context, in packetInput) {
@@ -731,9 +726,9 @@ func (s *Server) handlePacket(ctx context.Context, in packetInput) {
 		origReq = clonePacket(in.parsed.req)
 		origRaw = bytes.Clone(in.raw)
 	}
-	ex, discard := buildRadiusExchange(in.seq, in.remoteAP, "udp", in.parsed, in.raw, in.secret, in.snap)
-	if discard != "" {
-		s.logDiscard("seq=%d from=%v: %s", in.seq, in.addr, discard)
+	ex, err := buildRadiusExchange(in.radiusInput)
+	if err != nil {
+		s.logDiscard("seq=%d from=%v: %v", in.seq, in.addr, err)
 		return
 	}
 	orig := radiusOrigRequest{

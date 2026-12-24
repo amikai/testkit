@@ -57,6 +57,7 @@ type Exchange struct {
 	defaultResp   Packet
 	origKeyID     uint32
 	respDigestLen int
+	serverRecvAt  time.Time // server clock at receipt, before Delay
 	kissed        bool
 	action        exchangeAction
 	rawResp       []byte
@@ -427,7 +428,7 @@ func (s *Server) failServe(err error) {
 func (s *Server) recordRequest(rec RecordedRequest) {
 	s.mu.Lock()
 	if !s.closed {
-		s.core.recordRequest(true, rec)
+		s.core.recordRequest(rec)
 		s.broadcastLocked()
 	}
 	s.mu.Unlock()
@@ -454,9 +455,9 @@ func (s *Server) serve(ctx context.Context, conn net.PacketConn) {
 
 func (s *Server) dispatch(ctx context.Context, conn net.PacketConn, data []byte, addr net.Addr) {
 	seq := int(s.reqCount.Add(1))
-	req, discard := parseNTPDatagram(data)
-	if discard != "" {
-		s.logDiscard("seq=%d from=%v: %s", seq, addr, discard)
+	req, err := parseNTPDatagram(data)
+	if err != nil {
+		s.logDiscard("seq=%d from=%v: %v", seq, addr, err)
 		return
 	}
 
@@ -464,47 +465,62 @@ func (s *Server) dispatch(ctx context.Context, conn net.PacketConn, data []byte,
 	snap := s.core.snapshot()
 	s.mu.Unlock()
 
-	keyID, authed, digestLen, macDiscard := verifyIncomingMAC(data, req.Version, snap.keys, snap.requireAuth)
-	if macDiscard != "" {
-		s.logDiscard("seq=%d from=%v: %s", seq, addr, macDiscard)
+	mac, err := verifyIncomingMAC(data, req.Version, snap.keys, snap.requireAuth)
+	if err != nil {
+		s.logDiscard("seq=%d from=%v: %v", seq, addr, err)
 		return
 	}
 
-	raw := make([]byte, len(data))
-	copy(raw, data)
-
-	remoteAP, _ := addrToAddrPort(addr)
+	in := packetInput{
+		conn: conn,
+		addr: addr,
+		seq:  seq,
+		req:  req,
+		raw:  bytes.Clone(data),
+		mac:  mac,
+		snap: snap,
+	}
 	s.wg.Add(1)
-	go s.handlePacket(ctx, conn, addr, remoteAP, seq, req, raw, keyID, authed, digestLen, snap)
+	go s.handlePacket(ctx, in)
 }
 
-func (s *Server) handlePacket(ctx context.Context, conn net.PacketConn, addr net.Addr, remoteAP netip.AddrPort, seq int, req Packet, raw []byte, keyID uint32, authed bool, digestLen int, snap ntpSnapshot) {
+type packetInput struct {
+	conn net.PacketConn
+	addr net.Addr
+	seq  int
+	req  Packet
+	raw  []byte
+	mac  macInfo
+	snap ntpSnapshot
+}
+
+func (s *Server) handlePacket(ctx context.Context, in packetInput) {
 	defer s.wg.Done()
 
+	snap := in.snap
 	if !sleepContext(ctx, snap.toServerDelay) {
 		return
 	}
 
-	exRaw := raw
+	exRaw := in.raw
 	if snap.onPacket != nil {
-		exRaw = bytes.Clone(raw)
+		exRaw = bytes.Clone(in.raw)
 	}
 
-	receiveNow := time.Now()
+	remoteAP, _ := addrToAddrPort(in.addr)
 	orig := ntpOrigRequest{
-		seq:           seq,
-		receivedAt:    receiveNow,
-		remoteAddr:    remoteAP,
-		packet:        req,
-		raw:           raw,
-		keyID:         keyID,
-		authenticated: authed,
+		seq:        in.seq,
+		receivedAt: time.Now(),
+		remoteAddr: remoteAP,
+		packet:     in.req,
+		raw:        in.raw,
+		mac:        in.mac,
 	}
-	ex, t2, defaultT3 := buildNTPExchange(seq, remoteAP, req, exRaw, receiveNow, snap.offset, keyID, authed, digestLen)
+	ex := buildNTPExchange(orig, exRaw, snap.offset)
 	if snap.onPacket != nil && !s.invokeOnPacket(snap.onPacket, ex) {
 		return
 	}
-	applyNTPProcessingDelay(ex, t2, defaultT3)
+	applyNTPProcessingDelay(ex)
 	s.recordRequest(finishRecordedNTPRequest(orig, ex))
 	if ex.action == actionDrop {
 		return
@@ -529,7 +545,7 @@ func (s *Server) handlePacket(ctx context.Context, conn net.PacketConn, addr net
 		return
 	}
 
-	n, err := conn.WriteTo(wire, addr)
+	n, err := in.conn.WriteTo(wire, in.addr)
 	if err == nil && n != len(wire) {
 		err = io.ErrShortWrite
 	}

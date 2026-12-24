@@ -703,7 +703,7 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn, maxPDU int) {
 			s.mu.Unlock()
 			return
 		}
-		res := s.core.commit(prep, true)
+		res := s.core.commit(prep)
 		s.broadcastLocked()
 		s.mu.Unlock()
 
