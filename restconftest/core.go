@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/amikai/testkit/internal/tlstest"
 )
@@ -1005,10 +1006,15 @@ func validateWritePayload(headers map[string][]string, body []byte) (wireFormat,
 		_, ok := parseXMLTree(body)
 		return formatXML, ok
 	}
-	if !json.Valid(body) {
-		return formatJSON, false
-	}
-	return formatJSON, true
+	return formatJSON, validJSONText(body)
+}
+
+// validJSONText reports whether body is well-formed JSON encoded in UTF-8, as
+// RFC 8259 §8.1 and RFC 7951 §5 require. encoding/json alone is not enough:
+// json.Valid ignores the encoding, and json.Unmarshal replaces invalid bytes
+// with U+FFFD.
+func validJSONText(body []byte) bool {
+	return utf8.Valid(body) && json.Valid(body)
 }
 
 func mergePlainPatch(existing storedResource, ct string, patch []byte) ([]byte, bool) {
@@ -1017,6 +1023,9 @@ func mergePlainPatch(existing storedResource, ct string, patch []byte) ([]byte, 
 	}
 	if existing.format == formatXML {
 		return plainPatchMode.mergeXMLResourceBytes(existing.data, patch)
+	}
+	if !validJSONText(patch) {
+		return nil, false
 	}
 	baseMap, ok := unmarshalJSONObjectPreserveNumbers(existing.data)
 	if !ok {
