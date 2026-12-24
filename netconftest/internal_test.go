@@ -171,3 +171,54 @@ func TestRPCErrorIsError(t *testing.T) {
 		t.Errorf("Error() = %q, want %q", err, want)
 	}
 }
+
+type sinkChannel struct {
+	ssh.Channel
+	writes int
+}
+
+func (ch *sinkChannel) Write(p []byte) (int, error) {
+	ch.writes++
+	return len(p), nil
+}
+
+func TestDeliverNotificationsClearsPoppedSliceSlots(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(t.Context())
+	ch := &sinkChannel{}
+	se := &session{
+		srv: &Server{}, ch: ch, fr: newFramer(ch, ch), ctx: ctx, cancel: cancel,
+		wmu: make(chanMutex, 1), subscribed: true, notifWake: make(chan struct{}, 1),
+	}
+	backing := make([][]byte, 2, 4)
+	backing[0] = []byte(`<ev1 xmlns="urn:test"/>`)
+	backing[1] = []byte(`<ev2 xmlns="urn:test"/>`)
+	se.notifQ = backing
+	se.notifWake <- struct{}{}
+
+	done := make(chan struct{})
+	go func() {
+		se.deliverNotifications()
+		close(done)
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		se.srv.mu.Lock()
+		empty := se.notifQ == nil
+		se.srv.mu.Unlock()
+		if empty {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	cancel()
+	<-done
+
+	if backing[0] != nil || backing[1] != nil {
+		t.Fatalf("popped backing slots retained references: [%v, %v]", backing[0] != nil, backing[1] != nil)
+	}
+	if se.notifQ != nil {
+		t.Fatal("drained notifQ was not reset to nil")
+	}
+}

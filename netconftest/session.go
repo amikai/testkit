@@ -487,7 +487,11 @@ func (se *session) deliverNotifications() {
 				break
 			}
 			msg := se.notifQ[0]
+			se.notifQ[0] = nil
 			se.notifQ = se.notifQ[1:]
+			if len(se.notifQ) == 0 {
+				se.notifQ = nil
+			}
 			s.mu.Unlock()
 			err := se.writeLocked(msg)
 			se.wmu.Unlock()
