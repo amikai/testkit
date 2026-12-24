@@ -505,7 +505,7 @@ func (r *recordingTB) Logf(format string, args ...any) {
 func (r *recordingTB) Cleanup(fn func()) { r.TB.Cleanup(fn) }
 
 func TestOnPacketPanicRecoveryWithTestTB(t *testing.T) {
-	rec := &recordingTB{TB: t}
+	rec := &recordingTB{TB: t, errCh: make(chan struct{}, 2)}
 	srv := NewServer(rec)
 	srv.SetOnPacket(func(ex *Exchange) {
 		switch ex.Seq {
@@ -530,6 +530,10 @@ func TestOnPacketPanicRecoveryWithTestTB(t *testing.T) {
 	// Third request still succeeds after earlier panic/Goexit.
 	res := queryNTP(t, srv.Addr, Packet{Version: 4, Mode: ModeClient})
 	validateNormalReply(t, res)
+	// Requests run concurrently, and Close drops one whose hook has not started.
+	for range 2 {
+		<-rec.errCh
+	}
 	srv.Close()
 
 	rec.mu.Lock()
