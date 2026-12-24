@@ -91,11 +91,11 @@ func TestSansIOCoreHasNoIOOrClockDependencies(t *testing.T) {
 
 func mustEncodeReq(t *testing.T, txID uint16, unitID uint8, fn FunctionCode, data []byte) []byte {
 	t.Helper()
-	b, err := EncodeFrame(Frame{
+	b, err := (Frame{
 		Header:   MBAPHeader{TransactionID: txID, UnitID: unitID},
 		Function: fn,
 		Data:     data,
-	})
+	}).MarshalBinary()
 	if err != nil {
 		t.Fatal(err)
 	}

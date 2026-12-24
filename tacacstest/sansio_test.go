@@ -14,7 +14,7 @@ func testRemote() netip.AddrPort {
 
 func runStep(t *testing.T, cfg *coreConfig, conn *connState, seq int, hdr Header, body []byte, isTLS bool, hook func(*Exchange)) (Header, []byte, bool, error) {
 	t.Helper()
-	wire, err := EncodePacket(hdr, cfg.secret, body)
+	wire, err := MarshalPacket(hdr, cfg.secret, body)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -33,7 +33,7 @@ func runStep(t *testing.T, cfg *coreConfig, conn *connState, seq int, hdr Header
 	if replyWire == nil {
 		return Header{}, nil, closeConn, plan.err
 	}
-	rHdr, rBody, err := DecodePacket(replyWire, plan.exchange.ResponseSecret, MaxBodyLength)
+	rHdr, rBody, err := ParsePacket(replyWire, plan.exchange.ResponseSecret, MaxBodyLength)
 	if err != nil {
 		return Header{}, nil, closeConn, err
 	}
@@ -56,35 +56,35 @@ func TestSansIOASCIILoginEmptyAndPrefilledUser(t *testing.T) {
 			Action:  AuthenActionLogin,
 			Type:    AuthenTypeASCII,
 			Service: AuthenServiceLogin,
-		}).Encode()
+		}).MarshalBinary()
 		hdr := Header{Version: VersionByte(MajorVersion, MinorVersionDefault), Type: TypeAuthentication, SeqNo: 1, SessionID: 10}
 		rh, rb, closeConn, err := runStep(t, cfg, conn, 1, hdr, start, false, nil)
 		if err != nil || closeConn || rh.SeqNo != 2 {
 			t.Fatalf("step1: rh=%+v close=%v err=%v", rh, closeConn, err)
 		}
-		rep, _ := DecodeAuthenReply(rb)
+		rep, _ := ParseAuthenReply(rb)
 		if rep.Status != AuthenStatusGetUser {
 			t.Fatalf("step1 status=%d, want GetUser", rep.Status)
 		}
 
 		hdr.SeqNo = 3
-		c1, _ := (AuthenContinue{UserMsg: "alice"}).Encode()
+		c1, _ := (AuthenContinue{UserMsg: "alice"}).MarshalBinary()
 		rh, rb, closeConn, err = runStep(t, cfg, conn, 2, hdr, c1, false, nil)
 		if err != nil || closeConn || rh.SeqNo != 4 {
 			t.Fatalf("step2: rh=%+v close=%v err=%v", rh, closeConn, err)
 		}
-		rep, _ = DecodeAuthenReply(rb)
+		rep, _ = ParseAuthenReply(rb)
 		if rep.Status != AuthenStatusGetPass || rep.Flags&AuthenReplyFlagNoEcho == 0 {
 			t.Fatalf("step2 reply=%+v", rep)
 		}
 
 		hdr.SeqNo = 5
-		c2, _ := (AuthenContinue{UserMsg: "wonderland"}).Encode()
+		c2, _ := (AuthenContinue{UserMsg: "wonderland"}).MarshalBinary()
 		rh, rb, closeConn, err = runStep(t, cfg, conn, 3, hdr, c2, false, nil)
 		if err != nil || !closeConn || rh.SeqNo != 6 {
 			t.Fatalf("step3: rh=%+v close=%v err=%v", rh, closeConn, err)
 		}
-		rep, _ = DecodeAuthenReply(rb)
+		rep, _ = ParseAuthenReply(rb)
 		if rep.Status != AuthenStatusPass {
 			t.Fatalf("step3 status=%d, want Pass", rep.Status)
 		}
@@ -100,13 +100,13 @@ func TestSansIOASCIILoginEmptyAndPrefilledUser(t *testing.T) {
 			Type:    AuthenTypeASCII,
 			Service: AuthenServiceLogin,
 			User:    "alice",
-		}).Encode()
+		}).MarshalBinary()
 		hdr := Header{Version: VersionByte(MajorVersion, MinorVersionDefault), Type: TypeAuthentication, SeqNo: 1, Flags: FlagSingleConnect, SessionID: 11}
 		rh, rb, closeConn, err := runStep(t, cfg, conn, 1, hdr, start, false, nil)
 		if err != nil || closeConn || rh.Flags&FlagSingleConnect == 0 {
 			t.Fatalf("step1: rh=%+v close=%v err=%v", rh, closeConn, err)
 		}
-		rep, _ := DecodeAuthenReply(rb)
+		rep, _ := ParseAuthenReply(rb)
 		if rep.Status != AuthenStatusGetPass {
 			t.Fatalf("step1 status=%d, want GetPass", rep.Status)
 		}
@@ -114,12 +114,12 @@ func TestSansIOASCIILoginEmptyAndPrefilledUser(t *testing.T) {
 		// Omit FlagSingleConnect on CONTINUE — session still remembers singleConnect.
 		hdr.SeqNo = 3
 		hdr.Flags = 0
-		c1, _ := (AuthenContinue{UserMsg: "wrong"}).Encode()
+		c1, _ := (AuthenContinue{UserMsg: "wrong"}).MarshalBinary()
 		rh, rb, closeConn, err = runStep(t, cfg, conn, 2, hdr, c1, false, nil)
 		if err != nil || closeConn || rh.Flags&FlagSingleConnect == 0 {
 			t.Fatalf("step2: rh=%+v close=%v err=%v", rh, closeConn, err)
 		}
-		rep, _ = DecodeAuthenReply(rb)
+		rep, _ = ParseAuthenReply(rb)
 		if rep.Status != AuthenStatusFail {
 			t.Fatalf("step2 status=%d, want Fail", rep.Status)
 		}
@@ -130,13 +130,13 @@ func TestSansIOASCIILoginEmptyAndPrefilledUser(t *testing.T) {
 
 	t.Run("abort flag", func(t *testing.T) {
 		conn := newConnState()
-		start, _ := (AuthenStart{Action: AuthenActionLogin, Type: AuthenTypeASCII, Service: AuthenServiceLogin, User: "alice"}).Encode()
+		start, _ := (AuthenStart{Action: AuthenActionLogin, Type: AuthenTypeASCII, Service: AuthenServiceLogin, User: "alice"}).MarshalBinary()
 		hdr := Header{Version: VersionByte(MajorVersion, MinorVersionDefault), Type: TypeAuthentication, SeqNo: 1, SessionID: 12}
 		if _, _, _, err := runStep(t, cfg, conn, 1, hdr, start, false, nil); err != nil {
 			t.Fatal(err)
 		}
 		hdr.SeqNo = 3
-		c, _ := (AuthenContinue{Flags: AuthenContinueFlagAbort}).Encode()
+		c, _ := (AuthenContinue{Flags: AuthenContinueFlagAbort}).MarshalBinary()
 		plan := cfg.processPacket(2, netip.AddrPort{}, conn, hdr, nil, c, false)
 		wire, _, closeConn, err := cfg.commitPlan(conn, plan, plan.exchange.CloseConn)
 		if err != nil || !closeConn || len(wire) != 0 {
@@ -161,22 +161,22 @@ func TestSansIOEnablePAPCHAPAndUnsupported(t *testing.T) {
 
 	// Enable service.
 	conn := newConnState()
-	start, _ := (AuthenStart{Action: AuthenActionLogin, Type: AuthenTypeASCII, Service: AuthenServiceEnable, User: "alice"}).Encode()
+	start, _ := (AuthenStart{Action: AuthenActionLogin, Type: AuthenTypeASCII, Service: AuthenServiceEnable, User: "alice"}).MarshalBinary()
 	hdr := Header{Version: VersionByte(MajorVersion, MinorVersionDefault), Type: TypeAuthentication, SeqNo: 1, SessionID: 20}
 	_, rb, closeConn, err := runStep(t, cfg, conn, 1, hdr, start, false, nil)
 	if err != nil || closeConn {
 		t.Fatalf("enable start: close=%v err=%v", closeConn, err)
 	}
-	if rep, _ := DecodeAuthenReply(rb); rep.Status != AuthenStatusGetPass {
+	if rep, _ := ParseAuthenReply(rb); rep.Status != AuthenStatusGetPass {
 		t.Fatalf("enable status=%d", rep.Status)
 	}
 	hdr.SeqNo = 3
-	c, _ := (AuthenContinue{UserMsg: "enpw"}).Encode()
+	c, _ := (AuthenContinue{UserMsg: "enpw"}).MarshalBinary()
 	_, rb, closeConn, err = runStep(t, cfg, conn, 2, hdr, c, false, nil)
 	if err != nil || !closeConn {
 		t.Fatalf("enable cont: close=%v err=%v", closeConn, err)
 	}
-	if rep, _ := DecodeAuthenReply(rb); rep.Status != AuthenStatusPass {
+	if rep, _ := ParseAuthenReply(rb); rep.Status != AuthenStatusPass {
 		t.Fatalf("enable final status=%d", rep.Status)
 	}
 
@@ -186,13 +186,13 @@ func TestSansIOEnablePAPCHAPAndUnsupported(t *testing.T) {
 		want AuthenStatus
 	}{{"pw123", AuthenStatusPass}, {"bad", AuthenStatusFail}} {
 		conn = newConnState()
-		b, _ := (AuthenStart{Action: AuthenActionLogin, Type: AuthenTypePAP, Service: AuthenServiceLogin, User: "alice", Data: []byte(tc.pw)}).Encode()
+		b, _ := (AuthenStart{Action: AuthenActionLogin, Type: AuthenTypePAP, Service: AuthenServiceLogin, User: "alice", Data: []byte(tc.pw)}).MarshalBinary()
 		h := Header{Version: VersionByte(MajorVersion, MinorVersionOne), Type: TypeAuthentication, SeqNo: 1, SessionID: 21}
 		_, rb, _, err = runStep(t, cfg, conn, 1, h, b, false, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if rep, _ := DecodeAuthenReply(rb); rep.Status != tc.want {
+		if rep, _ := ParseAuthenReply(rb); rep.Status != tc.want {
 			t.Fatalf("PAP %q status=%d, want %d", tc.pw, rep.Status, tc.want)
 		}
 	}
@@ -203,31 +203,31 @@ func TestSansIOEnablePAPCHAPAndUnsupported(t *testing.T) {
 	digest := md5.Sum(append(append([]byte{pppID}, "pw123"...), challenge...))
 	chapData := append(append([]byte{pppID}, challenge...), digest[:]...)
 	conn = newConnState()
-	b, _ := (AuthenStart{Action: AuthenActionLogin, Type: AuthenTypeCHAP, Service: AuthenServiceLogin, User: "alice", Data: chapData}).Encode()
+	b, _ := (AuthenStart{Action: AuthenActionLogin, Type: AuthenTypeCHAP, Service: AuthenServiceLogin, User: "alice", Data: chapData}).MarshalBinary()
 	h := Header{Version: VersionByte(MajorVersion, MinorVersionOne), Type: TypeAuthentication, SeqNo: 1, SessionID: 22}
 	_, rb, _, err = runStep(t, cfg, conn, 1, h, b, false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rep, _ := DecodeAuthenReply(rb); rep.Status != AuthenStatusPass {
+	if rep, _ := ParseAuthenReply(rb); rep.Status != AuthenStatusPass {
 		t.Fatalf("CHAP valid status=%d", rep.Status)
 	}
-	shortB, _ := (AuthenStart{Action: AuthenActionLogin, Type: AuthenTypeCHAP, Service: AuthenServiceLogin, User: "alice", Data: []byte{1, 2}}).Encode()
+	shortB, _ := (AuthenStart{Action: AuthenActionLogin, Type: AuthenTypeCHAP, Service: AuthenServiceLogin, User: "alice", Data: []byte{1, 2}}).MarshalBinary()
 	_, rb, _, err = runStep(t, cfg, newConnState(), 1, h, shortB, false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rep, _ := DecodeAuthenReply(rb); rep.Status != AuthenStatusFail {
+	if rep, _ := ParseAuthenReply(rb); rep.Status != AuthenStatusFail {
 		t.Fatalf("CHAP short status=%d", rep.Status)
 	}
 
 	// Unsupported auth type.
-	arapB, _ := (AuthenStart{Action: AuthenActionLogin, Type: AuthenTypeARAP, Service: AuthenServiceLogin, User: "alice"}).Encode()
+	arapB, _ := (AuthenStart{Action: AuthenActionLogin, Type: AuthenTypeARAP, Service: AuthenServiceLogin, User: "alice"}).MarshalBinary()
 	_, rb, _, err = runStep(t, cfg, newConnState(), 1, h, arapB, false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rep, _ := DecodeAuthenReply(rb); rep.Status != AuthenStatusError {
+	if rep, _ := ParseAuthenReply(rb); rep.Status != AuthenStatusError {
 		t.Fatalf("ARAP status=%d, want Error", rep.Status)
 	}
 }
@@ -251,26 +251,26 @@ func TestSansIOAuthorAndAcct(t *testing.T) {
 		{"bob", AuthorStatusPassAdd, []string{"priv-lvl=7"}},
 		{"unknown", AuthorStatusFail, nil},
 	} {
-		b, _ := (AuthorRequest{User: tc.user, Args: []string{"service=shell"}}).Encode()
+		b, _ := (AuthorRequest{User: tc.user, Args: []string{"service=shell"}}).MarshalBinary()
 		h := Header{Version: VersionByte(MajorVersion, MinorVersionDefault), Type: TypeAuthorization, SeqNo: 1, SessionID: 30}
 		_, rb, _, err := runStep(t, cfg, newConnState(), 1, h, b, false, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		resp, _ := DecodeAuthorResponse(rb)
+		resp, _ := ParseAuthorResponse(rb)
 		if resp.Status != tc.wantStatus || !reflect.DeepEqual(resp.Args, tc.wantArgs) {
 			t.Fatalf("user %s: got %+v, want status=%d args=%v", tc.user, resp, tc.wantStatus, tc.wantArgs)
 		}
 	}
 
 	for _, flag := range []AcctFlags{AcctFlagStart, AcctFlagStop, AcctFlagWatchdog} {
-		b, _ := (AcctRequest{Flags: flag, User: "alice", Args: []string{"task_id=1"}}).Encode()
+		b, _ := (AcctRequest{Flags: flag, User: "alice", Args: []string{"task_id=1"}}).MarshalBinary()
 		h := Header{Version: VersionByte(MajorVersion, MinorVersionDefault), Type: TypeAccounting, SeqNo: 1, SessionID: 31}
 		_, rb, _, err := runStep(t, cfg, newConnState(), 1, h, b, false, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		resp, _ := DecodeAcctReply(rb)
+		resp, _ := ParseAcctReply(rb)
 		if resp.Status != AcctStatusSuccess {
 			t.Fatalf("acct flag %d: status=%d", flag, resp.Status)
 		}
@@ -280,7 +280,7 @@ func TestSansIOAuthorAndAcct(t *testing.T) {
 func TestSansIOSequenceAndUnencryptedPolicies(t *testing.T) {
 	t.Parallel()
 	cfg := &coreConfig{secret: "k", allowUnencrypted: false}
-	start, _ := (AuthenStart{Action: AuthenActionLogin, Type: AuthenTypeASCII, Service: AuthenServiceLogin, User: "alice"}).Encode()
+	start, _ := (AuthenStart{Action: AuthenActionLogin, Type: AuthenTypeASCII, Service: AuthenServiceLogin, User: "alice"}).MarshalBinary()
 
 	// Even seq_no rejected.
 	h := Header{Version: VersionByte(MajorVersion, MinorVersionDefault), Type: TypeAuthentication, SeqNo: 2, SessionID: 40}
@@ -307,7 +307,7 @@ func TestSansIOSequenceAndUnencryptedPolicies(t *testing.T) {
 	if !errors.Is(err, ErrUnencryptedDisallowed) || !closeConn || rh.Flags&FlagUnencrypted != 0 {
 		t.Fatalf("unenc TCP: rh=%+v close=%v err=%v", rh, closeConn, err)
 	}
-	if rep, _ := DecodeAuthenReply(rb); rep.Status != AuthenStatusError {
+	if rep, _ := ParseAuthenReply(rb); rep.Status != AuthenStatusError {
 		t.Fatalf("unenc TCP reply status=%d", rep.Status)
 	}
 
@@ -316,7 +316,7 @@ func TestSansIOSequenceAndUnencryptedPolicies(t *testing.T) {
 	if err != nil || closeConn || rh.Flags&FlagUnencrypted == 0 {
 		t.Fatalf("unenc TLS: rh=%+v close=%v err=%v", rh, closeConn, err)
 	}
-	if rep, _ := DecodeAuthenReply(rb); rep.Status != AuthenStatusGetPass {
+	if rep, _ := ParseAuthenReply(rb); rep.Status != AuthenStatusGetPass {
 		t.Fatalf("unenc TLS reply status=%d", rep.Status)
 	}
 
@@ -326,7 +326,7 @@ func TestSansIOSequenceAndUnencryptedPolicies(t *testing.T) {
 	if !errors.Is(err, ErrUnencryptedRequired) || !closeConn || rh.Flags&FlagUnencrypted == 0 {
 		t.Fatalf("obf TLS: rh=%+v close=%v err=%v", rh, closeConn, err)
 	}
-	if rep, _ := DecodeAuthenReply(rb); rep.Status != AuthenStatusError {
+	if rep, _ := ParseAuthenReply(rb); rep.Status != AuthenStatusError {
 		t.Fatalf("obf TLS reply status=%d", rep.Status)
 	}
 }
@@ -338,7 +338,7 @@ func TestSansIOHookPrecedenceAndCopyIsolation(t *testing.T) {
 		users:  map[string]userRecord{"alice": {Password: "p", AuthorArgs: []string{"a=1"}}},
 	}
 	conn := newConnState()
-	start, _ := (AuthenStart{Action: AuthenActionLogin, Type: AuthenTypeASCII, Service: AuthenServiceLogin, User: "alice"}).Encode()
+	start, _ := (AuthenStart{Action: AuthenActionLogin, Type: AuthenTypeASCII, Service: AuthenServiceLogin, User: "alice"}).MarshalBinary()
 	hdr := Header{Version: VersionByte(MajorVersion, MinorVersionDefault), Type: TypeAuthentication, SeqNo: 1, SessionID: 50}
 
 	// Hook short-circuits GetPass -> Pass: session is removed and closeConn becomes true.
@@ -350,7 +350,7 @@ func TestSansIOHookPrecedenceAndCopyIsolation(t *testing.T) {
 	if err != nil || !closeConn {
 		t.Fatalf("hook pass: close=%v err=%v", closeConn, err)
 	}
-	rep, _ := DecodeAuthenReply(rb)
+	rep, _ := ParseAuthenReply(rb)
 	if rep.Status != AuthenStatusPass || rep.ServerMsg != "hooked" || !bytesEqual(rep.Data, []byte{0x01, 0x02}) {
 		t.Fatalf("unexpected hook reply: %+v", rep)
 	}

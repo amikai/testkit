@@ -89,10 +89,10 @@ func TestServerDoTLifecycle(t *testing.T) {
 	}
 	defer conn.Close()
 
-	qWire, err := MarshalMessage(Message{
+	qWire, err := (Message{
 		Header:    Header{ID: 0xABCD, Opcode: OpcodeQuery, RecursionDesired: true},
 		Questions: []Question{{Name: "secure.example.com.", Type: TypeA, Class: ClassIN}},
-	})
+	}).MarshalBinary()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -134,10 +134,10 @@ func TestSynctestVirtualDelayAndCloseCancellation(t *testing.T) {
 		}
 		defer conn.Close()
 
-		qWire, _ := MarshalMessage(Message{
+		qWire, _ := (Message{
 			Header:    Header{ID: 1, Opcode: OpcodeQuery, RecursionDesired: true},
 			Questions: []Question{{Name: "clock.example.com.", Type: TypeA, Class: ClassIN}},
-		})
+		}).MarshalBinary()
 
 		start := time.Now()
 		if err := writeTCPFrame(conn, qWire); err != nil {
@@ -221,10 +221,10 @@ func TestConstructorsZoneMutationsAndWaitForQuery(t *testing.T) {
 		}
 
 		// 2. Concurrent ResetQueries wakes blocked WaitForQuery and still catches index 0 of new generation.
-		q1, _ := MarshalMessage(Message{
+		q1, _ := (Message{
 			Header:    Header{ID: 1, Opcode: OpcodeQuery},
 			Questions: []Question{{Name: "www.example.com.", Type: TypeA, Class: ClassIN}},
-		})
+		}).MarshalBinary()
 		if _, err := cliUDP.WriteTo(q1, srvUDP.LocalAddr()); err != nil {
 			t.Fatal(err)
 		}
@@ -244,10 +244,10 @@ func TestConstructorsZoneMutationsAndWaitForQuery(t *testing.T) {
 		srv.ResetQueries()
 		synctest.Wait()
 
-		q2, _ := MarshalMessage(Message{
+		q2, _ := (Message{
 			Header:    Header{ID: 0x2222, Opcode: OpcodeQuery},
 			Questions: []Question{{Name: "api.example.com.", Type: TypeA, Class: ClassIN}},
-		})
+		}).MarshalBinary()
 		if _, err := cliUDP.WriteTo(q2, srvUDP.LocalAddr()); err != nil {
 			t.Fatal(err)
 		}
@@ -314,10 +314,10 @@ func TestOnQueryPanicGoexitAndLifecycleGuards(t *testing.T) {
 		})
 		srv.Start()
 
-		qWire, _ := MarshalMessage(Message{
+		qWire, _ := (Message{
 			Header:    Header{ID: 0x33, Opcode: OpcodeQuery},
 			Questions: []Question{{Name: "svc.example.com.", Type: TypeA, Class: ClassIN}},
-		})
+		}).MarshalBinary()
 		for range 3 {
 			if _, err := cliUDP.WriteTo(qWire, srvUDP.LocalAddr()); err != nil {
 				t.Fatal(err)
@@ -577,10 +577,10 @@ func TestServerResolverModesTLSAndStandaloneHookGuards(t *testing.T) {
 			})
 			srv.Start()
 
-			qWire, _ := MarshalMessage(Message{
+			qWire, _ := (Message{
 				Header:    Header{ID: 0x44, Opcode: OpcodeQuery},
 				Questions: []Question{{Name: "standalone.test.", Type: TypeA, Class: ClassIN}},
-			})
+			}).MarshalBinary()
 			for range 3 {
 				if _, err := cliUDP.WriteTo(qWire, srvUDP.LocalAddr()); err != nil {
 					t.Fatal(err)
@@ -622,10 +622,10 @@ func TestUnencodableResponseIsReported(t *testing.T) {
 		srv.Start()
 		defer srv.Close()
 
-		qWire, err := MarshalMessage(Message{
+		qWire, err := (Message{
 			Header:    Header{ID: 0x44, Opcode: OpcodeQuery},
 			Questions: []Question{{Name: "a.test.", Type: TypeA, Class: ClassIN}},
-		})
+		}).MarshalBinary()
 		if err != nil {
 			t.Fatal(err)
 		}

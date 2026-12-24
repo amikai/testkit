@@ -79,8 +79,8 @@ func TestAbruptDisconnectAndCloseInterruptsDelayedPacketsNoLeak(t *testing.T) {
 	for i, payload := range [][]byte{
 		nil,
 		{0xc0, 0x01, 0x01},
-		claimedHdr.Encode()[:11],
-		append(claimedHdr.Encode(), []byte("short-body")...),
+		claimedHdr.Bytes()[:11],
+		append(claimedHdr.Bytes(), []byte("short-body")...),
 	} {
 		c, err := tcpLn.DialContext(t.Context(), "tcp", srv.Addr)
 		if err != nil {
@@ -104,7 +104,7 @@ func TestAbruptDisconnectAndCloseInterruptsDelayedPacketsNoLeak(t *testing.T) {
 		Service: AuthenServiceLogin,
 		User:    "alice",
 		Data:    []byte("pw"),
-	}).Encode()
+	}).MarshalBinary()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -115,7 +115,7 @@ func TestAbruptDisconnectAndCloseInterruptsDelayedPacketsNoLeak(t *testing.T) {
 		if err != nil {
 			t.Fatalf("delayed dial %d: %v", i, err)
 		}
-		w, err := EncodePacket(Header{
+		w, err := MarshalPacket(Header{
 			Version:   VersionByte(MajorVersion, MinorVersionOne),
 			Type:      TypeAuthentication,
 			SeqNo:     1,
@@ -181,7 +181,7 @@ func TestTACACSAllocationBombsBounded(t *testing.T) {
 				SessionID: 0x11223344,
 				Length:    tc.length,
 			}
-			wire := hdr.Encode()
+			wire := hdr.Bytes()
 			if _, _, err := ReadPacketFrame(bytes.NewReader(wire), tc.maxBody); !errors.Is(err, ErrTruncatedPacket) {
 				t.Fatalf("%s: ReadPacketFrame err = %v, want ErrTruncatedPacket", tc.name, err)
 			}
@@ -223,28 +223,28 @@ func TestTACACSAllocationBombsBounded(t *testing.T) {
 			{
 				name: "author_req_255_args",
 				fn: func() error {
-					_, err := DecodeAuthorRequest(authorReqBomb)
+					_, err := ParseAuthorRequest(authorReqBomb)
 					return err
 				},
 			},
 			{
 				name: "author_resp_65535_fields",
 				fn: func() error {
-					_, err := DecodeAuthorResponse(authorRespBomb)
+					_, err := ParseAuthorResponse(authorRespBomb)
 					return err
 				},
 			},
 			{
 				name: "acct_req_255_args",
 				fn: func() error {
-					_, err := DecodeAcctRequest(acctReqBomb)
+					_, err := ParseAcctRequest(acctReqBomb)
 					return err
 				},
 			},
 			{
 				name: "authen_reply_65535_fields",
 				fn: func() error {
-					_, err := DecodeAuthenReply(authenReplyBomb)
+					_, err := ParseAuthenReply(authenReplyBomb)
 					return err
 				},
 			},

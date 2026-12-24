@@ -20,13 +20,13 @@ func TestHeaderEncodeDecode(t *testing.T) {
 		SessionID: 0xdeadbeef,
 		Length:    42,
 	}
-	raw := want.Encode()
+	raw := want.Bytes()
 	if len(raw) != HeaderLength {
 		t.Fatalf("len(raw) = %d, want %d", len(raw), HeaderLength)
 	}
-	got, err := DecodeHeader(raw)
+	got, err := ParseHeader(raw)
 	if err != nil {
-		t.Fatalf("DecodeHeader failed: %v", err)
+		t.Fatalf("ParseHeader failed: %v", err)
 	}
 	if got != want {
 		t.Fatalf("got %+v, want %+v", got, want)
@@ -44,17 +44,17 @@ func TestHeaderEncodeDecode(t *testing.T) {
 		t.Fatalf("unexpected unknown PacketType string: %q", PacketType(0x99).String())
 	}
 
-	if _, err := DecodeHeader(raw[:HeaderLength-1]); !errors.Is(err, ErrTruncatedPacket) {
+	if _, err := ParseHeader(raw[:HeaderLength-1]); !errors.Is(err, ErrTruncatedPacket) {
 		t.Fatalf("short header err = %v, want ErrTruncatedPacket", err)
 	}
 	badVer := bytes.Clone(raw)
 	badVer[0] = VersionByte(0x0b, 0)
-	if _, err := DecodeHeader(badVer); !errors.Is(err, ErrBadVersion) {
+	if _, err := ParseHeader(badVer); !errors.Is(err, ErrBadVersion) {
 		t.Fatalf("bad version err = %v, want ErrBadVersion", err)
 	}
 	badType := bytes.Clone(raw)
 	badType[1] = 0x09
-	if _, err := DecodeHeader(badType); !errors.Is(err, ErrBadPacketType) {
+	if _, err := ParseHeader(badType); !errors.Is(err, ErrBadPacketType) {
 		t.Fatalf("bad type err = %v, want ErrBadPacketType", err)
 	}
 }
@@ -125,11 +125,11 @@ func TestBodyRoundtrips(t *testing.T) {
 			RemAddr:   "192.0.2.10",
 			Data:      []byte("s3cr3t"),
 		}
-		enc, err := in.Encode()
+		enc, err := in.MarshalBinary()
 		if err != nil {
 			t.Fatal(err)
 		}
-		out, err := DecodeAuthenStart(enc)
+		out, err := ParseAuthenStart(enc)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -137,10 +137,10 @@ func TestBodyRoundtrips(t *testing.T) {
 			t.Fatalf("got %+v, want %+v", out, in)
 		}
 		enc[0] = 0
-		if _, err := DecodeAuthenStart(enc[:4]); !errors.Is(err, ErrTruncatedPacket) {
+		if _, err := ParseAuthenStart(enc[:4]); !errors.Is(err, ErrTruncatedPacket) {
 			t.Fatalf("truncated err = %v", err)
 		}
-		if _, err := DecodeAuthenStart(append(enc, 0)); !errors.Is(err, ErrInvalidLength) {
+		if _, err := ParseAuthenStart(append(enc, 0)); !errors.Is(err, ErrInvalidLength) {
 			t.Fatalf("extra byte err = %v", err)
 		}
 	})
@@ -152,21 +152,21 @@ func TestBodyRoundtrips(t *testing.T) {
 			ServerMsg: "Password: ",
 			Data:      []byte{1, 2, 3},
 		}
-		enc, err := in.Encode()
+		enc, err := in.MarshalBinary()
 		if err != nil {
 			t.Fatal(err)
 		}
-		out, err := DecodeAuthenReply(enc)
+		out, err := ParseAuthenReply(enc)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if !reflect.DeepEqual(out, in) {
 			t.Fatalf("got %+v, want %+v", out, in)
 		}
-		if _, err := DecodeAuthenReply(enc[:5]); !errors.Is(err, ErrTruncatedPacket) {
+		if _, err := ParseAuthenReply(enc[:5]); !errors.Is(err, ErrTruncatedPacket) {
 			t.Fatalf("truncated err = %v", err)
 		}
-		if _, err := DecodeAuthenReply(append(enc, 0)); !errors.Is(err, ErrInvalidLength) {
+		if _, err := ParseAuthenReply(append(enc, 0)); !errors.Is(err, ErrInvalidLength) {
 			t.Fatalf("extra byte err = %v", err)
 		}
 	})
@@ -177,21 +177,21 @@ func TestBodyRoundtrips(t *testing.T) {
 			Data:    []byte("ctx"),
 			Flags:   AuthenContinueFlagAbort,
 		}
-		enc, err := in.Encode()
+		enc, err := in.MarshalBinary()
 		if err != nil {
 			t.Fatal(err)
 		}
-		out, err := DecodeAuthenContinue(enc)
+		out, err := ParseAuthenContinue(enc)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if !reflect.DeepEqual(out, in) {
 			t.Fatalf("got %+v, want %+v", out, in)
 		}
-		if _, err := DecodeAuthenContinue(enc[:4]); !errors.Is(err, ErrTruncatedPacket) {
+		if _, err := ParseAuthenContinue(enc[:4]); !errors.Is(err, ErrTruncatedPacket) {
 			t.Fatalf("truncated err = %v", err)
 		}
-		if _, err := DecodeAuthenContinue(append(enc, 0)); !errors.Is(err, ErrInvalidLength) {
+		if _, err := ParseAuthenContinue(append(enc, 0)); !errors.Is(err, ErrInvalidLength) {
 			t.Fatalf("extra byte err = %v", err)
 		}
 	})
@@ -207,24 +207,24 @@ func TestBodyRoundtrips(t *testing.T) {
 			RemAddr:       "198.51.100.1",
 			Args:          []string{"service=shell", "cmd=show"},
 		}
-		enc, err := in.Encode()
+		enc, err := in.MarshalBinary()
 		if err != nil {
 			t.Fatal(err)
 		}
-		out, err := DecodeAuthorRequest(enc)
+		out, err := ParseAuthorRequest(enc)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if !reflect.DeepEqual(out, in) {
 			t.Fatalf("got %+v, want %+v", out, in)
 		}
-		if _, err := DecodeAuthorRequest(enc[:7]); !errors.Is(err, ErrTruncatedPacket) {
+		if _, err := ParseAuthorRequest(enc[:7]); !errors.Is(err, ErrTruncatedPacket) {
 			t.Fatalf("truncated err = %v", err)
 		}
-		if _, err := DecodeAuthorRequest(enc[:9]); !errors.Is(err, ErrTruncatedPacket) {
+		if _, err := ParseAuthorRequest(enc[:9]); !errors.Is(err, ErrTruncatedPacket) {
 			t.Fatalf("truncated arg lens err = %v", err)
 		}
-		if _, err := DecodeAuthorRequest(append(enc, 0)); !errors.Is(err, ErrInvalidLength) {
+		if _, err := ParseAuthorRequest(append(enc, 0)); !errors.Is(err, ErrInvalidLength) {
 			t.Fatalf("extra byte err = %v", err)
 		}
 	})
@@ -236,21 +236,21 @@ func TestBodyRoundtrips(t *testing.T) {
 			Data:      []byte{0xaa},
 			Args:      []string{"service=shell", "priv-lvl=15"},
 		}
-		enc, err := in.Encode()
+		enc, err := in.MarshalBinary()
 		if err != nil {
 			t.Fatal(err)
 		}
-		out, err := DecodeAuthorResponse(enc)
+		out, err := ParseAuthorResponse(enc)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if !reflect.DeepEqual(out, in) {
 			t.Fatalf("got %+v, want %+v", out, in)
 		}
-		if _, err := DecodeAuthorResponse(enc[:5]); !errors.Is(err, ErrTruncatedPacket) {
+		if _, err := ParseAuthorResponse(enc[:5]); !errors.Is(err, ErrTruncatedPacket) {
 			t.Fatalf("truncated err = %v", err)
 		}
-		if _, err := DecodeAuthorResponse(append(enc, 0)); !errors.Is(err, ErrInvalidLength) {
+		if _, err := ParseAuthorResponse(append(enc, 0)); !errors.Is(err, ErrInvalidLength) {
 			t.Fatalf("extra byte err = %v", err)
 		}
 	})
@@ -267,21 +267,21 @@ func TestBodyRoundtrips(t *testing.T) {
 			RemAddr:       "203.0.113.5",
 			Args:          []string{"task_id=42", "service=shell"},
 		}
-		enc, err := in.Encode()
+		enc, err := in.MarshalBinary()
 		if err != nil {
 			t.Fatal(err)
 		}
-		out, err := DecodeAcctRequest(enc)
+		out, err := ParseAcctRequest(enc)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if !reflect.DeepEqual(out, in) {
 			t.Fatalf("got %+v, want %+v", out, in)
 		}
-		if _, err := DecodeAcctRequest(enc[:8]); !errors.Is(err, ErrTruncatedPacket) {
+		if _, err := ParseAcctRequest(enc[:8]); !errors.Is(err, ErrTruncatedPacket) {
 			t.Fatalf("truncated err = %v", err)
 		}
-		if _, err := DecodeAcctRequest(append(enc, 0)); !errors.Is(err, ErrInvalidLength) {
+		if _, err := ParseAcctRequest(append(enc, 0)); !errors.Is(err, ErrInvalidLength) {
 			t.Fatalf("extra byte err = %v", err)
 		}
 	})
@@ -292,21 +292,21 @@ func TestBodyRoundtrips(t *testing.T) {
 			Data:      []byte("d"),
 			Status:    AcctStatusSuccess,
 		}
-		enc, err := in.Encode()
+		enc, err := in.MarshalBinary()
 		if err != nil {
 			t.Fatal(err)
 		}
-		out, err := DecodeAcctReply(enc)
+		out, err := ParseAcctReply(enc)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if !reflect.DeepEqual(out, in) {
 			t.Fatalf("got %+v, want %+v", out, in)
 		}
-		if _, err := DecodeAcctReply(enc[:4]); !errors.Is(err, ErrTruncatedPacket) {
+		if _, err := ParseAcctReply(enc[:4]); !errors.Is(err, ErrTruncatedPacket) {
 			t.Fatalf("truncated err = %v", err)
 		}
-		if _, err := DecodeAcctReply(append(enc, 0)); !errors.Is(err, ErrInvalidLength) {
+		if _, err := ParseAcctReply(append(enc, 0)); !errors.Is(err, ErrInvalidLength) {
 			t.Fatalf("extra byte err = %v", err)
 		}
 	})
@@ -343,7 +343,7 @@ func TestReadPacketFrameLimitsAndErrors(t *testing.T) {
 		SessionID: 1,
 		Length:    100,
 	}
-	if _, _, err := ReadPacketFrame(bytes.NewReader(hdr.Encode()), 64); !errors.Is(err, ErrBodyTooLarge) {
+	if _, _, err := ReadPacketFrame(bytes.NewReader(hdr.Bytes()), 64); !errors.Is(err, ErrBodyTooLarge) {
 		t.Fatalf("oversized err = %v, want ErrBodyTooLarge", err)
 	}
 	// Clean EOF between packets.
@@ -351,36 +351,36 @@ func TestReadPacketFrameLimitsAndErrors(t *testing.T) {
 		t.Fatalf("empty EOF err = %v, want io.EOF", err)
 	}
 	// Truncated header.
-	if _, _, err := ReadPacketFrame(bytes.NewReader(hdr.Encode()[:5]), 64); !errors.Is(err, ErrTruncatedPacket) {
+	if _, _, err := ReadPacketFrame(bytes.NewReader(hdr.Bytes()[:5]), 64); !errors.Is(err, ErrTruncatedPacket) {
 		t.Fatalf("truncated header err = %v, want ErrTruncatedPacket", err)
 	}
 	// Truncated body.
-	partial := append(hdr.Encode(), []byte("abc")...)
+	partial := append(hdr.Bytes(), []byte("abc")...)
 	if _, _, err := ReadPacketFrame(bytes.NewReader(partial), 128); !errors.Is(err, ErrTruncatedPacket) {
 		t.Fatalf("truncated body err = %v, want ErrTruncatedPacket", err)
 	}
-	// EncodePacket / DecodePacket roundtrip.
-	wire, err := EncodePacket(hdr, "k", []byte("hello"))
+	// MarshalPacket / ParsePacket roundtrip.
+	wire, err := MarshalPacket(hdr, "k", []byte("hello"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	gotHdr, gotBody, err := DecodePacket(wire, "k", 64)
+	gotHdr, gotBody, err := ParsePacket(wire, "k", 64)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if gotHdr.Length != 5 || string(gotBody) != "hello" {
 		t.Fatalf("got hdr=%+v body=%q", gotHdr, gotBody)
 	}
-	if _, _, err := DecodePacket(wire[:len(wire)-1], "k", 64); !errors.Is(err, ErrTruncatedPacket) {
-		t.Fatalf("DecodePacket truncated err = %v", err)
+	if _, _, err := ParsePacket(wire[:len(wire)-1], "k", 64); !errors.Is(err, ErrTruncatedPacket) {
+		t.Fatalf("ParsePacket truncated err = %v", err)
 	}
-	if _, _, err := DecodePacket(wire, "k", 2); !errors.Is(err, ErrBodyTooLarge) {
-		t.Fatalf("DecodePacket maxBody err = %v", err)
+	if _, _, err := ParsePacket(wire, "k", 2); !errors.Is(err, ErrBodyTooLarge) {
+		t.Fatalf("ParsePacket maxBody err = %v", err)
 	}
 
 	// Multi-window (> 4 KiB) body ReadPacketFrame roundtrip and mid-window truncation.
 	largeBody := bytes.Repeat([]byte("tacacs-window-"), 700) // 9800 bytes (> 2 * 4096)
-	largeWire, err := EncodePacket(hdr, "k", largeBody)
+	largeWire, err := MarshalPacket(hdr, "k", largeBody)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -412,8 +412,8 @@ func FuzzDecodePacket(f *testing.F) {
 		Service: AuthenServiceLogin,
 		User:    "alice",
 		Data:    []byte("pw"),
-	}).Encode()
-	wire, _ := EncodePacket(hdr, "secret", body)
+	}).MarshalBinary()
+	wire, _ := MarshalPacket(hdr, "secret", body)
 	f.Add(wire)
 
 	repHdr := Header{
@@ -422,25 +422,25 @@ func FuzzDecodePacket(f *testing.F) {
 		SeqNo:     2,
 		SessionID: 42,
 	}
-	repBody, _ := (AuthenReply{Status: AuthenStatusGetPass, Flags: AuthenReplyFlagNoEcho, ServerMsg: "Password: "}).Encode()
-	repWire, _ := EncodePacket(repHdr, "secret", repBody)
+	repBody, _ := (AuthenReply{Status: AuthenStatusGetPass, Flags: AuthenReplyFlagNoEcho, ServerMsg: "Password: "}).MarshalBinary()
+	repWire, _ := MarshalPacket(repHdr, "secret", repBody)
 	f.Add(repWire)
 
 	authHdr := Header{Version: VersionByte(MajorVersion, MinorVersionDefault), Type: TypeAuthorization, SeqNo: 1, SessionID: 7}
-	authBody, _ := (AuthorRequest{User: "bob", Args: []string{"service=shell", "cmd=show"}}).Encode()
-	authWire, _ := EncodePacket(authHdr, "secret", authBody)
+	authBody, _ := (AuthorRequest{User: "bob", Args: []string{"service=shell", "cmd=show"}}).MarshalBinary()
+	authWire, _ := MarshalPacket(authHdr, "secret", authBody)
 	f.Add(authWire)
 
 	acctHdr := Header{Version: VersionByte(MajorVersion, MinorVersionDefault), Type: TypeAccounting, SeqNo: 1, SessionID: 9}
-	acctBody, _ := (AcctRequest{Flags: AcctFlagStart, User: "carol", Args: []string{"task_id=1"}}).Encode()
-	acctWire, _ := EncodePacket(acctHdr, "secret", acctBody)
+	acctBody, _ := (AcctRequest{Flags: AcctFlagStart, User: "carol", Args: []string{"task_id=1"}}).MarshalBinary()
+	acctWire, _ := MarshalPacket(acctHdr, "secret", acctBody)
 	f.Add(acctWire)
 
-	f.Add(hdr.Encode())
+	f.Add(hdr.Bytes())
 	f.Add([]byte{})
 
 	f.Fuzz(func(t *testing.T, data []byte) {
-		h, b, err := DecodePacket(data, "secret", 16384)
+		h, b, err := ParsePacket(data, "secret", 16384)
 		if err != nil {
 			return
 		}
@@ -448,12 +448,12 @@ func FuzzDecodePacket(f *testing.F) {
 		if inv := CryptBody(h, "secret", CryptBody(h, "secret", b)); !bytes.Equal(inv, b) {
 			t.Fatalf("CryptBody involution failed")
 		}
-		reWire, err := EncodePacket(h, "secret", b)
+		reWire, err := MarshalPacket(h, "secret", b)
 		if err != nil {
-			t.Fatalf("EncodePacket failed after DecodePacket: %v", err)
+			t.Fatalf("MarshalPacket failed after ParsePacket: %v", err)
 		}
 		if !bytes.Equal(reWire, data[:HeaderLength+int(h.Length)]) {
-			t.Fatalf("EncodePacket wire mismatch")
+			t.Fatalf("MarshalPacket wire mismatch")
 		}
 
 		checkBodyIdempotent := func(name string, reEnc []byte, encErr error) {
@@ -469,43 +469,43 @@ func FuzzDecodePacket(f *testing.F) {
 		case TypeAuthentication:
 			if h.SeqNo%2 == 1 {
 				if h.SeqNo == 1 {
-					if s, err := DecodeAuthenStart(b); err == nil {
-						enc, eerr := s.Encode()
+					if s, err := ParseAuthenStart(b); err == nil {
+						enc, eerr := s.MarshalBinary()
 						checkBodyIdempotent("AuthenStart", enc, eerr)
 					}
 				} else {
-					if c, err := DecodeAuthenContinue(b); err == nil {
-						enc, eerr := c.Encode()
+					if c, err := ParseAuthenContinue(b); err == nil {
+						enc, eerr := c.MarshalBinary()
 						checkBodyIdempotent("AuthenContinue", enc, eerr)
 					}
 				}
 			} else {
-				if r, err := DecodeAuthenReply(b); err == nil {
-					enc, eerr := r.Encode()
+				if r, err := ParseAuthenReply(b); err == nil {
+					enc, eerr := r.MarshalBinary()
 					checkBodyIdempotent("AuthenReply", enc, eerr)
 				}
 			}
 		case TypeAuthorization:
 			if h.SeqNo%2 == 1 {
-				if r, err := DecodeAuthorRequest(b); err == nil {
-					enc, eerr := r.Encode()
+				if r, err := ParseAuthorRequest(b); err == nil {
+					enc, eerr := r.MarshalBinary()
 					checkBodyIdempotent("AuthorRequest", enc, eerr)
 				}
 			} else {
-				if r, err := DecodeAuthorResponse(b); err == nil {
-					enc, eerr := r.Encode()
+				if r, err := ParseAuthorResponse(b); err == nil {
+					enc, eerr := r.MarshalBinary()
 					checkBodyIdempotent("AuthorResponse", enc, eerr)
 				}
 			}
 		case TypeAccounting:
 			if h.SeqNo%2 == 1 {
-				if r, err := DecodeAcctRequest(b); err == nil {
-					enc, eerr := r.Encode()
+				if r, err := ParseAcctRequest(b); err == nil {
+					enc, eerr := r.MarshalBinary()
 					checkBodyIdempotent("AcctRequest", enc, eerr)
 				}
 			} else {
-				if r, err := DecodeAcctReply(b); err == nil {
-					enc, eerr := r.Encode()
+				if r, err := ParseAcctReply(b); err == nil {
+					enc, eerr := r.MarshalBinary()
 					checkBodyIdempotent("AcctReply", enc, eerr)
 				}
 			}

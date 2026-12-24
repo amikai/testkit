@@ -16,13 +16,13 @@ import (
 
 func exchangeModbusFrame(t *testing.T, conn net.Conn, txID uint16, unitID uint8, fn FunctionCode, data []byte) Frame {
 	t.Helper()
-	wire, err := EncodeFrame(Frame{
+	wire, err := (Frame{
 		Header:   MBAPHeader{TransactionID: txID, UnitID: unitID},
 		Function: fn,
 		Data:     data,
-	})
+	}).MarshalBinary()
 	if err != nil {
-		t.Fatalf("EncodeFrame: %v", err)
+		t.Fatalf("MarshalBinary: %v", err)
 	}
 	if _, err := conn.Write(wire); err != nil {
 		t.Fatalf("conn.Write: %v", err)

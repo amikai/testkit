@@ -23,11 +23,11 @@ func Example() {
 	}
 	defer conn.Close()
 
-	reqWire, err := EncodeFrame(Frame{
+	reqWire, err := (Frame{
 		Header:   MBAPHeader{TransactionID: 1, UnitID: 1},
 		Function: FuncReadHoldingRegisters,
 		Data:     []byte{0x00, 0x64, 0x00, 0x02},
-	})
+	}).MarshalBinary()
 	if err != nil {
 		panic(err)
 	}
@@ -63,11 +63,11 @@ func ExampleServer_WaitForRequest() {
 	var payload [4]byte
 	binary.BigEndian.PutUint16(payload[0:2], 400)
 	binary.BigEndian.PutUint16(payload[2:4], 0xCAFE)
-	reqWire, _ := EncodeFrame(Frame{
+	reqWire, _ := (Frame{
 		Header:   MBAPHeader{TransactionID: 7, UnitID: 1},
 		Function: FuncWriteSingleRegister,
 		Data:     payload[:],
-	})
+	}).MarshalBinary()
 	_, _ = conn.Write(reqWire)
 	_, _, _ = ReadFrame(conn, MaxPDULength)
 
@@ -107,11 +107,11 @@ func ExampleNewUnstartedServer_mtls() {
 	}
 	defer conn.Close()
 
-	reqWire, _ := EncodeFrame(Frame{
+	reqWire, _ := (Frame{
 		Header:   MBAPHeader{TransactionID: 1, UnitID: 1},
 		Function: FuncWriteSingleRegister,
 		Data:     []byte{0x00, 0x00, 0x00, 0x01},
-	})
+	}).MarshalBinary()
 	_, _ = conn.Write(reqWire)
 	resp, _, err := ReadFrame(conn, MaxPDULength)
 	if err != nil {

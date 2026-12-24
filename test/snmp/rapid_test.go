@@ -249,9 +249,9 @@ func drawStandardValue(rt *rapid.T, label string) snmptest.Value {
 func (m *mibModelMachine) exchange(rt *rapid.T, req snmptest.Packet) snmptest.Packet {
 	m.nextReq++
 	req.RequestID = m.nextReq
-	wire, err := snmptest.MarshalPacket(req)
+	wire, err := req.MarshalBinary()
 	if err != nil {
-		rt.Fatalf("MarshalPacket(%+v): %v", req, err)
+		rt.Fatalf("MarshalBinary(%+v): %v", req, err)
 	}
 	if err := m.cliConn.SetDeadline(time.Now().Add(time.Second)); err != nil {
 		rt.Fatalf("SetDeadline: %v", err)
@@ -264,9 +264,9 @@ func (m *mibModelMachine) exchange(rt *rapid.T, req snmptest.Packet) snmptest.Pa
 	if err != nil {
 		rt.Fatalf("Read response for %v: %v", req.PDUType, err)
 	}
-	resp, err := snmptest.UnmarshalPacket(buf[:n])
+	resp, err := snmptest.ParsePacket(buf[:n])
 	if err != nil {
-		rt.Fatalf("UnmarshalPacket: %v", err)
+		rt.Fatalf("ParsePacket: %v", err)
 	}
 	if resp.Version != req.Version || resp.Community != req.Community || resp.PDUType != snmptest.PDUGetResponse || resp.RequestID != req.RequestID {
 		rt.Fatalf("response envelope mismatch: got %+v, req %+v", resp, req)
@@ -277,9 +277,9 @@ func (m *mibModelMachine) exchange(rt *rapid.T, req snmptest.Packet) snmptest.Pa
 func (m *mibModelMachine) expectDropped(rt *rapid.T, req snmptest.Packet) {
 	m.nextReq++
 	req.RequestID = m.nextReq
-	wire, err := snmptest.MarshalPacket(req)
+	wire, err := req.MarshalBinary()
 	if err != nil {
-		rt.Fatalf("MarshalPacket(%+v): %v", req, err)
+		rt.Fatalf("MarshalBinary(%+v): %v", req, err)
 	}
 	if _, err := m.cliConn.Write(wire); err != nil {
 		rt.Fatalf("Write: %v", err)
@@ -884,9 +884,9 @@ func extractPlainScopedPDU(rt *rapid.T, pkt snmptest.Packet) []byte {
 		ContextEngineID: pkt.V3.ContextEngineID,
 		ContextName:     pkt.V3.ContextName,
 	}
-	raw, err := snmptest.MarshalPacket(plain)
+	raw, err := plain.MarshalBinary()
 	if err != nil {
-		rt.Fatalf("MarshalPacket plain v3: %v", err)
+		rt.Fatalf("MarshalBinary plain v3: %v", err)
 	}
 	pos := 1
 	if raw[pos]&0x80 != 0 {
@@ -1081,7 +1081,7 @@ func decodeBERInt32Test(b []byte) int32 {
 }
 
 func verifyAndDecodeRawV3Reply(rt *rapid.T, raw []byte, user *snmptest.V3User) snmptest.Packet {
-	plain, err := snmptest.UnmarshalPacket(raw)
+	plain, err := snmptest.ParsePacket(raw)
 	if err == nil {
 		if plain.V3.Flags&v3BitAuth != 0 {
 			if user == nil || user.AuthProtocol == snmptest.AuthNone {
@@ -1092,7 +1092,7 @@ func verifyAndDecodeRawV3Reply(rt *rapid.T, raw []byte, user *snmptest.V3User) s
 		return plain
 	}
 	if !errors.Is(err, snmptest.ErrEncryptedPDU) {
-		rt.Fatalf("UnmarshalPacket v3 reply failed: %v", err)
+		rt.Fatalf("ParsePacket v3 reply failed: %v", err)
 	}
 	if user == nil || user.PrivProtocol == snmptest.PrivNone {
 		rt.Fatalf("encrypted reply received for non-priv user: %v", user)
@@ -1156,9 +1156,9 @@ func verifyAndDecodeRawV3Reply(rt *rapid.T, raw []byte, user *snmptest.V3User) s
 		userName:  string(uNameB),
 		scopedPDU: decrypted,
 	})
-	decoded, derr := snmptest.UnmarshalPacket(plainWire)
+	decoded, derr := snmptest.ParsePacket(plainWire)
 	if derr != nil {
-		rt.Fatalf("UnmarshalPacket decrypted ScopedPDU failed: %v", derr)
+		rt.Fatalf("ParsePacket decrypted ScopedPDU failed: %v", derr)
 	}
 	decoded.V3.MaxSize = decodeBERInt32Test(maxSzB)
 	decoded.V3.Flags = flagsB[0]
@@ -1691,9 +1691,9 @@ func TestRapidGosnmpInterop(t *testing.T) {
 				VarBinds:  vbs,
 			}
 
-			wire, err := snmptest.MarshalPacket(pkt)
+			wire, err := pkt.MarshalBinary()
 			if err != nil {
-				rt.Fatalf("snmptest.MarshalPacket: %v", err)
+				rt.Fatalf("snmptest.MarshalBinary: %v", err)
 			}
 			codec := &gosnmp.GoSNMP{Version: gosnmp.Version2c, Community: comm}
 			gpkt, err := codec.SnmpDecodePacket(wire)
@@ -1719,9 +1719,9 @@ func TestRapidGosnmpInterop(t *testing.T) {
 			if err != nil {
 				rt.Fatalf("gosnmp.SnmpEncodePacket: %v", err)
 			}
-			spkt, err := snmptest.UnmarshalPacket(gwire)
+			spkt, err := snmptest.ParsePacket(gwire)
 			if err != nil {
-				rt.Fatalf("snmptest.UnmarshalPacket(gosnmp wire): %v", err)
+				rt.Fatalf("snmptest.ParsePacket(gosnmp wire): %v", err)
 			}
 			if spkt.Version != snmptest.Version2c || spkt.Community != comm || spkt.PDUType != snmptest.PDUGetResponse {
 				rt.Fatalf("snmptest decoded gosnmp header mismatch: %+v", spkt)

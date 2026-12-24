@@ -30,13 +30,13 @@ func TestSynctestAgentDelayAndCloseCancelsDelay(t *testing.T) {
 		agent.Start()
 		defer agent.Close()
 
-		wire, err := MarshalPacket(Packet{
+		wire, err := (Packet{
 			Version:   Version2c,
 			Community: "public",
 			PDUType:   PDUGetRequest,
 			RequestID: 1,
 			VarBinds:  []VarBind{{OID: MustParseOID("1.3.6.1.2.1.1.1.0"), Value: Null()}},
-		})
+		}).MarshalBinary()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -54,19 +54,19 @@ func TestSynctestAgentDelayAndCloseCancelsDelay(t *testing.T) {
 		if elapsed != 8*time.Second {
 			t.Fatalf("delayed reply elapsed = %v, want 8s", elapsed)
 		}
-		resp, err := UnmarshalPacket(buf[:n])
+		resp, err := ParsePacket(buf[:n])
 		if err != nil || resp.VarBinds[0].Value.String() != "virtual-clock" {
 			t.Fatalf("unexpected delayed response: (%+v, %v)", resp, err)
 		}
 
 		// Second request sleeps for 1h; Close must cancel it immediately at virtual time +0.
-		wire2, _ := MarshalPacket(Packet{
+		wire2, _ := (Packet{
 			Version:   Version2c,
 			Community: "public",
 			PDUType:   PDUGetRequest,
 			RequestID: 2,
 			VarBinds:  []VarBind{{OID: MustParseOID("1.3.6.1.2.1.1.1.0"), Value: Null()}},
-		})
+		}).MarshalBinary()
 		if _, err := cliConn.Write(wire2); err != nil {
 			t.Fatal(err)
 		}
@@ -235,7 +235,7 @@ func TestSynctestTrapReceiverInformDelayAndWaitFor(t *testing.T) {
 		recv.Start()
 		defer recv.Close()
 
-		informWire, err := MarshalPacket(Packet{
+		informWire, err := (Packet{
 			Version:   Version2c,
 			Community: "public",
 			PDUType:   PDUInformRequest,
@@ -244,7 +244,7 @@ func TestSynctestTrapReceiverInformDelayAndWaitFor(t *testing.T) {
 				{OID: oidSysUpTime, Value: TimeTicks(100)},
 				{OID: oidSnmpTrap, Value: ObjectID("1.3.6.1.6.3.1.1.5.1")},
 			},
-		})
+		}).MarshalBinary()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -261,7 +261,7 @@ func TestSynctestTrapReceiverInformDelayAndWaitFor(t *testing.T) {
 		if d := time.Since(start); d != 5*time.Second {
 			t.Fatalf("Inform ACK delay = %v, want 5s", d)
 		}
-		ack, err := UnmarshalPacket(buf[:n])
+		ack, err := ParsePacket(buf[:n])
 		if err != nil || ack.PDUType != PDUGetResponse || ack.RequestID != 77 {
 			t.Fatalf("Inform ACK = (%+v, %v)", ack, err)
 		}
@@ -308,13 +308,13 @@ func TestSynctestWireFaultRetryAndMTU(t *testing.T) {
 		agent.Start()
 		defer agent.Close()
 
-		getWire, err := MarshalPacket(Packet{
+		getWire, err := (Packet{
 			Version:   Version2c,
 			Community: "public",
 			PDUType:   PDUGetRequest,
 			RequestID: 1,
 			VarBinds:  []VarBind{{OID: MustParseOID("1.3.6.1.2.1.1.5.0"), Value: Null()}},
-		})
+		}).MarshalBinary()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -342,7 +342,7 @@ func TestSynctestWireFaultRetryAndMTU(t *testing.T) {
 		if elapsed := time.Since(start); elapsed != attemptTimeout+30*time.Millisecond {
 			t.Fatalf("retry GET elapsed = %v, want %v", elapsed, attemptTimeout+30*time.Millisecond)
 		}
-		resp, err := UnmarshalPacket(buf[:n])
+		resp, err := ParsePacket(buf[:n])
 		if err != nil || resp.VarBinds[0].Value.String() != "before" {
 			t.Fatalf("retry GET response = (%+v, %v)", resp, err)
 		}
@@ -351,13 +351,13 @@ func TestSynctestWireFaultRetryAndMTU(t *testing.T) {
 			TruncateAt: 12,
 			Direction:  wiretest.DirInbound,
 		})
-		setWire, err := MarshalPacket(Packet{
+		setWire, err := (Packet{
 			Version:   Version2c,
 			Community: "private",
 			PDUType:   PDUSetRequest,
 			RequestID: 2,
 			VarBinds:  []VarBind{{OID: MustParseOID("1.3.6.1.2.1.1.5.0"), Value: OctetString("mutated")}},
-		})
+		}).MarshalBinary()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -378,7 +378,7 @@ func TestSynctestWireFaultRetryAndMTU(t *testing.T) {
 		if err != nil {
 			t.Fatalf("post-MTU GET read: %v", err)
 		}
-		resp, err = UnmarshalPacket(buf[:n])
+		resp, err = ParsePacket(buf[:n])
 		if err != nil || resp.VarBinds[0].Value.String() != "before" {
 			t.Fatalf("post-MTU GET response = (%+v, %v), want value %q", resp, err, "before")
 		}
@@ -401,13 +401,13 @@ func TestSynctestCloseCancelsDelayedUnencodableReply(t *testing.T) {
 			})
 			agent.Start()
 
-			reqWire, err := MarshalPacket(Packet{
+			reqWire, err := (Packet{
 				Version:   Version2c,
 				Community: "public",
 				PDUType:   PDUGetRequest,
 				RequestID: 11,
 				VarBinds:  []VarBind{{OID: MustParseOID("1.3.6.1.2.1.1.1.0"), Value: Null()}},
-			})
+			}).MarshalBinary()
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -435,7 +435,7 @@ func TestSynctestCloseCancelsDelayedUnencodableReply(t *testing.T) {
 			})
 			recv.Start()
 
-			informWire, err := MarshalPacket(Packet{
+			informWire, err := (Packet{
 				Version:   Version2c,
 				Community: "public",
 				PDUType:   PDUInformRequest,
@@ -444,7 +444,7 @@ func TestSynctestCloseCancelsDelayedUnencodableReply(t *testing.T) {
 					{OID: oidSysUpTime, Value: TimeTicks(1)},
 					{OID: oidSnmpTrap, Value: ObjectID("1.3.6.1.6.3.1.1.5.1")},
 				},
-			})
+			}).MarshalBinary()
 			if err != nil {
 				t.Fatal(err)
 			}

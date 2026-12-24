@@ -116,7 +116,7 @@ func encodeDeterministicV3(pkt snmptest.Packet, user *snmptest.V3User, saltUint 
 	if !auth && !priv {
 		pkt.V3.AuthParams = nil
 		pkt.V3.PrivParams = nil
-		return snmptest.MarshalPacket(pkt)
+		return pkt.MarshalBinary()
 	}
 	if user == nil || len(pkt.V3.EngineID) == 0 {
 		return nil, errors.New("authenticated v3 requires user and engineID")
@@ -132,7 +132,7 @@ func encodeDeterministicV3(pkt snmptest.Packet, user *snmptest.V3User, saltUint 
 	if !priv {
 		pkt.V3.PrivParams = nil
 		var err error
-		raw, err = snmptest.MarshalPacket(pkt)
+		raw, err = pkt.MarshalBinary()
 		if err != nil {
 			return nil, err
 		}
@@ -143,7 +143,7 @@ func encodeDeterministicV3(pkt snmptest.Packet, user *snmptest.V3User, saltUint 
 
 		plainClone := pkt.Clone()
 		plainClone.V3.Flags &^= dstV3FlagPriv
-		plainWire, err := snmptest.MarshalPacket(plainClone)
+		plainWire, err := plainClone.MarshalBinary()
 		if err != nil {
 			return nil, err
 		}
@@ -176,7 +176,7 @@ func encodeDeterministicV3(pkt snmptest.Packet, user *snmptest.V3User, saltUint 
 }
 
 func decodeAndVerifyV3(raw []byte, user *snmptest.V3User) (snmptest.Packet, error) {
-	pkt, err := snmptest.UnmarshalPacket(raw)
+	pkt, err := snmptest.ParsePacket(raw)
 	if err == nil {
 		if pkt.Version != snmptest.Version3 || pkt.V3 == nil {
 			return snmptest.Packet{}, errors.New("not an SNMPv3 packet")
@@ -215,7 +215,7 @@ func decodeAndVerifyV3(raw []byte, user *snmptest.V3User) (snmptest.Packet, erro
 		return snmptest.Packet{}, err
 	}
 	rebuilt := appendBERTLV(0x30, append(bytes.Clone(prefix), scopedPlain...))
-	decoded, err := snmptest.UnmarshalPacket(rebuilt)
+	decoded, err := snmptest.ParsePacket(rebuilt)
 	if err != nil {
 		return snmptest.Packet{}, err
 	}

@@ -79,10 +79,10 @@ func TestAgentCoreStatefulRandomWalk(t *testing.T) {
 
 			case 4: // V2c GET
 				idx := rng.IntN(len(oids))
-				raw, err := MarshalPacket(Packet{
+				raw, err := (Packet{
 					Version: Version2c, Community: "public", PDUType: PDUGetRequest, RequestID: int32(stepIdx + 1),
 					VarBinds: []VarBind{{OID: oids[idx], Value: Null()}},
-				})
+				}).MarshalBinary()
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -90,7 +90,7 @@ func TestAgentCoreStatefulRandomWalk(t *testing.T) {
 				if !res.send || res.encodeErr != nil {
 					t.Fatalf("seed=%d step=%d V2c GET failed: %+v", seed, stepIdx, res)
 				}
-				resp, err := UnmarshalPacket(res.wire)
+				resp, err := ParsePacket(res.wire)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -105,10 +105,10 @@ func TestAgentCoreStatefulRandomWalk(t *testing.T) {
 			case 5: // V2c SET
 				idx := rng.IntN(len(oids))
 				newVal := int32(rng.IntN(100))
-				raw, err := MarshalPacket(Packet{
+				raw, err := (Packet{
 					Version: Version2c, Community: "private", PDUType: PDUSetRequest, RequestID: int32(stepIdx + 1),
 					VarBinds: []VarBind{{OID: oids[idx], Value: Integer(newVal)}},
-				})
+				}).MarshalBinary()
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -116,7 +116,7 @@ func TestAgentCoreStatefulRandomWalk(t *testing.T) {
 				if !res.send || res.encodeErr != nil {
 					t.Fatalf("seed=%d step=%d V2c SET failed: %+v", seed, stepIdx, res)
 				}
-				resp, err := UnmarshalPacket(res.wire)
+				resp, err := ParsePacket(res.wire)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -228,10 +228,10 @@ func TestAgentCoreMetamorphicDeterminismAndReadIdempotency(t *testing.T) {
 	}
 
 	// Metamorphic property 2: repeated V2c GET is idempotent and does not mutate MIB.
-	v2Req, err := MarshalPacket(Packet{
+	v2Req, err := (Packet{
 		Version: Version2c, Community: "public", PDUType: PDUGetRequest, RequestID: 56,
 		VarBinds: []VarBind{{OID: oid, Value: Null()}},
-	})
+	}).MarshalBinary()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -264,10 +264,10 @@ func TestAgentCoreGoldenWireVectors(t *testing.T) {
 	core.mib.set(oid, OctetString("golden-sys"), false)
 	core.setUser(user)
 
-	v2Req, err := MarshalPacket(Packet{
+	v2Req, err := (Packet{
 		Version: Version2c, Community: "public", PDUType: PDUGetRequest, RequestID: 1,
 		VarBinds: []VarBind{{OID: oid, Value: Null()}},
-	})
+	}).MarshalBinary()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -319,10 +319,10 @@ func TestAgentCoreStepAllocBounds(t *testing.T) {
 	core.startTime = t0
 	core.mib.set(oid, OctetString("bench-router"), false)
 
-	v2Req, err := MarshalPacket(Packet{
+	v2Req, err := (Packet{
 		Version: Version2c, Community: "public", PDUType: PDUGetRequest, RequestID: 1,
 		VarBinds: []VarBind{{OID: oid, Value: Null()}},
-	})
+	}).MarshalBinary()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -357,10 +357,10 @@ func BenchmarkAgentCoreStepV2c(b *testing.B) {
 	core := newAgentCore(newUSMProcessorWithSeed(1))
 	core.startTime = t0
 	core.mib.set(oid, OctetString("bench-router"), false)
-	v2Req, _ := MarshalPacket(Packet{
+	v2Req, _ := (Packet{
 		Version: Version2c, Community: "public", PDUType: PDUGetRequest, RequestID: 1,
 		VarBinds: []VarBind{{OID: oid, Value: Null()}},
-	})
+	}).MarshalBinary()
 
 	b.ReportAllocs()
 	b.ResetTimer()

@@ -173,7 +173,7 @@ const (
 	v3DefaultMaxSize int32 = 65507
 )
 
-// ErrEncryptedPDU is returned by [UnmarshalPacket] when an SNMPv3 message
+// ErrEncryptedPDU is returned by [ParsePacket] when an SNMPv3 message
 // carries an encrypted ScopedPDU that requires USM decryption.
 var ErrEncryptedPDU = errors.New("snmptest: SNMPv3 PDU is encrypted")
 
@@ -266,8 +266,9 @@ func (p Packet) Clone() Packet {
 	return out
 }
 
-// MarshalPacket encodes an SNMPv1, SNMPv2c, or plaintext SNMPv3 packet into ASN.1 BER.
-func MarshalPacket(p Packet) ([]byte, error) {
+// MarshalBinary encodes an SNMPv1, SNMPv2c, or plaintext SNMPv3 packet into
+// ASN.1 BER. It implements [encoding.BinaryMarshaler].
+func (p Packet) MarshalBinary() ([]byte, error) {
 	switch p.Version {
 	case Version1, Version2c:
 		pduBytes, err := marshalPDU(p)
@@ -295,8 +296,8 @@ func MarshalPacket(p Packet) ([]byte, error) {
 	}
 }
 
-// UnmarshalPacket decodes an ASN.1 BER SNMPv1, SNMPv2c, or plaintext SNMPv3 packet.
-func UnmarshalPacket(b []byte) (Packet, error) {
+// ParsePacket decodes an ASN.1 BER SNMPv1, SNMPv2c, or plaintext SNMPv3 packet.
+func ParsePacket(b []byte) (Packet, error) {
 	r := newBERReader(b)
 	seq, _, err := r.readSequence()
 	if err != nil {

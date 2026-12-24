@@ -107,7 +107,7 @@ func parseAgentDatagram(raw []byte) (agentParsedDatagram, error) {
 	}
 	switch ver {
 	case Version1, Version2c:
-		req, err := UnmarshalPacket(raw)
+		req, err := ParsePacket(raw)
 		if err != nil {
 			return agentParsedDatagram{}, fmt.Errorf("%w (len=%d)", err, len(raw))
 		}
@@ -364,7 +364,7 @@ func encodeAgentExchange(usm *usmProcessor, ex *Exchange, respUser *V3User) ([]b
 	if ex.Response.Version == Version3 {
 		return usm.encodeV3Message(ex.Response, respUser)
 	}
-	return MarshalPacket(ex.Response)
+	return ex.Response.MarshalBinary()
 }
 
 type agentStepResult struct {

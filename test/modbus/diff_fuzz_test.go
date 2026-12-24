@@ -72,7 +72,7 @@ func (c *modbusFuzzCursor) asciiStr(minLen, maxLen int) string {
 
 // refDecodeModbusFrame implements an independent clean-room Modbus TCP MBAP +
 // PDU decoder per Modbus Messaging on TCP/IP Implementation Guide V1.0b §3.1
-// to cross-check modbustest.ParseFrame, DecodeMBAPHeader, and ReadFrame.
+// to cross-check modbustest.ParseFrame, ParseMBAPHeader, and ReadFrame.
 func refDecodeModbusFrame(wire []byte) (modbustest.Frame, error) {
 	if len(wire) < 7 {
 		return modbustest.Frame{}, modbustest.ErrTruncatedFrame
@@ -199,12 +199,12 @@ func checkRawWireAndCodecDifferential(t *testing.T, data []byte) {
 		if gotFrame.Header != refFrame.Header || gotFrame.Function != refFrame.Function || !bytes.Equal(gotFrame.Data, refFrame.Data) {
 			t.Fatalf("ParseFrame vs ref output mismatch:\ngot=%+v\nref=%+v", gotFrame, refFrame)
 		}
-		reWire, err := modbustest.EncodeFrame(gotFrame)
+		reWire, err := gotFrame.MarshalBinary()
 		if err != nil {
-			t.Fatalf("EncodeFrame failed on parsed frame: %v", err)
+			t.Fatalf("MarshalBinary failed on parsed frame: %v", err)
 		}
 		if !bytes.Equal(reWire, data) {
-			t.Fatalf("EncodeFrame round-trip diverged:\ngot =%x\nwant=%x", reWire, data)
+			t.Fatalf("MarshalBinary round-trip diverged:\ngot =%x\nwant=%x", reWire, data)
 		}
 
 		// Cross-check segmented ReadFrame across arbitrary chunk boundary.
@@ -495,7 +495,7 @@ func runGridXBidirectionalRoundtrip(t *testing.T, cur *modbusFuzzCursor) {
 		if i > 0 && r.Seq <= reqs[i-1].Seq {
 			t.Fatalf("non-monotonic Seq at %d: %d <= %d", i, r.Seq, reqs[i-1].Seq)
 		}
-		reWire, err := modbustest.EncodeFrame(r.Request)
+		reWire, err := r.Request.MarshalBinary()
 		if err != nil || !bytes.Equal(reWire, r.Raw) {
 			t.Fatalf("request[%d] canonical re-encode diverged from grid-x raw wire:\ngot =%x\nwant=%x (err=%v)",
 				i, reWire, r.Raw, err)
@@ -590,21 +590,21 @@ func TestDiffModbusAllFunctionsAndWordOrders(t *testing.T) {
 }
 
 func FuzzDiffModbusWireAndGridX(f *testing.F) {
-	readHoldWire, _ := modbustest.EncodeFrame(modbustest.Frame{
+	readHoldWire, _ := (modbustest.Frame{
 		Header:   modbustest.MBAPHeader{TransactionID: 1, UnitID: 1},
 		Function: modbustest.FuncReadHoldingRegisters,
 		Data:     []byte{0x00, 0x64, 0x00, 0x03},
-	})
-	devIDWire, _ := modbustest.EncodeFrame(modbustest.Frame{
+	}).MarshalBinary()
+	devIDWire, _ := (modbustest.Frame{
 		Header:   modbustest.MBAPHeader{TransactionID: 42, UnitID: 2},
 		Function: modbustest.FuncEncapsulatedInterface,
 		Data:     []byte{modbustest.MEIReadDeviceID, modbustest.ReadDevIDExtended, 0x80},
-	})
-	excWire, _ := modbustest.EncodeFrame(modbustest.Frame{
+	}).MarshalBinary()
+	excWire, _ := (modbustest.Frame{
 		Header:   modbustest.MBAPHeader{TransactionID: 9, UnitID: 3},
 		Function: modbustest.FuncReadCoils | modbustest.ExceptionBit,
 		Data:     []byte{byte(modbustest.ExceptionGatewayTargetDeviceFailedToRespond)},
-	})
+	}).MarshalBinary()
 
 	f.Add(readHoldWire)
 	f.Add(devIDWire)

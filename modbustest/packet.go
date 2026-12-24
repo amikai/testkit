@@ -178,9 +178,9 @@ type MBAPHeader struct {
 	UnitID        uint8
 }
 
-// Encode serializes h into its 7-byte big-endian wire representation.
-func (h MBAPHeader) Encode() [MBAPHeaderLength]byte {
-	var b [MBAPHeaderLength]byte
+// Bytes serializes h into its 7-byte big-endian wire representation.
+func (h MBAPHeader) Bytes() []byte {
+	b := make([]byte, MBAPHeaderLength)
 	binary.BigEndian.PutUint16(b[0:2], h.TransactionID)
 	binary.BigEndian.PutUint16(b[2:4], h.ProtocolID)
 	binary.BigEndian.PutUint16(b[4:6], h.Length)
@@ -188,9 +188,9 @@ func (h MBAPHeader) Encode() [MBAPHeaderLength]byte {
 	return b
 }
 
-// DecodeMBAPHeader parses a 7-byte big-endian MBAP header and validates that
+// ParseMBAPHeader parses a 7-byte big-endian MBAP header and validates that
 // ProtocolID is 0x0000 and Length is at least 2 (UnitID + FunctionCode).
-func DecodeMBAPHeader(b []byte) (MBAPHeader, error) {
+func ParseMBAPHeader(b []byte) (MBAPHeader, error) {
 	if len(b) < MBAPHeaderLength {
 		return MBAPHeader{}, ErrTruncatedFrame
 	}
@@ -237,10 +237,11 @@ func (f Frame) Exception() ExceptionCode {
 	return ExceptionCode(f.Data[0])
 }
 
-// EncodeFrame serializes f into a Modbus TCP wire frame, setting the wire MBAP
+// MarshalBinary serializes f into a Modbus TCP wire frame, setting the wire MBAP
 // Length field to 2 + len(f.Data). It rejects frames whose ProtocolID is
-// non-zero or whose PDU would overflow uint16 MBAP framing.
-func EncodeFrame(f Frame) ([]byte, error) {
+// non-zero or whose PDU would overflow uint16 MBAP framing. It implements
+// [encoding.BinaryMarshaler].
+func (f Frame) MarshalBinary() ([]byte, error) {
 	if f.Header.ProtocolID != ProtocolIDModbus {
 		return nil, fmt.Errorf("%w: 0x%04X", ErrInvalidProtocolID, f.Header.ProtocolID)
 	}
@@ -248,17 +249,11 @@ func EncodeFrame(f Frame) ([]byte, error) {
 		return nil, fmt.Errorf("%w: data length %d", ErrFrameTooLarge, len(f.Data))
 	}
 	f.Header.Length = uint16(2 + len(f.Data))
-	hdrBytes := f.Header.Encode()
 	out := make([]byte, MBAPHeaderLength+1+len(f.Data))
-	copy(out[:MBAPHeaderLength], hdrBytes[:])
+	copy(out[:MBAPHeaderLength], f.Header.Bytes())
 	out[MBAPHeaderLength] = byte(f.Function)
 	copy(out[MBAPHeaderLength+1:], f.Data)
 	return out, nil
-}
-
-// MarshalBinary implements [encoding.BinaryMarshaler].
-func (f Frame) MarshalBinary() ([]byte, error) {
-	return EncodeFrame(f)
 }
 
 // ParseFrame decodes a single complete Modbus TCP wire frame. It returns an
@@ -268,7 +263,7 @@ func ParseFrame(b []byte) (Frame, error) {
 	if len(b) < MBAPHeaderLength {
 		return Frame{}, ErrTruncatedFrame
 	}
-	hdr, err := DecodeMBAPHeader(b[:MBAPHeaderLength])
+	hdr, err := ParseMBAPHeader(b[:MBAPHeaderLength])
 	if err != nil {
 		return Frame{}, err
 	}

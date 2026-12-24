@@ -190,7 +190,7 @@ func runTACACSDST(t *testing.T, seed uint64, steps int) tacacsSimResult {
 				secret = ""
 				hdr.Flags |= tacacstest.FlagUnencrypted
 			}
-			wire, err := tacacstest.EncodePacket(hdr, secret, body)
+			wire, err := tacacstest.MarshalPacket(hdr, secret, body)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -231,48 +231,48 @@ func runTACACSDST(t *testing.T, seed uint64, steps int) tacacsSimResult {
 			case 0: // Multiplexed 2-session ASCII login + Enable interleaved on one connection
 				c.nextSID += 2
 				sidLogin, sidEnable := c.nextSID-1, c.nextSID
-				bLogin1, _ := (tacacstest.AuthenStart{Action: tacacstest.AuthenActionLogin, Type: tacacstest.AuthenTypeASCII, Service: tacacstest.AuthenServiceLogin}).Encode()
+				bLogin1, _ := (tacacstest.AuthenStart{Action: tacacstest.AuthenActionLogin, Type: tacacstest.AuthenTypeASCII, Service: tacacstest.AuthenServiceLogin}).MarshalBinary()
 				_, rb1, ok := exchange(c, conn, tacacstest.Header{Version: ver0, Type: tacacstest.TypeAuthentication, SeqNo: 1, SessionID: sidLogin}, bLogin1)
 				if !ok {
 					return false
 				}
-				if rep, err := tacacstest.DecodeAuthenReply(rb1); err != nil || rep.Status != tacacstest.AuthenStatusGetUser {
+				if rep, err := tacacstest.ParseAuthenReply(rb1); err != nil || rep.Status != tacacstest.AuthenStatusGetUser {
 					t.Fatalf("ASCII GetUser corrupted: (%+v, %v)", rep, err)
 				}
 
-				bEn1, _ := (tacacstest.AuthenStart{Action: tacacstest.AuthenActionLogin, Type: tacacstest.AuthenTypeASCII, Service: tacacstest.AuthenServiceEnable, User: "ops"}).Encode()
+				bEn1, _ := (tacacstest.AuthenStart{Action: tacacstest.AuthenActionLogin, Type: tacacstest.AuthenTypeASCII, Service: tacacstest.AuthenServiceEnable, User: "ops"}).MarshalBinary()
 				_, rbEn1, ok := exchange(c, conn, tacacstest.Header{Version: ver0, Type: tacacstest.TypeAuthentication, SeqNo: 1, SessionID: sidEnable}, bEn1)
 				if !ok {
 					return false
 				}
-				if rep, err := tacacstest.DecodeAuthenReply(rbEn1); err != nil || rep.Status != tacacstest.AuthenStatusGetPass {
+				if rep, err := tacacstest.ParseAuthenReply(rbEn1); err != nil || rep.Status != tacacstest.AuthenStatusGetPass {
 					t.Fatalf("Enable GetPass corrupted: (%+v, %v)", rep, err)
 				}
 
-				bLogin2, _ := (tacacstest.AuthenContinue{UserMsg: "ops"}).Encode()
+				bLogin2, _ := (tacacstest.AuthenContinue{UserMsg: "ops"}).MarshalBinary()
 				_, rb2, ok := exchange(c, conn, tacacstest.Header{Version: ver0, Type: tacacstest.TypeAuthentication, SeqNo: 3, SessionID: sidLogin}, bLogin2)
 				if !ok {
 					return false
 				}
-				if rep, err := tacacstest.DecodeAuthenReply(rb2); err != nil || rep.Status != tacacstest.AuthenStatusGetPass {
+				if rep, err := tacacstest.ParseAuthenReply(rb2); err != nil || rep.Status != tacacstest.AuthenStatusGetPass {
 					t.Fatalf("ASCII GetPass corrupted: (%+v, %v)", rep, err)
 				}
 
-				bEn2, _ := (tacacstest.AuthenContinue{UserMsg: curEN}).Encode()
+				bEn2, _ := (tacacstest.AuthenContinue{UserMsg: curEN}).MarshalBinary()
 				_, rbEn2, ok := exchange(c, conn, tacacstest.Header{Version: ver0, Type: tacacstest.TypeAuthentication, SeqNo: 3, SessionID: sidEnable}, bEn2)
 				if !ok {
 					return false
 				}
-				if rep, err := tacacstest.DecodeAuthenReply(rbEn2); err != nil || rep.Status != tacacstest.AuthenStatusPass {
+				if rep, err := tacacstest.ParseAuthenReply(rbEn2); err != nil || rep.Status != tacacstest.AuthenStatusPass {
 					t.Fatalf("Enable final status = (%+v, %v), want Pass", rep, err)
 				}
 
-				bLogin3, _ := (tacacstest.AuthenContinue{UserMsg: curPW}).Encode()
+				bLogin3, _ := (tacacstest.AuthenContinue{UserMsg: curPW}).MarshalBinary()
 				_, rb3, ok := exchange(c, conn, tacacstest.Header{Version: ver0, Type: tacacstest.TypeAuthentication, SeqNo: 5, SessionID: sidLogin}, bLogin3)
 				if !ok {
 					return false
 				}
-				if rep, err := tacacstest.DecodeAuthenReply(rb3); err != nil || rep.Status != tacacstest.AuthenStatusPass {
+				if rep, err := tacacstest.ParseAuthenReply(rb3); err != nil || rep.Status != tacacstest.AuthenStatusPass {
 					t.Fatalf("ASCII final status = (%+v, %v), want Pass", rep, err)
 				}
 				c.verifiedOK += 2
@@ -291,12 +291,12 @@ func runTACACSDST(t *testing.T, seed uint64, steps int) tacacsSimResult {
 					Service: tacacstest.AuthenServiceLogin,
 					User:    "ops",
 					Data:    chapPayload,
-				}).Encode()
+				}).MarshalBinary()
 				_, rb, ok := exchange(c, conn, tacacstest.Header{Version: ver1, Type: tacacstest.TypeAuthentication, SeqNo: 1, SessionID: c.nextSID}, body)
 				if !ok {
 					return false
 				}
-				if rep, err := tacacstest.DecodeAuthenReply(rb); err != nil || rep.Status != tacacstest.AuthenStatusPass {
+				if rep, err := tacacstest.ParseAuthenReply(rb); err != nil || rep.Status != tacacstest.AuthenStatusPass {
 					t.Fatalf("CHAP reply = (%+v, %v), want Pass", rep, err)
 				}
 				c.verifiedOK++
@@ -312,12 +312,12 @@ func runTACACSDST(t *testing.T, seed uint64, steps int) tacacsSimResult {
 					AuthenService: tacacstest.AuthenServiceLogin,
 					User:          "ops",
 					Args:          []string{"service=shell"},
-				}).Encode()
+				}).MarshalBinary()
 				_, rb, ok := exchange(c, conn, tacacstest.Header{Version: ver0, Type: tacacstest.TypeAuthorization, SeqNo: 1, SessionID: c.nextSID}, body)
 				if !ok {
 					return false
 				}
-				resp, err := tacacstest.DecodeAuthorResponse(rb)
+				resp, err := tacacstest.ParseAuthorResponse(rb)
 				if err != nil || resp.Status != tacacstest.AuthorStatusPassAdd {
 					t.Fatalf("Author reply = (%+v, %v), want PassAdd", resp, err)
 				}
@@ -342,12 +342,12 @@ func runTACACSDST(t *testing.T, seed uint64, steps int) tacacsSimResult {
 					Flags: flag,
 					User:  "ops",
 					Args:  []string{fmt.Sprintf("task_id=%d", c.nextSID)},
-				}).Encode()
+				}).MarshalBinary()
 				_, rb, ok := exchange(c, conn, tacacstest.Header{Version: ver0, Type: tacacstest.TypeAccounting, SeqNo: 1, SessionID: c.nextSID}, body)
 				if !ok {
 					return false
 				}
-				if rep, err := tacacstest.DecodeAcctReply(rb); err != nil || rep.Status != tacacstest.AcctStatusSuccess {
+				if rep, err := tacacstest.ParseAcctReply(rb); err != nil || rep.Status != tacacstest.AcctStatusSuccess {
 					t.Fatalf("Acct reply = (%+v, %v), want Success", rep, err)
 				}
 				c.verifiedOK++
@@ -489,8 +489,8 @@ func TestDSTTACACSChaos(t *testing.T) {
 							_ = c.SetDeadline(time.Now().Add(150 * time.Millisecond))
 							sid := uint32(cid*1000 + iter*10 + attempt)
 
-							b1, _ := (tacacstest.AuthenStart{Action: tacacstest.AuthenActionLogin, Type: tacacstest.AuthenTypeASCII, Service: tacacstest.AuthenServiceLogin, User: "ops"}).Encode()
-							w1, _ := tacacstest.EncodePacket(tacacstest.Header{Version: ver0, Type: tacacstest.TypeAuthentication, SeqNo: 1, Flags: tacacstest.FlagSingleConnect, SessionID: sid}, secret, b1)
+							b1, _ := (tacacstest.AuthenStart{Action: tacacstest.AuthenActionLogin, Type: tacacstest.AuthenTypeASCII, Service: tacacstest.AuthenServiceLogin, User: "ops"}).MarshalBinary()
+							w1, _ := tacacstest.MarshalPacket(tacacstest.Header{Version: ver0, Type: tacacstest.TypeAuthentication, SeqNo: 1, Flags: tacacstest.FlagSingleConnect, SessionID: sid}, secret, b1)
 							if _, err := c.Write(w1); err != nil {
 								_ = c.Close()
 								continue
@@ -500,8 +500,8 @@ func TestDSTTACACSChaos(t *testing.T) {
 								continue
 							}
 
-							b2, _ := (tacacstest.AuthenContinue{UserMsg: "s3cr3t"}).Encode()
-							w2, _ := tacacstest.EncodePacket(tacacstest.Header{Version: ver0, Type: tacacstest.TypeAuthentication, SeqNo: 3, Flags: tacacstest.FlagSingleConnect, SessionID: sid}, secret, b2)
+							b2, _ := (tacacstest.AuthenContinue{UserMsg: "s3cr3t"}).MarshalBinary()
+							w2, _ := tacacstest.MarshalPacket(tacacstest.Header{Version: ver0, Type: tacacstest.TypeAuthentication, SeqNo: 3, Flags: tacacstest.FlagSingleConnect, SessionID: sid}, secret, b2)
 							if _, err := c.Write(w2); err != nil {
 								_ = c.Close()
 								continue
@@ -511,7 +511,7 @@ func TestDSTTACACSChaos(t *testing.T) {
 								_ = c.Close()
 								continue
 							}
-							rep2, err := tacacstest.DecodeAuthenReply(tacacstest.CryptBody(rh2, secret, frame[tacacstest.HeaderLength:]))
+							rep2, err := tacacstest.ParseAuthenReply(tacacstest.CryptBody(rh2, secret, frame[tacacstest.HeaderLength:]))
 							if err != nil || rep2.Status != tacacstest.AuthenStatusPass {
 								_ = c.Close()
 								t.Errorf("client %d unexpected AuthenReply: (%+v, %v)", cid, rep2, err)
@@ -519,8 +519,8 @@ func TestDSTTACACSChaos(t *testing.T) {
 							}
 
 							// Follow up with Authorization on the same Single-Connect socket.
-							ab, _ := (tacacstest.AuthorRequest{User: "ops", Args: []string{"service=shell"}}).Encode()
-							aw, _ := tacacstest.EncodePacket(tacacstest.Header{Version: ver0, Type: tacacstest.TypeAuthorization, SeqNo: 1, Flags: tacacstest.FlagSingleConnect, SessionID: sid + 50000}, secret, ab)
+							ab, _ := (tacacstest.AuthorRequest{User: "ops", Args: []string{"service=shell"}}).MarshalBinary()
+							aw, _ := tacacstest.MarshalPacket(tacacstest.Header{Version: ver0, Type: tacacstest.TypeAuthorization, SeqNo: 1, Flags: tacacstest.FlagSingleConnect, SessionID: sid + 50000}, secret, ab)
 							if _, err := c.Write(aw); err != nil {
 								_ = c.Close()
 								continue
@@ -530,7 +530,7 @@ func TestDSTTACACSChaos(t *testing.T) {
 							if err != nil {
 								continue
 							}
-							aresp, err := tacacstest.DecodeAuthorResponse(tacacstest.CryptBody(rah, secret, frame[tacacstest.HeaderLength:]))
+							aresp, err := tacacstest.ParseAuthorResponse(tacacstest.CryptBody(rah, secret, frame[tacacstest.HeaderLength:]))
 							if err == nil && aresp.Status == tacacstest.AuthorStatusPassAdd {
 								if g, ok := parseTACACSGenArgs(aresp.Args); ok && g == 99 {
 									succeeded = true

@@ -79,7 +79,7 @@ func TestTACACSMTLSAndTLSConnectionStateRecording(t *testing.T) {
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
 
-	body, _ := (tacacstest.AuthorRequest{User: "alice", Args: []string{"service=shell"}}).Encode()
+	body, _ := (tacacstest.AuthorRequest{User: "alice", Args: []string{"service=shell"}}).MarshalBinary()
 	_, rb := exchangeFrame(t, conn, "", tacacstest.Header{
 		Version:   tacacstest.VersionByte(tacacstest.MajorVersion, tacacstest.MinorVersionDefault),
 		Type:      tacacstest.TypeAuthorization,
@@ -87,7 +87,7 @@ func TestTACACSMTLSAndTLSConnectionStateRecording(t *testing.T) {
 		Flags:     tacacstest.FlagSingleConnect | tacacstest.FlagUnencrypted,
 		SessionID: 801,
 	}, body)
-	if resp, err := tacacstest.DecodeAuthorResponse(rb); err != nil || resp.Status != tacacstest.AuthorStatusPassAdd {
+	if resp, err := tacacstest.ParseAuthorResponse(rb); err != nil || resp.Status != tacacstest.AuthorStatusPassAdd {
 		t.Fatalf("AuthorResponse = (%+v, %v)", resp, err)
 	}
 
@@ -168,7 +168,7 @@ func TestTACACSIssueClientCertCustomServerCertAndPanicGuards(t *testing.T) {
 	})
 	defer tc.Close()
 
-	body, _ := (tacacstest.AuthorRequest{User: "alice", Args: []string{"service=shell"}}).Encode()
+	body, _ := (tacacstest.AuthorRequest{User: "alice", Args: []string{"service=shell"}}).MarshalBinary()
 	_, rb := exchangeFrame(t, tc, "", tacacstest.Header{
 		Version:   tacacstest.VersionByte(tacacstest.MajorVersion, tacacstest.MinorVersionDefault),
 		Type:      tacacstest.TypeAuthorization,
@@ -176,7 +176,7 @@ func TestTACACSIssueClientCertCustomServerCertAndPanicGuards(t *testing.T) {
 		Flags:     tacacstest.FlagUnencrypted,
 		SessionID: 901,
 	}, body)
-	if resp, err := tacacstest.DecodeAuthorResponse(rb); err != nil || resp.Status != tacacstest.AuthorStatusPassAdd {
+	if resp, err := tacacstest.ParseAuthorResponse(rb); err != nil || resp.Status != tacacstest.AuthorStatusPassAdd {
 		t.Fatalf("custom-cert TACACS+ AuthorResponse = (%+v, %v)", resp, err)
 	}
 	if recs := customMTLS.Requests(); len(recs) != 1 || recs[0].TLS == nil || recs[0].TLS.PeerCertificates[0].Subject.CommonName != "custom-tacacs-nas" {

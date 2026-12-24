@@ -431,9 +431,9 @@ func FuzzDiffSNMPWireDecode(f *testing.F) {
 	}
 
 	for _, sp := range seedPackets {
-		wire, err := snmptest.MarshalPacket(sp)
+		wire, err := sp.MarshalBinary()
 		if err != nil {
-			f.Fatalf("seed MarshalPacket: %v", err)
+			f.Fatalf("seed MarshalBinary: %v", err)
 		}
 		f.Add(wire)
 		f.Add(append(bytes.Clone(wire), 0x00))
@@ -449,15 +449,15 @@ func FuzzDiffSNMPWireDecode(f *testing.F) {
 	f.Add([]byte{0x30, 0x12, 0x02, 0x01, 0x01, 0x04, 0x01, 'p', 0xa0, 0x0a, 0x02, 0x01, 0x01, 0x02, 0x01, 0x00, 0x02, 0x01, 0x00, 0x30, 0x00, 0xff})
 
 	f.Fuzz(func(t *testing.T, raw []byte) {
-		stPkt, stErr := snmptest.UnmarshalPacket(raw)
+		stPkt, stErr := snmptest.ParsePacket(raw)
 		rawGoPkt, rawGoErr := (&gosnmp.GoSNMP{}).SnmpDecodePacket(bytes.Clone(raw))
 		if stErr != nil {
 			return
 		}
 
-		canon, err := snmptest.MarshalPacket(stPkt)
+		canon, err := stPkt.MarshalBinary()
 		if err != nil {
-			t.Fatalf("MarshalPacket failed after UnmarshalPacket(%x): %v", raw, err)
+			t.Fatalf("MarshalBinary failed after ParsePacket(%x): %v", raw, err)
 		}
 		if packetHasGoSNMPDecodeQuirk(stPkt) {
 			return
@@ -743,15 +743,15 @@ func FuzzDiffSNMPBidirectionalMarshal(f *testing.F) {
 		if err != nil {
 			t.Fatalf("gosnmp MarshalMsg failed: %v", err)
 		}
-		stDecoded, err := snmptest.UnmarshalPacket(goWire)
+		stDecoded, err := snmptest.ParsePacket(goWire)
 		if err != nil {
-			t.Fatalf("snmptest.UnmarshalPacket(gosnmp wire %x) failed: %v", goWire, err)
+			t.Fatalf("snmptest.ParsePacket(gosnmp wire %x) failed: %v", goWire, err)
 		}
 		assertSNMPPacketsAgree(t, "gosnmp->snmptest", stDecoded, &goPkt, false)
 
-		stWire, err := snmptest.MarshalPacket(stPkt)
+		stWire, err := stPkt.MarshalBinary()
 		if err != nil {
-			t.Fatalf("snmptest.MarshalPacket failed: %v", err)
+			t.Fatalf("snmptest.MarshalBinary failed: %v", err)
 		}
 		goDecoded, err := (&gosnmp.GoSNMP{}).SnmpDecodePacket(bytes.Clone(stWire))
 		if err != nil {
@@ -767,9 +767,9 @@ func FuzzDiffSNMPBidirectionalMarshal(f *testing.F) {
 			widePkt := stPkt.Clone()
 			widePkt.RequestID = int32(r.u32())
 			widePkt.Community = string(r.bytes(128 + int(r.u8()%100)))
-			wideWire, err := snmptest.MarshalPacket(widePkt)
+			wideWire, err := widePkt.MarshalBinary()
 			if err != nil {
-				t.Fatalf("snmptest.MarshalPacket(wide) failed: %v", err)
+				t.Fatalf("snmptest.MarshalBinary(wide) failed: %v", err)
 			}
 			wideGo, err := (&gosnmp.GoSNMP{}).SnmpDecodePacket(bytes.Clone(wideWire))
 			if err != nil {

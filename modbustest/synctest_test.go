@@ -69,11 +69,11 @@ func TestSynctestServerDelayTimeoutAndZeroVirtualClose(t *testing.T) {
 		}
 
 		// 3. Second request sleeps 1h; Close() cancels it in 0 virtual time.
-		w2, _ := EncodeFrame(Frame{
+		w2, _ := (Frame{
 			Header:   MBAPHeader{TransactionID: 2, UnitID: 1},
 			Function: FuncReadHoldingRegisters,
 			Data:     u16Pair(0, 1),
-		})
+		}).MarshalBinary()
 		if _, err := conn.Write(w2); err != nil {
 			t.Fatal(err)
 		}
@@ -250,11 +250,11 @@ func runModbusNetChaos(t *testing.T, seed uint64, steps int) modbusDSTResult {
 			}
 			c.txID++
 			tx := c.txID
-			wire, err := EncodeFrame(Frame{
+			wire, err := (Frame{
 				Header:   MBAPHeader{TransactionID: tx, UnitID: c.unitID},
 				Function: fn,
 				Data:     data,
-			})
+			}).MarshalBinary()
 			if err != nil {
 				t.Fatal(err)
 			}

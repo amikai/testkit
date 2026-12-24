@@ -144,11 +144,11 @@ func TestFormalModbusExceptionPrecedenceAndWriteNonInterference(t *testing.T) {
 						core.onRequest = func(ex *Exchange) { ex.SendRaw([]byte("custom-raw")) }
 					}
 
-					wireReq, err := EncodeFrame(Frame{
+					wireReq, err := (Frame{
 						Header:   MBAPHeader{TransactionID: 55, UnitID: 1},
 						Function: tc.fn,
 						Data:     tc.data,
-					})
+					}).MarshalBinary()
 					if err != nil {
 						t.Fatal(err)
 					}

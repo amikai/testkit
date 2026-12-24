@@ -107,7 +107,7 @@ func ReadPacketFrame(r io.Reader, maxBody uint32) (hdr Header, frame []byte, err
 		}
 		return Header{}, nil, err
 	}
-	hdr, err = decodeHeaderRaw(hdrBuf[:])
+	hdr, err = parseHeaderRaw(hdrBuf[:])
 	if err != nil {
 		return Header{}, nil, err
 	}

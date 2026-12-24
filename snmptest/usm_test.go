@@ -359,10 +359,10 @@ func TestUSMRoundTripAllAuthAndPrivCombinations(t *testing.T) {
 						t.Fatalf("encode error: %v", err)
 					}
 
-					// Verify UnmarshalPacket recognizes encrypted messages as ErrEncryptedPDU.
+					// Verify ParsePacket recognizes encrypted messages as ErrEncryptedPDU.
 					if priv != PrivNone {
-						if _, err := UnmarshalPacket(raw); !errors.Is(err, ErrEncryptedPDU) {
-							t.Fatalf("UnmarshalPacket on encrypted msg = %v, want ErrEncryptedPDU", err)
+						if _, err := ParsePacket(raw); !errors.Is(err, ErrEncryptedPDU) {
+							t.Fatalf("ParsePacket on encrypted msg = %v, want ErrEncryptedPDU", err)
 						}
 					}
 

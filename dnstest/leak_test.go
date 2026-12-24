@@ -81,10 +81,10 @@ func TestAbruptDisconnectAndCloseInterruptsDelayedQueriesNoLeak(t *testing.T) {
 		_ = c.Close()
 	}
 
-	qWire, err := MarshalMessage(Message{
+	qWire, err := (Message{
 		Header:    Header{ID: 0x77, Opcode: OpcodeQuery},
 		Questions: []Question{{Name: "leak.example.com.", Type: TypeA, Class: ClassIN}},
-	})
+	}).MarshalBinary()
 	if err != nil {
 		t.Fatal(err)
 	}

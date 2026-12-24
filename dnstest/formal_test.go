@@ -66,7 +66,7 @@ func TestFormalDNSLookupAndTruncationMatrix(t *testing.T) {
 							if edns {
 								qMsg.Additionals = []Record{makeOPTRecord(1232)}
 							}
-							qWire, err := MarshalMessage(qMsg)
+							qWire, err := qMsg.MarshalBinary()
 							if err != nil {
 								t.Fatal(err)
 							}
@@ -122,18 +122,18 @@ func TestFormalDNSProtocolDecisionTable(t *testing.T) {
 
 	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 
-	validQuery, err := MarshalMessage(Message{
+	validQuery, err := (Message{
 		Header:    Header{ID: 0x1111, Opcode: OpcodeQuery, RecursionDesired: true},
 		Questions: []Question{{Name: "a.example.com.", Type: TypeA, Class: ClassIN}},
-	})
+	}).MarshalBinary()
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	responseBitPacket, err := MarshalMessage(Message{
+	responseBitPacket, err := (Message{
 		Header:    Header{ID: 0x2222, Response: true, Opcode: OpcodeQuery},
 		Questions: []Question{{Name: "a.example.com.", Type: TypeA, Class: ClassIN}},
-	})
+	}).MarshalBinary()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -147,37 +147,37 @@ func TestFormalDNSProtocolDecisionTable(t *testing.T) {
 	binary.BigEndian.PutUint16(malformedQuery[0:2], 0x4444)
 	binary.BigEndian.PutUint16(malformedQuery[4:6], 5)
 
-	emptyQuestions, err := MarshalMessage(Message{
+	emptyQuestions, err := (Message{
 		Header: Header{ID: 0x5555, Opcode: OpcodeQuery},
-	})
+	}).MarshalBinary()
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	iqueryWire, err := MarshalMessage(Message{
+	iqueryWire, err := (Message{
 		Header:    Header{ID: 0x6666, Opcode: OpcodeIQuery},
 		Questions: []Question{{Name: "a.example.com.", Type: TypeA, Class: ClassIN}},
-	})
+	}).MarshalBinary()
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	twoOPTWire, err := MarshalMessage(Message{
+	twoOPTWire, err := (Message{
 		Header:      Header{ID: 0x7777, Opcode: OpcodeQuery},
 		Questions:   []Question{{Name: "a.example.com.", Type: TypeA, Class: ClassIN}},
 		Additionals: []Record{makeOPTRecord(1232), makeOPTRecord(1400)},
-	})
+	}).MarshalBinary()
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	nonRootOPT := makeOPTRecord(1232)
 	nonRootOPT.Name = "bad.example.com."
-	nonRootOPTWire, err := MarshalMessage(Message{
+	nonRootOPTWire, err := (Message{
 		Header:      Header{ID: 0x8888, Opcode: OpcodeQuery},
 		Questions:   []Question{{Name: "a.example.com.", Type: TypeA, Class: ClassIN}},
 		Additionals: []Record{nonRootOPT},
-	})
+	}).MarshalBinary()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -323,10 +323,10 @@ func TestFormalDNSZoneStateMachineBFS(t *testing.T) {
 
 		for _, qname := range []string{"a.test.", "b.test."} {
 			for _, qt := range []Type{TypeA, TypeAAAA, TypeCNAME, TypeANY} {
-				qWire, err := MarshalMessage(Message{
+				qWire, err := (Message{
 					Header:    Header{ID: 0x99, Opcode: OpcodeQuery},
 					Questions: []Question{{Name: qname, Type: qt, Class: ClassIN}},
-				})
+				}).MarshalBinary()
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -426,13 +426,13 @@ func assertMessagesEqual(t *testing.T, a, b Message) {
 }
 
 func FuzzParseMessage(f *testing.F) {
-	qWire, _ := MarshalMessage(Message{
+	qWire, _ := (Message{
 		Header:      Header{ID: 1, Opcode: OpcodeQuery, RecursionDesired: true},
 		Questions:   []Question{{Name: "example.com.", Type: TypeA, Class: ClassIN}},
 		Answers:     []Record{RecordA("example.com", "192.0.2.1", 60), RecordMX("example.com", "mail.example.com", 10, 60)},
 		Authorities: []Record{RecordSOA("example.com", SOA{MName: "ns1.example.com", RName: "ops.example.com", Serial: 1, Refresh: 60, Retry: 60, Expire: 60, Minimum: 60}, 60)},
 		Additionals: []Record{makeOPTRecord(1232)},
-	})
+	}).MarshalBinary()
 	f.Add(qWire)
 	f.Add([]byte{0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0xC0, 12, 0, 1, 0, 1})
 	f.Add([]byte{0, 2, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, '.', 0, 0, 1, 0, 1})
@@ -445,27 +445,27 @@ func FuzzParseMessage(f *testing.F) {
 		if err != nil {
 			return
 		}
-		re, err := MarshalMessage(msg)
+		re, err := msg.MarshalBinary()
 		if err != nil {
-			t.Fatalf("MarshalMessage failed after ParseMessage succeeded: %v (msg=%+v)", err, msg)
+			t.Fatalf("MarshalBinary failed after ParseMessage succeeded: %v (msg=%+v)", err, msg)
 		}
 		msg2, err := ParseMessage(re)
 		if err != nil {
 			t.Fatalf("roundtrip ParseMessage failed: %v", err)
 		}
 		assertMessagesEqual(t, msg, msg2)
-		re2, err := MarshalMessage(msg2)
+		re2, err := msg2.MarshalBinary()
 		if err != nil || !bytes.Equal(re, re2) {
-			t.Fatalf("MarshalMessage not idempotent: err=%v\nre1=%x\nre2=%x", err, re, re2)
+			t.Fatalf("MarshalBinary not idempotent: err=%v\nre1=%x\nre2=%x", err, re, re2)
 		}
 	})
 }
 
 func FuzzServerCoreStep(f *testing.F) {
-	qWire, _ := MarshalMessage(Message{
+	qWire, _ := (Message{
 		Header:    Header{ID: 7, Opcode: OpcodeQuery, RecursionDesired: true},
 		Questions: []Question{{Name: "svc.example.com.", Type: TypeA, Class: ClassIN}},
-	})
+	}).MarshalBinary()
 	f.Add(qWire, uint8(0))
 	f.Add(qWire, uint8(1))
 	f.Add([]byte{0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, '.', 0, 0, 1, 0, 1}, uint8(0))

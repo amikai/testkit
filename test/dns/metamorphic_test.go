@@ -55,7 +55,7 @@ func TestMetamorphicDNSTCPStreamSegmentationAndPipelining(t *testing.T) {
 		}
 		var buf bytes.Buffer
 		for _, q := range queries {
-			w, err := dnstest.MarshalMessage(q)
+			w, err := q.MarshalBinary()
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -329,10 +329,10 @@ func TestMetamorphicDNSCNAMEChainUnrolling(t *testing.T) {
 				rt.Fatal(err)
 			}
 			defer c.Close()
-			w, err := dnstest.MarshalMessage(dnstest.Message{
+			w, err := (dnstest.Message{
 				Header:    dnstest.Header{ID: 1, Opcode: dnstest.OpcodeQuery},
 				Questions: []dnstest.Question{{Name: name, Type: qtype, Class: dnstest.ClassIN}},
-			})
+			}).MarshalBinary()
 			if err != nil {
 				rt.Fatal(err)
 			}

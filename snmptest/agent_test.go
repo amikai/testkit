@@ -54,9 +54,9 @@ func dialUDP(t *testing.T, addr string) net.Conn {
 
 func roundTripPacket(t *testing.T, conn net.Conn, req Packet) Packet {
 	t.Helper()
-	wire, err := MarshalPacket(req)
+	wire, err := req.MarshalBinary()
 	if err != nil {
-		t.Fatalf("MarshalPacket: %v", err)
+		t.Fatalf("MarshalBinary: %v", err)
 	}
 	if err := conn.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
 		t.Fatalf("SetDeadline: %v", err)
@@ -69,9 +69,9 @@ func roundTripPacket(t *testing.T, conn net.Conn, req Packet) Packet {
 	if err != nil {
 		t.Fatalf("Read: %v", err)
 	}
-	resp, err := UnmarshalPacket(buf[:n])
+	resp, err := ParsePacket(buf[:n])
 	if err != nil {
-		t.Fatalf("UnmarshalPacket: %v", err)
+		t.Fatalf("ParsePacket: %v", err)
 	}
 	return resp
 }
@@ -214,40 +214,40 @@ func TestAgentV1GetGetNextSetAndCommunity(t *testing.T) {
 	}
 
 	// Wrong community silently dropped (and recorded with Authenticated=false).
-	badCommWire, err := MarshalPacket(Packet{
+	badCommWire, err := (Packet{
 		Version:   Version1,
 		Community: "wrong",
 		PDUType:   PDUGetRequest,
 		RequestID: 106,
 		VarBinds:  []VarBind{{OID: MustParseOID("1.3.6.1.2.1.1.1.0"), Value: Null()}},
-	})
+	}).MarshalBinary()
 	if err != nil {
 		t.Fatal(err)
 	}
 	expectNoReply(t, conn, badCommWire)
 
 	// SET with read community silently dropped.
-	readSetWire, err := MarshalPacket(Packet{
+	readSetWire, err := (Packet{
 		Version:   Version1,
 		Community: "public",
 		PDUType:   PDUSetRequest,
 		RequestID: 107,
 		VarBinds:  []VarBind{{OID: MustParseOID("1.3.6.1.2.1.1.1.0"), Value: OctetString("blocked")}},
-	})
+	}).MarshalBinary()
 	if err != nil {
 		t.Fatal(err)
 	}
 	expectNoReply(t, conn, readSetWire)
 
 	// v1 GetBulk silently dropped.
-	v1BulkWire, err := MarshalPacket(Packet{
+	v1BulkWire, err := (Packet{
 		Version:        Version1,
 		Community:      "public",
 		PDUType:        PDUGetBulkRequest,
 		RequestID:      108,
 		MaxRepetitions: 2,
 		VarBinds:       []VarBind{{OID: MustParseOID("1.3.6.1"), Value: Null()}},
-	})
+	}).MarshalBinary()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -718,7 +718,7 @@ func TestAgentOnPacketFaultInjectionAndSetVeto(t *testing.T) {
 	}
 
 	// Seq 1: Dropped.
-	w1, _ := MarshalPacket(setReq(1, "v1"))
+	w1, _ := setReq(1, "v1").MarshalBinary()
 	expectNoReply(t, conn, w1)
 	if v, _ := agent.Get("1.3.6.1.2.1.1.1.0"); v.String() != "initial" {
 		t.Fatalf("Drop should veto SET, got %q", v.String())
@@ -734,7 +734,7 @@ func TestAgentOnPacketFaultInjectionAndSetVeto(t *testing.T) {
 	}
 
 	// Seq 3: SendRaw.
-	w3, _ := MarshalPacket(setReq(3, "v3"))
+	w3, _ := setReq(3, "v3").MarshalBinary()
 	if err := conn.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
 		t.Fatal(err)
 	}
@@ -847,13 +847,13 @@ func TestAgentOnPacketPanicReported(t *testing.T) {
 	})
 
 	conn := dialUDP(t, agent.Addr)
-	wire, _ := MarshalPacket(Packet{
+	wire, _ := (Packet{
 		Version:   Version2c,
 		Community: "public",
 		PDUType:   PDUGetRequest,
 		RequestID: 1,
 		VarBinds:  []VarBind{{OID: MustParseOID("1.3.6.1.2.1.1.1.0"), Value: Null()}},
-	})
+	}).MarshalBinary()
 	expectNoReply(t, conn, wire)
 	agent.Close()
 
@@ -896,13 +896,13 @@ func TestAgentConcurrentClients(t *testing.T) {
 				var wire []byte
 				var err error
 				if id%2 == 0 {
-					wire, err = MarshalPacket(Packet{
+					wire, err = (Packet{
 						Version:   Version2c,
 						Community: "public",
 						PDUType:   PDUGetRequest,
 						RequestID: int32(id*100 + j),
 						VarBinds:  []VarBind{{OID: MustParseOID("1.3.6.1.2.1.1.1.0"), Value: Null()}},
-					})
+					}).MarshalBinary()
 				} else {
 					wire, err = encodeV3Message(Packet{
 						Version:   Version3,
@@ -935,7 +935,7 @@ func TestAgentConcurrentClients(t *testing.T) {
 				}
 				var resp Packet
 				if id%2 == 0 {
-					resp, err = UnmarshalPacket(buf[:n])
+					resp, err = ParsePacket(buf[:n])
 				} else {
 					resp, err = decodeV3Message(buf[:n], func(name string, _ []byte) (V3User, bool) {
 						return u, name == u.Name
@@ -1092,7 +1092,7 @@ func TestAgentV3OperationsEngineIDAndTransportErrors(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pnaRep, err := UnmarshalPacket(buf[:n])
+	pnaRep, err := ParsePacket(buf[:n])
 	if err != nil || pnaRep.PDUType != PDUReport || !pnaRep.VarBinds[0].OID.Equal(oidUsmStatsUnsupportedSecLevels) {
 		t.Fatalf("priv-without-auth Report = (%+v, %v)", pnaRep, err)
 	}
@@ -1229,10 +1229,10 @@ func TestAgentWaitResetAndTransportFailures(t *testing.T) {
 		defer agent.Close()
 
 		sendReq := func(id int32) {
-			w, _ := MarshalPacket(Packet{
+			w, _ := (Packet{
 				Version: Version2c, Community: "public", PDUType: PDUGetRequest, RequestID: id,
 				VarBinds: []VarBind{{OID: MustParseOID("1.3.6.1.2.1.1.1.0"), Value: Null()}},
-			})
+			}).MarshalBinary()
 			_, _ = cliConn.Write(w)
 			b := make([]byte, 1024)
 			_, _ = cliConn.Read(b)
@@ -1278,10 +1278,10 @@ func TestAgentWaitResetAndTransportFailures(t *testing.T) {
 		agent.Set("1.3.6.1.2.1.1.1.0", OctetString("short"))
 		agent.Start()
 
-		reqWire, _ := MarshalPacket(Packet{
+		reqWire, _ := (Packet{
 			Version: Version2c, Community: "public", PDUType: PDUGetRequest, RequestID: 1,
 			VarBinds: []VarBind{{OID: MustParseOID("1.3.6.1.2.1.1.1.0"), Value: Null()}},
-		})
+		}).MarshalBinary()
 		_, _ = cliConn.Write(reqWire)
 		if _, err := agent.WaitForRequest(t.Context(), func(r RecordedRequest) bool { return r.Seq == 1 }); err != nil {
 			t.Fatal(err)
@@ -1358,10 +1358,10 @@ func TestAgentStandaloneOnPacketPanicAndGoexit(t *testing.T) {
 		})
 		agent.Start()
 
-		reqWire, _ := MarshalPacket(Packet{
+		reqWire, _ := (Packet{
 			Version: Version2c, Community: "public", PDUType: PDUGetRequest, RequestID: 1,
 			VarBinds: []VarBind{{OID: MustParseOID("1.3.6.1.2.1.1.1.0"), Value: Null()}},
-		})
+		}).MarshalBinary()
 		for range 3 {
 			if _, err := cliConn.Write(reqWire); err != nil {
 				t.Fatal(err)
@@ -1373,7 +1373,7 @@ func TestAgentStandaloneOnPacketPanicAndGoexit(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read seq 3: %v", err)
 		}
-		resp, err := UnmarshalPacket(buf[:n])
+		resp, err := ParsePacket(buf[:n])
 		if err != nil || len(resp.VarBinds) != 1 || resp.VarBinds[0].Value.String() != "healthy" {
 			t.Fatalf("seq 3 reply = (%+v, %v)", resp, err)
 		}
@@ -1425,7 +1425,7 @@ func TestAgentV3GetBulkRespectsSmallMaxSize(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		resp, err := UnmarshalPacket(buf[:n])
+		resp, err := ParsePacket(buf[:n])
 		if err != nil || resp.PDUType != PDUGetResponse || len(resp.VarBinds) == 0 {
 			t.Fatalf("MaxSize=%d response = (%+v, %v)", maxSize, resp, err)
 		}

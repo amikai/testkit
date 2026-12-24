@@ -145,12 +145,12 @@ func TestSimonVetterModbusInterop(t *testing.T) {
 		}
 		srv.SetHoldingRegisters(300, 0xBEEF)
 		srv.SetOnRequest(func(ex *modbustest.Exchange) {
-			stale, _ := modbustest.EncodeFrame(modbustest.Frame{
+			stale, _ := (modbustest.Frame{
 				Header:   modbustest.MBAPHeader{TransactionID: ex.Request.Header.TransactionID + 900, UnitID: 1},
 				Function: modbustest.FuncReadHoldingRegisters,
 				Data:     []byte{2, 0xDE, 0xAD},
-			})
-			realWire, _ := modbustest.EncodeFrame(ex.Response)
+			}).MarshalBinary()
+			realWire, _ := ex.Response.MarshalBinary()
 			ex.SendRaw(append(stale, realWire...))
 		})
 		if reg, err := cli.ReadRegister(300, svmodbus.HOLDING_REGISTER); err != nil || reg != 0xBEEF {

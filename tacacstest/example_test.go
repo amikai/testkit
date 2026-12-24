@@ -34,7 +34,7 @@ func Example() {
 		Service: tacacstest.AuthenServiceLogin,
 		User:    "alice",
 		Data:    []byte("s3cr3t"),
-	}).Encode()
+	}).MarshalBinary()
 	if err != nil {
 		panic(err)
 	}
@@ -44,7 +44,7 @@ func Example() {
 		SeqNo:     1,
 		SessionID: 1,
 	}
-	wire, err := tacacstest.EncodePacket(hdr, secret, body)
+	wire, err := tacacstest.MarshalPacket(hdr, secret, body)
 	if err != nil {
 		panic(err)
 	}
@@ -56,7 +56,7 @@ func Example() {
 	if err != nil {
 		panic(err)
 	}
-	rep, err := tacacstest.DecodeAuthenReply(tacacstest.CryptBody(rHdr, secret, frame[tacacstest.HeaderLength:]))
+	rep, err := tacacstest.ParseAuthenReply(tacacstest.CryptBody(rHdr, secret, frame[tacacstest.HeaderLength:]))
 	if err != nil {
 		panic(err)
 	}
@@ -94,7 +94,7 @@ func ExampleServer_SetOnRequest() {
 			Service: tacacstest.AuthenServiceLogin,
 			User:    "alice",
 			Data:    []byte("s3cr3t"),
-		}).Encode()
+		}).MarshalBinary()
 		if err != nil {
 			panic(err)
 		}
@@ -104,7 +104,7 @@ func ExampleServer_SetOnRequest() {
 			SeqNo:     1,
 			SessionID: sessionID,
 		}
-		wire, err := tacacstest.EncodePacket(hdr, secret, body)
+		wire, err := tacacstest.MarshalPacket(hdr, secret, body)
 		if err != nil {
 			panic(err)
 		}
@@ -129,7 +129,7 @@ func ExampleServer_SetOnRequest() {
 	if err != nil {
 		panic(err)
 	}
-	rep, err := tacacstest.DecodeAuthenReply(tacacstest.CryptBody(rHdr, secret, frame[tacacstest.HeaderLength:]))
+	rep, err := tacacstest.ParseAuthenReply(tacacstest.CryptBody(rHdr, secret, frame[tacacstest.HeaderLength:]))
 	if err != nil {
 		panic(err)
 	}
@@ -166,7 +166,7 @@ func ExampleNewUnstartedServer_tls() {
 		Service: tacacstest.AuthenServiceLogin,
 		User:    "alice",
 		Data:    []byte("s3cr3t"),
-	}).Encode()
+	}).MarshalBinary()
 	if err != nil {
 		panic(err)
 	}
@@ -177,7 +177,7 @@ func ExampleNewUnstartedServer_tls() {
 		Flags:     tacacstest.FlagUnencrypted,
 		SessionID: 1,
 	}
-	wire, err := tacacstest.EncodePacket(hdr, "", body)
+	wire, err := tacacstest.MarshalPacket(hdr, "", body)
 	if err != nil {
 		panic(err)
 	}
@@ -189,7 +189,7 @@ func ExampleNewUnstartedServer_tls() {
 	if err != nil {
 		panic(err)
 	}
-	rep, err := tacacstest.DecodeAuthenReply(frame[tacacstest.HeaderLength:])
+	rep, err := tacacstest.ParseAuthenReply(frame[tacacstest.HeaderLength:])
 	if err != nil {
 		panic(err)
 	}

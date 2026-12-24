@@ -1019,8 +1019,9 @@ func parseRecords(wire []byte, off, count int) ([]Record, int, error) {
 	return out, off, nil
 }
 
-// MarshalMessage encodes msg to DNS wire format (without TCP 2-byte length prefix).
-func MarshalMessage(msg Message) ([]byte, error) {
+// MarshalBinary encodes msg to DNS wire format, without the 2-byte length prefix
+// used over TCP. It implements [encoding.BinaryMarshaler].
+func (msg Message) MarshalBinary() ([]byte, error) {
 	if len(msg.Questions) > 0xFFFF || len(msg.Answers) > 0xFFFF ||
 		len(msg.Authorities) > 0xFFFF || len(msg.Additionals) > 0xFFFF {
 		return nil, errors.New("dnstest: DNS section count exceeds uint16")
@@ -1096,7 +1097,7 @@ func appendRecords(buf []byte, recs []Record) ([]byte, error) {
 }
 
 func marshalWithLimit(msg Message, maxBytes int) ([]byte, bool, error) {
-	wire, err := MarshalMessage(msg)
+	wire, err := msg.MarshalBinary()
 	if err != nil {
 		return nil, false, err
 	}
@@ -1116,7 +1117,7 @@ func marshalWithLimit(msg Message, maxBytes int) ([]byte, bool, error) {
 		}
 	}
 	trunc.Additionals = opts
-	wire, err = MarshalMessage(trunc)
+	wire, err = trunc.MarshalBinary()
 	if err != nil {
 		return nil, true, err
 	}

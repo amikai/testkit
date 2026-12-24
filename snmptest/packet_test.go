@@ -253,13 +253,13 @@ func TestPacketRoundTripAllPDUs(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			wire, err := MarshalPacket(tc.pkt)
+			wire, err := tc.pkt.MarshalBinary()
 			if err != nil {
-				t.Fatalf("MarshalPacket error: %v", err)
+				t.Fatalf("MarshalBinary error: %v", err)
 			}
-			got, err := UnmarshalPacket(wire)
+			got, err := ParsePacket(wire)
 			if err != nil {
-				t.Fatalf("UnmarshalPacket error: %v", err)
+				t.Fatalf("ParsePacket error: %v", err)
 			}
 			assertPacketsEqual(t, got, tc.pkt)
 		})
@@ -267,58 +267,58 @@ func TestPacketRoundTripAllPDUs(t *testing.T) {
 }
 
 func TestPacketErrorsAndClone(t *testing.T) {
-	if _, err := MarshalPacket(Packet{Version: Version(99)}); err == nil {
+	if _, err := (Packet{Version: Version(99)}).MarshalBinary(); err == nil {
 		t.Error("expected error for unsupported version")
 	}
-	if _, err := MarshalPacket(Packet{Version: Version3, PDUType: PDUGetRequest}); err == nil {
+	if _, err := (Packet{Version: Version3, PDUType: PDUGetRequest}).MarshalBinary(); err == nil {
 		t.Error("expected error for nil V3 header")
 	}
-	if _, err := MarshalPacket(Packet{Version: Version1, PDUType: PDUTrapV1}); err == nil {
+	if _, err := (Packet{Version: Version1, PDUType: PDUTrapV1}).MarshalBinary(); err == nil {
 		t.Error("expected error for nil TrapV1 header")
 	}
-	if _, err := MarshalPacket(Packet{
+	if _, err := (Packet{
 		Version: Version1,
 		PDUType: PDUTrapV1,
 		TrapV1:  &V1TrapPDU{Enterprise: MustParseOID("1.3.6.1.4.1"), AgentAddr: netip.MustParseAddr("2001:db8::1")},
-	}); err == nil {
+	}).MarshalBinary(); err == nil {
 		t.Error("expected error for IPv6 TrapV1 AgentAddr")
 	}
-	if _, err := MarshalPacket(Packet{
+	if _, err := (Packet{
 		Version: Version1,
 		PDUType: PDUTrapV1,
 		TrapV1:  &V1TrapPDU{Enterprise: MustParseOID("1.3.6.1.4.1")},
-	}); err == nil {
+	}).MarshalBinary(); err == nil {
 		t.Error("expected error for invalid TrapV1 AgentAddr")
 	}
 
-	zeroMaxWire, err := MarshalPacket(Packet{
+	zeroMaxWire, err := (Packet{
 		Version: Version3,
 		PDUType: PDUReport,
 		V3:      &V3Header{MsgID: 1},
-	})
+	}).MarshalBinary()
 	if err != nil {
 		t.Fatal(err)
 	}
-	zeroMaxGot, err := UnmarshalPacket(zeroMaxWire)
+	zeroMaxGot, err := ParsePacket(zeroMaxWire)
 	if err != nil || zeroMaxGot.V3.MaxSize != v3DefaultMaxSize {
 		t.Fatalf("MaxSize=0 round-trip = (%+v, %v), want MaxSize=%d", zeroMaxGot.V3, err, v3DefaultMaxSize)
 	}
 
 	// Trailing garbage rejected.
-	wire, err := MarshalPacket(Packet{
+	wire, err := (Packet{
 		Version:   Version2c,
 		Community: "public",
 		PDUType:   PDUGetRequest,
 		RequestID: 1,
-	})
+	}).MarshalBinary()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := UnmarshalPacket(append(wire, 0x00)); !errors.Is(err, errBERTrailingData) {
+	if _, err := ParsePacket(append(wire, 0x00)); !errors.Is(err, errBERTrailingData) {
 		t.Errorf("trailing byte err = %v, want errBERTrailingData", err)
 	}
 
-	// Encrypted v3 returns ErrEncryptedPDU from UnmarshalPacket.
+	// Encrypted v3 returns ErrEncryptedPDU from ParsePacket.
 	encMsg, _, _, err := marshalV3Envelope(&V3Header{
 		MsgID:         1,
 		MaxSize:       65507,
@@ -332,8 +332,8 @@ func TestPacketErrorsAndClone(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := UnmarshalPacket(encMsg); !errors.Is(err, ErrEncryptedPDU) {
-		t.Errorf("encrypted v3 UnmarshalPacket err = %v, want ErrEncryptedPDU", err)
+	if _, err := ParsePacket(encMsg); !errors.Is(err, ErrEncryptedPDU) {
+		t.Errorf("encrypted v3 ParsePacket err = %v, want ErrEncryptedPDU", err)
 	}
 
 	// Clone deep-copies all nested structures.

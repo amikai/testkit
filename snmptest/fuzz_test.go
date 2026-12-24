@@ -85,9 +85,9 @@ func FuzzUnmarshalPacket(f *testing.F) {
 		},
 	}
 	for _, p := range seedPackets {
-		raw, err := MarshalPacket(p)
+		raw, err := p.MarshalBinary()
 		if err != nil {
-			f.Fatalf("seed MarshalPacket: %v", err)
+			f.Fatalf("seed MarshalBinary: %v", err)
 		}
 		f.Add(raw)
 	}
@@ -124,7 +124,7 @@ func FuzzUnmarshalPacket(f *testing.F) {
 	f.Fuzz(func(t *testing.T, data []byte) {
 		_, _ = peekPacketVersion(data)
 
-		pkt, err := UnmarshalPacket(data)
+		pkt, err := ParsePacket(data)
 		if err != nil {
 			return
 		}
@@ -135,13 +135,13 @@ func FuzzUnmarshalPacket(f *testing.F) {
 		}
 
 		cloned := pkt.Clone()
-		wire1, err := MarshalPacket(cloned)
+		wire1, err := cloned.MarshalBinary()
 		if err != nil {
-			t.Fatalf("MarshalPacket failed on unmarshaled packet %+v: %v", pkt, err)
+			t.Fatalf("MarshalBinary failed on unmarshaled packet %+v: %v", pkt, err)
 		}
-		pkt2, err := UnmarshalPacket(wire1)
+		pkt2, err := ParsePacket(wire1)
 		if err != nil {
-			t.Fatalf("UnmarshalPacket failed on re-marshaled wire %x: %v", wire1, err)
+			t.Fatalf("ParsePacket failed on re-marshaled wire %x: %v", wire1, err)
 		}
 
 		want := pkt.Clone()
@@ -150,9 +150,9 @@ func FuzzUnmarshalPacket(f *testing.F) {
 		}
 		assertPacketsEqual(t, pkt2, want)
 
-		wire2, err := MarshalPacket(pkt2)
+		wire2, err := pkt2.MarshalBinary()
 		if err != nil {
-			t.Fatalf("second MarshalPacket failed: %v", err)
+			t.Fatalf("second MarshalBinary failed: %v", err)
 		}
 		if !bytes.Equal(wire1, wire2) {
 			t.Fatalf("BER canonicalization not idempotent:\n wire1=%x\n wire2=%x", wire1, wire2)
@@ -419,16 +419,16 @@ func FuzzAgentCoreStep(f *testing.F) {
 		PrivPass:     "fuzz-priv-pass",
 	}
 	seedUSM := newUSMProcessorWithSeed(1)
-	if raw, err := MarshalPacket(Packet{
+	if raw, err := (Packet{
 		Version: Version2c, Community: "public", PDUType: PDUGetRequest, RequestID: 1,
 		VarBinds: []VarBind{{OID: oidRO, Value: Null()}},
-	}); err == nil {
+	}).MarshalBinary(); err == nil {
 		f.Add(raw)
 	}
-	if raw, err := MarshalPacket(Packet{
+	if raw, err := (Packet{
 		Version: Version2c, Community: "private", PDUType: PDUSetRequest, RequestID: 2,
 		VarBinds: []VarBind{{OID: oidRW, Value: Integer(42)}},
-	}); err == nil {
+	}).MarshalBinary(); err == nil {
 		f.Add(raw)
 	}
 	if raw, err := seedUSM.encodeV3Message(Packet{
@@ -476,7 +476,7 @@ func FuzzAgentCoreStep(f *testing.F) {
 					t.Fatalf("v3 response wire invalid: %v", err)
 				}
 			} else {
-				if _, err := UnmarshalPacket(res.wire); err != nil {
+				if _, err := ParsePacket(res.wire); err != nil {
 					t.Fatalf("v1/v2c response wire invalid: %v", err)
 				}
 			}
@@ -501,9 +501,9 @@ func FuzzTrapCoreStep(f *testing.F) {
 		{OID: oidSysUpTime, Value: TimeTicks(123)},
 		{OID: oidSnmpTrap, Value: ObjectID("1.3.6.1.6.3.1.1.5.1")},
 	}
-	if raw, err := MarshalPacket(Packet{
+	if raw, err := (Packet{
 		Version: Version2c, Community: "public", PDUType: PDUInformRequest, RequestID: 1, VarBinds: vbs,
-	}); err == nil {
+	}).MarshalBinary(); err == nil {
 		f.Add(raw)
 	}
 	if raw, err := seedUSM.encodeV3Message(Packet{
@@ -556,7 +556,7 @@ func FuzzTrapCoreStep(f *testing.F) {
 					t.Fatalf("v3 trap response invalid: %v", err)
 				}
 			} else {
-				if _, err := UnmarshalPacket(res.wire); err != nil {
+				if _, err := ParsePacket(res.wire); err != nil {
 					t.Fatalf("v1/v2c trap response invalid: %v", err)
 				}
 			}

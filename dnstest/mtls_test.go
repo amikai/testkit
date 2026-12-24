@@ -88,10 +88,10 @@ func TestDNSDoTAndDoHMTLSAndConnectionState(t *testing.T) {
 	}
 	defer conn.Close()
 
-	qWire, err := MarshalMessage(Message{
+	qWire, err := (Message{
 		Header:    Header{ID: 0x4242, Opcode: OpcodeQuery},
 		Questions: []Question{{Name: "mtls.example.com.", Type: TypeA, Class: ClassIN}},
-	})
+	}).MarshalBinary()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -125,10 +125,10 @@ func TestDNSDoTAndDoHMTLSAndConnectionState(t *testing.T) {
 		doh.Start()
 		defer doh.Close()
 
-		dohWire, _ := MarshalMessage(Message{
+		dohWire, _ := (Message{
 			Header:    Header{ID: 0, Opcode: OpcodeQuery},
 			Questions: []Question{{Name: "doh-mtls.test.", Type: TypeA, Class: ClassIN}},
-		})
+		}).MarshalBinary()
 
 		defCli := doh.HTTPClient()
 		respDef, err := defCli.Post(doh.URL, MediaTypeDNSMessage, bytes.NewReader(dohWire))
@@ -217,10 +217,10 @@ func TestDNSIssueClientCertCustomServerCertAndPanicGuards(t *testing.T) {
 	defer c.Close()
 	_ = c.SetDeadline(time.Now().Add(2 * time.Second))
 
-	qWire, err := MarshalMessage(Message{
+	qWire, err := (Message{
 		Header:    Header{ID: 0x5151, Opcode: OpcodeQuery},
 		Questions: []Question{{Name: "custom.example.com.", Type: TypeA, Class: ClassIN}},
-	})
+	}).MarshalBinary()
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -119,15 +119,15 @@ func TestAgentCoreSansIODeterministicStep(t *testing.T) {
 
 	t.Run("v2c_get_and_set_without_io", func(t *testing.T) {
 		core := newCore()
-		getWire, err := MarshalPacket(Packet{
+		getWire, err := (Packet{
 			Version:   Version2c,
 			Community: "public",
 			PDUType:   PDUGetRequest,
 			RequestID: 101,
 			VarBinds:  []VarBind{{OID: oidDescr, Value: Null()}},
-		})
+		}).MarshalBinary()
 		if err != nil {
-			t.Fatalf("MarshalPacket(GET): %v", err)
+			t.Fatalf("MarshalBinary(GET): %v", err)
 		}
 
 		res := core.step(t0.Add(5*time.Second), peer, getWire)
@@ -137,23 +137,23 @@ func TestAgentCoreSansIODeterministicStep(t *testing.T) {
 		if res.delay != 25*time.Millisecond {
 			t.Fatalf("delay = %v, want 25ms", res.delay)
 		}
-		resp, err := UnmarshalPacket(res.wire)
+		resp, err := ParsePacket(res.wire)
 		if err != nil {
-			t.Fatalf("UnmarshalPacket: %v", err)
+			t.Fatalf("ParsePacket: %v", err)
 		}
 		if len(resp.VarBinds) != 1 || !resp.VarBinds[0].Value.Equal(OctetString("router-1")) {
 			t.Fatalf("unexpected GET response varbinds: %+v", resp.VarBinds)
 		}
 
-		setWire, err := MarshalPacket(Packet{
+		setWire, err := (Packet{
 			Version:   Version2c,
 			Community: "private",
 			PDUType:   PDUSetRequest,
 			RequestID: 102,
 			VarBinds:  []VarBind{{OID: oidCount, Value: Integer(99)}},
-		})
+		}).MarshalBinary()
 		if err != nil {
-			t.Fatalf("MarshalPacket(SET): %v", err)
+			t.Fatalf("MarshalBinary(SET): %v", err)
 		}
 		res = core.step(t0.Add(6*time.Second), peer, setWire)
 		if !res.send || res.encodeErr != nil {
@@ -249,13 +249,13 @@ func TestAgentCoreSansIODeterministicStep(t *testing.T) {
 			ex.Delay = 10 * time.Millisecond
 			ex.SendRaw([]byte("raw-override"))
 		}
-		getWire, _ := MarshalPacket(Packet{
+		getWire, _ := (Packet{
 			Version:   Version2c,
 			Community: "public",
 			PDUType:   PDUGetRequest,
 			RequestID: 103,
 			VarBinds:  []VarBind{{OID: oidDescr, Value: Null()}},
-		})
+		}).MarshalBinary()
 		res := core.step(t0, peer, getWire)
 		if !res.send || !bytes.Equal(res.wire, []byte("raw-override")) || res.delay != 35*time.Millisecond {
 			t.Fatalf("unexpected SendRaw result: %+v", res)
@@ -274,13 +274,13 @@ func TestAgentCoreSansIODeterministicStep(t *testing.T) {
 		core.onPacket = func(_ *Exchange) {
 			core.mib.set(oidCount, Integer(7), true)
 		}
-		setWire, err := MarshalPacket(Packet{
+		setWire, err := (Packet{
 			Version:   Version2c,
 			Community: "private",
 			PDUType:   PDUSetRequest,
 			RequestID: 104,
 			VarBinds:  []VarBind{{OID: oidCount, Value: Integer(88)}},
-		})
+		}).MarshalBinary()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -288,7 +288,7 @@ func TestAgentCoreSansIODeterministicStep(t *testing.T) {
 		if !res.send || res.encodeErr != nil {
 			t.Fatalf("unexpected step result: %+v", res)
 		}
-		resp, err := UnmarshalPacket(res.wire)
+		resp, err := ParsePacket(res.wire)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -319,7 +319,7 @@ func TestTrapCoreSansIODeterministicStep(t *testing.T) {
 	core.startTime = t0
 	core.setUser(user)
 
-	informWire, err := MarshalPacket(Packet{
+	informWire, err := (Packet{
 		Version:   Version2c,
 		Community: "public",
 		PDUType:   PDUInformRequest,
@@ -328,9 +328,9 @@ func TestTrapCoreSansIODeterministicStep(t *testing.T) {
 			{OID: oidSysUpTime, Value: TimeTicks(12345)},
 			{OID: oidSnmpTrap, Value: ObjectID("1.3.6.1.6.3.1.1.5.3")},
 		},
-	})
+	}).MarshalBinary()
 	if err != nil {
-		t.Fatalf("MarshalPacket(Inform): %v", err)
+		t.Fatalf("MarshalBinary(Inform): %v", err)
 	}
 
 	res := core.step(t0.Add(3*time.Second), peer, informWire)
@@ -340,7 +340,7 @@ func TestTrapCoreSansIODeterministicStep(t *testing.T) {
 	if !res.trap.ReceivedAt.Equal(t0.Add(3*time.Second)) || res.trap.SysUpTime != 12345 {
 		t.Fatalf("unexpected recorded trap: %+v", res.trap)
 	}
-	ack, err := UnmarshalPacket(res.wire)
+	ack, err := ParsePacket(res.wire)
 	if err != nil || ack.PDUType != PDUGetResponse || ack.RequestID != 301 {
 		t.Fatalf("unexpected Inform ACK: pkt=%+v err=%v", ack, err)
 	}

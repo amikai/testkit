@@ -126,15 +126,15 @@ func TestMetamorphicSNMPGetBulkUnrollsToIterativeGetNext(t *testing.T) {
 			}
 		}
 
-		unrolledWire, err := snmptest.MarshalPacket(snmptest.Packet{
+		unrolledWire, err := (snmptest.Packet{
 			Version:   snmptest.Version2c,
 			Community: testReadCommunity,
 			PDUType:   snmptest.PDUGetResponse,
 			RequestID: bulkResp.RequestID,
 			VarBinds:  unrolled,
-		})
+		}).MarshalBinary()
 		if err != nil {
-			rt.Fatalf("MarshalPacket(unrolled): %v", err)
+			rt.Fatalf("MarshalBinary(unrolled): %v", err)
 		}
 
 		if len(unrolledWire) < 8192 {
@@ -145,9 +145,9 @@ func TestMetamorphicSNMPGetBulkUnrollsToIterativeGetNext(t *testing.T) {
 
 func metaExchangeSNMP(tb metaSNMPTB, cliConn *wiretest.PacketConn, req snmptest.Packet) snmptest.Packet {
 	tb.Helper()
-	wire, err := snmptest.MarshalPacket(req)
+	wire, err := req.MarshalBinary()
 	if err != nil {
-		tb.Fatalf("MarshalPacket: %v", err)
+		tb.Fatalf("MarshalBinary: %v", err)
 	}
 	if err := cliConn.SetDeadline(time.Now().Add(time.Second)); err != nil {
 		tb.Fatalf("SetDeadline: %v", err)
@@ -160,9 +160,9 @@ func metaExchangeSNMP(tb metaSNMPTB, cliConn *wiretest.PacketConn, req snmptest.
 	if err != nil {
 		tb.Fatalf("Read: %v", err)
 	}
-	resp, err := snmptest.UnmarshalPacket(buf[:n])
+	resp, err := snmptest.ParsePacket(buf[:n])
 	if err != nil {
-		tb.Fatalf("UnmarshalPacket: %v", err)
+		tb.Fatalf("ParsePacket: %v", err)
 	}
 	if resp.PDUType != snmptest.PDUGetResponse || resp.RequestID != req.RequestID {
 		tb.Fatalf("unexpected response envelope: got %+v, req %+v", resp, req)

@@ -406,9 +406,9 @@ func TestDiffDNSCompressedRDataAndAllRecordTypes(t *testing.T) {
 		cur := &dnsFuzzCursor{b: buf}
 		msg := synthesizeStructuredMessage(cur)
 
-		wire, err := dnstest.MarshalMessage(msg)
+		wire, err := msg.MarshalBinary()
 		if err != nil {
-			t.Fatalf("seed %d MarshalMessage: %v", seed, err)
+			t.Fatalf("seed %d MarshalBinary: %v", seed, err)
 		}
 		mk := new(dns.Msg)
 		if err := mk.Unpack(wire); err != nil {
@@ -427,7 +427,7 @@ func TestDiffDNSCompressedRDataAndAllRecordTypes(t *testing.T) {
 		}
 		assertMessagesAgreeWithMiekg(t, "compressed", dtFromComp, mk)
 
-		reWire, err := dnstest.MarshalMessage(dtFromComp)
+		reWire, err := dtFromComp.MarshalBinary()
 		if err != nil || !bytes.Equal(reWire, wire) {
 			t.Fatalf("seed %d re-marshaled compressed message diverged:\ngot:  %x\nwant: %x", seed, reWire, wire)
 		}
@@ -460,7 +460,7 @@ func FuzzDiffDNSWireAndMiekg(f *testing.F) {
 			{Name: ".", Type: dnstest.TypeOPT, Class: dnstest.Class(1232)},
 		},
 	}
-	if raw, err := dnstest.MarshalMessage(seedMsg); err == nil {
+	if raw, err := seedMsg.MarshalBinary(); err == nil {
 		f.Add(raw)
 		mk := new(dns.Msg)
 		if mk.Unpack(raw) == nil {
@@ -487,17 +487,17 @@ func FuzzDiffDNSWireAndMiekg(f *testing.F) {
 		}
 
 		if dtErr == nil {
-			reWire, mErr := dnstest.MarshalMessage(dtRaw)
+			reWire, mErr := dtRaw.MarshalBinary()
 			if mErr != nil {
-				t.Fatalf("dnstest MarshalMessage failed after ParseMessage succeeded: %v", mErr)
+				t.Fatalf("dnstest MarshalBinary failed after ParseMessage succeeded: %v", mErr)
 			}
 			dtAgain, pErr := dnstest.ParseMessage(reWire)
 			if pErr != nil {
 				t.Fatalf("dnstest re-parse failed: %v", pErr)
 			}
-			reWire2, mErr2 := dnstest.MarshalMessage(dtAgain)
+			reWire2, mErr2 := dtAgain.MarshalBinary()
 			if mErr2 != nil || !bytes.Equal(reWire, reWire2) {
-				t.Fatalf("dnstest MarshalMessage non-idempotent: err=%v", mErr2)
+				t.Fatalf("dnstest MarshalBinary non-idempotent: err=%v", mErr2)
 			}
 
 			if mkErr == nil && !mkRaw.Truncated {
@@ -531,9 +531,9 @@ func FuzzDiffDNSWireAndMiekg(f *testing.F) {
 		// 2. Structured bidirectional Marshal <-> miekg Unpack <-> miekg Pack(Compress=true) <-> ParseMessage.
 		cur := &dnsFuzzCursor{b: data}
 		synth := synthesizeStructuredMessage(cur)
-		synthWire, err := dnstest.MarshalMessage(synth)
+		synthWire, err := synth.MarshalBinary()
 		if err != nil {
-			t.Fatalf("structured MarshalMessage failed: %v", err)
+			t.Fatalf("structured MarshalBinary failed: %v", err)
 		}
 
 		mkSynth := new(dns.Msg)
@@ -553,7 +553,7 @@ func FuzzDiffDNSWireAndMiekg(f *testing.F) {
 		}
 		assertMessagesAgreeWithMiekg(t, "structured_roundtrip", dtSynth, mkSynth)
 
-		canonicalWire, err := dnstest.MarshalMessage(dtSynth)
+		canonicalWire, err := dtSynth.MarshalBinary()
 		if err != nil || !bytes.Equal(canonicalWire, synthWire) {
 			t.Fatalf("canonical re-marshal mismatch after miekg Compress=%v:\ngot:  %x\nwant: %x",
 				mkSynth.Compress, canonicalWire, synthWire)

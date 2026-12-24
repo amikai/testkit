@@ -41,7 +41,7 @@ func TestMetamorphicTACACSStreamSegmentationAndPipelining(t *testing.T) {
 
 			var frames [][]byte
 			mustFrame := func(h tacacstest.Header, b []byte) {
-				w, err := tacacstest.EncodePacket(h, secret, b)
+				w, err := tacacstest.MarshalPacket(h, secret, b)
 				if err != nil {
 					rt.Fatal(err)
 				}
@@ -49,29 +49,29 @@ func TestMetamorphicTACACSStreamSegmentationAndPipelining(t *testing.T) {
 			}
 
 			// Session 10: 3-step ASCII login (empty user -> "alice" -> pw).
-			s10Start, _ := (tacacstest.AuthenStart{Action: tacacstest.AuthenActionLogin, Type: tacacstest.AuthenTypeASCII, Service: tacacstest.AuthenServiceLogin}).Encode()
+			s10Start, _ := (tacacstest.AuthenStart{Action: tacacstest.AuthenActionLogin, Type: tacacstest.AuthenTypeASCII, Service: tacacstest.AuthenServiceLogin}).MarshalBinary()
 			mustFrame(tacacstest.Header{Version: ver0, Type: tacacstest.TypeAuthentication, SeqNo: 1, Flags: flags, SessionID: 10}, s10Start)
-			s10User, _ := (tacacstest.AuthenContinue{UserMsg: "alice"}).Encode()
+			s10User, _ := (tacacstest.AuthenContinue{UserMsg: "alice"}).MarshalBinary()
 			mustFrame(tacacstest.Header{Version: ver0, Type: tacacstest.TypeAuthentication, SeqNo: 3, Flags: flags, SessionID: 10}, s10User)
-			s10Pass, _ := (tacacstest.AuthenContinue{UserMsg: pw}).Encode()
+			s10Pass, _ := (tacacstest.AuthenContinue{UserMsg: pw}).MarshalBinary()
 			mustFrame(tacacstest.Header{Version: ver0, Type: tacacstest.TypeAuthentication, SeqNo: 5, Flags: flags, SessionID: 10}, s10Pass)
 
 			// Session 20: PAP login.
-			s20Body, _ := (tacacstest.AuthenStart{Action: tacacstest.AuthenActionLogin, Type: tacacstest.AuthenTypePAP, Service: tacacstest.AuthenServiceLogin, User: "alice", Data: []byte(pw)}).Encode()
+			s20Body, _ := (tacacstest.AuthenStart{Action: tacacstest.AuthenActionLogin, Type: tacacstest.AuthenTypePAP, Service: tacacstest.AuthenServiceLogin, User: "alice", Data: []byte(pw)}).MarshalBinary()
 			mustFrame(tacacstest.Header{Version: ver1, Type: tacacstest.TypeAuthentication, SeqNo: 1, Flags: flags, SessionID: 20}, s20Body)
 
 			// Session 30: CHAP login.
 			sum := md5.Sum(append(append([]byte{0x09}, pw...), chal...))
 			chapBytes := append(append([]byte{0x09}, chal...), sum[:]...)
-			s30Body, _ := (tacacstest.AuthenStart{Action: tacacstest.AuthenActionLogin, Type: tacacstest.AuthenTypeCHAP, Service: tacacstest.AuthenServiceLogin, User: "alice", Data: chapBytes}).Encode()
+			s30Body, _ := (tacacstest.AuthenStart{Action: tacacstest.AuthenActionLogin, Type: tacacstest.AuthenTypeCHAP, Service: tacacstest.AuthenServiceLogin, User: "alice", Data: chapBytes}).MarshalBinary()
 			mustFrame(tacacstest.Header{Version: ver1, Type: tacacstest.TypeAuthentication, SeqNo: 1, Flags: flags, SessionID: 30}, s30Body)
 
 			// Session 40: Authorization.
-			s40Body, _ := (tacacstest.AuthorRequest{User: "alice", Args: []string{"service=shell", "cmd=show"}}).Encode()
+			s40Body, _ := (tacacstest.AuthorRequest{User: "alice", Args: []string{"service=shell", "cmd=show"}}).MarshalBinary()
 			mustFrame(tacacstest.Header{Version: ver0, Type: tacacstest.TypeAuthorization, SeqNo: 1, Flags: flags, SessionID: 40}, s40Body)
 
 			// Session 50: Accounting.
-			s50Body, _ := (tacacstest.AcctRequest{Flags: tacacstest.AcctFlagStart, User: "alice", Args: []string{"task_id=50"}}).Encode()
+			s50Body, _ := (tacacstest.AcctRequest{Flags: tacacstest.AcctFlagStart, User: "alice", Args: []string{"task_id=50"}}).MarshalBinary()
 			mustFrame(tacacstest.Header{Version: ver0, Type: tacacstest.TypeAccounting, SeqNo: 1, Flags: flags, SessionID: 50}, s50Body)
 
 			pipeline := bytes.Join(frames, nil)
@@ -226,7 +226,7 @@ func TestMetamorphicTACACSTCPMD5VsTLS13UnencryptedEquivalence(t *testing.T) {
 				defer conn.Close()
 
 				xchg := func(h tacacstest.Header, body []byte) []byte {
-					w, err := tacacstest.EncodePacket(h, secret, body)
+					w, err := tacacstest.MarshalPacket(h, secret, body)
 					if err != nil {
 						rt.Fatal(err)
 					}
@@ -252,27 +252,27 @@ func TestMetamorphicTACACSTCPMD5VsTLS13UnencryptedEquivalence(t *testing.T) {
 					}
 					switch op.kind {
 					case 0: // ASCII login
-						b1, _ := (tacacstest.AuthenStart{Action: tacacstest.AuthenActionLogin, Type: tacacstest.AuthenTypeASCII, Service: tacacstest.AuthenServiceLogin, User: op.user}).Encode()
+						b1, _ := (tacacstest.AuthenStart{Action: tacacstest.AuthenActionLogin, Type: tacacstest.AuthenTypeASCII, Service: tacacstest.AuthenServiceLogin, User: op.user}).MarshalBinary()
 						replies = append(replies, xchg(tacacstest.Header{Version: ver0, Type: tacacstest.TypeAuthentication, SeqNo: 1, Flags: baseFlags, SessionID: sid}, b1))
-						b2, _ := (tacacstest.AuthenContinue{UserMsg: pw}).Encode()
+						b2, _ := (tacacstest.AuthenContinue{UserMsg: pw}).MarshalBinary()
 						replies = append(replies, xchg(tacacstest.Header{Version: ver0, Type: tacacstest.TypeAuthentication, SeqNo: 3, Flags: baseFlags, SessionID: sid}, b2))
 					case 1: // Enable
 						epw := "bad-en"
 						if op.good {
 							epw = enablePW
 						}
-						b1, _ := (tacacstest.AuthenStart{Action: tacacstest.AuthenActionLogin, Type: tacacstest.AuthenTypeASCII, Service: tacacstest.AuthenServiceEnable, User: op.user}).Encode()
+						b1, _ := (tacacstest.AuthenStart{Action: tacacstest.AuthenActionLogin, Type: tacacstest.AuthenTypeASCII, Service: tacacstest.AuthenServiceEnable, User: op.user}).MarshalBinary()
 						replies = append(replies, xchg(tacacstest.Header{Version: ver0, Type: tacacstest.TypeAuthentication, SeqNo: 1, Flags: baseFlags, SessionID: sid}, b1))
-						b2, _ := (tacacstest.AuthenContinue{UserMsg: epw}).Encode()
+						b2, _ := (tacacstest.AuthenContinue{UserMsg: epw}).MarshalBinary()
 						replies = append(replies, xchg(tacacstest.Header{Version: ver0, Type: tacacstest.TypeAuthentication, SeqNo: 3, Flags: baseFlags, SessionID: sid}, b2))
 					case 2: // PAP
-						b1, _ := (tacacstest.AuthenStart{Action: tacacstest.AuthenActionLogin, Type: tacacstest.AuthenTypePAP, Service: tacacstest.AuthenServiceLogin, User: op.user, Data: []byte(pw)}).Encode()
+						b1, _ := (tacacstest.AuthenStart{Action: tacacstest.AuthenActionLogin, Type: tacacstest.AuthenTypePAP, Service: tacacstest.AuthenServiceLogin, User: op.user, Data: []byte(pw)}).MarshalBinary()
 						replies = append(replies, xchg(tacacstest.Header{Version: ver1, Type: tacacstest.TypeAuthentication, SeqNo: 1, Flags: baseFlags, SessionID: sid}, b1))
 					case 3: // Authorization
-						b1, _ := (tacacstest.AuthorRequest{User: op.user, Args: []string{"service=shell"}}).Encode()
+						b1, _ := (tacacstest.AuthorRequest{User: op.user, Args: []string{"service=shell"}}).MarshalBinary()
 						replies = append(replies, xchg(tacacstest.Header{Version: ver0, Type: tacacstest.TypeAuthorization, SeqNo: 1, Flags: baseFlags, SessionID: sid}, b1))
 					default: // Accounting
-						b1, _ := (tacacstest.AcctRequest{Flags: tacacstest.AcctFlagStop, User: op.user, Args: []string{"task_id=1"}}).Encode()
+						b1, _ := (tacacstest.AcctRequest{Flags: tacacstest.AcctFlagStop, User: op.user, Args: []string{"task_id=1"}}).MarshalBinary()
 						replies = append(replies, xchg(tacacstest.Header{Version: ver0, Type: tacacstest.TypeAccounting, SeqNo: 1, Flags: baseFlags, SessionID: sid}, b1))
 					}
 				}
@@ -309,13 +309,13 @@ func TestMetamorphicTACACSMultiplexedInterleavingInvariance(t *testing.T) {
 				user := rapid.SampledFrom([]string{"alice", "bob", "unknown"}).Draw(rt, fmt.Sprintf("user_%d", s))
 				pw := rapid.SampledFrom([]string{"pw-a", "pw-b", "wrong"}).Draw(rt, fmt.Sprintf("pw_%d", s))
 				if prefill {
-					b1, _ := (tacacstest.AuthenStart{Action: tacacstest.AuthenActionLogin, Type: tacacstest.AuthenTypeASCII, Service: tacacstest.AuthenServiceLogin, User: user}).Encode()
-					b2, _ := (tacacstest.AuthenContinue{UserMsg: pw}).Encode()
+					b1, _ := (tacacstest.AuthenStart{Action: tacacstest.AuthenActionLogin, Type: tacacstest.AuthenTypeASCII, Service: tacacstest.AuthenServiceLogin, User: user}).MarshalBinary()
+					b2, _ := (tacacstest.AuthenContinue{UserMsg: pw}).MarshalBinary()
 					sessions[s] = []packetStep{{1, b1}, {3, b2}}
 				} else {
-					b1, _ := (tacacstest.AuthenStart{Action: tacacstest.AuthenActionLogin, Type: tacacstest.AuthenTypeASCII, Service: tacacstest.AuthenServiceLogin}).Encode()
-					b2, _ := (tacacstest.AuthenContinue{UserMsg: user}).Encode()
-					b3, _ := (tacacstest.AuthenContinue{UserMsg: pw}).Encode()
+					b1, _ := (tacacstest.AuthenStart{Action: tacacstest.AuthenActionLogin, Type: tacacstest.AuthenTypeASCII, Service: tacacstest.AuthenServiceLogin}).MarshalBinary()
+					b2, _ := (tacacstest.AuthenContinue{UserMsg: user}).MarshalBinary()
+					b3, _ := (tacacstest.AuthenContinue{UserMsg: pw}).MarshalBinary()
 					sessions[s] = []packetStep{{1, b1}, {3, b2}, {5, b3}}
 				}
 			}
@@ -330,7 +330,7 @@ func TestMetamorphicTACACSMultiplexedInterleavingInvariance(t *testing.T) {
 			defer srv.Close()
 
 			sendStep := func(conn net.Conn, sid uint32, st packetStep) tacacstest.AuthenReply {
-				w, err := tacacstest.EncodePacket(tacacstest.Header{
+				w, err := tacacstest.MarshalPacket(tacacstest.Header{
 					Version:   ver,
 					Type:      tacacstest.TypeAuthentication,
 					SeqNo:     st.seq,
@@ -347,7 +347,7 @@ func TestMetamorphicTACACSMultiplexedInterleavingInvariance(t *testing.T) {
 				if err != nil {
 					rt.Fatal(err)
 				}
-				rep, err := tacacstest.DecodeAuthenReply(tacacstest.CryptBody(rh, secret, frame[tacacstest.HeaderLength:]))
+				rep, err := tacacstest.ParseAuthenReply(tacacstest.CryptBody(rh, secret, frame[tacacstest.HeaderLength:]))
 				if err != nil {
 					rt.Fatal(err)
 				}

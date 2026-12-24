@@ -195,7 +195,7 @@ func runSNMPDST(t *testing.T, seed uint64, steps int) snmpSimResult {
 				if pduType == snmptest.PDUGetBulkRequest {
 					pkt.MaxRepetitions = 3
 				}
-				wire, err := snmptest.MarshalPacket(pkt)
+				wire, err := pkt.MarshalBinary()
 				if err != nil {
 					t.Fatalf("MarshalPacket v2c: %v", err)
 				}
@@ -314,7 +314,7 @@ func runSNMPDST(t *testing.T, seed uint64, steps int) snmpSimResult {
 				var resp snmptest.Packet
 				var err error
 				if !c.v3 {
-					resp, err = snmptest.UnmarshalPacket(buf[:n])
+					resp, err = snmptest.ParsePacket(buf[:n])
 				} else {
 					var u *snmptest.V3User
 					if len(c.engineID) > 0 {
@@ -421,7 +421,7 @@ func runSNMPDST(t *testing.T, seed uint64, steps int) snmpSimResult {
 						{OID: oidTrap, Value: snmptest.ObjectID("1.3.6.1.6.3.1.1.5.4")},
 					},
 				}
-				if rawTrap, err := snmptest.MarshalPacket(trapPkt); err == nil {
+				if rawTrap, err := trapPkt.MarshalBinary(); err == nil {
 					_, _ = clients[0].ep.WriteTo(rawTrap, trapAddr)
 				}
 			}
@@ -524,7 +524,7 @@ func runSNMPDST(t *testing.T, seed uint64, steps int) snmpSimResult {
 				{OID: oidTrap, Value: snmptest.ObjectID("1.3.6.1.6.3.1.1.5.1")},
 			},
 		}
-		informWire, err := snmptest.MarshalPacket(informPkt)
+		informWire, err := informPkt.MarshalBinary()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -540,7 +540,7 @@ func runSNMPDST(t *testing.T, seed uint64, steps int) snmpSimResult {
 			if !ok {
 				break
 			}
-			if ack, uerr := snmptest.UnmarshalPacket(buf[:n]); uerr == nil && ack.PDUType == snmptest.PDUGetResponse && ack.RequestID == 777777 {
+			if ack, uerr := snmptest.ParsePacket(buf[:n]); uerr == nil && ack.PDUType == snmptest.PDUGetResponse && ack.RequestID == 777777 {
 				gotInformACK = true
 			}
 		}
@@ -630,13 +630,13 @@ func TestDSTSNMPChaos(t *testing.T) {
 					buf := make([]byte, 2048)
 					for iter := 1; iter <= 5; iter++ {
 						reqID := int32(cid*100 + iter)
-						wire, _ := snmptest.MarshalPacket(snmptest.Packet{
+						wire, _ := (snmptest.Packet{
 							Version:   snmptest.Version2c,
 							Community: "private",
 							PDUType:   snmptest.PDUSetRequest,
 							RequestID: reqID,
 							VarBinds:  []snmptest.VarBind{{OID: parsedOID, Value: snmptest.Integer(int32(iter))}},
-						})
+						}).MarshalBinary()
 						for attempt := range 8 {
 							_, _ = ep.Write(wire)
 							_ = ep.SetReadDeadline(time.Now().Add(40 * time.Millisecond))
@@ -647,7 +647,7 @@ func TestDSTSNMPChaos(t *testing.T) {
 								}
 								continue
 							}
-							if resp, uerr := snmptest.UnmarshalPacket(buf[:n]); uerr == nil && resp.RequestID == reqID {
+							if resp, uerr := snmptest.ParsePacket(buf[:n]); uerr == nil && resp.RequestID == reqID {
 								break
 							}
 						}

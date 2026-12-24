@@ -52,7 +52,7 @@ func (c *tacFuzzCursor) asciiStr(maxLen int) string {
 }
 
 // refCryptTACACS implements an independent clean-room RFC 8907 §4.5 MD5
-// pseudo-pad XOR transform to cross-check tacacstest.CryptBody and DecodePacket.
+// pseudo-pad XOR transform to cross-check tacacstest.CryptBody and ParsePacket.
 func refCryptTACACS(version, seqNo, flags uint8, sessionID uint32, secret string, body []byte) []byte {
 	out := bytes.Clone(body)
 	if len(out) == 0 || flags&tacacstest.FlagUnencrypted != 0 {
@@ -217,13 +217,13 @@ func runNwaplesBidirectionalRoundtrip(t *testing.T, cur *tacFuzzCursor, secret s
 					activeConn = nil
 					continue
 				}
-				decHdr, plainBody, err := tacacstest.DecodePacket(wireRaw, nonEmptySecret, tacacstest.MaxBodyLength)
+				decHdr, plainBody, err := tacacstest.ParsePacket(wireRaw, nonEmptySecret, tacacstest.MaxBodyLength)
 				if err != nil {
-					return nil, tacacstest.Header{}, nil, nil, fmt.Errorf("DecodePacket: %w", err)
+					return nil, tacacstest.Header{}, nil, nil, fmt.Errorf("ParsePacket: %w", err)
 				}
 				refHdr, refBody, ok := refDecodeTACACSPacket(wireRaw, nonEmptySecret, tacacstest.MaxBodyLength)
 				if !ok || decHdr != refHdr || !bytes.Equal(plainBody, refBody) {
-					return nil, tacacstest.Header{}, nil, nil, fmt.Errorf("DecodePacket vs ref mismatch")
+					return nil, tacacstest.Header{}, nil, nil, fmt.Errorf("ParsePacket vs ref mismatch")
 				}
 				return activeConn, decHdr, wireRaw, plainBody, nil
 			}
@@ -242,21 +242,21 @@ func runNwaplesBidirectionalRoundtrip(t *testing.T, cur *tacFuzzCursor, secret s
 			errCh <- err
 			return
 		}
-		s1, err := tacacstest.DecodeAuthenStart(b1)
+		s1, err := tacacstest.ParseAuthenStart(b1)
 		if err != nil {
-			errCh <- fmt.Errorf("DecodeAuthenStart: %w", err)
+			errCh <- fmt.Errorf("ParseAuthenStart: %w", err)
 			return
 		}
 		if s1.User != user || s1.Port != port || s1.RemAddr != remAddr || s1.PrivLevel != privLvl || !bytes.Equal(s1.Data, papData) {
 			errCh <- fmt.Errorf("AuthenStart field mismatch: got %+v", s1)
 			return
 		}
-		re1, err := s1.Encode()
+		re1, err := s1.MarshalBinary()
 		if err != nil {
 			errCh <- err
 			return
 		}
-		reWire1, err := tacacstest.EncodePacket(h1, nonEmptySecret, re1)
+		reWire1, err := tacacstest.MarshalPacket(h1, nonEmptySecret, re1)
 		if err != nil || !bytes.Equal(reWire1, w1) {
 			errCh <- fmt.Errorf("AuthenStart wire re-encode diverged from nwaples")
 			return
@@ -271,12 +271,12 @@ func runNwaplesBidirectionalRoundtrip(t *testing.T, cur *tacFuzzCursor, secret s
 			Flags:     promptFlags,
 			ServerMsg: wantPromptMsg,
 			Data:      wantPromptData,
-		}).Encode()
+		}).MarshalBinary()
 		if err != nil {
 			errCh <- err
 			return
 		}
-		rep1Wire, _ := tacacstest.EncodePacket(tacacstest.Header{
+		rep1Wire, _ := tacacstest.MarshalPacket(tacacstest.Header{
 			Version:   h1.Version,
 			Type:      tacacstest.TypeAuthentication,
 			SeqNo:     2,
@@ -294,22 +294,22 @@ func runNwaplesBidirectionalRoundtrip(t *testing.T, cur *tacFuzzCursor, secret s
 			errCh <- fmt.Errorf("read AuthenContinue: %w", err)
 			return
 		}
-		_, b2, err := tacacstest.DecodePacket(w2, nonEmptySecret, tacacstest.MaxBodyLength)
+		_, b2, err := tacacstest.ParsePacket(w2, nonEmptySecret, tacacstest.MaxBodyLength)
 		if err != nil {
 			errCh <- err
 			return
 		}
-		cont, err := tacacstest.DecodeAuthenContinue(b2)
+		cont, err := tacacstest.ParseAuthenContinue(b2)
 		if err != nil {
-			errCh <- fmt.Errorf("DecodeAuthenContinue: %w", err)
+			errCh <- fmt.Errorf("ParseAuthenContinue: %w", err)
 			return
 		}
-		re2, err := cont.Encode()
+		re2, err := cont.MarshalBinary()
 		if err != nil {
 			errCh <- err
 			return
 		}
-		if reWire2, err := tacacstest.EncodePacket(h2, nonEmptySecret, re2); err != nil || !bytes.Equal(reWire2, w2) {
+		if reWire2, err := tacacstest.MarshalPacket(h2, nonEmptySecret, re2); err != nil || !bytes.Equal(reWire2, w2) {
 			errCh <- fmt.Errorf("AuthenContinue wire re-encode diverged from nwaples")
 			return
 		}
@@ -335,8 +335,8 @@ func runNwaplesBidirectionalRoundtrip(t *testing.T, cur *tacFuzzCursor, secret s
 				Status:    wantFinalAuthenStatus,
 				ServerMsg: wantFinalAuthenMsg,
 				Data:      wantFinalAuthenData,
-			}).Encode()
-			rep2Wire, _ := tacacstest.EncodePacket(tacacstest.Header{
+			}).MarshalBinary()
+			rep2Wire, _ := tacacstest.MarshalPacket(tacacstest.Header{
 				Version:   h2.Version,
 				Type:      tacacstest.TypeAuthentication,
 				SeqNo:     4,
@@ -359,9 +359,9 @@ func runNwaplesBidirectionalRoundtrip(t *testing.T, cur *tacFuzzCursor, secret s
 			errCh <- err
 			return
 		}
-		ar, err := tacacstest.DecodeAuthorRequest(bAuth)
+		ar, err := tacacstest.ParseAuthorRequest(bAuth)
 		if err != nil {
-			errCh <- fmt.Errorf("DecodeAuthorRequest: %w", err)
+			errCh <- fmt.Errorf("ParseAuthorRequest: %w", err)
 			return
 		}
 		if ar.User != user || ar.Port != port || ar.RemAddr != remAddr || ar.PrivLevel != privLvl ||
@@ -369,8 +369,8 @@ func runNwaplesBidirectionalRoundtrip(t *testing.T, cur *tacFuzzCursor, secret s
 			errCh <- fmt.Errorf("AuthorRequest mismatch: got %+v", ar)
 			return
 		}
-		reAuth, _ := ar.Encode()
-		if reWireAuth, err := tacacstest.EncodePacket(hAuth, nonEmptySecret, reAuth); err != nil || !bytes.Equal(reWireAuth, wAuth) {
+		reAuth, _ := ar.MarshalBinary()
+		if reWireAuth, err := tacacstest.MarshalPacket(hAuth, nonEmptySecret, reAuth); err != nil || !bytes.Equal(reWireAuth, wAuth) {
 			errCh <- fmt.Errorf("AuthorRequest wire re-encode diverged from nwaples")
 			return
 		}
@@ -379,8 +379,8 @@ func runNwaplesBidirectionalRoundtrip(t *testing.T, cur *tacFuzzCursor, secret s
 			Args:      wantRespArgs,
 			ServerMsg: wantAuthorMsg,
 			Data:      []byte(wantAuthorData),
-		}).Encode()
-		authRespWire, _ := tacacstest.EncodePacket(tacacstest.Header{
+		}).MarshalBinary()
+		authRespWire, _ := tacacstest.MarshalPacket(tacacstest.Header{
 			Version:   hAuth.Version,
 			Type:      tacacstest.TypeAuthorization,
 			SeqNo:     2,
@@ -402,9 +402,9 @@ func runNwaplesBidirectionalRoundtrip(t *testing.T, cur *tacFuzzCursor, secret s
 			errCh <- err
 			return
 		}
-		acr, err := tacacstest.DecodeAcctRequest(bAcct)
+		acr, err := tacacstest.ParseAcctRequest(bAcct)
 		if err != nil {
-			errCh <- fmt.Errorf("DecodeAcctRequest: %w", err)
+			errCh <- fmt.Errorf("ParseAcctRequest: %w", err)
 			return
 		}
 		if uint8(acr.Flags) != acctFlag || acr.User != user || acr.Port != port || acr.RemAddr != remAddr ||
@@ -412,8 +412,8 @@ func runNwaplesBidirectionalRoundtrip(t *testing.T, cur *tacFuzzCursor, secret s
 			errCh <- fmt.Errorf("AcctRequest mismatch: got %+v", acr)
 			return
 		}
-		reAcct, _ := acr.Encode()
-		if reWireAcct, err := tacacstest.EncodePacket(hAcct, nonEmptySecret, reAcct); err != nil || !bytes.Equal(reWireAcct, wAcct) {
+		reAcct, _ := acr.MarshalBinary()
+		if reWireAcct, err := tacacstest.MarshalPacket(hAcct, nonEmptySecret, reAcct); err != nil || !bytes.Equal(reWireAcct, wAcct) {
 			errCh <- fmt.Errorf("AcctRequest wire re-encode diverged from nwaples")
 			return
 		}
@@ -421,8 +421,8 @@ func runNwaplesBidirectionalRoundtrip(t *testing.T, cur *tacFuzzCursor, secret s
 			Status:    wantAcctStatus,
 			ServerMsg: wantAcctMsg,
 			Data:      []byte(wantAcctData),
-		}).Encode()
-		acctRespWire, _ := tacacstest.EncodePacket(tacacstest.Header{
+		}).MarshalBinary()
+		acctRespWire, _ := tacacstest.MarshalPacket(tacacstest.Header{
 			Version:   hAcct.Version,
 			Type:      tacacstest.TypeAccounting,
 			SeqNo:     2,
@@ -544,8 +544,8 @@ func FuzzDiffTACACSWireAndNwaples(f *testing.F) {
 		Port:    "tty0",
 		RemAddr: "192.0.2.1",
 		Data:    []byte("hunter2"),
-	}).Encode()
-	seedWire, _ := tacacstest.EncodePacket(hdr, "xyzzy", startBody)
+	}).MarshalBinary()
+	seedWire, _ := tacacstest.MarshalPacket(hdr, "xyzzy", startBody)
 	f.Add(seedWire, "xyzzy")
 	f.Add(seedWire, "")
 	f.Add([]byte{0xc0, 0x02, 0x01, 0x01, 0, 0, 0, 7, 0, 0, 0, 0}, "k")
@@ -553,22 +553,22 @@ func FuzzDiffTACACSWireAndNwaples(f *testing.F) {
 
 	f.Fuzz(func(t *testing.T, data []byte, secret string) {
 		// 1. Raw wire differential check against independent RFC 8907 §4.5 decoder.
-		gotHdr, gotBody, gotErr := tacacstest.DecodePacket(data, secret, 16384)
+		gotHdr, gotBody, gotErr := tacacstest.ParsePacket(data, secret, 16384)
 		refHdr, refBody, refOK := refDecodeTACACSPacket(data, secret, 16384)
 		if (gotErr == nil) != refOK {
-			t.Fatalf("DecodePacket vs ref accept mismatch: err=%v refOK=%v", gotErr, refOK)
+			t.Fatalf("ParsePacket vs ref accept mismatch: err=%v refOK=%v", gotErr, refOK)
 		}
 		if gotErr == nil {
 			if gotHdr != refHdr || !bytes.Equal(gotBody, refBody) {
-				t.Fatalf("DecodePacket vs ref output mismatch:\ngot=(%+v, %x)\nref=(%+v, %x)",
+				t.Fatalf("ParsePacket vs ref output mismatch:\ngot=(%+v, %x)\nref=(%+v, %x)",
 					gotHdr, gotBody, refHdr, refBody)
 			}
-			reWire, err := tacacstest.EncodePacket(gotHdr, secret, gotBody)
+			reWire, err := tacacstest.MarshalPacket(gotHdr, secret, gotBody)
 			if err != nil {
-				t.Fatalf("EncodePacket failed: %v", err)
+				t.Fatalf("MarshalPacket failed: %v", err)
 			}
 			if !bytes.Equal(reWire, data[:tacacstest.HeaderLength+int(gotHdr.Length)]) {
-				t.Fatalf("EncodePacket did not reproduce exact wire prefix")
+				t.Fatalf("MarshalPacket did not reproduce exact wire prefix")
 			}
 		}
 

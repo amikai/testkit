@@ -133,7 +133,7 @@ func parseTrapDatagram(raw []byte) trapParsedDatagram {
 	}
 	switch ver {
 	case Version1, Version2c:
-		pkt, err := UnmarshalPacket(raw)
+		pkt, err := ParsePacket(raw)
 		if err != nil {
 			return trapParsedDatagram{kind: trapKindParseErr, version: ver, err: err}
 		}
@@ -385,7 +385,7 @@ func encodeTrapExchange(usm *usmProcessor, ex *TrapExchange, respUser *V3User) (
 	if ex.Response.Version == Version3 {
 		wire, err = usm.encodeV3Message(ex.Response, respUser)
 	} else {
-		wire, err = MarshalPacket(ex.Response)
+		wire, err = ex.Response.MarshalBinary()
 	}
 	if err != nil {
 		return nil, delay, false, err

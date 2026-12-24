@@ -42,7 +42,7 @@ func TestTrapReceiverV1GenericAndEnterpriseSpecific(t *testing.T) {
 	conn := dialUDP(t, recv.Addr)
 
 	// Generic linkDown (generic=2) -> 1.3.6.1.6.3.1.1.5.3.
-	w1, err := MarshalPacket(Packet{
+	w1, err := (Packet{
 		Version:   Version1,
 		Community: "public",
 		PDUType:   PDUTrapV1,
@@ -54,7 +54,7 @@ func TestTrapReceiverV1GenericAndEnterpriseSpecific(t *testing.T) {
 			Timestamp:    1234,
 		},
 		VarBinds: []VarBind{{OID: MustParseOID("1.3.6.1.2.1.2.2.1.1.1"), Value: Integer(1)}},
-	})
+	}).MarshalBinary()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -63,7 +63,7 @@ func TestTrapReceiverV1GenericAndEnterpriseSpecific(t *testing.T) {
 	}
 
 	// Enterprise-specific (generic=6, specific=9) -> 1.3.6.1.4.1.8072.0.9.
-	w2, err := MarshalPacket(Packet{
+	w2, err := (Packet{
 		Version:   Version1,
 		Community: "alerts",
 		PDUType:   PDUTrapV1,
@@ -75,7 +75,7 @@ func TestTrapReceiverV1GenericAndEnterpriseSpecific(t *testing.T) {
 			Timestamp:    5678,
 		},
 		VarBinds: []VarBind{{OID: MustParseOID("1.3.6.1.4.1.8072.2.1"), Value: OctetString("overheat")}},
-	})
+	}).MarshalBinary()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -110,7 +110,7 @@ func TestTrapReceiverV2cTrapAndInformWithOnTrap(t *testing.T) {
 	conn := dialUDP(t, recv.Addr)
 
 	// Unacknowledged v2c Trap: recorded, no reply.
-	trapWire, err := MarshalPacket(Packet{
+	trapWire, err := (Packet{
 		Version:   Version2c,
 		Community: "public",
 		PDUType:   PDUTrapV2,
@@ -120,7 +120,7 @@ func TestTrapReceiverV2cTrapAndInformWithOnTrap(t *testing.T) {
 			{OID: oidSnmpTrap, Value: ObjectID("1.3.6.1.6.3.1.1.5.4")},
 			{OID: MustParseOID("1.3.6.1.2.1.2.2.1.2.1"), Value: OctetString("eth0")},
 		},
-	})
+	}).MarshalBinary()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -167,7 +167,7 @@ func TestTrapReceiverV2cTrapAndInformWithOnTrap(t *testing.T) {
 
 	inform12 := informPkt
 	inform12.RequestID = 12
-	w12, _ := MarshalPacket(inform12)
+	w12, _ := inform12.MarshalBinary()
 	expectNoReply(t, conn, w12)
 	if _, err := recv.WaitFor(ctx, func(tr Trap) bool { return tr.RequestID == 12 }); err != nil {
 		t.Fatalf("dropped Inform should still be recorded: %v", err)
@@ -649,7 +649,7 @@ func TestTrapReceiverEdgeCasesAndTransportErrors(t *testing.T) {
 		defer r.Close()
 
 		sendV2Trap := func(id int32) {
-			w, _ := MarshalPacket(Packet{Version: Version2c, Community: "public", PDUType: PDUTrapV2, RequestID: id})
+			w, _ := (Packet{Version: Version2c, Community: "public", PDUType: PDUTrapV2, RequestID: id}).MarshalBinary()
 			_, _ = cliConn.Write(w)
 		}
 		sendV2Trap(1)
@@ -687,7 +687,7 @@ func TestTrapReceiverEdgeCasesAndTransportErrors(t *testing.T) {
 		rShort.t = spy
 		rShort.Conn = &scriptedPacketConn{PacketConn: srvConn, shortWrite: true}
 		rShort.Start()
-		infWire, _ := MarshalPacket(Packet{Version: Version2c, Community: "public", PDUType: PDUInformRequest, RequestID: 1})
+		infWire, _ := (Packet{Version: Version2c, Community: "public", PDUType: PDUInformRequest, RequestID: 1}).MarshalBinary()
 		_, _ = cliConn.Write(infWire)
 		if _, err := rShort.WaitFor(t.Context(), func(tr Trap) bool { return tr.Seq == 1 }); err != nil {
 			t.Fatal(err)
@@ -741,7 +741,7 @@ func TestTrapReceiverStandaloneOnTrapPanicAndGoexit(t *testing.T) {
 		recv.Start()
 
 		for id := int32(1); id <= 3; id++ {
-			w, _ := MarshalPacket(Packet{Version: Version2c, Community: "public", PDUType: PDUInformRequest, RequestID: id})
+			w, _ := (Packet{Version: Version2c, Community: "public", PDUType: PDUInformRequest, RequestID: id}).MarshalBinary()
 			if _, err := cliConn.Write(w); err != nil {
 				t.Fatal(err)
 			}
@@ -752,7 +752,7 @@ func TestTrapReceiverStandaloneOnTrapPanicAndGoexit(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read seq 3 ACK: %v", err)
 		}
-		ack, err := UnmarshalPacket(buf[:n])
+		ack, err := ParsePacket(buf[:n])
 		if err != nil || ack.PDUType != PDUGetResponse || ack.RequestID != 3 {
 			t.Fatalf("seq 3 ACK = (%+v, %v)", ack, err)
 		}

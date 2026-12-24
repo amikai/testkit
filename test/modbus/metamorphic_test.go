@@ -159,11 +159,11 @@ func getRapidModbusPKI() modbusRapidPKI {
 }
 
 func makeModbusReqWire(txID uint16, unitID uint8, fn modbustest.FunctionCode, data []byte) []byte {
-	w, err := modbustest.EncodeFrame(modbustest.Frame{
+	w, err := (modbustest.Frame{
 		Header:   modbustest.MBAPHeader{TransactionID: txID, UnitID: unitID},
 		Function: fn,
 		Data:     data,
-	})
+	}).MarshalBinary()
 	if err != nil {
 		panic(err)
 	}

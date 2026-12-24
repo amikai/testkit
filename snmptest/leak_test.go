@@ -40,21 +40,21 @@ func TestCloseInterruptsDelayedHandlersNoLeak(t *testing.T) {
 	tr.Start()
 
 	for i := range 3 {
-		getWire, err := MarshalPacket(Packet{
+		getWire, err := (Packet{
 			Version:   Version2c,
 			Community: "public",
 			PDUType:   PDUGetRequest,
 			RequestID: int32(i + 1),
 			VarBinds:  []VarBind{{OID: OID{1, 3, 6, 1, 2, 1, 1, 1, 0}, Value: Null()}},
-		})
+		}).MarshalBinary()
 		if err != nil {
-			t.Fatalf("MarshalPacket(GetRequest): %v", err)
+			t.Fatalf("MarshalBinary(GetRequest): %v", err)
 		}
 		if _, err := agentCliConn.WriteTo(getWire, agentSrvConn.LocalAddr()); err != nil {
 			t.Fatalf("agentCliConn.WriteTo: %v", err)
 		}
 
-		informWire, err := MarshalPacket(Packet{
+		informWire, err := (Packet{
 			Version:   Version2c,
 			Community: "public",
 			PDUType:   PDUInformRequest,
@@ -63,9 +63,9 @@ func TestCloseInterruptsDelayedHandlersNoLeak(t *testing.T) {
 				{OID: OID{1, 3, 6, 1, 2, 1, 1, 3, 0}, Value: TimeTicks(42)},
 				{OID: OID{1, 3, 6, 1, 6, 3, 1, 1, 4, 1, 0}, Value: OIDValue(OID{1, 3, 6, 1, 6, 3, 1, 1, 5, 1})},
 			},
-		})
+		}).MarshalBinary()
 		if err != nil {
-			t.Fatalf("MarshalPacket(InformRequest): %v", err)
+			t.Fatalf("MarshalBinary(InformRequest): %v", err)
 		}
 		if _, err := trapCliConn.WriteTo(informWire, trapSrvConn.LocalAddr()); err != nil {
 			t.Fatalf("trapCliConn.WriteTo: %v", err)
@@ -217,7 +217,7 @@ func TestUnmarshalBEROversizedLengthAllocationBomb(t *testing.T) {
 
 	const runs = 50
 	for _, tc := range cases {
-		if _, err := UnmarshalPacket(tc.in); err == nil || !strings.Contains(err.Error(), tc.wantErrSub) {
+		if _, err := ParsePacket(tc.in); err == nil || !strings.Contains(err.Error(), tc.wantErrSub) {
 			t.Fatalf("%s (len=%d): err = %v, want substring %q", tc.name, len(tc.in), err, tc.wantErrSub)
 		}
 
@@ -225,8 +225,8 @@ func TestUnmarshalBEROversizedLengthAllocationBomb(t *testing.T) {
 		var before, after runtime.MemStats
 		runtime.ReadMemStats(&before)
 		for range runs {
-			if _, err := UnmarshalPacket(tc.in); err == nil {
-				t.Fatalf("%s: UnmarshalPacket unexpectedly succeeded", tc.name)
+			if _, err := ParsePacket(tc.in); err == nil {
+				t.Fatalf("%s: ParsePacket unexpectedly succeeded", tc.name)
 			}
 		}
 		runtime.ReadMemStats(&after)

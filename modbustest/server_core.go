@@ -901,7 +901,7 @@ func (c *serverCore) commit(prep preparedModbus) modbusCommitResult {
 	// Zero-hook fast path: execute atomically once under lock with minimal copies.
 	if prep.ex == nil {
 		resp := c.evaluateRequest(prep.orig.request, true)
-		wire, err := EncodeFrame(resp)
+		wire, err := resp.MarshalBinary()
 		rec := RecordedRequest{
 			Seq:        prep.orig.seq,
 			ReceivedAt: prep.orig.receivedAt,
@@ -964,7 +964,7 @@ func (c *serverCore) commit(prep preparedModbus) modbusCommitResult {
 			finalResp = makeExceptionFrame(ex.Response.Header, prep.orig.request.Function, ex.excCode)
 			finalResp.Header.ProtocolID = ex.Response.Header.ProtocolID
 		}
-		wire, err := EncodeFrame(finalResp)
+		wire, err := finalResp.MarshalBinary()
 		if err == nil {
 			finalResp.Header.Length = uint16(2 + len(finalResp.Data))
 		}
@@ -993,7 +993,7 @@ func (c *serverCore) commit(prep preparedModbus) modbusCommitResult {
 		if ex.Response.Header.UnitID != ex.defaultHeader.UnitID {
 			finalResp.Header.UnitID = ex.Response.Header.UnitID
 		}
-		wire, err := EncodeFrame(finalResp)
+		wire, err := finalResp.MarshalBinary()
 		rec.Response = cloneFrame(finalResp)
 		rec.Exception = finalResp.Exception()
 		c.recordCommitted(rec)
