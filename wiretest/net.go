@@ -138,11 +138,14 @@ func validateStreamConfig(cfg StreamConfig) {
 }
 
 // StreamStats records TCP connection and fault counters on a [Net] or
-// [StreamListener].
+// [StreamListener]. Partitioned counts TCP dials that timed out while blocked
+// by [Net.SetPartition] or [Net.Isolate]; Held counts TCP dials that timed out
+// while stalled solely by [Net.Hold].
 type StreamStats struct {
 	Accepted       uint64
 	Dialed         uint64
 	Partitioned    uint64
+	Held           uint64
 	SegmentedConns uint64
 	DelayedConns   uint64
 	Disconnects    uint64
@@ -361,6 +364,9 @@ func (n *Net) ClearLinkPacketConfig(from, to net.Addr) {
 // SetLinkStreamConfig configures the TCP [StreamConfig] drawn for future
 // connections dialed from client and accepted by a listener at server,
 // overriding the listener's [StreamListener.Config] and [Net.SetStreamConfig].
+// Already-accepted connections keep the [StreamFault] drawn at
+// [StreamListener.Accept] time (use [Net.Hold], [Net.SetPartition], or
+// [Net.Isolate] to stall or blackhole active connections mid-stream).
 // Pass a [*net.TCPAddr], [*net.UDPAddr], or host:port [net.Addr] to match one
 // ip:port, or port 0 or [*net.IPAddr] to match all ports on that virtual IP.
 // More specific selectors take precedence (ip:port to ip:port, then ip:port to
@@ -382,8 +388,10 @@ func (n *Net) SetLinkStreamConfig(client, server net.Addr, cfg StreamConfig) {
 }
 
 // ClearLinkStreamConfig removes a TCP [StreamConfig] override previously set
-// for (client, server) by [Net.SetLinkStreamConfig]. It panics if client or
-// server is nil or invalid.
+// for (client, server) by [Net.SetLinkStreamConfig] for future connections.
+// Already-accepted connections keep the [StreamFault] drawn at
+// [StreamListener.Accept] time. It panics if client or server is nil or
+// invalid.
 func (n *Net) ClearLinkStreamConfig(client, server net.Addr) {
 	cliSel, ok1 := parsePartitionSelector(client)
 	srvSel, ok2 := parsePartitionSelector(server)
@@ -776,9 +784,10 @@ func (n *Net) dialTCP(ctx context.Context, fam addrFamily, localAddr, remoteAddr
 	n.tcpClientPorts[localAP] = true
 
 	for n.isBlockedLocked(localAP, remoteAP) || n.isBlockedLocked(remoteAP, localAP) {
+		waitPartitioned := n.isPartitionedLocked(localAP, remoteAP) || n.isPartitionedLocked(remoteAP, localAP)
 		if err := ctx.Err(); err != nil {
 			delete(n.tcpClientPorts, localAP)
-			n.recordTCPPartitionedLocked(remoteAP)
+			n.recordTCPBlockedTimeoutLocked(remoteAP, waitPartitioned)
 			n.mu.Unlock()
 			return nil, &net.OpError{
 				Op:     "dial",
@@ -806,7 +815,9 @@ func (n *Net) dialTCP(ctx context.Context, fam addrFamily, localAddr, remoteAddr
 		case <-ctx.Done():
 			n.mu.Lock()
 			delete(n.tcpClientPorts, localAP)
-			n.recordTCPPartitionedLocked(remoteAP)
+			nowPart := n.isPartitionedLocked(localAP, remoteAP) || n.isPartitionedLocked(remoteAP, localAP)
+			nowHeld := n.isHeldLocked(localAP, remoteAP) || n.isHeldLocked(remoteAP, localAP)
+			n.recordTCPBlockedTimeoutLocked(remoteAP, nowPart || (!nowHeld && waitPartitioned))
 			n.mu.Unlock()
 			return nil, &net.OpError{
 				Op:     "dial",
@@ -993,11 +1004,19 @@ func (n *Net) removeStream(srvConn *PipeConn, localAP netip.AddrPort) {
 	n.mu.Unlock()
 }
 
-func (n *Net) recordTCPPartitionedLocked(remoteAP netip.AddrPort) {
-	n.streamStats.Partitioned++
+func (n *Net) recordTCPBlockedTimeoutLocked(remoteAP netip.AddrPort, partitioned bool) {
+	if partitioned {
+		n.streamStats.Partitioned++
+	} else {
+		n.streamStats.Held++
+	}
 	if ln := n.tcpListeners[remoteAP]; ln != nil {
 		ln.mu.Lock()
-		ln.stats.Partitioned++
+		if partitioned {
+			ln.stats.Partitioned++
+		} else {
+			ln.stats.Held++
+		}
 		ln.mu.Unlock()
 	}
 }
@@ -1099,12 +1118,13 @@ func (n *Net) Isolate(addr net.Addr, blocked bool) {
 // traffic or changing the reverse direction. While a link is held and not
 // partitioned, outbound UDP datagrams accumulate in FIFO order in the switch's
 // hold buffer (counted in [PacketStats.Held] and [Net.HeldPackets]), pending
-// TCP dials wait, and active TCP streams buffer writes locally without
-// delivering bytes, EOF, or reset signals to the peer. Call [Net.Release],
-// [Net.ReleaseAll], [Net.Heal], or [Net.HealAll] to flush held traffic in a
-// burst. An active [Net.SetPartition] or [Net.Isolate] rule takes precedence
-// over Hold and drops UDP datagrams. Hold panics if from or to is nil or
-// invalid.
+// TCP dials wait (recording [StreamStats.Held] if ctx expires while stalled
+// solely by Hold), and active TCP streams buffer writes locally without
+// delivering bytes, EOF, or reset signals to the peer. Call [Net.Release] or
+// [Net.ReleaseAll] to flush held traffic in a burst; [Net.Heal] and
+// [Net.HealAll] do not clear Hold rules. An active [Net.SetPartition] or
+// [Net.Isolate] rule takes precedence over Hold and drops UDP datagrams. Hold
+// panics if from or to is nil or invalid.
 func (n *Net) Hold(from, to net.Addr) {
 	fromSel, ok1 := parsePartitionSelector(from)
 	toSel, ok2 := parsePartitionSelector(to)
@@ -1186,15 +1206,16 @@ func (n *Net) ReleaseAll() int {
 	return released
 }
 
-// Heal clears all [Net.Isolate], directional [Net.SetPartition], and [Net.Hold]
-// rules touching any address in addrs, releases buffered UDP datagrams that are
-// no longer held, unblocks newly reachable TCP streams, and wakes blocked TCP
-// dials while leaving faults on other endpoints intact. Passing port 0 or
-// [*net.IPAddr] matches all rules for that virtual IP and its ports; passing an
-// ip:port address matches endpoint-level rules targeting that ip:port
-// (host-wide rules on that IP remain active until healed at the host level or
-// with [Net.HealAll]). Calling Heal with no addresses is a no-op. Heal panics
-// if any address is nil or invalid.
+// Heal clears all [Net.Isolate] and directional [Net.SetPartition] rules
+// touching any address in addrs, unblocks newly reachable TCP streams, and
+// wakes blocked TCP dials while leaving [Net.Hold] rules and partitions on
+// other endpoints intact. Passing port 0 or [*net.IPAddr] matches all rules for
+// that virtual IP and its ports; passing an ip:port address matches
+// endpoint-level rules targeting that ip:port (host-wide rules on that IP
+// remain active until healed at the host level or with [Net.HealAll]). Calling
+// Heal with no addresses heals zero addresses (a no-op); use [Net.HealAll] to
+// clear all partitions and isolations across n. Heal panics if any address is
+// nil or invalid.
 func (n *Net) Heal(addrs ...net.Addr) {
 	if len(addrs) == 0 {
 		return
@@ -1231,49 +1252,20 @@ func (n *Net) Heal(addrs ...net.Addr) {
 			delete(n.partitions, k)
 		}
 	}
-	for k := range n.holds {
-		if matchesAny(k.from) || matchesAny(k.to) {
-			delete(n.holds, k)
-		}
-	}
-	var releasing []heldPacket
-	if len(n.held) > 0 {
-		kept := n.held[:0]
-		for _, hp := range n.held {
-			if !n.isHeldLocked(hp.fromAP, hp.to) {
-				releasing = append(releasing, hp)
-			} else {
-				kept = append(kept, hp)
-			}
-		}
-		clear(n.held[len(kept):])
-		if len(kept) == 0 {
-			n.held = nil
-		} else {
-			n.held = kept
-		}
-	}
-	n.scheduleReleasedLocked(time.Now(), releasing)
 	n.syncActiveStreamsLocked()
 	notifyChan(&n.partWake)
 	n.mu.Unlock()
 }
 
-// HealAll clears all directional [Net.SetPartition], bidirectional
-// [Net.Isolate], and [Net.Hold] rules, releases all held UDP datagrams,
-// unblocks all active TCP streams, and wakes blocked TCP dials.
+// HealAll clears all directional [Net.SetPartition] and bidirectional
+// [Net.Isolate] rules, unblocks newly reachable TCP streams, and wakes blocked
+// TCP dials. Active [Net.Hold] rules and held packets remain in place until
+// [Net.Release] or [Net.ReleaseAll].
 func (n *Net) HealAll() {
 	n.mu.Lock()
 	clear(n.partitions)
 	clear(n.isolated)
-	clear(n.holds)
-	releasing := n.held
-	n.held = nil
-	n.scheduleReleasedLocked(time.Now(), releasing)
-	for _, st := range n.streams {
-		st.cliToSrv.setBlocked(false)
-		st.srvToCli.setBlocked(false)
-	}
+	n.syncActiveStreamsLocked()
 	notifyChan(&n.partWake)
 	n.mu.Unlock()
 }
@@ -1302,9 +1294,7 @@ func (n *Net) scheduleReleasedLocked(now time.Time, pkts []heldPacket) int {
 	released := 0
 	for _, hp := range pkts {
 		if n.isPartitionedLocked(hp.fromAP, hp.to) {
-			if !hp.isDup {
-				n.pktStats.Partitioned++
-			}
+			n.pktStats.Partitioned++
 			continue
 		}
 		n.pktStats.Released++

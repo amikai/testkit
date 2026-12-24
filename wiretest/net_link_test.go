@@ -183,7 +183,68 @@ func TestNetPerLinkPacketAndStreamGrayFailure(t *testing.T) {
 			t.Fatalf("failover TCP = (%q, %v, elapsed=%v)", secData, err, time.Since(failStart))
 		}
 
+		// SetLinkStreamConfig and ClearLinkStreamConfig apply to future accepted
+		// connections without mutating already-accepted connections.
 		vnet.ClearLinkStreamConfig(hostA, tcpPrimary.Addr())
+		echoLn := vnet.MustListen("tcp", "10.0.1.1:8081")
+		echoSrvCh := make(chan net.Conn, 2)
+		wg.Go(func() {
+			for {
+				sc, err := echoLn.Accept()
+				if err != nil {
+					return
+				}
+				echoSrvCh <- sc
+			}
+		})
+		existingCli, err := vnet.DialFromContext(t.Context(), "tcp", "10.0.0.1:0", echoLn.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		existingSrv := <-echoSrvCh
+
+		vnet.SetLinkStreamConfig(existingCli.LocalAddr(), echoLn.Addr(), wiretest.StreamConfig{
+			MinDelay:  time.Second,
+			MaxDelay:  time.Second,
+			Direction: wiretest.DirOutbound,
+		})
+		existWriteStart := time.Now()
+		if _, err := io.WriteString(existingSrv, "fast"); err != nil {
+			t.Fatal(err)
+		}
+		var existBuf [4]byte
+		if _, err := io.ReadFull(existingCli, existBuf[:]); err != nil || string(existBuf[:]) != "fast" {
+			t.Fatalf("existing conn read = (%q, %v)", existBuf, err)
+		}
+		if elapsed := time.Since(existWriteStart); elapsed != 0 {
+			t.Fatalf("existing conn write took %v after SetLinkStreamConfig, want 0", elapsed)
+		}
+		_ = existingCli.Close()
+		_ = existingSrv.Close()
+
+		vnet.SetLinkStreamConfig(hostA, echoLn.Addr(), wiretest.StreamConfig{
+			MinDelay:  250 * time.Millisecond,
+			MaxDelay:  250 * time.Millisecond,
+			Direction: wiretest.DirOutbound,
+		})
+		futureCli, err := vnet.DialFromContext(t.Context(), "tcp", "10.0.0.1:0", echoLn.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		futureSrv := <-echoSrvCh
+		vnet.ClearLinkStreamConfig(hostA, echoLn.Addr())
+		futureWriteStart := time.Now()
+		wg.Go(func() { _, _ = io.WriteString(futureSrv, "slow") })
+		if _, err := io.ReadFull(futureCli, existBuf[:]); err != nil || string(existBuf[:]) != "slow" {
+			t.Fatalf("future conn read = (%q, %v)", existBuf, err)
+		}
+		if elapsed := time.Since(futureWriteStart); elapsed != 250*time.Millisecond {
+			t.Fatalf("future conn write took %v, want 250ms", elapsed)
+		}
+		_ = futureCli.Close()
+		_ = futureSrv.Close()
+		_ = echoLn.Close()
+
 		cleanConn, err := vnet.DialFromContext(t.Context(), "tcp", "10.0.0.1:0", tcpPrimary.Addr().String())
 		if err != nil {
 			t.Fatal(err)
@@ -254,27 +315,32 @@ func TestNetHoldReleaseMicroburstAndStall(t *testing.T) {
 			}
 		}
 
-		// 2. Partition takes precedence over Hold before WriteTo and at Release time.
+		// 2. Partition takes precedence over Hold before WriteTo and at Release time,
+		// counting every discarded held datagram (including duplicates) in Partitioned.
+		vnet.SetLinkPacketConfig(cli.LocalAddr(), srv.LocalAddr(), wiretest.PacketConfig{
+			DupRate: 1.0,
+		})
 		vnet.Hold(cli.LocalAddr(), srv.LocalAddr())
-		_, _ = cli.WriteTo([]byte("held-then-partitioned"), srv.LocalAddr())
-		if vnet.HeldPackets() != 1 {
-			t.Fatalf("HeldPackets() = %d, want 1", vnet.HeldPackets())
+		_, _ = cli.WriteTo([]byte("held-dup-then-isolated"), srv.LocalAddr())
+		if vnet.HeldPackets() != 2 {
+			t.Fatalf("HeldPackets() with DupRate=1 = %d, want 2", vnet.HeldPackets())
 		}
-		vnet.SetPartition(cli.LocalAddr(), srv.LocalAddr(), true)
-		_, _ = cli.WriteTo([]byte("sent-while-partitioned"), srv.LocalAddr())
-		if vnet.HeldPackets() != 1 {
-			t.Fatalf("partitioned send should drop, HeldPackets() = %d", vnet.HeldPackets())
+		vnet.Isolate(srv.LocalAddr(), true)
+		_, _ = cli.WriteTo([]byte("sent-while-isolated"), srv.LocalAddr())
+		if vnet.HeldPackets() != 2 {
+			t.Fatalf("isolated send should drop, HeldPackets() = %d", vnet.HeldPackets())
 		}
-		if relPart := vnet.Release(cli.LocalAddr(), srv.LocalAddr()); relPart != 0 {
-			t.Fatalf("Release onto partitioned link scheduled %d packets, want 0", relPart)
+		if relPart := vnet.ReleaseAll(); relPart != 0 {
+			t.Fatalf("ReleaseAll onto isolated link scheduled %d packets, want 0", relPart)
 		}
 		if _, _, ok := srv.TryReadFrom(revBuf[:]); ok {
-			t.Fatal("held packet leaked across active partition on Release")
+			t.Fatal("held packet leaked across active isolation on ReleaseAll")
 		}
-		if vnet.PacketStats().Partitioned != 2 {
-			t.Fatalf("Partitioned stats = %d, want 2", vnet.PacketStats().Partitioned)
+		if pst := vnet.PacketStats(); pst.Held != 5 || pst.Released != 3 || pst.Partitioned != 3 {
+			t.Fatalf("PacketStats after isolated ReleaseAll = %+v, want Held=5 Released=3 Partitioned=3", pst)
 		}
-		vnet.SetPartition(cli.LocalAddr(), srv.LocalAddr(), false)
+		vnet.ClearLinkPacketConfig(cli.LocalAddr(), srv.LocalAddr())
+		vnet.Isolate(srv.LocalAddr(), false)
 
 		// 3. Delayed packets released via ReleaseAll start/preempt the scheduler at release time.
 		vnet.SetLinkPacketConfig(cli.LocalAddr(), srv.LocalAddr(), wiretest.PacketConfig{
@@ -342,6 +408,31 @@ func TestNetHoldReleaseMicroburstAndStall(t *testing.T) {
 
 		cliHost9 := &net.IPAddr{IP: net.ParseIP("127.0.0.9")}
 		vnet.Hold(cliHost9, ln.Addr())
+
+		// A dial timing out solely under Hold increments StreamStats.Held, not Partitioned.
+		heldDialCtx, heldDialCancel := context.WithTimeout(t.Context(), 10*time.Millisecond)
+		_, heldDialErr := vnet.DialFromContext(heldDialCtx, "tcp", "127.0.0.9:0", ln.Addr().String())
+		heldDialCancel()
+		if !errors.Is(heldDialErr, context.DeadlineExceeded) {
+			t.Fatalf("held DialFromContext err = %v, want DeadlineExceeded", heldDialErr)
+		}
+		if nst, lst := vnet.StreamStats(), ln.Stats(); nst.Held != 1 || nst.Partitioned != 0 || lst.Held != 1 || lst.Partitioned != 0 {
+			t.Fatalf("held dial timeout stats: net=%+v ln=%+v, want Held=1 Partitioned=0", nst, lst)
+		}
+
+		// When both Hold and Partition are active, Partition takes precedence.
+		vnet.SetPartition(cliHost9, ln.Addr(), true)
+		partDialCtx, partDialCancel := context.WithTimeout(t.Context(), 10*time.Millisecond)
+		_, partDialErr := vnet.DialFromContext(partDialCtx, "tcp", "127.0.0.9:0", ln.Addr().String())
+		partDialCancel()
+		if !errors.Is(partDialErr, context.DeadlineExceeded) {
+			t.Fatalf("partitioned+held DialFromContext err = %v, want DeadlineExceeded", partDialErr)
+		}
+		if nst, lst := vnet.StreamStats(), ln.Stats(); nst.Held != 1 || nst.Partitioned != 1 || lst.Held != 1 || lst.Partitioned != 1 {
+			t.Fatalf("partitioned+held dial timeout stats: net=%+v ln=%+v, want Held=1 Partitioned=1", nst, lst)
+		}
+		vnet.SetPartition(cliHost9, ln.Addr(), false)
+
 		dialRes := make(chan net.Conn, 1)
 		wg.Go(func() {
 			c2, derr := vnet.DialFromContext(context.Background(), "tcp", "127.0.0.9:0", ln.Addr().String())
@@ -410,17 +501,35 @@ func TestNetPartialHealAndValidationPanics(t *testing.T) {
 		vnet.Hold(secondaryUDP.LocalAddr(), cli.LocalAddr())
 		_, _ = secondaryUDP.WriteTo([]byte("queued-from-secondary"), cli.LocalAddr())
 
+		var buf [64]byte
+		// Zero-argument Heal() is a documented no-op: partitions, isolations, and holds remain active.
 		vnet.Heal()
+		_, _ = cli.WriteTo([]byte("still-isolated"), primaryUDP.LocalAddr())
+		synctest.Wait()
+		if _, _, ok := primaryUDP.TryReadFrom(buf[:]); ok {
+			t.Fatal("zero-arg Heal() cleared isolation on primaryUDP")
+		}
 		if vnet.HeldPackets() != 1 {
 			t.Fatalf("empty Heal released held packets: %d", vnet.HeldPackets())
 		}
 
+		// Targeted Heal(secondaryHost) clears partitions and isolations on secondaryHost
+		// while preserving independent Hold rules until explicit Release.
 		vnet.Heal(secondaryHost)
 		synctest.Wait()
 
-		var buf [64]byte
+		if vnet.HeldPackets() != 1 {
+			t.Fatalf("Heal(secondaryHost) released independent Hold: HeldPackets=%d, want 1", vnet.HeldPackets())
+		}
+		if _, _, ok := cli.TryReadFrom(buf[:]); ok {
+			t.Fatal("held packet delivered by Heal(secondaryHost) before Release")
+		}
+		if rel := vnet.Release(secondaryUDP.LocalAddr(), cli.LocalAddr()); rel != 1 {
+			t.Fatalf("Release() = %d, want 1", rel)
+		}
+		synctest.Wait()
 		if n, _, ok := cli.TryReadFrom(buf[:]); !ok || string(buf[:n]) != "queued-from-secondary" {
-			t.Fatalf("Heal(secondaryHost) did not flush held packet: (%q, %v)", buf[:n], ok)
+			t.Fatalf("Release() did not flush held packet: (%q, %v)", buf[:n], ok)
 		}
 		_, _ = cli.WriteTo([]byte("to-primary"), primaryUDP.LocalAddr())
 		_, _ = cli.WriteTo([]byte("to-secondary"), secondaryUDP.LocalAddr())
@@ -471,10 +580,17 @@ func TestNetPartialHealAndValidationPanics(t *testing.T) {
 			}()
 		}
 
+		// HealAll() clears remaining isolations (primaryHost) while also preserving active Hold rules.
 		vnet.Hold(cli.LocalAddr(), secondaryUDP.LocalAddr())
 		_, _ = cli.WriteTo([]byte("discard-on-close"), secondaryUDP.LocalAddr())
+		vnet.HealAll()
 		if vnet.HeldPackets() != 1 {
-			t.Fatalf("HeldPackets before Close = %d, want 1", vnet.HeldPackets())
+			t.Fatalf("HealAll released independent Hold: HeldPackets=%d, want 1", vnet.HeldPackets())
+		}
+		_, _ = cli.WriteTo([]byte("primary-after-heal-all"), primaryUDP.LocalAddr())
+		synctest.Wait()
+		if n, _, ok := primaryUDP.TryReadFrom(buf[:]); !ok || string(buf[:n]) != "primary-after-heal-all" {
+			t.Fatalf("primaryUDP after HealAll = (%q, %v)", buf[:n], ok)
 		}
 		_ = vnet.Close()
 		wg.Wait()
@@ -541,6 +657,7 @@ func TestNetLinkImpairmentHoldAndPartialHealDeterminism(t *testing.T) {
 				}
 			}
 			vnet.HealAll()
+			vnet.ReleaseAll()
 			time.Sleep(40 * time.Millisecond)
 			synctest.Wait()
 			for i, ep := range eps {

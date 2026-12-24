@@ -33,29 +33,31 @@ func newInitializedGoSNMP(t *testing.T, timeout time.Duration, retries int) *gos
 }
 
 func TestGoSNMPWiretestGrayFailureMicroburstAndPartialHeal(t *testing.T) {
-	preObserver := newInitializedGoSNMP(t, 40*time.Millisecond, 0)
+	prePeer := newInitializedGoSNMP(t, 40*time.Millisecond, 0)
 	prePrimary := newInitializedGoSNMP(t, 40*time.Millisecond, 1)
-	preSecondary := newInitializedGoSNMP(t, 40*time.Millisecond, 1)
+	preBackup := newInitializedGoSNMP(t, 40*time.Millisecond, 0)
+	preWitness := newInitializedGoSNMP(t, 40*time.Millisecond, 0)
 
 	synctest.Test(t, func(t *testing.T) {
 		vnet := wiretest.NewNet(20261224)
 		defer vnet.Close()
 
-		primaryConn := vnet.MustListenPacket("udp", "10.0.1.1:16100")
-		primary := snmptest.NewUnstartedAgent()
-		primary.Conn = primaryConn
-		primary.Set(oidSysDescr, snmptest.OctetString("primary-router"))
-		primary.Set(oidSysName, snmptest.OctetString("primary-hostname"))
-		primary.Start()
-		defer primary.Close()
+		startAgent := func(addr, sysDescr, sysName string) (*snmptest.Agent, *wiretest.PacketEndpoint) {
+			conn := vnet.MustListenPacket("udp", addr)
+			agent := snmptest.NewUnstartedAgent()
+			agent.Conn = conn
+			agent.Set(oidSysDescr, snmptest.OctetString(sysDescr))
+			agent.Set(oidSysName, snmptest.OctetString(sysName))
+			agent.Start()
+			return agent, conn
+		}
 
-		secondaryConn := vnet.MustListenPacket("udp", "10.0.1.2:16100")
-		secondary := snmptest.NewUnstartedAgent()
-		secondary.Conn = secondaryConn
-		secondary.Set(oidSysDescr, snmptest.OctetString("secondary-router"))
-		secondary.Set(oidSysName, snmptest.OctetString("secondary-hostname"))
-		secondary.Start()
-		defer secondary.Close()
+		primary, primaryConn := startAgent("10.0.1.1:16100", "primary-router", "primary-agent")
+		defer primary.Close()
+		backup, backupConn := startAgent("10.0.1.2:16100", "backup-router", "backup-agent")
+		defer backup.Close()
+		witness, witnessConn := startAgent("10.0.1.3:16100", "witness-router", "witness-agent")
+		defer witness.Close()
 
 		bindVirtual := func(cli *gosnmp.GoSNMP, localIP, remoteAddr string) *gosnmp.GoSNMP {
 			conn, err := vnet.DialFromContext(context.Background(), "udp", localIP+":0", remoteAddr)
@@ -66,78 +68,93 @@ func TestGoSNMPWiretestGrayFailureMicroburstAndPartialHeal(t *testing.T) {
 
 		appHost := &net.IPAddr{IP: net.ParseIP("10.0.0.10")}
 		primaryAddr := primaryConn.LocalAddr()
-		secondaryAddr := secondaryConn.LocalAddr()
+		backupAddr := backupConn.LocalAddr()
+		witnessAddr := witnessConn.LocalAddr()
 
-		// 1. Gray Failure with differential observability:
-		// Degrade only appHost -> primary (200ms latency, exceeding app client's 40ms timeout),
-		// while healthObserver (10.0.0.20) -> primary and appHost -> secondary stay healthy (2ms).
+		// 1. Asymmetric per-link gray failure with healthy peer path:
+		// Drop 100% of appHost (10.0.0.10) -> primary traffic while the peer path
+		// between primary (10.0.1.1) and backup (10.0.1.2) stays at 0% loss.
 		vnet.SetLinkPacketConfig(appHost, primaryAddr, wiretest.PacketConfig{
-			MinDelay: 200 * time.Millisecond,
-			MaxDelay: 200 * time.Millisecond,
-			DropRate: 0.5,
+			DropRate: 1.0,
 		})
-		vnet.SetLinkPacketConfig(appHost, secondaryAddr, wiretest.PacketConfig{
+		vnet.SetLinkPacketConfig(appHost, backupAddr, wiretest.PacketConfig{
 			MinDelay: 2 * time.Millisecond,
 			MaxDelay: 2 * time.Millisecond,
 		})
 
-		observerCli := bindVirtual(preObserver, "10.0.0.20", primaryAddr.String())
-		defer observerCli.Conn.Close()
-		obsPkt, err := observerCli.Get([]string{oidSysDescr})
+		peerProbe := bindVirtual(prePeer, "10.0.1.1", backupAddr.String())
+		defer peerProbe.Conn.Close()
+		peerPkt, err := peerProbe.Get([]string{oidSysName})
 		require.NoError(t, err)
-		require.Len(t, obsPkt.Variables, 1)
-		assert.Equal(t, []byte("primary-router"), obsPkt.Variables[0].Value)
+		require.Len(t, peerPkt.Variables, 1)
+		assert.Equal(t, []byte("backup-agent"), peerPkt.Variables[0].Value)
 
 		appPrimary := bindVirtual(prePrimary, "10.0.0.10", primaryAddr.String())
 		defer appPrimary.Conn.Close()
-		appSecondary := bindVirtual(preSecondary, "10.0.0.10", secondaryAddr.String())
-		defer appSecondary.Conn.Close()
+		appBackup := bindVirtual(preBackup, "10.0.0.10", backupAddr.String())
+		defer appBackup.Conn.Close()
+		appWitness := bindVirtual(preWitness, "10.0.0.10", witnessAddr.String())
+		defer appWitness.Conn.Close()
 
 		queryWithFailover := func(oid string) ([]byte, string, error) {
 			if pkt, qerr := appPrimary.Get([]string{oid}); qerr == nil && len(pkt.Variables) == 1 {
 				return pkt.Variables[0].Value.([]byte), "primary", nil
 			}
-			pkt, qerr := appSecondary.Get([]string{oid})
+			pkt, qerr := appBackup.Get([]string{oid})
 			if qerr != nil {
 				return nil, "", qerr
 			}
-			return pkt.Variables[0].Value.([]byte), "secondary", nil
+			return pkt.Variables[0].Value.([]byte), "backup", nil
 		}
 
-		val, source, err := queryWithFailover(oidSysDescr)
+		val, source, err := queryWithFailover(oidSysName)
 		require.NoError(t, err)
-		assert.Equal(t, "secondary", source)
-		assert.Equal(t, []byte("secondary-router"), val)
+		assert.Equal(t, "backup", source)
+		assert.Equal(t, []byte("backup-agent"), val)
 
-		vnet.ClearLinkPacketConfig(appHost, primaryAddr)
-
-		// 2. Link Stall & Microburst (Hold / Release):
-		// Hold primary -> appPrimary replies across 1 initial send + 2 retries (3 held replies),
-		// then Release all 3 stale replies in a burst right before the next Get(oidSysName).
-		vnet.Hold(primaryAddr, appPrimary.Conn.LocalAddr())
-		appPrimary.Retries = 2
-		_, err = appPrimary.Get([]string{oidSysDescr})
+		// 2. Link Stall (Hold) & Delayed-Duplicate Microburst (Release):
+		// With Retries=0 (a single backup response) and DupRate=1.0 on backup -> appBackup,
+		// one timed-out Get produces exactly 2 held datagrams (original + network duplicate).
+		dupsBefore := vnet.PacketStats().Duplicated
+		vnet.SetLinkPacketConfig(backupAddr, appBackup.Conn.LocalAddr(), wiretest.PacketConfig{
+			MinDelay: 2 * time.Millisecond,
+			MaxDelay: 2 * time.Millisecond,
+			DupRate:  1.0,
+		})
+		vnet.Hold(backupAddr, appBackup.Conn.LocalAddr())
+		_, err = appBackup.Get([]string{oidSysDescr})
 		require.Error(t, err)
-		assert.Equal(t, 3, vnet.HeldPackets())
+		assert.Equal(t, dupsBefore+1, vnet.PacketStats().Duplicated)
+		assert.Equal(t, 2, vnet.HeldPackets())
 
-		released := vnet.Release(primaryAddr, appPrimary.Conn.LocalAddr())
-		assert.Equal(t, 3, released)
+		// Clear DupRate for future replies, then release the 2 stale duplicate datagrams
+		// in a microburst right before issuing a fresh Get(oidSysName).
+		vnet.ClearLinkPacketConfig(backupAddr, appBackup.Conn.LocalAddr())
+		released := vnet.Release(backupAddr, appBackup.Conn.LocalAddr())
+		assert.Equal(t, 2, released)
 		assert.Equal(t, 0, vnet.HeldPackets())
 
-		freshPkt, err := appPrimary.Get([]string{oidSysName})
+		freshPkt, err := appBackup.Get([]string{oidSysName})
 		require.NoError(t, err)
 		require.Len(t, freshPkt.Variables, 1)
-		assert.Equal(t, []byte("primary-hostname"), freshPkt.Variables[0].Value)
+		assert.Equal(t, []byte("backup-agent"), freshPkt.Variables[0].Value)
 
-		// 3. VOPR Partial Heal:
-		// Fault both primary and secondary, then heal only secondary while primary stays dead.
-		vnet.Isolate(primaryAddr, true)
-		vnet.SetPartition(appHost, secondaryAddr, true)
-		vnet.Heal(secondaryAddr)
+		// 3. TigerBeetle VOPR Partial Heal:
+		// Clear the per-link drop on primary, partition primary, and isolate witness.
+		// Heal(primaryAddr) restores primary while witness remains permanently isolated.
+		vnet.ClearLinkPacketConfig(appHost, primaryAddr)
+		vnet.SetPartition(appHost, primaryAddr, true)
+		vnet.Isolate(witnessAddr, true)
+		vnet.Heal(primaryAddr)
 
-		val, source, err = queryWithFailover(oidSysName)
+		priPkt, err := appPrimary.Get([]string{oidSysName})
 		require.NoError(t, err)
-		assert.Equal(t, "secondary", source)
-		assert.Equal(t, []byte("secondary-hostname"), val)
+		require.Len(t, priPkt.Variables, 1)
+		assert.Equal(t, []byte("primary-agent"), priPkt.Variables[0].Value)
+
+		partBefore := vnet.PacketStats().Partitioned
+		_, err = appWitness.Get([]string{oidSysName})
+		require.Error(t, err)
+		assert.Greater(t, vnet.PacketStats().Partitioned, partBefore)
 	})
 }

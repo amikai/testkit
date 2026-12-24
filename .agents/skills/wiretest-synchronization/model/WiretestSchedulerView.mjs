@@ -29,6 +29,9 @@ export const state = (v) => {
   if (seqLen(v.epQueue) > 0) {
     return "Delivered datagram buffered for reader";
   }
+  if (seqLen(v.held) > 0) {
+    return "Datagram held on stalled link";
+  }
   if (v.schedStarted) {
     return "Scheduler idle with empty flight queue";
   }
@@ -49,7 +52,7 @@ export const group = (v) => {
   ) {
     return "Scheduling";
   }
-  if (s === "Delivered datagram buffered for reader") {
+  if (s === "Delivered datagram buffered for reader" || s === "Datagram held on stalled link") {
     return "Buffered";
   }
   if (
@@ -115,6 +118,10 @@ export const step = (action, from, to) => {
       return "caller updates read deadline";
     case "NetSetPartition":
       return "switch partitions UDP link";
+    case "NetHold":
+      return "switch holds UDP link";
+    case "NetRelease":
+      return "switch releases held UDP burst";
     case "NetHealAll":
       return "switch heals UDP link";
     case "PacketEndpointClose":

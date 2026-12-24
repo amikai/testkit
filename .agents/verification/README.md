@@ -142,7 +142,7 @@ See [wiretest bounds](../skills/wiretest-synchronization/SKILL.md). Paths are re
 | LazySchedulerOnlyForDelayedPackets | net.go PacketEndpoint.WriteTo, Net.flushDueLocked | SchedulerFlushesBeforeLazyStart | lazy-start | TestNetZeroVirtualTimeCloseAndLazyScheduler |
 | NoMissedTimerPreemption | net.go PacketEndpoint.WriteTo, Net.runScheduler, packet.go notifyChan | SchedulerWakesOnEmptyOrEarlierHead, NotifyChanClosesBeforeReplace | timer-wake | TestNetEarlierPacketPreemptsSchedulerTimer |
 | NoStrandedPacketOrReader | net.go Net.deliverLocked, PacketEndpoint.ReadFrom, packet.go notifyChan | DeliverNotifiesReadable, NotifyChanClosesBeforeReplace, PacketReadFromSnapshotsUnderMuAndFlushesDue | reader-wake, notify-close, notify-order | TestNetPacketQueueOverflowAndShortenedDeadline |
-| QueueBoundAndDeliveryAccounting | net.go Net.deliverLocked | DeliverEnforcesQueueCap | queue-cap | TestNetPacketQueueOverflowAndShortenedDeadline |
+| QueueBoundAndDeliveryAccounting | net.go Net.deliverLocked, PacketEndpoint.WriteTo, Net.scheduleReleasedLocked | DeliverEnforcesQueueCap, HoldReleaseConservesAccounting | queue-cap, release-partition-drop | TestNetPacketQueueOverflowAndShortenedDeadline, TestNetHoldReleaseMicroburstAndStall |
 
 ## NetconfSessionProtocol
 
