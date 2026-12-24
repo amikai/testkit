@@ -144,9 +144,9 @@ func play(t *testing.T, conn *ssh.Client, input string) (string, error) {
 	t.Helper()
 	sh := openShell(t, conn)
 	sh.send(input)
-	if err := sh.in.Close(); err != nil {
-		t.Fatal(err)
-	}
+	// Close fails if the server already ended the session or cut the connection.
+	// Wait reports how the session ended.
+	_ = sh.in.Close()
 	err := sh.sess.Wait()
 	return sh.screen.take(), err
 }
