@@ -529,6 +529,7 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn, isTLS bool, maxB
 			return
 		}
 
+		arrivalNow := time.Now()
 		seq := int(s.reqCount.Add(1))
 		cfg := s.snapshotConfig()
 		// RFC 9887 §4 obsoletes MD5 obfuscation over TLS.
@@ -538,6 +539,7 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn, isTLS bool, maxB
 		}
 
 		plan := cfg.processPacket(seq, remoteAP, state, hdr, wireRaw, bodyRaw, isTLS)
+		plan.request.ReceivedAt = arrivalNow
 		plan.request.TLS = tlsState
 		if plan.exchange == nil {
 			s.recordRequest(plan.request)

@@ -258,9 +258,8 @@ func TestCloneConnectionStateDeepCopiesCertsAndSlices(t *testing.T) {
 		t.Fatal(err)
 	}
 	synthCert := &x509.Certificate{
-		Raw:                   []byte{0x01, 0x02},
-		RawSignatureAlgorithm: []byte{0x06, 0x08},
-		SerialNumber:          big.NewInt(12345),
+		Raw:          []byte{0x01, 0x02},
+		SerialNumber: big.NewInt(12345),
 		Subject: pkix.Name{
 			CommonName:   "synthetic",
 			Organization: []string{"OrigOrg"},
@@ -296,7 +295,6 @@ func TestCloneConnectionStateDeepCopiesCertsAndSlices(t *testing.T) {
 		SignedCertificateTimestamps: [][]byte{{0x11, 0x22}},
 		OCSPResponse:                []byte{0x33, 0x44},
 		TLSUnique:                   []byte{0x55, 0x66},
-		LocalCertificate:            [][]byte{bytes.Clone(origRealDER)},
 	}
 
 	cp := CloneConnectionState(src)
@@ -320,9 +318,6 @@ func TestCloneConnectionStateDeepCopiesCertsAndSlices(t *testing.T) {
 		clonedSynth.Issuer.Names[0].Value != "TW" {
 		t.Fatalf("cloned Issuer.Names lost values: %+v", clonedSynth.Issuer.Names)
 	}
-	if !bytes.Equal(clonedSynth.RawSignatureAlgorithm, []byte{0x06, 0x08}) {
-		t.Fatalf("cloned RawSignatureAlgorithm = %x, want 0608", clonedSynth.RawSignatureAlgorithm)
-	}
 	if len(clonedSynth.PolicyMappings) != 1 ||
 		!clonedSynth.PolicyMappings[0].IssuerDomainPolicy.Equal(oidA) ||
 		!clonedSynth.PolicyMappings[0].SubjectDomainPolicy.Equal(oidB) {
@@ -343,7 +338,6 @@ func TestCloneConnectionStateDeepCopiesCertsAndSlices(t *testing.T) {
 	clonedSynth.SerialNumber.SetInt64(99999)
 	clonedSynth.Extensions[0].Value[0] = 0x00
 	clonedSynth.Raw[0] ^= 0xff
-	clonedSynth.RawSignatureAlgorithm[0] ^= 0xff
 	clonedSynth.DNSNames[0] = "mutated.local"
 	clear(clonedSynth.IPAddresses[0])
 	clonedSynth.PolicyMappings[0] = x509.PolicyMapping{IssuerDomainPolicy: oidC, SubjectDomainPolicy: oidC}
@@ -351,7 +345,6 @@ func TestCloneConnectionStateDeepCopiesCertsAndSlices(t *testing.T) {
 	cp.SignedCertificateTimestamps[0][0] = 0
 	cp.OCSPResponse[0] = 0
 	cp.TLSUnique[0] = 0
-	cp.LocalCertificate[0][0] ^= 0xff
 
 	if realCert.Subject.CommonName != "localhost" || !bytes.Equal(realCert.Raw, origRealDER) {
 		t.Fatal("in-place mutation of cloned real *x509.Certificate mutated original")
@@ -368,13 +361,12 @@ func TestCloneConnectionStateDeepCopiesCertsAndSlices(t *testing.T) {
 		synthCert.SerialNumber.Int64() != 12345 ||
 		synthCert.Extensions[0].Value[0] != 0xaa ||
 		synthCert.Raw[0] != 0x01 ||
-		synthCert.RawSignatureAlgorithm[0] != 0x06 ||
 		synthCert.DNSNames[0] != "synth.local" ||
 		!synthCert.IPAddresses[0].Equal(net.IPv4(127, 0, 0, 1)) ||
 		!synthCert.PolicyMappings[0].IssuerDomainPolicy.Equal(oidA) {
 		t.Fatalf("in-place mutation of cloned synthetic *x509.Certificate mutated original: %+v", synthCert)
 	}
-	if src.SignedCertificateTimestamps[0][0] != 0x11 || src.OCSPResponse[0] != 0x33 || src.TLSUnique[0] != 0x55 || !bytes.Equal(src.LocalCertificate[0], origRealDER) {
+	if src.SignedCertificateTimestamps[0][0] != 0x11 || src.OCSPResponse[0] != 0x33 || src.TLSUnique[0] != 0x55 {
 		t.Fatal("byte slice mutation on cloned ConnectionState mutated original")
 	}
 }

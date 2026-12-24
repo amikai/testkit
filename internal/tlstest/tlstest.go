@@ -367,7 +367,6 @@ func cloneX509Certificate(c *x509.Certificate) *x509.Certificate {
 	cp.RawSubjectPublicKeyInfo = bytes.Clone(c.RawSubjectPublicKeyInfo)
 	cp.RawSubject = bytes.Clone(c.RawSubject)
 	cp.RawIssuer = bytes.Clone(c.RawIssuer)
-	cp.RawSignatureAlgorithm = bytes.Clone(c.RawSignatureAlgorithm)
 	cp.Signature = bytes.Clone(c.Signature)
 	if c.SerialNumber != nil {
 		cp.SerialNumber = new(big.Int).Set(c.SerialNumber)
@@ -412,6 +411,7 @@ func cloneX509Certificate(c *x509.Certificate) *x509.Certificate {
 	cp.PolicyIdentifiers = cloneASN1OIDs(c.PolicyIdentifiers)
 	cp.Policies = slices.Clone(c.Policies)
 	cp.PolicyMappings = slices.Clone(c.PolicyMappings)
+	cloneCertificateGo127Fields(&cp, c)
 	return &cp
 }
 
@@ -443,9 +443,7 @@ func CloneConnectionState(src *tls.ConnectionState) *tls.ConnectionState {
 	cp.SignedCertificateTimestamps = cloneByteSlices(src.SignedCertificateTimestamps)
 	cp.OCSPResponse = bytes.Clone(src.OCSPResponse)
 	cp.TLSUnique = bytes.Clone(src.TLSUnique)
-	// LocalCertificate aliases the listener's certificate DER; deep-copy it so
-	// caller mutations cannot corrupt subsequent TLS handshakes.
-	cp.LocalCertificate = cloneByteSlices(src.LocalCertificate)
+	cloneConnectionStateGo127Fields(&cp, src)
 	return &cp
 }
 

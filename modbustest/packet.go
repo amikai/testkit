@@ -91,6 +91,7 @@ func (fc FunctionCode) Base() FunctionCode {
 	return fc &^ ExceptionBit
 }
 
+// String returns the human-readable name of fc.
 func (fc FunctionCode) String() string {
 	if fc.IsException() {
 		return fmt.Sprintf("Exception(%s)", fc.Base().String())
@@ -140,6 +141,7 @@ const (
 	ExceptionGatewayTargetDeviceFailedToRespond ExceptionCode = 0x0B
 )
 
+// String returns the human-readable name of e.
 func (e ExceptionCode) String() string {
 	switch e {
 	case ExceptionNone:
