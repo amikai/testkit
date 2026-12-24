@@ -1,0 +1,138 @@
+package wiretest
+
+import (
+	"container/heap"
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"math"
+	"math/rand/v2"
+	"net"
+	"net/netip"
+	"os"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+// DefaultPacketQueueCap is the per-endpoint UDP receive queue capacity in
+// datagrams when [PacketConfig.QueueCap] is zero.
+const DefaultPacketQueueCap = 128
+
+const (
+	firstEphemeralPort = 40000
+	lastEphemeralPort  = 65535
+)
+
+var (
+	ipv4Loopback = netip.AddrFrom4([4]byte{127, 0, 0, 1})
+	ipv6Loopback = netip.AddrFrom16([16]byte{15: 1})
+
+	_ net.PacketConn = (*PacketEndpoint)(nil)
+	_ net.Conn       = (*PacketEndpoint)(nil)
+	_ net.Listener   = (*StreamListener)(nil)
+)
+
+// PacketConfig configures deterministic packet delay, reordering, loss,
+// duplication, truncation, corruption, and receive-queue capacity on a [Net].
+type PacketConfig struct {
+	MinDelay     time.Duration
+	MaxDelay     time.Duration
+	DropRate     float64
+	DupRate      float64
+	TruncateRate float64
+	CorruptRate  float64
+	MaxTruncate  int
+	QueueCap     int
+}
+
+func validatePacketConfig(cfg PacketConfig) {
+	if cfg.MinDelay < 0 {
+		panic("wiretest: negative MinDelay")
+	}
+	if cfg.MaxDelay < 0 {
+		panic("wiretest: negative MaxDelay")
+	}
+	if cfg.MaxDelay > 0 && cfg.MaxDelay < cfg.MinDelay {
+		panic("wiretest: MaxDelay < MinDelay")
+	}
+	checkFaultRate("DropRate", cfg.DropRate)
+	checkFaultRate("DupRate", cfg.DupRate)
+	checkFaultRate("TruncateRate", cfg.TruncateRate)
+	checkFaultRate("CorruptRate", cfg.CorruptRate)
+	if cfg.MaxTruncate < 0 {
+		panic("wiretest: negative MaxTruncate")
+	}
+	if cfg.QueueCap < 0 {
+		panic("wiretest: negative QueueCap")
+	}
+}
+
+func checkFaultRate(name string, r float64) {
+	if math.IsNaN(r) || r < 0 || r > 1 {
+		panic(fmt.Sprintf("wiretest: %s must be in [0, 1]", name))
+	}
+}
+
+// PacketStats records UDP routing and fault counters observed on a [Net].
+type PacketStats struct {
+	Sent         uint64
+	Delivered    uint64
+	Partitioned  uint64
+	Held         uint64
+	Released     uint64
+	Dropped      uint64
+	QueueDropped uint64
+	Duplicated   uint64
+	Reordered    uint64
+	Truncated    uint64
+	Corrupted    uint64
+}
+
+// StreamConfig configures ranges and probabilities used by [StreamListener] to
+// draw deterministic per-connection [StreamFault] values.
+type StreamConfig struct {
+	MinDelay          time.Duration
+	MaxDelay          time.Duration
+	MaxJitter         time.Duration
+	MinSegment        int
+	MaxSegment        int
+	DisconnectRate    float64
+	MinDisconnectByte int64
+	MaxDisconnectByte int64
+	ResetRate         float64
+	Direction         Direction
+	ReadBufferSize    int
+}
+
+func validateStreamConfig(cfg StreamConfig) {
+	if cfg.MinDelay < 0 || cfg.MaxDelay < 0 {
+		panic("wiretest: negative stream Delay")
+	}
+	if cfg.MaxDelay > 0 && cfg.MaxDelay < cfg.MinDelay {
+		panic("wiretest: stream MaxDelay < MinDelay")
+	}
+	if cfg.MaxJitter < 0 {
+		panic("wiretest: negative stream MaxJitter")
+	}
+	if cfg.MinSegment < 0 || cfg.MaxSegment < 0 {
+		panic("wiretest: negative stream Segment")
+	}
+	if cfg.MaxSegment > 0 && cfg.MinSegment > cfg.MaxSegment {
+		panic("wiretest: stream MinSegment > MaxSegment")
+	}
+	checkFaultRate("DisconnectRate", cfg.DisconnectRate)
+	checkFaultRate("ResetRate", cfg.ResetRate)
+	if cfg.MinDisconnectByte < 0 || cfg.MaxDisconnectByte < 0 {
+		panic("wiretest: negative stream DisconnectByte")
+	}
+	if cfg.MaxDisconnectByte > 0 && cfg.MinDisconnectByte > MaxDisconnectByteGuard(cfg.MaxDisconnectByte) {
+		panic("wiretest: stream MinDisconnectByte > MaxDisconnectByte")
+	}
+	if !cfg.Direction.valid() {
+		panic("wiretest: invalid stream Direction")
+	}
+}
