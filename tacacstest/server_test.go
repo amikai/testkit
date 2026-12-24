@@ -954,3 +954,45 @@ func TestRequestsResetRequestsAndExternalListenerClose(t *testing.T) {
 		t.Fatalf("external Listener.Close triggered unexpected Errorf: %v", errs)
 	}
 }
+
+func TestRejectedPacketReasonIsLogged(t *testing.T) {
+	t.Parallel()
+	ft := &tacacsFakeTB{TB: t}
+	srv := tacacstest.NewServer(ft, "log-secret")
+
+	hdr := tacacstest.Header{
+		Version:   tacacstest.VersionByte(tacacstest.MajorVersion, 0),
+		Type:      tacacstest.TypeAuthentication,
+		SeqNo:     3, // continues a session the server never saw
+		SessionID: 77,
+	}
+	body, err := (tacacstest.AuthenContinue{UserMsg: "alice"}).Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wire, err := tacacstest.EncodePacket(hdr, "log-secret", body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := net.DialTimeout("tcp", srv.Addr, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err := conn.Write(wire); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := conn.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+		t.Fatalf("Read = (%d, %v), want EOF after a rejected packet", n, err)
+	}
+	srv.Close()
+
+	ft.mu.Lock()
+	defer ft.mu.Unlock()
+	if logs := strings.Join(ft.logs, "\n"); !strings.Contains(logs, tacacstest.ErrSessionNotFound.Error()) {
+		t.Fatalf("logs = %q, want the reason %q", logs, tacacstest.ErrSessionNotFound)
+	}
+}

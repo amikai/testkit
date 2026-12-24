@@ -608,3 +608,38 @@ func TestServerResolverModesTLSAndStandaloneHookGuards(t *testing.T) {
 		}
 	})
 }
+
+func TestUnencodableResponseIsReported(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		rec := &recordingDNSTB{TB: t}
+		srvUDP, cliUDP := wiretest.NewPacketPair(53040, 53041)
+		defer cliUDP.Close()
+
+		srv := NewUnstartedServer()
+		srv.t = rec
+		srv.PacketConn = srvUDP
+		srv.SetOnQuery(func(ex *Exchange) {
+			ex.Response.Answers = []Record{{Name: strings.Repeat("a", 64) + ".test.", Type: TypeA, Class: ClassIN, Data: []byte{192, 0, 2, 1}}}
+		})
+		srv.Start()
+		defer srv.Close()
+
+		qWire, err := MarshalMessage(Message{
+			Header:    Header{ID: 0x44, Opcode: OpcodeQuery},
+			Questions: []Question{{Name: "a.test.", Type: TypeA, Class: ClassIN}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := cliUDP.WriteTo(qWire, srvUDP.LocalAddr()); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+
+		rec.mu.Lock()
+		defer rec.mu.Unlock()
+		if len(rec.errors) != 1 || !strings.Contains(rec.errors[0], "encode response") {
+			t.Fatalf("reported errors = %q, want one encode response error", rec.errors)
+		}
+	})
+}

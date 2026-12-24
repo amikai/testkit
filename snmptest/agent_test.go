@@ -1385,3 +1385,52 @@ func TestAgentStandaloneOnPacketPanicAndGoexit(t *testing.T) {
 		t.Fatalf("missing standalone Agent panic/Goexit logs: %q", logged)
 	}
 }
+
+func TestAgentV3GetBulkRespectsSmallMaxSize(t *testing.T) {
+	t.Parallel()
+	agent := NewAgent(t)
+	user := V3User{Name: "bulk"}
+	agent.SetUser(user)
+	for i := uint32(1); i <= 200; i++ {
+		agent.SetOID(OID{1, 3, 6, 1, 4, 1, 50, i}, Integer(int32(i)))
+	}
+	conn, err := net.Dial("udp", agent.Addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	// 484 is the smallest msgMaxSize RFC 3412 §6.1 allows.
+	for i, maxSize := range []int32{484, 511, 512, 1400} {
+		req := Packet{
+			Version: Version3, PDUType: PDUGetBulkRequest, RequestID: int32(i + 1), MaxRepetitions: 200,
+			VarBinds: []VarBind{{OID: OID{1, 3, 6, 1, 4, 1, 50}, Value: Null()}},
+			V3: &V3Header{
+				MsgID: int32(i + 1), MaxSize: maxSize, Flags: v3FlagReportable, SecurityModel: v3SecurityUSM,
+				EngineID: agent.EngineID(), EngineBoots: 1, UserName: user.Name,
+			},
+		}
+		raw, err := newUSMProcessorWithSeed(1).encodeV3Message(req, &user)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := conn.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := conn.Write(raw); err != nil {
+			t.Fatal(err)
+		}
+		buf := make([]byte, 65535)
+		n, err := conn.Read(buf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := UnmarshalPacket(buf[:n])
+		if err != nil || resp.PDUType != PDUGetResponse || len(resp.VarBinds) == 0 {
+			t.Fatalf("MaxSize=%d response = (%+v, %v)", maxSize, resp, err)
+		}
+		if n > int(maxSize) {
+			t.Errorf("MaxSize=%d response = %d bytes, want at most %d", maxSize, n, maxSize)
+		}
+	}
+}
