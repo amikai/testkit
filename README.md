@@ -18,6 +18,7 @@ Go test doubles for network protocols, in the style of `net/http/httptest`, depe
 | [`restconftest`](./restconftest) | RESTCONF (HTTP/HTTPS) | RFC 8040 & RFC 8527 NMDA datastores, CRUD, plain PATCH & RFC 8072 YANG Patch (JSON/XML), SSE event streams (`Notify`), `content`/`depth`/`fields` queries, ETag/`If-Match`/`If-None-Match`, Basic/Bearer & RFC 8040 §2.5 mTLS client-cert auth (`SetClientCertUser`), `CertPool()`, `TLS` state recording, RPC operations, `WaitForRequest` |
 | [`smtptest`](./smtptest) | SMTP / ESMTP | Plaintext, STARTTLS, implicit TLS & mTLS (`NewMTLSServer`, `IssueClientCert`), `CertPool()`, `TLS` state recording, `PIPELINING`, `8BITMIME`, `SMTPUTF8`, `CHUNKING`/`BDAT`, PLAIN/LOGIN/CRAM-MD5 AUTH, failure transcripts, `WaitFor` |
 | [`snmptest`](./snmptest) | SNMP v1/v2c/v3 (UDP) | Agent (`Get`/`GetNext`/`GetBulk`/`Set`, `WaitForRequest`) & trap/inform receiver (`WaitFor`), USM auth (MD5/SHA-1/SHA-2) & priv (DES/AES-128/192/256 Blumenthal & Reeder), fault hooks |
+| [`sshtest`](./sshtest) | SSH CLI device | Canned output per line, CLI modes with prompts & enable password, shell & exec with exit status, echo control, command hook & faults (delay, drop, raw or chunked output, connection cut), `Commands` / `WaitForCommand` |
 | [`syslogtest`](./syslogtest) | Syslog (UDP/TCP/TLS) | RFC 5424 & RFC 3164 collector, TLS & mTLS (`NewMTLSServer`, `IssueClientCert`), `CertPool()`, `Message.TLS` recording, auto-framing, `WaitFor`, preserves `ParseErr` on malformed frames |
 | [`tacacstest`](./tacacstest) | TACACS+ (TCP/TLS 1.3) | RFC 8907 & RFC 9887 TLS 1.3 & mTLS (`ClientTLSConfig()`, `NewMTLSServer`, `IssueClientCert`), `TLS` state recording, MD5 obfuscation, single-connect, Authen (ASCII/PAP/CHAP/Enable), Author, Acct, `SetOnRequest`, `Requests` / `WaitForRequest` |
 | [`wiretest`](./wiretest) | Virtual net (UDP/TCP) | `Net` multi-endpoint switch (`DialContext`, `SetResolver`, `SetPartition`, `Isolate`, `HealAll`), `PacketConn` & `PipeListener`, seeded packet and stream faults for `testing/synctest` |
@@ -123,6 +124,27 @@ trap, err := recv.WaitFor(ctx, func(tr snmptest.Trap) bool {
 })
 ```
 
+### sshtest
+
+```go
+srv := sshtest.NewUnstartedServer()
+srv.Modes = []sshtest.Mode{
+	{Name: "exec", Prompt: "r1>", Next: map[string]string{"enable": "privileged"}},
+	{Name: "privileged", Prompt: "r1#", Password: "s3cret",
+		Next: map[string]string{"configure terminal": "config"}},
+	{Name: "config", Prompt: "r1(config)#", Next: map[string]string{"end": "privileged"}},
+}
+srv.SetUser("admin", "admin")
+srv.SetOutput("show version", "Version 17.9")
+srv.Start()
+defer srv.Close()
+// Point your SSH CLI client at srv.Addr, then:
+
+cmd, err := srv.WaitForCommand(ctx, func(c sshtest.Command) bool {
+	return c.Mode == "config" && c.Line == "hostname r2"
+})
+```
+
 ### syslogtest
 
 ```go
@@ -178,9 +200,9 @@ synctest.Test(t, func(t *testing.T) {
 
 ## Design notes
 
-- **Minimal dependencies**: the root module uses only the Go standard library and `golang.org/x` (`x/crypto/ssh` for `netconftest`).
+- **Minimal dependencies**: the root module uses only the Go standard library and `golang.org/x` (`x/crypto/ssh` for `netconftest` and `sshtest`).
 - **Automatic cleanup**: `New*(t, ...)` constructors bind loopback ports and register `t.Cleanup` (use zero-arg `NewUnstarted*()` when you need to configure startup fields or run outside a `testing.TB`).
-- **Fault injection**: use `SetOnPacket` / `SetOnQuery` / `SetOnRequest` / `SetOnExchange` / `SetOnRPC` to drop packets, add latency, override replies, or send raw bytes.
+- **Fault injection**: use `SetOnPacket` / `SetOnQuery` / `SetOnRequest` / `SetOnExchange` / `SetOnRPC` / `SetOnCommand` to drop packets, add latency, override replies, or send raw bytes.
 - **`testing/synctest` ready**: attach `NewUnstarted*` servers to `wiretest.NewNet` for multi-endpoint TCP and UDP routing, partitions (`SetPartition`, `Isolate`, `HealAll`), and seeded faults, or use `NewPacketPair`, `NewPipeListener`, `WrapPacketConn`, and `WrapListener` for point-to-point links.
 
 ## Bugs found

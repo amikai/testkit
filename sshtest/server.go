@@ -1,0 +1,457 @@
+package sshtest
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"fmt"
+	"log"
+	"maps"
+	"net"
+	"slices"
+	"strconv"
+	"sync"
+	"testing"
+	"time"
+
+	"golang.org/x/crypto/ssh"
+)
+
+// Server is an in-process fake CLI device reached over SSH.
+//
+// [NewServer] and [Server.Start] with a nil [Server.Listener] bind real OS
+// sockets and must not be used inside a [testing/synctest] bubble. See the
+// package documentation for use inside a bubble.
+type Server struct {
+	// Addr is the dialable address populated by [Server.Start].
+	Addr string
+
+	// Listener is an optional stream endpoint configured before [Server.Start].
+	// If nil, [Server.Start] binds tcp4 127.0.0.1:0, falling back to tcp6
+	// [::1]:0.
+	Listener net.Listener
+
+	// Modes lists the CLI modes from least to most privileged. The order decides
+	// when a [Mode.Password] is asked for. Shells start in Modes[0], so its
+	// Password is never asked for. Empty means one mode named "exec" with the
+	// prompt "device#". [Server.Start] copies Modes.
+	Modes []Mode
+
+	// Banner is printed when a shell starts, before the first prompt. Set it
+	// before [Server.Start].
+	Banner string
+
+	// UnknownOutput answers a line that was not given to [Server.SetOutput] and
+	// starts no mode. Empty means "% Unknown command". Set it before
+	// [Server.Start].
+	UnknownOutput string
+
+	t testing.TB
+
+	mu        sync.Mutex
+	started   bool
+	closed    bool
+	closeDone chan struct{} // closed when the first Close finishes
+	ctx       context.Context
+	cancel    context.CancelFunc
+	wg        sync.WaitGroup
+	conns     map[net.Conn]struct{}
+	hostKey   ssh.Signer
+
+	// Built by Start and read-only afterwards.
+	modes   map[string]*mode
+	initial *mode
+
+	users   map[string]string
+	outputs map[string]string
+	noEcho  bool
+	handler func(*Exchange)
+
+	sessionSeq uint32
+	commandSeq int
+	commands   []Command
+	commandGen uint64
+	notify     chan struct{}
+}
+
+// Mode is one CLI mode, such as privileged exec or configuration.
+type Mode struct {
+	// Name identifies the mode in [Mode.Next], [Command], and [Exchange].
+	Name string
+
+	// Prompt is sent as is, so include any trailing space.
+	Prompt string
+
+	// Password, if set, is asked for when a session moves here from a mode that
+	// comes earlier in [Server.Modes]. Going back from a later mode does not
+	// ask, as on real devices. The client gets one attempt. A wrong password
+	// prints "% Bad secrets" and leaves the session in its mode. Passwords are
+	// not echoed, recorded, or passed to the hook.
+	Password string
+
+	// Next maps a command line to the name of the mode it starts.
+	Next map[string]string
+}
+
+type mode struct {
+	Mode
+	rank int
+}
+
+// Command is one command line the server received.
+type Command struct {
+	Seq        int    // 1-based, server-wide, in arrival order
+	SessionID  uint32 // 1-based, one per started shell or exec request
+	User       string // SSH user name
+	Mode       string // mode the line was typed in, empty for exec
+	Line       string // the line without its line ending
+	Exec       bool   // sent as an exec request
+	ReceivedAt time.Time
+}
+
+// NewServer starts a loopback [Server] bound to t, registers [Server.Close]
+// with t.Cleanup, reports hook panics via t.Errorf, and logs failed handshakes
+// via t.Logf. Do not call inside a [testing/synctest] bubble.
+func NewServer(t testing.TB) *Server {
+	t.Helper()
+	s := NewUnstartedServer()
+	s.t = t
+	s.Start()
+	t.Cleanup(s.Close)
+	return s
+}
+
+// NewUnstartedServer returns a [Server] that is not yet listening. Configure its
+// fields, then call [Server.Start].
+func NewUnstartedServer() *Server {
+	return &Server{}
+}
+
+// Start generates an ephemeral Ed25519 host key and begins accepting SSH
+// connections. Start panics if the server is already started or closed, or if
+// [Server.Modes] has an empty or duplicate name, an empty prompt, or a
+// [Mode.Next] that names an unknown mode.
+func (s *Server) Start() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.started {
+		panic("sshtest: Server already started")
+	}
+	if s.closed {
+		panic("sshtest: Server already closed")
+	}
+	s.initModes()
+
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		panic(fmt.Sprintf("sshtest: generate host key: %v", err))
+	}
+	s.hostKey, err = ssh.NewSignerFromSigner(priv)
+	if err != nil {
+		panic(fmt.Sprintf("sshtest: host key signer: %v", err))
+	}
+
+	if s.Listener == nil {
+		s.Listener = listenLoopbackTCP()
+	}
+	s.Addr = dialableAddr(s.Listener.Addr())
+	s.ctx, s.cancel = context.WithCancel(context.Background())
+	s.conns = make(map[net.Conn]struct{})
+	s.started = true
+	ln := s.Listener
+	s.wg.Go(func() { s.serve(ln) })
+}
+
+func (s *Server) initModes() {
+	modes := s.Modes
+	if len(modes) == 0 {
+		modes = []Mode{{Name: "exec", Prompt: "device#"}}
+	}
+	s.modes = make(map[string]*mode, len(modes))
+	for i, m := range modes {
+		if m.Name == "" {
+			panic(fmt.Sprintf("sshtest: Modes[%d] has no Name", i))
+		}
+		if m.Prompt == "" {
+			panic(fmt.Sprintf("sshtest: mode %q has no Prompt", m.Name))
+		}
+		if s.modes[m.Name] != nil {
+			panic(fmt.Sprintf("sshtest: duplicate mode %q", m.Name))
+		}
+		m.Next = maps.Clone(m.Next)
+		s.modes[m.Name] = &mode{Mode: m, rank: i}
+	}
+	for _, m := range s.modes {
+		for line, name := range m.Next {
+			if s.modes[name] == nil {
+				panic(fmt.Sprintf("sshtest: mode %q: Next[%q] names unknown mode %q", m.Name, line, name))
+			}
+		}
+	}
+	s.initial = s.modes[modes[0].Name]
+}
+
+// Close stops accepting connections, closes every connection, interrupts
+// delays, wakes [Server.WaitForCommand] callers, and waits for all server
+// goroutines to exit. Close is idempotent.
+func (s *Server) Close() {
+	s.mu.Lock()
+	if s.closed {
+		done := s.closeDone
+		s.mu.Unlock()
+		<-done
+		return
+	}
+	s.closed = true
+	s.closeDone = make(chan struct{})
+	defer close(s.closeDone)
+	if s.cancel != nil {
+		s.cancel()
+	}
+	s.broadcastLocked()
+	conns := slices.Collect(maps.Keys(s.conns))
+	started := s.started
+	s.mu.Unlock()
+
+	if !started {
+		if s.Listener != nil {
+			_ = s.Listener.Close()
+		}
+		return
+	}
+	_ = s.Listener.Close()
+	for _, c := range conns {
+		_ = c.Close()
+	}
+	s.wg.Wait()
+}
+
+// HostKey returns the server's SSH host public key. It panics before
+// [Server.Start].
+func (s *Server) HostKey() ssh.PublicKey {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.hostKey == nil {
+		panic("sshtest: HostKey called before Start")
+	}
+	return s.hostKey.PublicKey()
+}
+
+// ClientConfig returns an [ssh.ClientConfig] that authenticates with user and
+// password and accepts only this server's host key. It panics before
+// [Server.Start].
+func (s *Server) ClientConfig(user, password string) *ssh.ClientConfig {
+	return &ssh.ClientConfig{
+		User:            user,
+		Auth:            []ssh.AuthMethod{ssh.Password(password)},
+		HostKeyCallback: ssh.FixedHostKey(s.HostKey()),
+	}
+}
+
+// SetUser registers or replaces an SSH password login. While no user is
+// registered the server accepts any client without authentication.
+func (s *Server) SetUser(user, password string) {
+	if user == "" {
+		panic("sshtest: SetUser user must not be empty")
+	}
+	s.mu.Lock()
+	if s.users == nil {
+		s.users = make(map[string]string)
+	}
+	s.users[user] = password
+	s.mu.Unlock()
+}
+
+// SetOutput sets what line prints, in every mode and for exec requests. The
+// line must match exactly. Empty output makes line a known command that prints
+// nothing. "\n" in output is sent as "\r\n", and a shell adds a missing final
+// newline before the prompt.
+func (s *Server) SetOutput(line, output string) {
+	s.mu.Lock()
+	if s.outputs == nil {
+		s.outputs = make(map[string]string)
+	}
+	s.outputs[line] = output
+	s.mu.Unlock()
+}
+
+// SetEcho turns the echo of typed bytes in shells on or off. It is on by
+// default. Without echo a line ending still prints "\r\n", which keeps the next
+// prompt on its own line.
+func (s *Server) SetEcho(on bool) {
+	s.mu.Lock()
+	s.noEcho = !on
+	s.mu.Unlock()
+}
+
+// SetOnCommand installs h, which sees every command before its reply is sent and
+// can change that reply. Passwords and empty shell lines skip it. Pass nil to
+// remove the hook. See [Exchange] for the contract.
+func (s *Server) SetOnCommand(h func(*Exchange)) {
+	s.mu.Lock()
+	s.handler = h
+	s.mu.Unlock()
+}
+
+// Commands returns every command recorded since [Server.Start] or the last
+// [Server.ResetCommands]. A command is recorded after its hook ran and before
+// [Exchange.Delay] and the reply, so a test can wait for a command and act while
+// its reply is still delayed. Lines the client sent before it disconnected are
+// recorded too, unless [Exchange.CloseConn] or an interrupted delay ended the
+// session first. Nothing is recorded after [Server.Close] begins.
+func (s *Server) Commands() []Command {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.commands)
+}
+
+// ResetCommands clears recorded commands while keeping [Command.Seq]
+// monotonically increasing. Active [Server.WaitForCommand] callers are woken.
+func (s *Server) ResetCommands() {
+	s.mu.Lock()
+	s.commands = nil
+	s.commandGen++
+	s.broadcastLocked()
+	s.mu.Unlock()
+}
+
+// WaitForCommand blocks until a recorded command satisfies match and returns
+// it, or returns an error wrapping ctx.Err() or [net.ErrClosed]. Commands
+// already recorded are checked first. Calling [Server.ResetCommands]
+// concurrently with WaitForCommand may still return a command snapshotted before
+// the reset; call it before starting the next WaitForCommand to separate test
+// phases.
+func (s *Server) WaitForCommand(ctx context.Context, match func(Command) bool) (Command, error) {
+	if match == nil {
+		panic("sshtest: WaitForCommand match is nil")
+	}
+	next := 0
+	var gen uint64
+	for {
+		s.mu.Lock()
+		if s.commandGen != gen {
+			gen = s.commandGen
+			next = 0
+		}
+		// Recorded elements never change, so reading them without mu is safe.
+		batch := s.commands[next:]
+		next = len(s.commands)
+		closed := s.closed
+		ch := s.waitChanLocked()
+		s.mu.Unlock()
+
+		for _, c := range batch {
+			if match(c) {
+				return c, nil
+			}
+		}
+		if closed {
+			return Command{}, fmt.Errorf("sshtest: WaitForCommand: %w", net.ErrClosed)
+		}
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return Command{}, fmt.Errorf("sshtest: WaitForCommand: %w", ctx.Err())
+		}
+	}
+}
+
+func (s *Server) broadcastLocked() {
+	if s.notify != nil {
+		close(s.notify)
+	}
+	s.notify = make(chan struct{})
+}
+
+func (s *Server) waitChanLocked() <-chan struct{} {
+	if s.notify == nil {
+		s.notify = make(chan struct{})
+	}
+	return s.notify
+}
+
+func (s *Server) serve(ln net.Listener) {
+	for {
+		raw, err := ln.Accept()
+		if err != nil {
+			if s.ctx.Err() == nil {
+				s.reportError("sshtest: accept loop exited: %v", err)
+			}
+			return
+		}
+		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			_ = raw.Close()
+			return
+		}
+		s.conns[raw] = struct{}{}
+		s.mu.Unlock()
+		s.wg.Go(func() {
+			defer func() {
+				_ = raw.Close()
+				s.mu.Lock()
+				delete(s.conns, raw)
+				s.mu.Unlock()
+			}()
+			s.serveConn(raw)
+		})
+	}
+}
+
+func (s *Server) sshConfig() *ssh.ServerConfig {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cfg := &ssh.ServerConfig{NoClientAuth: len(s.users) == 0}
+	cfg.PasswordCallback = func(meta ssh.ConnMetadata, password []byte) (*ssh.Permissions, error) {
+		s.mu.Lock()
+		open := len(s.users) == 0
+		want, ok := s.users[meta.User()]
+		s.mu.Unlock()
+		// Clients such as paramiko skip "none" and send a password at once;
+		// with no users registered, accept it like any other client.
+		if open || (ok && want == string(password)) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("sshtest: password rejected for %q", meta.User())
+	}
+	cfg.AddHostKey(s.hostKey)
+	return cfg
+}
+
+func (s *Server) logf(format string, args ...any) {
+	if s.t != nil {
+		s.t.Logf(format, args...)
+	}
+}
+
+func (s *Server) reportError(format string, args ...any) {
+	if s.t != nil {
+		s.t.Errorf(format, args...)
+	} else {
+		log.Printf(format, args...)
+	}
+}
+
+func listenLoopbackTCP() net.Listener {
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err == nil {
+		return ln
+	}
+	ln6, err6 := net.Listen("tcp6", "[::1]:0")
+	if err6 == nil {
+		return ln6
+	}
+	panic(fmt.Sprintf("sshtest: listen on loopback TCP: %v; %v", err, err6))
+}
+
+func dialableAddr(addr net.Addr) string {
+	if a, ok := addr.(*net.TCPAddr); ok && a.IP.IsUnspecified() {
+		host := "127.0.0.1"
+		if a.IP.To4() == nil {
+			host = "::1"
+		}
+		return net.JoinHostPort(host, strconv.Itoa(a.Port))
+	}
+	return addr.String()
+}
