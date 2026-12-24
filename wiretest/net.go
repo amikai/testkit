@@ -207,6 +207,7 @@ func (h *packetHeap) Pop() any {
 
 type activeStream struct {
 	cfg        StreamConfig
+	dialedAP   netip.AddrPort
 	cliAP      netip.AddrPort
 	srvAP      netip.AddrPort
 	cliToSrv   *pipeHalf
@@ -220,6 +221,13 @@ type activeStream struct {
 // endpoints, backed by bubble-local channels and timers for [testing/synctest].
 // When used inside a [testing/synctest] bubble, create Net inside that bubble
 // and call [Net.Close] before the bubble exits.
+//
+// For a given seed, each client draws the same UDP link faults and TCP
+// [StreamFault] values even when clients dial concurrently, provided that they
+// use distinct host IPs or fixed local ports. Concurrent dials with local port 0
+// from one host IP, which include all [Net.Dial] and [Net.DialContext] calls,
+// draw their faults in goroutine order. The order in which traffic from
+// different clients arrives is not part of this guarantee.
 type Net struct {
 	mu           sync.Mutex
 	seed         uint64
@@ -233,8 +241,8 @@ type Net struct {
 	schedStarted bool
 	wg           sync.WaitGroup
 
-	nextTCPPort int
-	nextUDPPort int
+	tcpPortOffsets map[netip.Addr]int
+	udpPortOffsets map[netip.Addr]int
 
 	tcpListeners   map[netip.AddrPort]*StreamListener
 	tcpClientPorts map[netip.AddrPort]bool
@@ -267,8 +275,8 @@ func NewNet(seed uint64) *Net {
 		closedCh:       make(chan struct{}),
 		schedWake:      make(chan struct{}),
 		partWake:       make(chan struct{}),
-		nextTCPPort:    firstEphemeralPort,
-		nextUDPPort:    firstEphemeralPort,
+		tcpPortOffsets: make(map[netip.Addr]int),
+		udpPortOffsets: make(map[netip.Addr]int),
 		tcpListeners:   make(map[netip.AddrPort]*StreamListener),
 		tcpClientPorts: make(map[netip.AddrPort]bool),
 		udpEndpoints:   make(map[netip.AddrPort]*PacketEndpoint),
@@ -417,18 +425,18 @@ func (n *Net) packetConfigLocked(from, to netip.AddrPort) PacketConfig {
 	return cfg
 }
 
-func (n *Net) streamConfigForConn(raw net.Conn) (StreamConfig, bool) {
+func (n *Net) dialInfoForConn(raw net.Conn) (StreamConfig, netip.AddrPort, bool) {
 	pc, ok := raw.(*PipeConn)
 	if !ok {
-		return StreamConfig{}, false
+		return StreamConfig{}, netip.AddrPort{}, false
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	st := n.streams[pc]
 	if st == nil {
-		return StreamConfig{}, false
+		return StreamConfig{}, netip.AddrPort{}, false
 	}
-	return st.cfg, true
+	return st.cfg, st.dialedAP, true
 }
 
 // SetResolver configures an optional [*net.Resolver] used by [Net.Dial],
@@ -451,11 +459,11 @@ func (n *Net) Resolver() *net.Resolver {
 }
 
 // Listen binds a TCP [StreamListener] at address on n. Supported network values
-// are "tcp", "tcp4", and "tcp6". Passing port 0 or an empty port allocates a
-// deterministic ephemeral port. An empty or unspecified host normalizes to
-// 127.0.0.1, or ::1 for "tcp6". If address is already in use by an open TCP
-// listener or active TCP client, Listen returns a [*net.OpError] that wraps
-// [syscall.EADDRINUSE].
+// are "tcp", "tcp4", and "tcp6". Passing port 0 or an empty port allocates the
+// next free TCP port of that host IP, counting up from 40000. An empty or
+// unspecified host normalizes to 127.0.0.1, or ::1 for "tcp6". If address is
+// already in use by an open TCP listener or active TCP client, Listen returns a
+// [*net.OpError] that wraps [syscall.EADDRINUSE].
 func (n *Net) Listen(network, address string) (*StreamListener, error) {
 	fam, ok := parseNetFamily(network, "tcp")
 	if !ok {
@@ -501,10 +509,10 @@ func (n *Net) MustListen(network, address string) *StreamListener {
 
 // ListenPacket binds an unconnected UDP [PacketEndpoint] at address on n.
 // Supported network values are "udp", "udp4", and "udp6". Passing port 0 or an
-// empty port allocates a deterministic ephemeral port. An empty or unspecified
-// host normalizes to 127.0.0.1, or ::1 for "udp6". If address is already in use
-// by an open UDP endpoint, ListenPacket returns a [*net.OpError] that wraps
-// [syscall.EADDRINUSE].
+// empty port allocates the next free UDP port of that host IP, counting up from
+// 40000. An empty or unspecified host normalizes to 127.0.0.1, or ::1 for
+// "udp6". If address is already in use by an open UDP endpoint, ListenPacket
+// returns a [*net.OpError] that wraps [syscall.EADDRINUSE].
 func (n *Net) ListenPacket(network, address string) (*PacketEndpoint, error) {
 	fam, ok := parseNetFamily(network, "udp")
 	if !ok {
@@ -549,7 +557,10 @@ func (n *Net) DialContext(ctx context.Context, network, address string) (net.Con
 // address matches the remote address family; an explicit IPv4 or IPv6 localAddr
 // restricts name resolution and dialing to that family. When [Net.SetResolver]
 // is configured and remoteAddr contains a non-literal host name other than
-// "localhost", DialFromContext resolves the host name first.
+// "localhost", DialFromContext resolves the host name first. An empty or zero
+// local port allocates the next free port of the local host IP. Give concurrent
+// clients distinct host IPs or fixed ports to keep their seeded faults
+// reproducible.
 func (n *Net) DialFromContext(ctx context.Context, network, localAddr, remoteAddr string) (net.Conn, error) {
 	if ctx == nil {
 		panic("wiretest: nil Context")
@@ -738,6 +749,7 @@ func (n *Net) dialTCP(ctx context.Context, fam addrFamily, localAddr, remoteAddr
 		return nil, &net.OpError{Op: "dial", Net: "tcp", Addr: cloneTCPAddr(remoteTCP), Err: err}
 	}
 
+	dialedAP := netip.AddrPortFrom(locIP, uint16(locPort))
 	if locPort == 0 {
 		p, ok := n.allocTCPPortLocked(locIP)
 		if !ok {
@@ -864,6 +876,7 @@ func (n *Net) dialTCP(ctx context.Context, fam addrFamily, localAddr, remoteAddr
 	})
 	st := &activeStream{
 		cfg:      cfg,
+		dialedAP: dialedAP,
 		cliAP:    localAP,
 		srvAP:    remoteAP,
 		cliToSrv: cliConn.w,
@@ -911,29 +924,22 @@ func (n *Net) tcpPortInUseLocked(ap netip.AddrPort) bool {
 }
 
 func (n *Net) allocTCPPortLocked(ip netip.Addr) (int, bool) {
-	for range lastEphemeralPort - firstEphemeralPort + 1 {
-		p := n.nextTCPPort
-		n.nextTCPPort++
-		if n.nextTCPPort > lastEphemeralPort {
-			n.nextTCPPort = firstEphemeralPort
-		}
-		ap := netip.AddrPortFrom(ip, uint16(p))
-		if !n.tcpPortInUseLocked(ap) {
-			return p, true
-		}
-	}
-	return 0, false
+	return allocEphemeralPort(n.tcpPortOffsets, ip, n.tcpPortInUseLocked)
 }
 
 func (n *Net) allocUDPPortLocked(ip netip.Addr) (int, bool) {
-	for range lastEphemeralPort - firstEphemeralPort + 1 {
-		p := n.nextUDPPort
-		n.nextUDPPort++
-		if n.nextUDPPort > lastEphemeralPort {
-			n.nextUDPPort = firstEphemeralPort
-		}
-		ap := netip.AddrPortFrom(ip, uint16(p))
-		if ep, ok := n.udpEndpoints[ap]; !ok || ep.closed {
+	return allocEphemeralPort(n.udpPortOffsets, ip, func(ap netip.AddrPort) bool {
+		ep, ok := n.udpEndpoints[ap]
+		return ok && !ep.closed
+	})
+}
+
+func allocEphemeralPort(offsets map[netip.Addr]int, ip netip.Addr, inUse func(netip.AddrPort) bool) (int, bool) {
+	const count = lastEphemeralPort - firstEphemeralPort + 1
+	for range count {
+		p := firstEphemeralPort + offsets[ip]
+		offsets[ip] = (offsets[ip] + 1) % count
+		if !inUse(netip.AddrPortFrom(ip, uint16(p))) {
 			return p, true
 		}
 	}
@@ -1890,11 +1896,11 @@ type StreamListener struct {
 	tcpAddr *net.TCPAddr
 	seed    uint64
 
-	mu      sync.Mutex
-	cfg     StreamConfig
-	connSeq uint64
-	faults  []StreamFault
-	stats   StreamStats
+	mu               sync.Mutex
+	cfg              StreamConfig
+	acceptedByClient map[netip.AddrPort]uint64
+	faults           []StreamFault
+	stats            StreamStats
 }
 
 // NewStreamListener returns a standalone [StreamListener] not attached to a
@@ -1909,12 +1915,13 @@ func newStreamListener(seed uint64, cfg StreamConfig, vn *Net, ap netip.AddrPort
 	pipe := NewPipeListener()
 	applyStreamBufferSize(pipe, cfg.ReadBufferSize)
 	return &StreamListener{
-		pipe:    pipe,
-		net:     vn,
-		ap:      ap,
-		tcpAddr: cloneTCPAddr(tcpAddr),
-		seed:    seed,
-		cfg:     cfg,
+		pipe:             pipe,
+		net:              vn,
+		ap:               ap,
+		tcpAddr:          cloneTCPAddr(tcpAddr),
+		seed:             seed,
+		cfg:              cfg,
+		acceptedByClient: make(map[netip.AddrPort]uint64),
 	}
 }
 
@@ -2014,9 +2021,12 @@ func (l *StreamListener) DialContext(ctx context.Context, network, address strin
 }
 
 // Accept waits for an inbound connection and draws a deterministic
-// [StreamFault] from the listener seed and connection sequence number. If any
-// fault is active, Accept wraps the server connection with [WrapConn].
-// Otherwise Accept returns the underlying [*PipeConn] directly.
+// [StreamFault] from the listener seed. On a [Net], the draw also uses the local
+// address the client dialed from, with port 0 for an allocated port, and how many
+// connections l already accepted from that address. On a standalone listener,
+// the draw uses the number of connections accepted so far. If any fault is
+// active, Accept wraps the server connection with [WrapConn]. Otherwise Accept
+// returns the underlying [*PipeConn] directly.
 func (l *StreamListener) Accept() (net.Conn, error) {
 	c, err := l.pipe.Accept()
 	if err != nil {
@@ -2024,17 +2034,20 @@ func (l *StreamListener) Accept() (net.Conn, error) {
 	}
 	var dialCfg StreamConfig
 	var hasDialCfg bool
+	seed := l.seed
+	var client netip.AddrPort
 	if l.net != nil {
-		dialCfg, hasDialCfg = l.net.streamConfigForConn(c)
+		dialCfg, client, hasDialCfg = l.net.dialInfoForConn(c)
+		seed = hashAddrPort(l.seed, client)
 	}
 	l.mu.Lock()
-	seq := l.connSeq
-	l.connSeq++
+	seq := l.acceptedByClient[client]
+	l.acceptedByClient[client]++
 	cfg := l.cfg
 	if hasDialCfg {
 		cfg = dialCfg
 	}
-	fault := drawStreamFault(l.seed, seq, cfg)
+	fault := drawStreamFault(seed, seq, cfg)
 	l.faults = append(l.faults, fault)
 	l.stats.Accepted++
 	if fault.MaxSegment > 0 {
