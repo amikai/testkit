@@ -25,7 +25,9 @@
 // seeded per-connection [StreamFault] values. [Net.ListenPacket] binds
 // [PacketEndpoint] sockets scheduled through an in-flight delivery heap that
 // models latency, packet reordering, loss, duplication, truncation, and
-// single-bit corruption. [Net.Dial], [Net.DialContext], and
+// single-bit corruption. A [Net] seed gives each client the same faults even
+// when clients dial concurrently, if they use distinct host IPs or fixed local
+// ports through [Net.DialFromContext]. [Net.Dial], [Net.DialContext], and
 // [Net.DialFromContext] connect standard library and third-party dialers over
 // the same virtual address table, and [Net.SetResolver] resolves non-literal
 // host names (for example through a virtual DNS server hosted on the same
