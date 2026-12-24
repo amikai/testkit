@@ -38,7 +38,7 @@ var coveredFiles = []coveredFile{
 	{path: "wiretest/packet.go", sha256: "01effbb2d3a3c535bd27fcaae98644f080ace0ddedee9ee1821a5ab6bf0a1fdc"},
 	{path: "wiretest/pipe.go", sha256: "18024f0934a93e439ac219224391f15197fa0b97919bfb440ad94f76cf03ae31"},
 	{path: "wiretest/fault.go", sha256: "dd17365b27c77a9094f5e9c0f1241c14804b1739a7f697232be39f20b9f4ca1c"},
-	{path: "wiretest/net.go", sha256: "d7401f4d61563a607e6eb09e118bded71a461204a39ea7c17f39094db6695723"},
+	{path: "wiretest/net.go", sha256: "f2a4ad79d40b17fcd9116566404a6a888ecbbe5b76b8d3193a16ef4e9a1620ee"},
 }
 
 type extractedFacts struct {
@@ -55,6 +55,11 @@ type extractedFacts struct {
 	SchedulerFlushesBeforeLazyStart             bool
 	SchedulerWakesOnEmptyOrEarlierHead          bool
 	DeliverEnforcesQueueCap                     bool
+	HoldReleaseConservesAccounting              bool
+	ReleaseForwardsHeldPackets                  bool
+	ReleaseDrainsHeldPackets                    bool
+	ReleaseFlushesBeforeLazyStart               bool
+	ReleaseWakesOnEmptyOrEarlierHead            bool
 	SchedulerSelectsWithoutDefaultSpin          bool
 	NetCloseAndSchedulerExitCleanly             bool
 	PacketReadFromSnapshotsUnderMuAndFlushesDue bool
@@ -81,6 +86,11 @@ StreamTeardownUnregistersFromNet == %s
 SchedulerFlushesBeforeLazyStart == %s
 SchedulerWakesOnEmptyOrEarlierHead == %s
 DeliverEnforcesQueueCap == %s
+HoldReleaseConservesAccounting == %s
+ReleaseForwardsHeldPackets == %s
+ReleaseDrainsHeldPackets == %s
+ReleaseFlushesBeforeLazyStart == %s
+ReleaseWakesOnEmptyOrEarlierHead == %s
 SchedulerSelectsWithoutDefaultSpin == %s
 NetCloseAndSchedulerExitCleanly == %s
 PacketReadFromSnapshotsUnderMuAndFlushesDue == %s
@@ -99,6 +109,11 @@ PacketReadFromSnapshotsUnderMuAndFlushesDue == %s
 		b(f.SchedulerFlushesBeforeLazyStart),
 		b(f.SchedulerWakesOnEmptyOrEarlierHead),
 		b(f.DeliverEnforcesQueueCap),
+		b(f.HoldReleaseConservesAccounting),
+		b(f.ReleaseForwardsHeldPackets),
+		b(f.ReleaseDrainsHeldPackets),
+		b(f.ReleaseFlushesBeforeLazyStart),
+		b(f.ReleaseWakesOnEmptyOrEarlierHead),
 		b(f.SchedulerSelectsWithoutDefaultSpin),
 		b(f.NetCloseAndSchedulerExitCleanly),
 		b(f.PacketReadFromSnapshotsUnderMuAndFlushesDue),
@@ -142,6 +157,11 @@ func run() int {
 	fmt.Printf("  SchedulerFlushesBeforeLazyStart               = %v\n", facts.SchedulerFlushesBeforeLazyStart)
 	fmt.Printf("  SchedulerWakesOnEmptyOrEarlierHead            = %v\n", facts.SchedulerWakesOnEmptyOrEarlierHead)
 	fmt.Printf("  DeliverEnforcesQueueCap                       = %v\n", facts.DeliverEnforcesQueueCap)
+	fmt.Printf("  HoldReleaseConservesAccounting                = %v\n", facts.HoldReleaseConservesAccounting)
+	fmt.Printf("  ReleaseForwardsHeldPackets                    = %v\n", facts.ReleaseForwardsHeldPackets)
+	fmt.Printf("  ReleaseDrainsHeldPackets                      = %v\n", facts.ReleaseDrainsHeldPackets)
+	fmt.Printf("  ReleaseFlushesBeforeLazyStart                 = %v\n", facts.ReleaseFlushesBeforeLazyStart)
+	fmt.Printf("  ReleaseWakesOnEmptyOrEarlierHead              = %v\n", facts.ReleaseWakesOnEmptyOrEarlierHead)
 	fmt.Printf("  DeliverNotifiesReadable                       = %v\n", facts.DeliverNotifiesReadable)
 	fmt.Printf("  NotifyChanClosesBeforeReplace                 = %v\n", facts.NotifyChanClosesBeforeReplace)
 	fmt.Printf("  SchedulerSelectsWithoutDefaultSpin            = %v\n", facts.SchedulerSelectsWithoutDefaultSpin)
@@ -461,6 +481,14 @@ func extractCodeFacts(repoRoot string) (extractedFacts, error) {
 	if !skipsClosed {
 		return extractedFacts{}, fmt.Errorf("deliverLocked must reject missing or closed endpoints before enqueue")
 	}
+	release := checkReleaseForwarding(findMethod(netFile, "Net", "Release"))
+	releaseAll := checkReleaseForwarding(findMethod(netFile, "Net", "ReleaseAll"))
+	// NetRelease models the selected link as open after the operation.
+	// Reject code that cannot establish this premise, even for an empty queue.
+	if !release.clearsRules || !releaseAll.clearsRules {
+		return extractedFacts{}, fmt.Errorf("Release and ReleaseAll must remove covered hold rules before collecting packets")
+	}
+	schedule := findMethod(netFile, "Net", "scheduleReleasedLocked")
 	return extractedFacts{
 		LockHalvesOrdersByHalfOrder:                 checkLockHalvesOrder(pipeFile),
 		CloseTrackerFiresOutsideHalfMu:              checkCloseTrackerOutsideHalfMu(pipeFile, netFile),
@@ -473,12 +501,22 @@ func extractCodeFacts(repoRoot string) (extractedFacts, error) {
 		SchedulerFlushesBeforeLazyStart:             checkSchedulerFlushesBeforeLazyStart(netFile),
 		SchedulerWakesOnEmptyOrEarlierHead:          checkSchedulerWakesOnEmptyOrEarlierHead(netFile),
 		DeliverEnforcesQueueCap:                     queueCap,
+		HoldReleaseConservesAccounting:              checkHoldReleaseAccounting(netFile),
+		ReleaseForwardsHeldPackets:                  release.forwards && releaseAll.forwards,
+		ReleaseDrainsHeldPackets:                    release.drains && releaseAll.drains,
+		ReleaseFlushesBeforeLazyStart:               checkReleasedFlushBeforeLazyStart(schedule),
+		ReleaseWakesOnEmptyOrEarlierHead:            checkReleasedWakesOnEmptyOrEarlierHead(schedule),
 		DeliverNotifiesReadable:                     readable,
 		NotifyChanClosesBeforeReplace:               checkNotifyChan(packetFile),
 		SchedulerSelectsWithoutDefaultSpin:          checkSchedulerSelectsWithoutDefaultSpin(netFile),
 		NetCloseAndSchedulerExitCleanly:             checkNetCloseAndSchedulerExitCleanly(netFile),
 		PacketReadFromSnapshotsUnderMuAndFlushesDue: checkPacketReadFromSnapshotsAndFlushes(netFile),
 	}, nil
+}
+
+func matchesNode(node ast.Node, want string) bool {
+	var buf bytes.Buffer
+	return format.Node(&buf, token.NewFileSet(), node) == nil && buf.String() == want
 }
 
 // Match both top-level statements. A deferred close or closing the new
@@ -491,8 +529,7 @@ func checkNotifyChan(file *ast.File) bool {
 	}
 	param := fn.Type.Params.List[0].Names[0].Name
 	for i, want := range []string{"close(*" + param + ")", "*" + param + " = make(chan struct{})"} {
-		var buf bytes.Buffer
-		if err := format.Node(&buf, token.NewFileSet(), fn.Body.List[i]); err != nil || buf.String() != want {
+		if !matchesNode(fn.Body.List[i], want) {
 			return false
 		}
 	}
@@ -817,13 +854,13 @@ func checkUnblockNotifiesWakes(pipeFile, netFile *ast.File) bool {
 			unblockOK = true
 		}
 	}
-	if !unblockOK {
+	if !unblockOK || !checkStreamDirections(netFile) {
 		return false
 	}
 
 	for _, method := range []string{"SetPartition", "Isolate"} {
 		fn := findMethod(netFile, "Net", method)
-		if fn == nil || fn.Body == nil || !blockCallsMethod(fn.Body, "syncActiveStreamsLocked") {
+		if fn == nil || fn.Body == nil || !callsMethodUnderMu(fn.Body, "syncActiveStreamsLocked") {
 			return false
 		}
 		wakesPart := false
@@ -837,13 +874,39 @@ func checkUnblockNotifiesWakes(pipeFile, netFile *ast.File) bool {
 		}
 	}
 
-	healFn := findMethod(netFile, "Net", "HealAll")
-	if healFn == nil || healFn.Body == nil {
+	for _, method := range []string{"Release", "ReleaseAll", "Heal", "HealAll"} {
+		fn := findMethod(netFile, "Net", method)
+		if fn == nil || fn.Body == nil ||
+			!callsMethodUnderMu(fn.Body, "syncActiveStreamsLocked") ||
+			!blockNotifiesChanField(fn.Body, "partWake") {
+			return false
+		}
+	}
+	return true
+}
+
+// A wake on only one half leaves the reverse direction blocked after healing.
+// Check the endpoint order as well as the two setBlocked calls.
+func checkStreamDirections(file *ast.File) bool {
+	hold := findMethod(file, "Net", "Hold")
+	sync := findMethod(file, "Net", "syncActiveStreamsLocked")
+	if hold == nil || hold.Body == nil || !callsMethodUnderMu(hold.Body, "syncActiveStreamsLocked") ||
+		sync == nil || sync.Body == nil {
 		return false
 	}
-	return blockCallsSelectorBoolArg(healFn.Body, "cliToSrv", "setBlocked", false) &&
-		blockCallsSelectorBoolArg(healFn.Body, "srvToCli", "setBlocked", false) &&
-		blockNotifiesChanField(healFn.Body, "partWake")
+	for _, stmt := range sync.Body.List {
+		loop, ok := stmt.(*ast.RangeStmt)
+		if !ok || !isRecvFieldExpr(loop.X, "n", "streams") || loop.Value == nil || !matchesNode(loop.Value, "st") {
+			continue
+		}
+		var forward, reverse bool
+		for _, update := range loop.Body.List {
+			forward = forward || matchesNode(update, "st.cliToSrv.setBlocked(n.isBlockedLocked(st.cliAP, st.srvAP))")
+			reverse = reverse || matchesNode(update, "st.srvToCli.setBlocked(n.isBlockedLocked(st.srvAP, st.cliAP))")
+		}
+		return forward && reverse
+	}
+	return false
 }
 
 func checkHalfCloseAndReset(pipeFile *ast.File) bool {
@@ -1759,6 +1822,30 @@ func checkSchedulerFlushesBeforeLazyStart(netFile *ast.File) bool {
 		unlockIdx > lazyIfIdx
 }
 
+func checkReleasedFlushBeforeLazyStart(fn *ast.FuncDecl) bool {
+	if fn == nil || fn.Body == nil {
+		return false
+	}
+	pushIdx := -1
+	flushIdx := -1
+	lazyIfIdx := -1
+	for i, stmt := range fn.Body.List {
+		if stmtHasHeapPushField(stmt, "inflight") {
+			pushIdx = i
+		}
+		if pushIdx >= 0 && flushIdx < 0 && isTopLevelMethodCall(stmt, "flushDueLocked") {
+			flushIdx = i
+			continue
+		}
+		if ifs, ok := stmt.(*ast.IfStmt); ok && flushIdx >= 0 && lazyIfIdx < 0 && isLenFieldGreaterZero(ifs.Cond, "inflight") {
+			if checkLazySchedulerStartOnly(ifs.Body) {
+				lazyIfIdx = i
+			}
+		}
+	}
+	return pushIdx >= 0 && flushIdx > pushIdx && lazyIfIdx > flushIdx
+}
+
 func checkLazySchedulerStartOnly(b *ast.BlockStmt) bool {
 	if b == nil {
 		return false
@@ -1837,6 +1924,35 @@ func checkSchedulerWakesOnEmptyOrEarlierHead(netFile *ast.File) bool {
 		lastPushIdx >= firstPushIdx &&
 		wakeIfIdx > lastPushIdx &&
 		unlockIdx > wakeIfIdx
+}
+
+func checkReleasedWakesOnEmptyOrEarlierHead(fn *ast.FuncDecl) bool {
+	if fn == nil || fn.Body == nil {
+		return false
+	}
+	hadHeadIdx := -1
+	prevHeadIfIdx := -1
+	pushIdx := -1
+	wakeIfIdx := -1
+	for i, stmt := range fn.Body.List {
+		if hadHeadIdx < 0 && assignsIdentLenFieldGreaterZero(stmt, "hadHead", "inflight") {
+			hadHeadIdx = i
+			continue
+		}
+		if hadHeadIdx >= 0 && prevHeadIfIdx < 0 && isPrevHeadCaptureIf(stmt) {
+			prevHeadIfIdx = i
+			continue
+		}
+		if stmtHasHeapPushField(stmt, "inflight") {
+			pushIdx = i
+		}
+		if ifs, ok := stmt.(*ast.IfStmt); ok && pushIdx >= 0 && wakeIfIdx < 0 && isLenFieldGreaterZero(ifs.Cond, "inflight") {
+			if checkLazySchedulerWakeOnly(ifs.Body) {
+				wakeIfIdx = i
+			}
+		}
+	}
+	return hadHeadIdx >= 0 && prevHeadIfIdx > hadHeadIdx && pushIdx > prevHeadIfIdx && wakeIfIdx > pushIdx
 }
 
 func checkLazySchedulerWakeOnly(b *ast.BlockStmt) bool {
@@ -2153,6 +2269,7 @@ func checkPacketReadFromSnapshotsAndFlushes(netFile *ast.File) bool {
 	netLocked, _, _ := netCloseLockedRegion(netCloseFn)
 	if netLocked == nil ||
 		!blockAssignsFieldIdent(netLocked, "inflight", "nil") ||
+		!blockAssignsFieldIdent(netLocked, "held", "nil") ||
 		!nodeMentionsSelector(netLocked, "udpEndpoints") ||
 		!blockCallsMethod(netLocked, "closeLocked") {
 		return false
@@ -2625,6 +2742,213 @@ func nodeMentionsSelector(node ast.Node, selName string) bool {
 		return true
 	})
 	return found
+}
+
+// NetRelease removes the hold rule, forwards the batch exactly once and
+// drops the released packets from the buffer. Check those steps independently.
+type releaseChecks struct {
+	clearsRules, forwards, drains bool
+}
+
+func checkReleaseForwarding(fn *ast.FuncDecl) releaseChecks {
+	if fn == nil || fn.Body == nil || !callsMethodUnderMu(fn.Body, "scheduleReleasedLocked") {
+		return releaseChecks{}
+	}
+	all := fn.Name.Name == "ReleaseAll"
+	var checks releaseChecks
+	locked, collected := false, false
+	for _, stmt := range fn.Body.List {
+		if isTopLevelSelectorCall(stmt, "mu", "Lock") {
+			locked = true
+			continue
+		}
+		if !locked {
+			continue
+		}
+		if isTopLevelSelectorCall(stmt, "mu", "Unlock") {
+			break
+		}
+		if stmtCallsMethod(stmt, "scheduleReleasedLocked") {
+			checks.forwards = collected && matchesNode(stmt, "released := n.scheduleReleasedLocked(time.Now(), releasing)")
+			return checks
+		}
+		if all {
+			switch {
+			case matchesNode(stmt, "clear(n.holds)"):
+				checks.clearsRules = true
+			case stmtAssignsIdent(stmt, "releasing"):
+				if !checks.clearsRules {
+					return releaseChecks{}
+				}
+				collected = !checks.drains && assignsIdentFromReceiverField(stmt, "releasing", "n", "held")
+			case stmtAssignsSelectorField(stmt, "held"):
+				checks.drains = matchesNode(stmt, "n.held = nil")
+			}
+			continue
+		}
+		if loop, ok := stmt.(*ast.RangeStmt); ok && isRecvFieldExpr(loop.X, "n", "holds") {
+			checks.clearsRules = deletesCoveredHolds(loop)
+		}
+		if guard, ok := stmt.(*ast.IfStmt); ok && isLenFieldGreaterZero(guard.Cond, "held") {
+			if !checks.clearsRules {
+				return releaseChecks{}
+			}
+			collected, checks.drains = checkHeldCompaction(guard.Body)
+		} else if stmtAssignsIdent(stmt, "releasing") {
+			collected = false
+		}
+	}
+	return releaseChecks{}
+}
+
+func deletesCoveredHolds(loop *ast.RangeStmt) bool {
+	if loop.Key == nil || !matchesNode(loop.Key, "k") || len(loop.Body.List) != 1 {
+		return false
+	}
+	cond, ok := loop.Body.List[0].(*ast.IfStmt)
+	return ok && matchesNode(cond.Cond, "lk.covers(k)") && cond.Else == nil &&
+		len(cond.Body.List) == 1 && matchesNode(cond.Body.List[0], "delete(n.holds, k)")
+}
+
+func checkHeldCompaction(body *ast.BlockStmt) (forwards, drains bool) {
+	// The kept slice aliases n.held. Replacing the slice header is required
+	// even if all packets matched and the resulting length is zero.
+	if len(body.List) != 4 || !matchesNode(body.List[0], "kept := n.held[:0]") {
+		return false, false
+	}
+	loop, ok := body.List[1].(*ast.RangeStmt)
+	if !ok || !isRecvFieldExpr(loop.X, "n", "held") || loop.Value == nil ||
+		!matchesNode(loop.Value, "hp") || len(loop.Body.List) != 1 {
+		return false, false
+	}
+	choose, ok := loop.Body.List[0].(*ast.IfStmt)
+	if !ok || !matchesNode(choose.Cond, "lk.covers(hp.link) && !n.isHeldLocked(hp.link.from, hp.link.to)") {
+		return false, false
+	}
+	forwards = len(choose.Body.List) == 1 && matchesNode(choose.Body.List[0], "releasing = append(releasing, hp)")
+	keep, ok := choose.Else.(*ast.BlockStmt)
+	if !ok || len(keep.List) != 1 || !matchesNode(keep.List[0], "kept = append(kept, hp)") ||
+		!matchesNode(body.List[2], "clear(n.held[len(kept):])") {
+		return forwards, false
+	}
+	trim, ok := body.List[3].(*ast.IfStmt)
+	if !ok || !matchesNode(trim.Cond, "len(kept) == 0") || len(trim.Body.List) != 1 ||
+		!matchesNode(trim.Body.List[0], "n.held = nil") {
+		return forwards, false
+	}
+	retain, ok := trim.Else.(*ast.BlockStmt)
+	return forwards, ok && len(retain.List) == 1 && matchesNode(retain.List[0], "n.held = kept")
+}
+
+func checkHoldReleaseAccounting(netFile *ast.File) bool {
+	writeToFn := findMethod(netFile, "PacketEndpoint", "WriteTo")
+	holdPktFn := findMethod(netFile, "Net", "holdPacketLocked")
+	schedRelFn := findMethod(netFile, "Net", "scheduleReleasedLocked")
+	healFn := findMethod(netFile, "Net", "Heal")
+	healAllFn := findMethod(netFile, "Net", "HealAll")
+	if writeToFn == nil || writeToFn.Body == nil ||
+		holdPktFn == nil || holdPktFn.Body == nil ||
+		schedRelFn == nil || schedRelFn.Body == nil ||
+		healFn == nil || healFn.Body == nil ||
+		healAllFn == nil || healAllFn.Body == nil {
+		return false
+	}
+	if nodeMentionsSelector(healFn.Body, "holds") || nodeMentionsSelector(healFn.Body, "held") ||
+		nodeMentionsSelector(healAllFn.Body, "holds") || nodeMentionsSelector(healAllFn.Body, "held") {
+		return false
+	}
+	if !stmtAppendsFieldBlock(holdPktFn.Body, "held") || !blockIncSelectorField(holdPktFn.Body, "Held") {
+		return false
+	}
+
+	partIfIdx := -1
+	heldIfIdx := -1
+	pushIdx := -1
+	for i, stmt := range writeToFn.Body.List {
+		if ifs, ok := stmt.(*ast.IfStmt); ok {
+			if partIfIdx < 0 && nodeCallsMethod(ifs.Cond, "isPartitionedLocked") &&
+				blockIncSelectorField(ifs.Body, "Partitioned") && blockUnlocksMuAndReturns(ifs.Body) {
+				partIfIdx = i
+				continue
+			}
+			if heldIfIdx < 0 && nodeCallsMethod(ifs.Cond, "isHeldLocked") &&
+				blockCallsMethod(ifs.Body, "holdPacketLocked") && blockUnlocksMuAndReturns(ifs.Body) {
+				heldIfIdx = i
+				continue
+			}
+		}
+		if pushIdx < 0 && stmtHasHeapPushField(stmt, "inflight") {
+			pushIdx = i
+		}
+	}
+	if !(partIfIdx >= 0 && heldIfIdx > partIfIdx && pushIdx > heldIfIdx) {
+		return false
+	}
+
+	for _, stmt := range schedRelFn.Body.List {
+		rs, ok := stmt.(*ast.RangeStmt)
+		if !ok || rs.Body == nil {
+			continue
+		}
+		relPartOK := false
+		relPushOK := false
+		for _, ls := range rs.Body.List {
+			if ifs, ok := ls.(*ast.IfStmt); ok && ifs.Else == nil && nodeCallsMethod(ifs.Cond, "isPartitionedLocked") {
+				if blockHasDirectTopLevelIncFieldAndContinue(ifs.Body, "Partitioned") {
+					relPartOK = true
+				}
+			}
+			if relPartOK && stmtHasHeapPushField(ls, "inflight") {
+				relPushOK = true
+			}
+		}
+		if relPartOK && relPushOK {
+			return true
+		}
+	}
+	return false
+}
+
+func stmtAppendsFieldBlock(b *ast.BlockStmt, field string) bool {
+	if b == nil {
+		return false
+	}
+	for _, s := range b.List {
+		if stmtAppendsField(s, field) {
+			return true
+		}
+	}
+	return false
+}
+
+func blockIncSelectorField(b *ast.BlockStmt, field string) bool {
+	if b == nil {
+		return false
+	}
+	for _, s := range b.List {
+		inc, ok := s.(*ast.IncDecStmt)
+		if ok && inc.Tok == token.INC && isFieldSelectorExpr(inc.X, field) {
+			return true
+		}
+	}
+	return false
+}
+
+func blockHasDirectTopLevelIncFieldAndContinue(b *ast.BlockStmt, field string) bool {
+	if b == nil {
+		return false
+	}
+	incIdx := -1
+	contIdx := -1
+	for i, s := range b.List {
+		if inc, ok := s.(*ast.IncDecStmt); ok && inc.Tok == token.INC && isFieldSelectorExpr(inc.X, field) && incIdx < 0 {
+			incIdx = i
+		}
+		if bs, ok := s.(*ast.BranchStmt); ok && bs.Tok == token.CONTINUE && contIdx < 0 {
+			contIdx = i
+		}
+	}
+	return incIdx >= 0 && contIdx > incIdx
 }
 
 func failf(format string, args ...any) int {

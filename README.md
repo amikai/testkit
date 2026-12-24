@@ -21,7 +21,7 @@ Go test doubles for network protocols, in the style of `net/http/httptest`, depe
 | [`sshtest`](./sshtest) | SSH CLI device | Canned output per line, CLI modes with prompts & enable password, shell & exec with exit status, echo control, command hook & faults (delay, drop, raw or chunked output, connection cut), `Commands` / `WaitForCommand` |
 | [`syslogtest`](./syslogtest) | Syslog (UDP/TCP/TLS) | RFC 5424 & RFC 3164 collector, TLS & mTLS (`NewMTLSServer`, `IssueClientCert`), `CertPool()`, `Message.TLS` recording, auto-framing, `WaitFor`, preserves `ParseErr` on malformed frames |
 | [`tacacstest`](./tacacstest) | TACACS+ (TCP/TLS 1.3) | RFC 8907 & RFC 9887 TLS 1.3 & mTLS (`ClientTLSConfig()`, `NewMTLSServer`, `IssueClientCert`), `TLS` state recording, MD5 obfuscation, single-connect, Authen (ASCII/PAP/CHAP/Enable), Author, Acct, `SetOnRequest`, `Requests` / `WaitForRequest` |
-| [`wiretest`](./wiretest) | Virtual net (UDP/TCP) | `Net` multi-endpoint switch (`DialContext`, `SetResolver`, `SetPartition`, `Isolate`, `HealAll`), `PacketConn` & `PipeListener`, seeded packet and stream faults for `testing/synctest` |
+| [`wiretest`](./wiretest) | Virtual net (UDP/TCP) | `Net` multi-endpoint switch (`DialContext`, `SetResolver`, per-link `SetLinkPacketConfig`/`SetLinkStreamConfig`, `Hold`/`Release`, `SetPartition`, `Isolate`, partial `Heal` & `HealAll`), `PacketConn` & `PipeListener`, seeded faults for `testing/synctest` |
 
 ## Quick start
 
@@ -166,6 +166,13 @@ req, err := srv.WaitForRequest(ctx, func(r tacacstest.RecordedRequest) bool {
 ```
 
 ### wiretest
+
+Use `SetLinkPacketConfig` or `SetLinkStreamConfig` to inject faults on one path.
+`Hold` stalls traffic until `Release` or `ReleaseAll`. Each released UDP packet
+starts its full flight delay at release time. `Heal` and `HealAll` clear
+partitions and isolations while leaving holds in place.
+
+[Follow a UDP packet through the switch and a three-agent SNMP failover test](docs/wiretest-gray-failure-flow.svg).
 
 ```go
 synctest.Test(t, func(t *testing.T) {

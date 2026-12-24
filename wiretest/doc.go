@@ -29,9 +29,14 @@
 // [Net.DialFromContext] connect standard library and third-party dialers over
 // the same virtual address table, and [Net.SetResolver] resolves non-literal
 // host names (for example through a virtual DNS server hosted on the same
-// [Net]) before dialing. [Net.SetPartition], [Net.Isolate], and [Net.HealAll]
-// apply and clear directional or host-wide blackhole partitions across UDP
-// packets, pending TCP dials, and established TCP streams.
+// [Net]) before dialing. [Net.SetLinkPacketConfig] and
+// [Net.SetLinkStreamConfig] apply per-path gray-failure impairments that
+// override switch-wide defaults. [Net.Hold], [Net.Release], and
+// [Net.ReleaseAll] stall directed links and flush buffered UDP datagrams and
+// TCP writes in bursts, while [Net.SetPartition], [Net.Isolate], [Net.Heal],
+// and [Net.HealAll] apply and selectively or globally clear blackhole
+// partitions across UDP packets, pending TCP dials, and established TCP
+// streams.
 //
 // # Bubble creation rules
 //

@@ -26,6 +26,7 @@ var wire = []mutation{
 	{"half-lock-order", "pipe.go", []edit{{"first.order > second.order", "false"}}, "LockHalvesOrdersByHalfOrder", "NoLockOrderCycle"},
 	{"busy-reader", "pipe.go", []edit{{"writeClosedCh = nil\n\t\t\treadable = nil", "readable = nil"}}, "BlockedWaitOmitsPeerCloseAndReadable", "NoSynctestBusySpin"},
 	{"partition-leak", "pipe.go", []edit{{"!h.blocked && h.readClosed", "h.readClosed"}}, "PartitionGatesPeerObservations", "PartitionBlackholeIsolation"},
+	{"heal-reverse", "net.go", []edit{{"st.srvToCli.setBlocked(n.isBlockedLocked(st.srvAP, st.cliAP))", ""}}, "UnblockNotifiesReadAndWriteWake", "NoStrandedWaiterAfterHealOrClose"},
 	{"heal-wake", "pipe.go", []edit{{"h.deadBytes = 0\n\t\tnotifyChan(&h.readWake)", "h.deadBytes = 0"}}, "UnblockNotifiesReadAndWriteWake", "NoStrandedWaiterAfterHealOrClose"},
 	{"reset-buffer", "pipe.go", []edit{{"h.writeReset = true\n\th.buf = bytes.Buffer{}", "h.writeReset = true"}}, "HalfClosePreservesAndResetDiscards", "HalfCloseAndResetSemantics"},
 	{"port-leak", "net.go", []edit{{"delete(n.streams, srvConn)\n\tdelete(n.tcpClientPorts, localAP)", "delete(n.streams, srvConn)"}}, "StreamTeardownUnregistersFromNet", "StreamRegistryCleanOnTeardown"},
@@ -35,6 +36,14 @@ var wire = []mutation{
 	{"timer-wake", "net.go", []edit{{"notifyChan(&vn.schedWake)", ""}}, "SchedulerWakesOnEmptyOrEarlierHead", "NoMissedTimerPreemption"},
 	{"reader-wake", "net.go", []edit{{"notifyChan(&dst.readable)", ""}}, "DeliverNotifiesReadable", "NoStrandedPacketOrReader"},
 	{"queue-cap", "net.go", []edit{{"len(dst.queue) >= qCap", "len(dst.queue) > qCap"}}, "DeliverEnforcesQueueCap", "QueueBoundAndDeliveryAccounting"},
+	{"release-lazy-start", "net.go", []edit{{"\tn.flushDueLocked(now)\n\tif len(n.inflight)", "\tif len(n.inflight)"}}, "ReleaseFlushesBeforeLazyStart", "LazySchedulerOnlyForDelayedPackets"},
+	{"release-timer-wake", "net.go", []edit{{"notifyChan(&n.schedWake)", ""}}, "ReleaseWakesOnEmptyOrEarlierHead", "NoMissedTimerPreemption"},
+	{"release-all-retained", "net.go", []edit{{"releasing := n.held\n\tn.held = nil", "releasing := n.held"}}, "ReleaseDrainsHeldPackets", "QueueBoundAndDeliveryAccounting"},
+	{"release-retained", "net.go", []edit{{"if len(kept) == 0 {\n\t\t\tn.held = nil", "if len(kept) == 0 {"}}, "ReleaseDrainsHeldPackets", "QueueBoundAndDeliveryAccounting"},
+	{"release-untrimmed", "net.go", []edit{{"n.held = kept", ""}}, "ReleaseDrainsHeldPackets", "QueueBoundAndDeliveryAccounting"},
+	{"release-all-empty", "net.go", []edit{{"releasing := n.held\n", "releasing := n.held[:0]\n"}}, "ReleaseForwardsHeldPackets", "QueueBoundAndDeliveryAccounting"},
+	{"release-empty", "net.go", []edit{{"releasing = append(releasing, hp)", "releasing = append(releasing, hp)[:0]"}}, "ReleaseForwardsHeldPackets", "QueueBoundAndDeliveryAccounting"},
+	{"release-partition-drop", "net.go", []edit{{"n.pktStats.Partitioned++\n\t\t\tcontinue", "continue"}}, "HoldReleaseConservesAccounting", "QueueBoundAndDeliveryAccounting"},
 }
 
 const ctxGuard = "if se.ctx.Err() != nil {\n\t\ts.mu.Unlock()\n\t\treturn sessionAborted\n\t}\n\trep, effect"
@@ -196,6 +205,8 @@ func sweep(t *testing.T, pkg, skill string, cases []mutation) {
 			want       string
 		}{
 			{"wait-arm", "packet.go", []edit{{"case <-ch4:", ""}}, "extract Go AST facts: waitDeadline must block"},
+			{"release-rule", "net.go", []edit{{"delete(n.holds, k)", ""}}, "Release and ReleaseAll must remove covered hold rules"},
+			{"release-all-rules", "net.go", []edit{{"clear(n.holds)\n\treleasing := n.held", "releasing := n.held"}}, "Release and ReleaseAll must remove covered hold rules"},
 			{"deliver-closed", "net.go", []edit{{"if !ok || dst.closed {", "if !ok {"}}, "extract Go AST facts: deliverLocked must reject missing or closed endpoints"},
 		} {
 			t.Run(reject.name, func(t *testing.T) {

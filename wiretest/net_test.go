@@ -162,33 +162,48 @@ func TestNetDelayedDeliveryWakesBlockedReader(t *testing.T) {
 }
 
 func TestNetEarlierPacketPreemptsSchedulerTimer(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		vnet := wiretest.NewNet(42)
-		defer vnet.Close()
-		sender := vnet.MustListenPacket("udp", "127.0.0.1:10001")
-		receiver := vnet.MustListenPacket("udp", "127.0.0.1:10002")
-		start := time.Now()
-		if err := receiver.SetReadDeadline(start.Add(200 * time.Millisecond)); err != nil {
-			t.Fatal(err)
-		}
-		for _, ms := range []byte{100, 10} {
-			delay := time.Duration(ms) * time.Millisecond
-			vnet.SetPacketConfig(wiretest.PacketConfig{MinDelay: delay, MaxDelay: delay})
-			if _, err := sender.WriteTo([]byte{ms}, receiver.LocalAddr()); err != nil {
-				t.Fatal(err)
-			}
-			// Let the scheduler arm its timer before inserting the earlier packet.
-			synctest.Wait()
-		}
-		for _, ms := range []byte{10, 100} {
-			var b [1]byte
-			n, _, err := receiver.ReadFrom(b[:])
-			elapsed := time.Since(start)
-			if err != nil || n != 1 || b[0] != ms || elapsed != time.Duration(ms)*time.Millisecond {
-				t.Fatalf("ReadFrom = (%d, %v, %v) at %v, want packet %d at %dms", n, b, err, elapsed, ms, ms)
-			}
-		}
-	})
+	for _, path := range []string{"WriteTo", "Release", "ReleaseAll"} {
+		t.Run(path, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				vnet := wiretest.NewNet(42)
+				defer vnet.Close()
+				sender := vnet.MustListenPacket("udp", "127.0.0.1:10001")
+				receiver := vnet.MustListenPacket("udp", "127.0.0.1:10002")
+				start := time.Now()
+				if err := receiver.SetReadDeadline(start.Add(200 * time.Millisecond)); err != nil {
+					t.Fatal(err)
+				}
+				for _, ms := range []byte{100, 10} {
+					delay := time.Duration(ms) * time.Millisecond
+					vnet.SetPacketConfig(wiretest.PacketConfig{MinDelay: delay, MaxDelay: delay})
+					if ms == 10 && path != "WriteTo" {
+						vnet.Hold(sender.LocalAddr(), receiver.LocalAddr())
+					}
+					if _, err := sender.WriteTo([]byte{ms}, receiver.LocalAddr()); err != nil {
+						t.Fatal(err)
+					}
+					if ms == 10 {
+						switch path {
+						case "Release":
+							vnet.Release(sender.LocalAddr(), receiver.LocalAddr())
+						case "ReleaseAll":
+							vnet.ReleaseAll()
+						}
+					}
+					// Let the scheduler arm its timer before inserting the earlier packet.
+					synctest.Wait()
+				}
+				for _, ms := range []byte{10, 100} {
+					var b [1]byte
+					n, _, err := receiver.ReadFrom(b[:])
+					elapsed := time.Since(start)
+					if err != nil || n != 1 || b[0] != ms || elapsed != time.Duration(ms)*time.Millisecond {
+						t.Fatalf("ReadFrom = (%d, %v, %v) at %v, want packet %d at %dms", n, b, err, elapsed, ms, ms)
+					}
+				}
+			})
+		})
+	}
 }
 
 func TestNetGenuinePacketReordering(t *testing.T) {
@@ -444,6 +459,13 @@ func TestNetZeroVirtualTimeCloseAndLazyScheduler(t *testing.T) {
 		buf := make([]byte, 16)
 		if n, _, err := epB.ReadFrom(buf); err != nil || string(buf[:n]) != "instant" {
 			t.Fatalf("ReadFrom = (%q, %v)", buf[:n], err)
+		}
+		vnet.Hold(epA.LocalAddr(), epB.LocalAddr())
+		if _, err := epA.WriteTo([]byte("held"), epB.LocalAddr()); err != nil {
+			t.Fatal(err)
+		}
+		if released := vnet.ReleaseAll(); released != 1 {
+			t.Fatalf("released = %d, want 1", released)
 		}
 		after := runtime.NumGoroutine()
 		if after != before {
@@ -1543,7 +1565,7 @@ func runNetDeterminismWorkload(t *testing.T, seed uint64, prog []byte) netReplay
 		buf := make([]byte, 64)
 
 		for step := range steps {
-			switch nextByte() % 6 {
+			switch nextByte() % 8 {
 			case 0, 1:
 				burst := 1 + int(nextByte()%3)
 				for b := range burst {
@@ -1617,10 +1639,77 @@ func runNetDeterminismWorkload(t *testing.T, seed uint64, prog []byte) netReplay
 			case 5:
 				time.Sleep(time.Duration(1+int(nextByte()%10)) * time.Millisecond)
 				synctest.Wait()
+
+			case 6:
+				switch nextByte() % 4 {
+				case 0:
+					i := int(nextByte()) % len(eps)
+					j := (i + 1 + int(nextByte())%(len(eps)-1)) % len(eps)
+					minD := time.Duration(nextByte()%4) * time.Millisecond
+					maxD := minD + time.Duration(nextByte()%10)*time.Millisecond
+					vnet.SetLinkPacketConfig(eps[i].LocalAddr(), eps[j].LocalAddr(), wiretest.PacketConfig{
+						MinDelay:    minD,
+						MaxDelay:    maxD,
+						DropRate:    0.20,
+						DupRate:     0.25,
+						CorruptRate: 0.10,
+					})
+				case 1:
+					i := int(nextByte()) % len(eps)
+					j := (i + 1 + int(nextByte())%(len(eps)-1)) % len(eps)
+					vnet.ClearLinkPacketConfig(eps[i].LocalAddr(), eps[j].LocalAddr())
+				case 2:
+					host := &net.IPAddr{IP: net.ParseIP("10.0.0.1")}
+					target := lns[int(nextByte())%len(lns)].Addr()
+					vnet.SetLinkStreamConfig(host, target, wiretest.StreamConfig{
+						MinDelay:          time.Duration(1+nextByte()%3) * time.Millisecond,
+						MaxDelay:          time.Duration(4+nextByte()%4) * time.Millisecond,
+						MinSegment:        2,
+						MaxSegment:        12,
+						DisconnectRate:    0.25,
+						MinDisconnectByte: 6,
+						MaxDisconnectByte: 24,
+						ResetRate:         0.50,
+						Direction:         wiretest.Direction(nextByte() % 3),
+					})
+				case 3:
+					host := &net.IPAddr{IP: net.ParseIP("10.0.0.1")}
+					target := lns[int(nextByte())%len(lns)].Addr()
+					vnet.ClearLinkStreamConfig(host, target)
+				}
+
+			case 7:
+				switch nextByte() % 5 {
+				case 0:
+					i := int(nextByte()) % len(eps)
+					j := (i + 1 + int(nextByte())%(len(eps)-1)) % len(eps)
+					vnet.Hold(eps[i].LocalAddr(), eps[j].LocalAddr())
+				case 1:
+					host := &net.IPAddr{IP: net.ParseIP("10.0.0.1")}
+					target := lns[int(nextByte())%len(lns)].Addr()
+					vnet.Hold(host, target)
+				case 2:
+					i := int(nextByte()) % len(eps)
+					j := (i + 1 + int(nextByte())%(len(eps)-1)) % len(eps)
+					rel := vnet.Release(eps[i].LocalAddr(), eps[j].LocalAddr())
+					res.trace = append(res.trace, fmt.Sprintf("t=%d|rel=%d|held=%d",
+						time.Since(epoch).Nanoseconds(), rel, vnet.HeldPackets()))
+				case 3:
+					rel := vnet.ReleaseAll()
+					res.trace = append(res.trace, fmt.Sprintf("t=%d|relall=%d",
+						time.Since(epoch).Nanoseconds(), rel))
+				case 4:
+					if nextByte()&1 == 0 {
+						vnet.Heal(eps[int(nextByte())%len(eps)].LocalAddr())
+					} else {
+						vnet.Heal(lns[int(nextByte())%len(lns)].Addr())
+					}
+				}
 			}
 		}
 
 		vnet.HealAll()
+		vnet.ReleaseAll()
 		time.Sleep(100 * time.Millisecond)
 		synctest.Wait()
 		for i, ep := range eps {
@@ -1689,6 +1778,7 @@ func FuzzNetDeterminism(f *testing.F) {
 	f.Add(uint64(42), []byte("udp-tcp-partition-heal-determinism"))
 	f.Add(uint64(20261220), []byte{4, 3, 3, 0, 2, 4, 0, 3, 5, 1, 2})
 	f.Add(uint64(math.MaxUint64), []byte{255, 128, 64, 32, 16, 8, 4, 2, 1})
+	f.Add(uint64(20261224), []byte{6, 0, 7, 0, 0, 7, 2, 6, 2, 7, 1, 3, 7, 3, 4, 3, 7, 4, 2})
 
 	f.Fuzz(func(t *testing.T, seed uint64, prog []byte) {
 		if len(prog) > 256 {

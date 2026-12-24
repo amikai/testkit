@@ -425,3 +425,42 @@ func ExampleNet() {
 	// blocked timeout: true
 	// healed: tcp-ok udp-ok
 }
+
+func ExampleNet_grayFailureAndHoldRelease() {
+	vnet := wiretest.NewNet(7)
+	defer vnet.Close()
+
+	primary := vnet.MustListenPacket("udp", "127.0.0.1:9001")
+	secondary := vnet.MustListenPacket("udp", "127.0.0.2:9001")
+	client := vnet.MustListenPacket("udp", "127.0.0.10:40000")
+
+	// Degrade only the client -> primary path (100% drop), leaving secondary healthy.
+	vnet.SetLinkPacketConfig(client.LocalAddr(), primary.LocalAddr(), wiretest.PacketConfig{
+		DropRate: 1.0,
+	})
+	_, _ = client.WriteTo([]byte("req-primary"), primary.LocalAddr())
+	_, _ = client.WriteTo([]byte("req-secondary"), secondary.LocalAddr())
+
+	var buf [32]byte
+	_, _, primaryOK := primary.TryReadFrom(buf[:])
+	n, _, secondaryOK := secondary.TryReadFrom(buf[:])
+	firstMsg := string(buf[:n])
+
+	// Hold client -> secondary datagrams in flight, then release them as a burst.
+	vnet.Hold(client.LocalAddr(), secondary.LocalAddr())
+	_, _ = client.WriteTo([]byte("burst-1"), secondary.LocalAddr())
+	_, _ = client.WriteTo([]byte("burst-2"), secondary.LocalAddr())
+	heldBefore := vnet.HeldPackets()
+	released := vnet.Release(client.LocalAddr(), secondary.LocalAddr())
+
+	n1, _, _ := secondary.TryReadFrom(buf[:])
+	m1 := string(buf[:n1])
+	n2, _, _ := secondary.TryReadFrom(buf[:])
+	m2 := string(buf[:n2])
+
+	fmt.Println("primary:", primaryOK, "secondary:", secondaryOK, firstMsg)
+	fmt.Println("held:", heldBefore, "released:", released, "burst:", m1, m2)
+	// Output:
+	// primary: false secondary: true req-secondary
+	// held: 2 released: 2 burst: burst-1 burst-2
+}
