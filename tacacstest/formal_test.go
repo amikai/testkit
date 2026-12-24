@@ -63,6 +63,7 @@ func formalCHAP(pppID byte, password string, challenge []byte) []byte {
 
 func cloneConnState(src *connState) *connState {
 	dst := newConnState()
+	dst.negotiated, dst.singleConnect = src.negotiated, src.singleConnect
 	for sid, sess := range src.sessions {
 		cp := *sess
 		dst.sessions[sid] = &cp
@@ -74,14 +75,15 @@ func cloneConnState(src *connState) *connState {
 // distinct session phase/seq/single-connect combinations are all explored once.
 func canonicalConnKey(c *connState) string {
 	var b strings.Builder
+	fmt.Fprintf(&b, "%t:%t|", c.negotiated, c.singleConnect)
 	for _, sid := range []uint32{1, 2} {
 		sess, ok := c.sessions[sid]
 		if !ok {
 			fmt.Fprintf(&b, "%d:-|", sid)
 			continue
 		}
-		fmt.Fprintf(&b, "%d:%d:%d:%d:%d:%s:%v|",
-			sid, sess.typ, sess.nextClientSeq, sess.phase, sess.service, sess.user, sess.singleConnect)
+		fmt.Fprintf(&b, "%d:%d:%d:%d:%d:%s|",
+			sid, sess.typ, sess.nextClientSeq, sess.phase, sess.service, sess.user)
 	}
 	return b.String()
 }
@@ -302,11 +304,7 @@ func TestFormalBFSStateMachine(t *testing.T) {
 							}
 							totalTransitions++
 							beforeKey := canonicalConnKey(next)
-							beforeSess, hadBefore := next.sessions[sid]
-							var beforeSC bool
-							if hadBefore {
-								beforeSC = beforeSess.singleConnect
-							}
+							beforeSC := next.singleConnect
 
 							plan := cfg.processPacket(totalTransitions, netip.AddrPort{}, next, hdr, nil, body, isTLS)
 							if plan.exchange == nil {
@@ -363,7 +361,7 @@ func TestFormalBFSStateMachine(t *testing.T) {
 								if _, still := next.sessions[sid]; still {
 									t.Fatalf("abort left session %d in map", sid)
 								}
-								wantClose := !(allowSC && (beforeSC || clientSC))
+								wantClose := !beforeSC
 								if closeConn != wantClose {
 									t.Fatalf("abort closeConn=%v want %v (allowSC=%v beforeSC=%v clientSC=%v)",
 										closeConn, wantClose, allowSC, beforeSC, clientSC)
@@ -386,7 +384,7 @@ func TestFormalBFSStateMachine(t *testing.T) {
 								if _, still := next.sessions[sid]; still {
 									t.Fatalf("short-circuit Pass left session %d in map", sid)
 								}
-								wantClose := !(allowSC && (beforeSC || clientSC))
+								wantClose := !beforeSC
 								if closeConn != wantClose {
 									t.Fatalf("short-circuit Pass closeConn=%v want %v", closeConn, wantClose)
 								}
@@ -436,7 +434,7 @@ func TestFormalBFSStateMachine(t *testing.T) {
 							}
 
 							// Keep BFS state space bounded to non-wrap normal transitions.
-							if kind != actSeq253WrapGuard && kind != actStartUnencrypted && kind != actTLSMissingUnencrypted {
+							if !closeConn && kind != actSeq253WrapGuard && kind != actStartUnencrypted && kind != actTLSMissingUnencrypted {
 								k := canonicalConnKey(next)
 								if !visited[k] {
 									visited[k] = true

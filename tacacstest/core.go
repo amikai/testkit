@@ -43,11 +43,12 @@ type sessionState struct {
 	user          string
 	port          string
 	remAddr       string
-	singleConnect bool
 }
 
 type connState struct {
-	sessions map[uint32]*sessionState
+	negotiated    bool
+	singleConnect bool
+	sessions      map[uint32]*sessionState
 }
 
 func newConnState() *connState {
@@ -349,7 +350,13 @@ func (c *coreConfig) processPacket(
 
 	allowUnenc := isTLS || c.allowUnencrypted
 	var replyFlags uint8
-	if c.allowSingleConnect && hdr.Flags&FlagSingleConnect != 0 {
+	// RFC 8907 §4.3 fixes the mode with the first request/reply pair.
+	// Keep echoing the negotiated value for compatibility with existing clients.
+	singleConnect := conn.singleConnect
+	if !conn.negotiated {
+		singleConnect = c.allowSingleConnect && hdr.Flags&FlagSingleConnect != 0
+	}
+	if singleConnect {
 		replyFlags |= FlagSingleConnect
 	}
 	if isTLS && hdr.Flags&FlagUnencrypted != 0 {
@@ -410,7 +417,6 @@ func (c *coreConfig) processPacket(
 			typ:           hdr.Type,
 			nextClientSeq: 1,
 			phase:         phaseIdle,
-			singleConnect: c.allowSingleConnect && hdr.Flags&FlagSingleConnect != 0,
 		}
 	} else {
 		if !exists {
@@ -421,9 +427,6 @@ func (c *coreConfig) processPacket(
 		sess = &cp
 		if sess.typ != hdr.Type || hdr.SeqNo != sess.nextClientSeq {
 			return packetPlan{request: rec, err: fmt.Errorf("%w: got %d want %d", ErrBadSequence, hdr.SeqNo, sess.nextClientSeq)}
-		}
-		if c.allowSingleConnect && hdr.Flags&FlagSingleConnect != 0 {
-			sess.singleConnect = true
 		}
 	}
 
@@ -537,13 +540,10 @@ func (c *coreConfig) processPacket(
 	}
 
 	// Pre-fill CloseConn based on default reply terminal state and single-connect.
-	ex.CloseConn = sess.phase == phaseDone && !(c.allowSingleConnect && sess.singleConnect)
+	ex.CloseConn = sess.phase == phaseDone && !singleConnect
 	if hdr.SeqNo >= 253 && sess.phase != phaseDone {
 		// Next client seq would be 255 which cannot receive a non-wrapping reply.
 		ex.CloseConn = true
-	}
-	if c.allowSingleConnect && sess.singleConnect {
-		ex.ResponseHeader.Flags |= FlagSingleConnect
 	}
 
 	return packetPlan{
@@ -682,6 +682,16 @@ func (c *coreConfig) commitPlan(conn *connState, plan packetPlan, defaultClose b
 		return nil, rec, ex.CloseConn, nil
 	}
 
+	// A hook can drop the first request or change the first reply's flag.
+	if !conn.negotiated {
+		reply := ex.ResponseHeader
+		if ex.action == actionRaw {
+			reply, _ = ParseHeader(ex.rawResp)
+		}
+		conn.singleConnect = c.allowSingleConnect && rec.Header.Flags&reply.Flags&FlagSingleConnect != 0
+		conn.negotiated = true
+	}
+
 	closeConn := ex.CloseConn
 	// Register/update session state based on the final reply.
 	if plan.sess != nil {
@@ -714,7 +724,7 @@ func (c *coreConfig) commitPlan(conn *connState, plan packetPlan, defaultClose b
 		}
 
 		if ex.action == actionReply && closeConn == defaultClose {
-			closeConn = seqExhausted || (sess.phase == phaseDone && !(c.allowSingleConnect && sess.singleConnect))
+			closeConn = seqExhausted || (sess.phase == phaseDone && !conn.singleConnect)
 		}
 	}
 
