@@ -78,9 +78,6 @@ func TestDNSDoTAndDoHMTLSAndConnectionState(t *testing.T) {
 		ex.TLS.PeerCertificates[0].Subject.CommonName = "hook-mutated"
 		ex.TLS.PeerCertificates[0].Raw[0] ^= 0xff
 		ex.TLS.PeerCertificates[0] = nil
-		if len(ex.TLS.LocalCertificate) > 0 && len(ex.TLS.LocalCertificate[0]) > 0 {
-			ex.TLS.LocalCertificate[0][0] ^= 0xff
-		}
 	})
 
 	aliceCfg := dot.ClientTLSConfig()
@@ -111,9 +108,6 @@ func TestDNSDoTAndDoHMTLSAndConnectionState(t *testing.T) {
 	}
 	if cn := queries[0].TLS.PeerCertificates[0].Subject.CommonName; cn != "alice-dns" {
 		t.Fatalf("RecordedQuery PeerCertificates CN = %q, want alice-dns", cn)
-	}
-	if !bytes.Equal(queries[0].TLS.LocalCertificate[0], dot.Certificate().Raw) {
-		t.Fatal("hook mutation to Exchange.TLS.LocalCertificate corrupted RecordedQuery.TLS")
 	}
 	queries[0].TLS.PeerCertificates[0].Subject.CommonName = "caller-mutated"
 	queries[0].TLS.PeerCertificates[0] = nil

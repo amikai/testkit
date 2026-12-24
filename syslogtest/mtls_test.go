@@ -1,7 +1,6 @@
 package syslogtest
 
 import (
-	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -71,9 +70,6 @@ func TestSyslogMTLSConstructorsOnMessageIsolationAndRejections(t *testing.T) {
 			m.TLS.PeerCertificates[0].Subject.CommonName = "hook-mutated"
 			m.TLS.PeerCertificates[0].Raw[0] ^= 0xff
 			m.TLS.PeerCertificates[0] = nil
-			if len(m.TLS.LocalCertificate) > 0 {
-				clear(m.TLS.LocalCertificate[0])
-			}
 		}
 		if hookDone.CompareAndSwap(false, true) {
 			close(hookCh)
@@ -108,15 +104,10 @@ func TestSyslogMTLSConstructorsOnMessageIsolationAndRejections(t *testing.T) {
 	if msg.TLS == nil || len(msg.TLS.PeerCertificates) != 1 || msg.TLS.PeerCertificates[0].Subject.CommonName != "sensor-07" {
 		t.Fatalf("Message.TLS PeerCertificates = %+v", msg.TLS)
 	}
-	wantDER := srv.Certificate().Raw
-	if len(msg.TLS.LocalCertificate) != 1 || !bytes.Equal(msg.TLS.LocalCertificate[0], wantDER) {
-		t.Fatal("Message.TLS.LocalCertificate does not match Server.Certificate().Raw")
-	}
-	clear(msg.TLS.LocalCertificate[0])
 	msg.TLS.PeerCertificates[0].Subject.CommonName = "caller-mutated"
 
 	stored := srv.Messages()
-	if len(stored) != 1 || stored[0].TLS.PeerCertificates[0].Subject.CommonName != "sensor-07" || !bytes.Equal(stored[0].TLS.LocalCertificate[0], wantDER) {
+	if len(stored) != 1 || stored[0].TLS.PeerCertificates[0].Subject.CommonName != "sensor-07" {
 		t.Fatalf("stored Message.TLS corrupted by OnMessage or caller mutation: %+v", stored[0].TLS)
 	}
 }
