@@ -1,7 +1,7 @@
 module github.com/amikai/testkit
 
-go 1.27.4
+go 1.27.5
 
-require golang.org/x/crypto v0.60.0
+require golang.org/x/crypto v0.62.0
 
-require golang.org/x/sys v0.50.0 // indirect
+require golang.org/x/sys v0.51.0 // indirect
