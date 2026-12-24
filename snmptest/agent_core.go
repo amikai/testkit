@@ -307,10 +307,12 @@ func evalAgentV3(stats *usmStats, parsed parsedV3Raw, snap agentSnapshot, raw []
 		resp.VarBinds, resp.ErrorStatus, resp.ErrorIndex = evalGetNext(snap.entries, Version3, req.VarBinds)
 	case PDUGetBulkRequest:
 		maxBytes := defaultBulkMaxBytes
-		if req.V3.MaxSize > 256 {
-			// Below minBulkMaxBytes evalGetBulk falls back to the default budget,
-			// which would overflow a small msgMaxSize.
-			maxBytes = min(max(int(req.V3.MaxSize)-256, minBulkMaxBytes), defaultBulkMaxBytes)
+		if req.V3.MaxSize > 0 {
+			overhead, err := v3ResponseOverhead(resp, res.user)
+			if err != nil {
+				return agentEvalResult{discardErr: err}
+			}
+			maxBytes = min(int(req.V3.MaxSize)-overhead, defaultBulkMaxBytes)
 		}
 		resp.VarBinds = evalGetBulk(snap.entries, req.NonRepeaters, req.MaxRepetitions, maxBytes, req.VarBinds)
 	case PDUSetRequest:
@@ -334,6 +336,34 @@ func evalAgentV3(stats *usmStats, parsed parsedV3Raw, snap agentSnapshot, raw []
 		respUser:      respUser,
 		setValid:      setValid,
 	}
+}
+
+// v3ResponseOverhead returns an upper bound on the bytes that a response to user
+// needs besides its VarBinds.
+func v3ResponseOverhead(resp Packet, user V3User) (int, error) {
+	// VarBinds can lengthen the BER headers of the message, the encrypted
+	// scopedPDU, the scopedPDU, the PDU, and the VarBind list from 2 to 4 bytes
+	// each. DES can add 7 bytes of padding.
+	const growth = 5*2 + 7
+
+	resp.VarBinds = nil
+	h := resp.V3.Clone()
+	msgData, err := marshalScopedPDU(h.ContextEngineID, h.ContextName, resp)
+	if err != nil {
+		return 0, err
+	}
+	if h.Flags&v3FlagAuth != 0 {
+		h.AuthParams = make([]byte, authDigestLen(user.AuthProtocol))
+	}
+	if h.Flags&v3FlagPriv != 0 {
+		h.PrivParams = make([]byte, 8)
+		msgData = appendBEROctetString(nil, berTagOctetString, msgData)
+	}
+	raw, _, _, err := marshalV3Envelope(h, msgData)
+	if err != nil {
+		return 0, err
+	}
+	return len(raw) + growth, nil
 }
 
 func buildAgentExchange(seq int, remoteAP netip.AddrPort, raw []byte, ev agentEvalResult) *Exchange {

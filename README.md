@@ -207,7 +207,7 @@ synctest.Test(t, func(t *testing.T) {
 - **Minimal dependencies**: the root module uses only the Go standard library and `golang.org/x` (`x/crypto/ssh` for `netconftest` and `sshtest`).
 - **Automatic cleanup**: `New*(t, ...)` constructors bind loopback ports and register `t.Cleanup` (use `NewUnstarted*(t)` when you need to configure startup fields, and pass `nil` to run outside a `testing.TB`).
 - **Fault injection**: use `SetOnPacket` / `SetOnQuery` / `SetOnRequest` / `SetOnExchange` / `SetOnRPC` / `SetOnCommand` to drop packets, add latency, override replies, or send raw bytes.
-- **`testing/synctest` ready**: attach `NewUnstarted*` servers to `wiretest.NewNet` for multi-endpoint TCP and UDP routing, partitions (`SetPartition`, `Isolate`, `HealAll`), and seeded faults, or use `NewPacketPair`, `NewPipeListener`, `WrapPacketConn`, and `WrapListener` for point-to-point links.
+- **`testing/synctest` ready**: attach `NewUnstarted*` servers to `wiretest.NewNet` for multi-endpoint TCP and UDP routing, partitions (`SetPartition`, `Isolate`, `Rejoin`, `HealAll`), and seeded faults, or use `NewPacketPair`, `NewPipeListener`, `WrapPacketConn`, and `WrapListener` for point-to-point links.
 
 ## Bugs found
 

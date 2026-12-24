@@ -2,6 +2,7 @@ package restconf_test
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/base64"
 	"encoding/json"
 	"encoding/xml"
@@ -869,11 +870,19 @@ func (o *refOracle) step(method, path, rawQuery string, hdr http.Header, body []
 			return errResp(http.StatusNotImplemented, outMedia, "operation-not-supported", "unknown operation "+opName)
 		}
 		opOut, err := fn(bytes.Clone(body))
-		if rpcErr, ok := errors.AsType[*restconftest.Error](err); ok {
+		if err != nil {
+			rpcErr, ok := errors.AsType[*restconftest.Error](err)
+			if !ok {
+				rpcErr = &restconftest.Error{
+					ErrorType:    "application",
+					ErrorTag:     "operation-failed",
+					ErrorMessage: err.Error(),
+				}
+			}
 			eCopy := *rpcErr
 			eCopy.Status = 0 // not on the wire
 			return refOutcome{
-				status:      rpcErr.Status,
+				status:      cmp.Or(rpcErr.Status, http.StatusInternalServerError),
 				contentType: outMedia,
 				wantErr:     &eCopy,
 			}
@@ -1148,6 +1157,9 @@ func FuzzRestconfDifferentialOracle(f *testing.F) {
 	pair(2, 7, 7, `<interface xmlns="urn:example:if"><step>9</step></interface>`, `<interface xmlns="urn:example:if"/>`)
 	pair(2, 3, 7, "", `<interface xmlns="urn:example:if"><step>1</step></interface>x`)
 	pair(2, 7, 7, "<a/>trailing", "<a/>")
+	for op := range byte(6) { // POST to each entry of opNames
+		f.Add([]byte{0, 0, 0, 1, 3, 2, op, 0, 1, 0, 0, 0, 0, 0, 0})
+	}
 	f.Add([]byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15})
 	f.Add([]byte("restconf-crud-json-xml-preconditions-seed-alpha"))
 	f.Add([]byte{0xFF, 0x00, 0x7F, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99})
@@ -1244,6 +1256,16 @@ func FuzzRestconfDifferentialOracle(f *testing.F) {
 		oracle.ops["example:noop"] = noopOp
 		srv.SetOperation("example:fail", failOp)
 		oracle.ops["example:fail"] = failOp
+		plainErrOp := func(reqBody []byte) ([]byte, error) {
+			return nil, errors.New("fan tray missing")
+		}
+		srv.SetOperation("example:plain-error", plainErrOp)
+		oracle.ops["example:plain-error"] = plainErrOp
+		noStatusOp := func(reqBody []byte) ([]byte, error) {
+			return nil, &restconftest.Error{ErrorType: "rpc", ErrorTag: "resource-denied", ErrorMessage: "out of memory"}
+		}
+		srv.SetOperation("example:no-status", noStatusOp)
+		oracle.ops["example:no-status"] = noStatusOp
 
 		roJSON := []byte(`{"clock":"utc"}`)
 		roXML := []byte(`<system-state xmlns="urn:example:sys"><clock>utc</clock></system-state>`)
@@ -1282,7 +1304,7 @@ func FuzzRestconfDifferentialOracle(f *testing.F) {
 			case 1:
 				path = joinRestconfRoot(rootPath, "/yang-library-version")
 			case 2:
-				opNames := []string{"example:ping", "example:noop", "example:fail", "example:unknown"}
+				opNames := []string{"example:ping", "example:noop", "example:fail", "example:unknown", "example:plain-error", "example:no-status"}
 				path = joinRestconfRoot(rootPath, "/operations/"+opNames[cur.pick(len(opNames))])
 			case 3:
 				path = joinRestconfRoot(rootPath, "/data")

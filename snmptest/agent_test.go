@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1149,14 +1150,14 @@ func TestAgentV3OperationsEngineIDAndTransportErrors(t *testing.T) {
 		Version: Version3, PDUType: PDUGetBulkRequest, RequestID: 11, MaxRepetitions: 4,
 		VarBinds: []VarBind{{OID: MustParseOID("1.3.6.1.4.1.50"), Value: Null()}},
 		V3: &V3Header{
-			MsgID: 11, MaxSize: 520, Flags: v3FlagAuth | v3FlagPriv | v3FlagReportable,
+			MsgID: 11, MaxSize: 484, Flags: v3FlagAuth | v3FlagPriv | v3FlagReportable,
 			EngineID: customEngine, EngineBoots: 1, UserName: privU.Name,
 		},
 	}, &privU, lookup(privU))
 	if len(gbSmall.VarBinds) != 2 {
-		t.Fatalf("v3 GetBulk MaxSize=520 len = %d, want 2", len(gbSmall.VarBinds))
+		t.Fatalf("v3 GetBulk MaxSize=484 len = %d, want 2", len(gbSmall.VarBinds))
 	}
-	gbDefault := roundTripV3(t, conn, Packet{
+	gbTiny := roundTripV3(t, conn, Packet{
 		Version: Version3, PDUType: PDUGetBulkRequest, RequestID: 12, MaxRepetitions: 4,
 		VarBinds: []VarBind{{OID: MustParseOID("1.3.6.1.4.1.50"), Value: Null()}},
 		V3: &V3Header{
@@ -1164,8 +1165,8 @@ func TestAgentV3OperationsEngineIDAndTransportErrors(t *testing.T) {
 			EngineID: customEngine, EngineBoots: 1, UserName: privU.Name,
 		},
 	}, &privU, lookup(privU))
-	if len(gbDefault.VarBinds) != 4 {
-		t.Fatalf("v3 GetBulk MaxSize=256 len = %d, want 4", len(gbDefault.VarBinds))
+	if len(gbTiny.VarBinds) != 1 {
+		t.Fatalf("v3 GetBulk MaxSize=256 len = %d, want 1", len(gbTiny.VarBinds))
 	}
 
 	setOK := roundTripV3(t, conn, Packet{
@@ -1388,49 +1389,86 @@ func TestAgentStandaloneOnPacketPanicAndGoexit(t *testing.T) {
 
 func TestAgentV3GetBulkRespectsSmallMaxSize(t *testing.T) {
 	t.Parallel()
-	agent := NewAgent(t)
-	user := V3User{Name: "bulk"}
-	agent.SetUser(user)
-	for i := uint32(1); i <= 200; i++ {
-		agent.SetOID(OID{1, 3, 6, 1, 4, 1, 50, i}, Integer(int32(i)))
-	}
-	conn, err := net.Dial("udp", agent.Addr)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
+	long := strings.Repeat("n", 32) // RFC 3411 allows 32-byte engine IDs, user names, and context names.
+	for _, tc := range []struct {
+		name        string
+		user        V3User
+		engineID    []byte
+		contextName string
+		flags       byte
+		maxSizes    []int32
+	}{
+		// 484 is the smallest msgMaxSize RFC 3412 §6 allows.
+		{
+			name: "noAuthNoPriv", user: V3User{Name: "bulk"}, engineID: []byte{0x80, 0, 0, 1, 5},
+			maxSizes: []int32{240, 256, 484, 511, 512, 1400},
+		},
+		{
+			name:     "authPriv AES long names",
+			user:     V3User{Name: long, AuthProtocol: AuthSHA512, AuthPass: "authpass123", PrivProtocol: PrivAES256, PrivPass: "privpass123"},
+			engineID: []byte(long), contextName: long, flags: v3FlagAuth | v3FlagPriv,
+			maxSizes: []int32{484, 511, 512, 1400},
+		},
+		{
+			name:     "authPriv DES long names",
+			user:     V3User{Name: long, AuthProtocol: AuthSHA512, AuthPass: "authpass123", PrivProtocol: PrivDES, PrivPass: "privpass123"},
+			engineID: []byte(long), contextName: long, flags: v3FlagAuth | v3FlagPriv,
+			maxSizes: []int32{484, 485, 486, 487, 488, 489, 490, 491, 512, 1400},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			agent := NewUnstartedAgent(t)
+			agent.SetEngineID(tc.engineID)
+			agent.SetUser(tc.user)
+			for i := uint32(1); i <= 200; i++ {
+				agent.SetOID(OID{1, 3, 6, 1, 4, 1, 50, i}, Integer(int32(i)))
+				agent.SetOID(OID{1, 3, 6, 1, 4, 1, 60, i}, OctetString(strings.Repeat("Z", 110)))
+			}
+			agent.Start()
+			conn, err := net.Dial("udp", agent.Addr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
 
-	// 484 is the smallest msgMaxSize RFC 3412 §6.1 allows.
-	for i, maxSize := range []int32{484, 511, 512, 1400} {
-		req := Packet{
-			Version: Version3, PDUType: PDUGetBulkRequest, RequestID: int32(i + 1), MaxRepetitions: 200,
-			VarBinds: []VarBind{{OID: OID{1, 3, 6, 1, 4, 1, 50}, Value: Null()}},
-			V3: &V3Header{
-				MsgID: int32(i + 1), MaxSize: maxSize, Flags: v3FlagReportable, SecurityModel: v3SecurityUSM,
-				EngineID: agent.EngineID(), EngineBoots: 1, UserName: user.Name,
-			},
-		}
-		raw, err := newUSMProcessorWithSeed(1).encodeV3Message(req, &user)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := conn.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := conn.Write(raw); err != nil {
-			t.Fatal(err)
-		}
-		buf := make([]byte, 65535)
-		n, err := conn.Read(buf)
-		if err != nil {
-			t.Fatal(err)
-		}
-		resp, err := ParsePacket(buf[:n])
-		if err != nil || resp.PDUType != PDUGetResponse || len(resp.VarBinds) == 0 {
-			t.Fatalf("MaxSize=%d response = (%+v, %v)", maxSize, resp, err)
-		}
-		if n > int(maxSize) {
-			t.Errorf("MaxSize=%d response = %d bytes, want at most %d", maxSize, n, maxSize)
-		}
+			usm := newUSMProcessorWithSeed(1)
+			lookup := func(string, []byte) (V3User, bool) { return tc.user, true }
+			for i, maxSize := range slices.Concat(tc.maxSizes, tc.maxSizes) {
+				column := uint32(50) // small rows
+				if i >= len(tc.maxSizes) {
+					column = 60 // rows of about 126 bytes
+				}
+				raw, err := usm.encodeV3Message(Packet{
+					Version: Version3, PDUType: PDUGetBulkRequest, RequestID: int32(i + 1), MaxRepetitions: 200,
+					VarBinds: []VarBind{{OID: OID{1, 3, 6, 1, 4, 1, column}, Value: Null()}},
+					V3: &V3Header{
+						MsgID: int32(i + 1), MaxSize: maxSize, Flags: tc.flags | v3FlagReportable, SecurityModel: v3SecurityUSM,
+						EngineID: tc.engineID, EngineBoots: 1, UserName: tc.user.Name, ContextName: tc.contextName,
+					},
+				}, &tc.user)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := conn.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := conn.Write(raw); err != nil {
+					t.Fatal(err)
+				}
+				buf := make([]byte, 65535)
+				n, err := conn.Read(buf)
+				if err != nil {
+					t.Fatal(err)
+				}
+				resp, err := usm.decodeV3Message(buf[:n], lookup)
+				if err != nil || resp.PDUType != PDUGetResponse || len(resp.VarBinds) == 0 {
+					t.Fatalf("column %d MaxSize=%d response = (%+v, %v)", column, maxSize, resp, err)
+				}
+				if n > int(maxSize) {
+					t.Errorf("column %d MaxSize=%d response = %d bytes, want at most %d", column, maxSize, n, maxSize)
+				}
+			}
+		})
 	}
 }

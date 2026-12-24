@@ -6,7 +6,6 @@ import (
 
 const (
 	defaultBulkMaxBytes = 8192
-	minBulkMaxBytes     = 256
 )
 
 type mibEntry struct {
@@ -211,11 +210,10 @@ func evalGetNext(entries []mibEntry, ver Version, reqVars []VarBind) ([]VarBind,
 	return out, ErrNoError, 0
 }
 
+// evalGetBulk stops before the repetition that would exceed maxBytes. It always
+// returns the non-repeaters and at least one VarBind if the request has any, even
+// if they exceed maxBytes.
 func evalGetBulk(entries []mibEntry, nonRepeaters, maxRepetitions int32, maxBytes int, reqVars []VarBind) []VarBind {
-	if maxBytes < minBulkMaxBytes {
-		maxBytes = defaultBulkMaxBytes
-	}
-
 	n := int(max(nonRepeaters, 0))
 	if n > len(reqVars) {
 		n = len(reqVars)
