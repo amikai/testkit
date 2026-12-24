@@ -147,6 +147,13 @@ req, err := srv.WaitForRequest(ctx, func(r tacacstest.RecordedRequest) bool {
 
 ### wiretest
 
+Use `SetLinkPacketConfig` or `SetLinkStreamConfig` to inject faults on one path.
+`Hold` stalls traffic until `Release` or `ReleaseAll`. Each released UDP packet
+starts its full flight delay at release time. `Heal` and `HealAll` clear
+partitions and isolations while leaving holds in place.
+
+[Follow a UDP packet through the switch and a three-agent SNMP failover test](docs/wiretest-gray-failure-flow.svg).
+
 ```go
 synctest.Test(t, func(t *testing.T) {
 	vnet := wiretest.NewNet(42)
@@ -181,7 +188,7 @@ synctest.Test(t, func(t *testing.T) {
 - **Minimal dependencies**: the root module uses only the Go standard library and `golang.org/x` (`x/crypto/ssh` for `netconftest`).
 - **Automatic cleanup**: `New*(t, ...)` constructors bind loopback ports and register `t.Cleanup` (use zero-arg `NewUnstarted*()` when you need to configure startup fields or run outside a `testing.TB`).
 - **Fault injection**: use `SetOnPacket` / `SetOnQuery` / `SetOnRequest` / `SetOnExchange` / `SetOnRPC` to drop packets, add latency, override replies, or send raw bytes.
-- **`testing/synctest` ready**: attach `NewUnstarted*` servers to `wiretest.NewNet` for multi-endpoint TCP and UDP routing, per-link gray failures (`SetLinkPacketConfig`, `SetLinkStreamConfig`), link stalls and microbursts (`Hold`, `Release`), and partial or full partitions (`SetPartition`, `Isolate`, `Heal`, `HealAll`), or use `NewPacketPair`, `NewPipeListener`, `WrapPacketConn`, and `WrapListener` for point-to-point links.
+- **`testing/synctest` ready**: attach `NewUnstarted*` servers to `wiretest.NewNet` for multi-endpoint TCP and UDP routing, partitions (`SetPartition`, `Isolate`, `HealAll`), and seeded faults, or use `NewPacketPair`, `NewPipeListener`, `WrapPacketConn`, and `WrapListener` for point-to-point links.
 
 ## Bugs found
 

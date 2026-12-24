@@ -9,7 +9,7 @@ This skill checks the concurrent synchronization and virtual-clock packet schedu
 
 ## Coverage and sync record
 
-The last confirmed sync commit is `64f4a90`. Advance the sync commit and pinned digests only after `WiretestSync.tla` and `WiretestScheduler.tla` match the updated Go critical sections and pass `--thorough`. When covered files change without a recheck, run `/maintain-formal-verification-skill`.
+The last confirmed sync commit is `31e036d`. Advance the sync commit and pinned digests only after `WiretestSync.tla` and `WiretestScheduler.tla` match the updated Go critical sections and pass `--thorough`. When covered files change without a recheck, run `/maintain-formal-verification-skill`.
 
 CI enforces these LF-normalized SHA-256 digests with `--strict-drift`:
 
