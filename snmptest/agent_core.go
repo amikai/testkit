@@ -302,7 +302,9 @@ func evalAgentV3(stats *usmStats, parsed parsedV3Raw, snap agentSnapshot, raw []
 	case PDUGetBulkRequest:
 		maxBytes := defaultBulkMaxBytes
 		if req.V3.MaxSize > 256 {
-			maxBytes = min(int(req.V3.MaxSize)-256, defaultBulkMaxBytes)
+			// Below minBulkMaxBytes evalGetBulk falls back to the default budget,
+			// which would overflow a small msgMaxSize.
+			maxBytes = min(max(int(req.V3.MaxSize)-256, minBulkMaxBytes), defaultBulkMaxBytes)
 		}
 		resp.VarBinds = evalGetBulk(snap.entries, req.NonRepeaters, req.MaxRepetitions, maxBytes, req.VarBinds)
 	case PDUSetRequest:

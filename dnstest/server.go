@@ -829,7 +829,10 @@ func (s *Server) processQuery(ctx context.Context, req coreQuery) (coreReply, bo
 		}
 	}
 
-	reply := encodeDNSReply(prep)
+	reply, err := encodeDNSReply(prep)
+	if err != nil {
+		s.reportError("dnstest: encode response failed: %v", err)
+	}
 
 	s.mu.Lock()
 	s.core.recordQuery(now, !s.closed, prep, reply)

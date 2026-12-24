@@ -541,6 +541,9 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn, isTLS bool, maxB
 		plan := cfg.processPacket(seq, remoteAP, state, hdr, wireRaw, bodyRaw, isTLS)
 		plan.request.ReceivedAt = arrivalNow
 		plan.request.TLS = tlsState
+		if plan.err != nil && s.t != nil {
+			s.t.Logf("tacacstest: rejecting packet from %v: %v", conn.RemoteAddr(), plan.err)
+		}
 		if plan.exchange == nil {
 			s.recordRequest(plan.request)
 			return
