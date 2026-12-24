@@ -12,7 +12,7 @@ import (
 
 func Example() {
 	const secret = "testing123"
-	srv := tacacstest.NewUnstartedServer()
+	srv := tacacstest.NewUnstartedServer(nil)
 	srv.Secret = secret
 	srv.Start()
 	defer srv.Close()
@@ -67,7 +67,7 @@ func Example() {
 
 func ExampleServer_SetOnRequest() {
 	const secret = "testing123"
-	srv := tacacstest.NewUnstartedServer()
+	srv := tacacstest.NewUnstartedServer(nil)
 	srv.Secret = secret
 	srv.SetUser("alice", "s3cr3t")
 	srv.SetOnRequest(func(ex *tacacstest.Exchange) {
@@ -145,7 +145,7 @@ func ExampleServer_SetOnRequest() {
 }
 
 func ExampleNewUnstartedServer_tls() {
-	srv := tacacstest.NewUnstartedServer()
+	srv := tacacstest.NewUnstartedServer(nil)
 	srv.TLS = &tls.Config{MinVersion: tls.VersionTLS13}
 	srv.SetUser("alice", "s3cr3t")
 	srv.Start()

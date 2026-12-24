@@ -183,7 +183,7 @@ func rapidRestconfNewModel(rt *rapid.T) *rapidRestconfModel {
 	rootPath := rapid.SampledFrom([]string{"/restconf", "/api/restconf", "/"}).Draw(rt, "rootPath")
 
 	ln := wiretest.NewPipeListener()
-	srv := restconftest.NewUnstartedServer()
+	srv := restconftest.NewUnstartedServer(nil)
 	srv.RootPath = rootPath
 	srv.Listener = ln
 

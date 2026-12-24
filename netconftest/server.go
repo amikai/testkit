@@ -140,17 +140,24 @@ type RPC struct {
 // violations via t.Logf. Do not call inside a [testing/synctest] bubble.
 func NewServer(t testing.TB) *Server {
 	t.Helper()
-	s := NewUnstartedServer()
-	s.t = t
+	s := NewUnstartedServer(t)
 	s.Start()
-	t.Cleanup(s.Close)
 	return s
 }
 
 // NewUnstartedServer returns a [Server] that is not yet listening. Configure
 // [Server.Listener] and [Server.Capabilities], then call [Server.Start].
-func NewUnstartedServer() *Server {
-	return &Server{}
+//
+// Errors are reported on t, and [Server.Close] is registered with t.Cleanup.
+// Pass nil outside a test: errors then go to the [log] package and the caller
+// must call Close.
+func NewUnstartedServer(t testing.TB) *Server {
+	s := &Server{}
+	s.t = t
+	if t != nil {
+		t.Cleanup(s.Close)
+	}
+	return s
 }
 
 // Start generates an ephemeral Ed25519 host key and begins accepting SSH

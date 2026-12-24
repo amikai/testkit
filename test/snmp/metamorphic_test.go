@@ -20,7 +20,7 @@ type metaSNMPTB interface {
 func TestMetamorphicSNMPGetBulkUnrollsToIterativeGetNext(t *testing.T) {
 	rapid.Check(t, func(rt *rapid.T) {
 		srvConn, cliConn := wiretest.NewPacketPair(16201, 16202)
-		agent := snmptest.NewUnstartedAgent()
+		agent := snmptest.NewUnstartedAgent(nil)
 		agent.Conn = srvConn
 		agent.SetReadCommunity(testReadCommunity)
 		agent.Start()

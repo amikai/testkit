@@ -79,10 +79,9 @@ func newPauseableServer(t *testing.T) (*netconftest.Server, chan *pauseableConn)
 		t.Fatal(err)
 	}
 	ready := make(chan *pauseableConn, 1)
-	srv := netconftest.NewUnstartedServer()
+	srv := netconftest.NewUnstartedServer(t)
 	srv.Listener = &captureFirstListener{Listener: rawLn, ready: ready}
 	srv.Start()
-	t.Cleanup(srv.Close)
 	return srv, ready
 }
 
@@ -218,7 +217,7 @@ func TestDuplicateParameterCheckedAfterSupport(t *testing.T) {
 	})
 
 	t.Run("create-subscription_without_capability_is_operation-not-supported", func(t *testing.T) {
-		srv := netconftest.NewUnstartedServer()
+		srv := netconftest.NewUnstartedServer(t)
 		srv.Capabilities = []string{netconftest.CapBase11}
 		srv.Start()
 		defer srv.Close()
@@ -230,7 +229,7 @@ func TestDuplicateParameterCheckedAfterSupport(t *testing.T) {
 	})
 
 	t.Run("interleave_gate_answers_before_duplicate_check", func(t *testing.T) {
-		srv := netconftest.NewUnstartedServer()
+		srv := netconftest.NewUnstartedServer(t)
 		srv.Capabilities = []string{netconftest.CapBase11, netconftest.CapNotification}
 		srv.Start()
 		defer srv.Close()
@@ -258,7 +257,7 @@ func TestDuplicateParameterCheckedAfterSupport(t *testing.T) {
 }
 
 func TestCreateSubscriptionCapabilityCheckedFirst(t *testing.T) {
-	srv := netconftest.NewUnstartedServer()
+	srv := netconftest.NewUnstartedServer(t)
 	srv.Capabilities = []string{netconftest.CapBase11}
 	srv.Start()
 	defer srv.Close()

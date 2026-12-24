@@ -19,7 +19,7 @@ import (
 )
 
 func TestTrapReceiverLifecycleAndAddrHelpers(t *testing.T) {
-	unstarted := NewUnstartedTrapReceiver()
+	unstarted := NewUnstartedTrapReceiver(t)
 	if unstarted.Host() != "" || unstarted.Port() != 0 {
 		t.Fatalf("unstarted Host/Port = (%q, %d), want (\"\", 0)", unstarted.Host(), unstarted.Port())
 	}
@@ -453,7 +453,7 @@ func TestTrapReceiverMalformedResetWaitForAndPanic(t *testing.T) {
 
 func TestTrapReceiverEdgeCasesAndTransportErrors(t *testing.T) {
 	customEngine := []byte{0x80, 0x00, 0x1f, 0x88, 0x04, 0xbe, 0xef}
-	unstarted := NewUnstartedTrapReceiver()
+	unstarted := NewUnstartedTrapReceiver(t)
 	unstarted.SetEngineID(customEngine)
 	func() {
 		defer func() {
@@ -643,7 +643,7 @@ func TestTrapReceiverEdgeCasesAndTransportErrors(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		srvConn, cliConn := wiretest.NewPacketPair(16411, 16412)
 		defer cliConn.Close()
-		r := NewUnstartedTrapReceiver()
+		r := NewUnstartedTrapReceiver(t)
 		r.Conn = srvConn
 		r.Start()
 		defer r.Close()
@@ -683,7 +683,7 @@ func TestTrapReceiverEdgeCasesAndTransportErrors(t *testing.T) {
 		spy := &spyTB{TB: t}
 		srvConn, cliConn := wiretest.NewPacketPair(16421, 16422)
 		defer cliConn.Close()
-		rShort := NewUnstartedTrapReceiver()
+		rShort := NewUnstartedTrapReceiver(t)
 		rShort.t = spy
 		rShort.Conn = &scriptedPacketConn{PacketConn: srvConn, shortWrite: true}
 		rShort.Start()
@@ -709,7 +709,7 @@ func TestTrapReceiverEdgeCasesAndTransportErrors(t *testing.T) {
 	srvConn2, cliConn2 := wiretest.NewPacketPair(16431, 16432)
 	defer cliConn2.Close()
 	readBoom := errors.New("trap socket read boom")
-	rFail := NewUnstartedTrapReceiver()
+	rFail := NewUnstartedTrapReceiver(nil)
 	rFail.Conn = &scriptedPacketConn{PacketConn: srvConn2, readErr: readBoom}
 	rFail.Start()
 	defer rFail.Close()
@@ -728,7 +728,7 @@ func TestTrapReceiverStandaloneOnTrapPanicAndGoexit(t *testing.T) {
 		srvConn, cliConn := wiretest.NewPacketPair(16460, 16461)
 		defer cliConn.Close()
 
-		recv := NewUnstartedTrapReceiver()
+		recv := NewUnstartedTrapReceiver(nil)
 		recv.Conn = srvConn
 		recv.SetOnTrap(func(ex *TrapExchange) {
 			switch ex.Trap.Seq {

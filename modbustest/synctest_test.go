@@ -27,7 +27,7 @@ func TestSynctestServerDelayTimeoutAndZeroVirtualClose(t *testing.T) {
 		pipeLn := wiretest.NewPipeListener()
 		defer pipeLn.Close()
 
-		srv := NewUnstartedServer()
+		srv := NewUnstartedServer(t)
 		srv.Listener = pipeLn
 		srv.SetHoldingRegisters(0, 0x4242)
 		srv.SetDelay(4 * time.Second)
@@ -161,12 +161,12 @@ func runModbusNetChaos(t *testing.T, seed uint64, steps int) modbusDSTResult {
 		})
 
 		tcpLn := vnet.MustListen("tcp", "127.0.0.1:5020")
-		tcpSrv := NewUnstartedServer()
+		tcpSrv := NewUnstartedServer(t)
 		tcpSrv.Listener = tcpLn
 
 		tlsLn := vnet.MustListen("tcp", "127.0.0.1:8020")
 		tlsSrvRng := rand.New(rand.NewPCG(seed, 0x0802))
-		tlsSrv := NewUnstartedServer()
+		tlsSrv := NewUnstartedServer(t)
 		tlsSrv.Listener = tlsLn
 		tlsSrv.TLS = &tls.Config{
 			Certificates:           []tls.Certificate{cert},

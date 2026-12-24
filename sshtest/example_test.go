@@ -13,7 +13,7 @@ import (
 )
 
 func Example() {
-	srv := sshtest.NewUnstartedServer()
+	srv := sshtest.NewUnstartedServer(nil)
 	srv.Modes = []sshtest.Mode{
 		{Name: "exec", Prompt: "r1>", Next: map[string]string{"enable": "privileged"}},
 		{Name: "privileged", Prompt: "r1#", Password: "s3cret",
@@ -74,7 +74,7 @@ func Example() {
 }
 
 func ExampleServer_SetOnCommand() {
-	srv := sshtest.NewUnstartedServer()
+	srv := sshtest.NewUnstartedServer(nil)
 	srv.Start()
 	defer srv.Close()
 	srv.SetOnCommand(func(e *sshtest.Exchange) {

@@ -16,7 +16,7 @@ func TestSynctestAgentDelayAndCloseCancelsDelay(t *testing.T) {
 		srvConn, cliConn := wiretest.NewPacketPair(16101, 16102)
 		defer cliConn.Close()
 
-		agent := NewUnstartedAgent()
+		agent := NewUnstartedAgent(t)
 		agent.Conn = srvConn
 		agent.Set("1.3.6.1.2.1.1.1.0", OctetString("virtual-clock"))
 		agent.SetDelay(5 * time.Second)
@@ -85,7 +85,7 @@ func TestSynctestAgentWaitForRequestTimeout(t *testing.T) {
 		srvConn, cliConn := wiretest.NewPacketPair(16101, 16102)
 		defer cliConn.Close()
 
-		agent := NewUnstartedAgent()
+		agent := NewUnstartedAgent(t)
 		agent.Conn = srvConn
 		agent.Start()
 		defer agent.Close()
@@ -116,7 +116,7 @@ func TestSynctestAgentV3EngineTimeWindow(t *testing.T) {
 			PrivPass:     "clockpriv123",
 		}
 
-		agent := NewUnstartedAgent()
+		agent := NewUnstartedAgent(t)
 		agent.Conn = srvConn
 		agent.Set("1.3.6.1.2.1.1.1.0", OctetString("tick"))
 		agent.SetUser(user)
@@ -227,7 +227,7 @@ func TestSynctestTrapReceiverInformDelayAndWaitFor(t *testing.T) {
 		srvConn, cliConn := wiretest.NewPacketPair(16101, 16102)
 		defer cliConn.Close()
 
-		recv := NewUnstartedTrapReceiver()
+		recv := NewUnstartedTrapReceiver(t)
 		recv.Conn = srvConn
 		recv.SetOnTrap(func(ex *TrapExchange) {
 			ex.Delay = 5 * time.Second
@@ -302,7 +302,7 @@ func TestSynctestWireFaultRetryAndMTU(t *testing.T) {
 			Delay:     30 * time.Millisecond,
 			Direction: wiretest.DirInbound,
 		})
-		agent := NewUnstartedAgent()
+		agent := NewUnstartedAgent(t)
 		agent.Conn = faulty
 		agent.Set("1.3.6.1.2.1.1.5.0", OctetString("before"))
 		agent.Start()
@@ -391,8 +391,7 @@ func TestSynctestCloseCancelsDelayedUnencodableReply(t *testing.T) {
 			srvConn, cliConn := wiretest.NewPacketPair(16111, 16112)
 			defer cliConn.Close()
 
-			agent := NewUnstartedAgent()
-			agent.t = t
+			agent := NewUnstartedAgent(t)
 			agent.Conn = srvConn
 			hookRan := make(chan struct{})
 			agent.SetOnPacket(func(ex *Exchange) {
@@ -426,8 +425,7 @@ func TestSynctestCloseCancelsDelayedUnencodableReply(t *testing.T) {
 			srvConn, cliConn := wiretest.NewPacketPair(16211, 16212)
 			defer cliConn.Close()
 
-			recv := NewUnstartedTrapReceiver()
-			recv.t = t
+			recv := NewUnstartedTrapReceiver(t)
 			recv.Conn = srvConn
 			hookRan := make(chan struct{})
 			recv.SetOnTrap(func(ex *TrapExchange) {

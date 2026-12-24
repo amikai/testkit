@@ -290,7 +290,7 @@ func runGridXBidirectionalRoundtrip(t *testing.T, cur *modbusFuzzCursor) {
 	unitB := unitA + 1 + (cur.u8() % 10)
 	unlistedUnit := unitB + 1
 
-	srv := modbustest.NewUnstartedServer()
+	srv := modbustest.NewUnstartedServer(t)
 	srv.Listener = ln
 	srv.SetAllowedUnits(unitA, unitB)
 

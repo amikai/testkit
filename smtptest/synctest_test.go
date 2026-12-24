@@ -22,7 +22,7 @@ func TestSynctestInMemoryListener(t *testing.T) {
 	t.Run("Plaintext", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			ln := wiretest.NewPipeListener()
-			srv := smtptest.NewUnstartedServer()
+			srv := smtptest.NewUnstartedServer(t)
 			srv.Listener = ln
 			srv.Start()
 			defer srv.Close()
@@ -55,7 +55,7 @@ func TestSynctestInMemoryListener(t *testing.T) {
 	t.Run("STARTTLS", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			ln := wiretest.NewPipeListener()
-			srv := smtptest.NewUnstartedServer()
+			srv := smtptest.NewUnstartedServer(t)
 			srv.Listener = ln
 			srv.TLS = &tls.Config{}
 			srv.Start()
@@ -90,7 +90,7 @@ func TestSynctestInMemoryListener(t *testing.T) {
 	t.Run("ImplicitTLS", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			ln := wiretest.NewPipeListener()
-			srv := smtptest.NewUnstartedServer()
+			srv := smtptest.NewUnstartedServer(t)
 			srv.Listener = ln
 			srv.StartTLS()
 			defer srv.Close()
@@ -121,7 +121,7 @@ func TestSynctestInMemoryListener(t *testing.T) {
 	t.Run("CloseInterruptsTLSQuit", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			ln := wiretest.NewPipeListener()
-			srv := smtptest.NewUnstartedServer()
+			srv := smtptest.NewUnstartedServer(t)
 			srv.Listener = ln
 			srv.StartTLS()
 
@@ -145,7 +145,7 @@ func TestSynctestInMemoryListener(t *testing.T) {
 	t.Run("DelayOnVirtualClock", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			ln := wiretest.NewPipeListener()
-			srv := smtptest.NewUnstartedServer()
+			srv := smtptest.NewUnstartedServer(t)
 			srv.Listener = ln
 			srv.SetOnExchange(func(ex *smtptest.Exchange) {
 				switch {
@@ -191,7 +191,7 @@ func TestSynctestCloseWhileBlocked(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				ln := wiretest.NewPipeListener()
-				srv := smtptest.NewUnstartedServer()
+				srv := smtptest.NewUnstartedServer(t)
 				srv.Listener = ln
 				start(srv)
 
@@ -215,7 +215,7 @@ func TestSynctestCloseWhileBlocked(t *testing.T) {
 func TestSynctestTLSQuitSendsCloseNotify(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ln := wiretest.NewPipeListener()
-		srv := smtptest.NewUnstartedServer()
+		srv := smtptest.NewUnstartedServer(t)
 		srv.Listener = ln
 		srv.StartTLS()
 		defer srv.Close()
@@ -258,7 +258,7 @@ func (l noDeadlineListener) Accept() (net.Conn, error) {
 func TestSynctestTLSQuitWithoutDeadlineSupport(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ln := wiretest.NewPipeListener()
-		srv := smtptest.NewUnstartedServer()
+		srv := smtptest.NewUnstartedServer(t)
 		srv.Listener = noDeadlineListener{ln}
 		srv.StartTLS()
 		defer srv.Close()
@@ -297,10 +297,9 @@ func TestSynctestTLSQuitWithoutDeadlineSupport(t *testing.T) {
 
 func TestPipeListenerAddr(t *testing.T) {
 	ln := wiretest.NewPipeListener()
-	srv := smtptest.NewUnstartedServer()
+	srv := smtptest.NewUnstartedServer(t)
 	srv.Listener = ln
 	srv.StartTLS()
-	t.Cleanup(srv.Close)
 	if srv.Addr != "localhost:0" {
 		t.Fatalf("Server.Addr = %q", srv.Addr)
 	}
@@ -315,7 +314,7 @@ func TestSynctestWireFaultMidStreamDisconnect(t *testing.T) {
 			Delay:                20 * time.Millisecond,
 			DisconnectAfterBytes: 350,
 		})
-		srv := smtptest.NewUnstartedServer()
+		srv := smtptest.NewUnstartedServer(t)
 		srv.Listener = fln
 		srv.Start()
 		defer srv.Close()

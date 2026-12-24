@@ -140,24 +140,18 @@ type Server struct {
 	// [::1]:0).
 	Conn net.PacketConn
 
-	// RequireAuth discards unauthenticated client requests lacking a valid
-	// symmetric MAC when [Server.Start] is called (and may be toggled
-	// dynamically via [Server.SetRequireAuth]).
-	RequireAuth bool
-
 	t testing.TB
 
-	mu             sync.Mutex
-	started        bool
-	closed         bool
-	serveErr       error
-	ctx            context.Context
-	cancel         context.CancelFunc
-	closeDone      chan struct{}
-	notify         chan struct{}
-	wg             sync.WaitGroup
-	requireAuthSet bool
-	core           serverCore
+	mu        sync.Mutex
+	started   bool
+	closed    bool
+	serveErr  error
+	ctx       context.Context
+	cancel    context.CancelFunc
+	closeDone chan struct{}
+	notify    chan struct{}
+	wg        sync.WaitGroup
+	core      serverCore
 
 	reqCount atomic.Int64
 }
@@ -168,19 +162,26 @@ type Server struct {
 // t.Logf. Do not call inside a [testing/synctest] bubble.
 func NewServer(t testing.TB) *Server {
 	t.Helper()
-	s := NewUnstartedServer()
-	s.t = t
+	s := NewUnstartedServer(t)
 	s.Start()
-	t.Cleanup(s.Close)
 	return s
 }
 
-// NewUnstartedServer returns an unstarted [Server]. Configure [Server.Conn],
-// [Server.RequireAuth], or runtime controls before calling [Server.Start].
-func NewUnstartedServer() *Server {
-	return &Server{
+// NewUnstartedServer returns an unstarted [Server]. Configure [Server.Conn]
+// or runtime controls before calling [Server.Start].
+//
+// Errors are reported on t, and [Server.Close] is registered with t.Cleanup.
+// Pass nil outside a test: errors then go to the [log] package and the caller
+// must call Close.
+func NewUnstartedServer(t testing.TB) *Server {
+	s := &Server{
 		notify: make(chan struct{}),
 	}
+	s.t = t
+	if t != nil {
+		t.Cleanup(s.Close)
+	}
+	return s
 }
 
 // Start binds a loopback UDP socket if Conn is nil and starts serving.
@@ -197,9 +198,6 @@ func (s *Server) Start() {
 	}
 	if s.notify == nil {
 		s.notify = make(chan struct{})
-	}
-	if !s.requireAuthSet {
-		s.core.requireAuth = s.RequireAuth
 	}
 	if s.Conn == nil {
 		s.Conn = listenLoopbackUDP()
@@ -306,7 +304,6 @@ func (s *Server) ClearKeys() {
 func (s *Server) SetRequireAuth(require bool) {
 	s.mu.Lock()
 	s.core.requireAuth = require
-	s.requireAuthSet = true
 	s.mu.Unlock()
 }
 

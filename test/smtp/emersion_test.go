@@ -83,7 +83,7 @@ func TestEmersionGoSMTPResetOnDisconnect(t *testing.T) {
 			ResetOnDisconnect:    true,
 			Direction:            wiretest.DirInbound,
 		})
-		srv := smtptest.NewUnstartedServer()
+		srv := smtptest.NewUnstartedServer(t)
 		srv.Listener = ln
 		srv.SetUser(user, pass)
 		srv.Start()

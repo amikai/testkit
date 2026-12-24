@@ -86,7 +86,7 @@ func TestMetamorphicTACACSStreamSegmentationAndPipelining(t *testing.T) {
 					dial = fln.DialContext
 				}
 
-				srv := tacacstest.NewUnstartedServer()
+				srv := tacacstest.NewUnstartedServer(nil)
 				srv.Listener = ln
 				srv.Secret = secret
 				srv.SetUser("alice", pw, "service=shell", "priv-lvl=15")
@@ -185,7 +185,7 @@ func TestMetamorphicTACACSTCPMD5VsTLS13UnencryptedEquivalence(t *testing.T) {
 
 			runWorkload := func(useTLS bool) [][]byte {
 				ln := wiretest.NewPipeListener()
-				srv := tacacstest.NewUnstartedServer()
+				srv := tacacstest.NewUnstartedServer(nil)
 				srv.Listener = ln
 				secret := "tcp-md5-key"
 				baseFlags := tacacstest.FlagSingleConnect
@@ -321,7 +321,7 @@ func TestMetamorphicTACACSMultiplexedInterleavingInvariance(t *testing.T) {
 			}
 
 			ln := wiretest.NewPipeListener()
-			srv := tacacstest.NewUnstartedServer()
+			srv := tacacstest.NewUnstartedServer(nil)
 			srv.Listener = ln
 			srv.Secret = secret
 			srv.SetUser("alice", "pw-a")

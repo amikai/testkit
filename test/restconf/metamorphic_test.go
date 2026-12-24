@@ -283,11 +283,11 @@ func TestMetamorphicRestconfJSONVsXMLEquivalence(t *testing.T) {
 			lnB := wiretest.NewPipeListener()
 			defer lnB.Close()
 
-			srvA := restconftest.NewUnstartedServer()
+			srvA := restconftest.NewUnstartedServer(nil)
 			srvA.RootPath = rootPath
 			srvA.Listener = lnA
 
-			srvB := restconftest.NewUnstartedServer()
+			srvB := restconftest.NewUnstartedServer(nil)
 			srvB.RootPath = rootPath
 			srvB.Listener = lnB
 
@@ -633,7 +633,7 @@ func TestMetamorphicRestconfHEADVsGETConsistency(t *testing.T) {
 			ln := wiretest.NewPipeListener()
 			defer ln.Close()
 
-			srv := restconftest.NewUnstartedServer()
+			srv := restconftest.NewUnstartedServer(nil)
 			srv.RootPath = rootPath
 			srv.Listener = ln
 
@@ -848,7 +848,7 @@ func TestMetamorphicRestconfStreamSegmentationInvariance(t *testing.T) {
 					dialFn = fln.DialContext
 				}
 
-				srv := restconftest.NewUnstartedServer()
+				srv := restconftest.NewUnstartedServer(nil)
 				srv.RootPath = rootPath
 				srv.Listener = ln
 				srv.SetUser("admin", "seg-pass")

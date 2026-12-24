@@ -32,11 +32,10 @@ func TestBlackboxExporterProbeTCPSMTPInterop(t *testing.T) {
 			Delay:      time.Millisecond,
 		})
 
-		srv := smtptest.NewUnstartedServer()
+		srv := smtptest.NewUnstartedServer(t)
 		srv.Listener = segLn
 		srv.TLS = &tls.Config{}
 		srv.Start()
-		t.Cleanup(srv.Close)
 
 		cert := srv.Certificate()
 		require.NotNil(t, cert)

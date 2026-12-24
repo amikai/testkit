@@ -29,8 +29,7 @@ func TestAbruptDisconnectHijackOversizeAndCloseNoLeak(t *testing.T) {
 	base := leaktest.Snapshot()
 
 	tlsLn := wiretest.NewPipeListener()
-	tlsSrv := NewUnstartedServer()
-	tlsSrv.t = t
+	tlsSrv := NewUnstartedServer(t)
 	tlsSrv.Listener = tlsLn
 	tlsSrv.TLS = &tls.Config{}
 	tlsSrv.Start()
@@ -58,8 +57,7 @@ func TestAbruptDisconnectHijackOversizeAndCloseNoLeak(t *testing.T) {
 	tlsSrv.Close()
 
 	ln := wiretest.NewPipeListener()
-	srv := NewUnstartedServer()
-	srv.t = t
+	srv := NewUnstartedServer(t)
 	srv.Listener = ln
 
 	entered := make(chan struct{}, 6)
@@ -267,8 +265,7 @@ func TestOversizedContentLengthEOFAllocationBounded(t *testing.T) {
 		"Content-Length: 1073741824\r\n\r\n"
 
 	ln := wiretest.NewPipeListener()
-	srv := NewUnstartedServer()
-	srv.t = t
+	srv := NewUnstartedServer(t)
 	srv.Listener = ln
 	srv.Start()
 	defer srv.Close()
@@ -320,8 +317,7 @@ func TestSSEAbruptDisconnectAndServerCloseNoLeak(t *testing.T) {
 	base := leaktest.Snapshot()
 
 	ln := wiretest.NewPipeListener()
-	srv := NewUnstartedServer()
-	srv.t = t
+	srv := NewUnstartedServer(t)
 	srv.Listener = ln
 	srv.Start()
 

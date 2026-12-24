@@ -16,14 +16,13 @@ import (
 func TestGoburrowModbusInterop(t *testing.T) {
 	t.Parallel()
 
-	srv := modbustest.NewUnstartedServer()
+	srv := modbustest.NewUnstartedServer(t)
 	srv.Listener = listenLoopbackSegmented(t, 2)
 	srv.SetCoils(0, true, true, false, true)
 	srv.SetDiscreteInputs(8, true, false, true, false)
 	srv.SetHoldingRegisters(100, 0x0102, 0x0304)
 	srv.SetInputRegisters(200, 0x5566)
 	srv.Start()
-	t.Cleanup(srv.Close)
 
 	// Note: goburrow/modbus leaves handler.SlaveId == 0 by default; verify default
 	// UnitID 0 works out-of-the-box against modbustest.Server.

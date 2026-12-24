@@ -178,7 +178,7 @@ func newPipeSMTPSessionMachine(rt *rapid.T, useSkip bool) *smtpSessionMachine {
 	seedInitialUser := rapid.Bool().Draw(rt, "seedInitialUser")
 
 	pipeLn := wiretest.NewPipeListener()
-	srv := smtptest.NewUnstartedServer()
+	srv := smtptest.NewUnstartedServer(nil)
 	srv.MaxMessageSize = int64(maxSize)
 
 	var dialRaw func() (net.Conn, error)
@@ -1219,7 +1219,7 @@ func runSTARTTLSPipeliningProp() func(*rapid.T) {
 
 		rapid.SyncTest(rt, func(rt *rapid.T) {
 			ln := wiretest.NewPipeListener()
-			srv := smtptest.NewUnstartedServer()
+			srv := smtptest.NewUnstartedServer(nil)
 			srv.Listener = ln
 			srv.TLS = &tls.Config{}
 			srv.SetRequireTLS(requireTLS)

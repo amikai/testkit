@@ -161,12 +161,12 @@ func runRestconfDST(t *testing.T, seed uint64, steps int) restconfSimResult {
 		})
 
 		httpLn := vnet.MustListen("tcp", "127.0.0.1:8080")
-		httpSrv := restconftest.NewUnstartedServer()
+		httpSrv := restconftest.NewUnstartedServer(t)
 		httpSrv.Listener = httpLn
 
 		httpsLn := vnet.MustListen("tcp", "127.0.0.1:8443")
 		tlsSrvRng := rand.New(rand.NewPCG(seed, 0x8040))
-		httpsSrv := restconftest.NewUnstartedServer()
+		httpsSrv := restconftest.NewUnstartedServer(t)
 		httpsSrv.Listener = httpsLn
 		// SessionTicketsDisabled avoids post-handshake NewSessionTicket draws from tlsSrvRng.
 		httpsSrv.TLS = &tls.Config{
@@ -654,7 +654,7 @@ func TestDSTRestconfChaos(t *testing.T) {
 			})
 			defer ln.Close()
 
-			srv := restconftest.NewUnstartedServer()
+			srv := restconftest.NewUnstartedServer(t)
 			srv.Listener = ln
 			srv.SetUser("ops", "cas-secret")
 			srv.Start()

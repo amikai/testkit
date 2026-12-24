@@ -12,7 +12,7 @@ import (
 )
 
 func Example() {
-	srv := smtptest.NewUnstartedServer()
+	srv := smtptest.NewUnstartedServer(nil)
 	srv.Start()
 	defer srv.Close()
 	srv.SetUser("alice", "s3cret")
@@ -38,7 +38,7 @@ func Example() {
 }
 
 func ExampleNewUnstartedServer_starttls() {
-	srv := smtptest.NewUnstartedServer()
+	srv := smtptest.NewUnstartedServer(nil)
 	srv.TLS = &tls.Config{}
 	srv.Start()
 	defer srv.Close()
@@ -89,7 +89,7 @@ func ExampleNewUnstartedServer_starttls() {
 }
 
 func ExampleServer_SetOnExchange() {
-	srv := smtptest.NewUnstartedServer()
+	srv := smtptest.NewUnstartedServer(nil)
 	srv.Start()
 	defer srv.Close()
 	srv.SetOnExchange(func(ex *smtptest.Exchange) {

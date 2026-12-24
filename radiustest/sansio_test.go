@@ -346,9 +346,8 @@ func TestSynctestCloseCancelsDelayedUnsignableReply(t *testing.T) {
 		defer cliConn.Close()
 
 		const secret = "testing123"
-		srv := NewUnstartedServer()
+		srv := NewUnstartedServer(t)
 		srv.Secret = secret
-		srv.t = t
 		srv.Conn = srvConn
 		srv.SetUser("alice", "s3cr3t")
 

@@ -1214,7 +1214,7 @@ func FuzzRestconfDifferentialOracle(f *testing.F) {
 		ln := wiretest.NewPipeListener()
 		defer ln.Close()
 
-		srv := restconftest.NewUnstartedServer()
+		srv := restconftest.NewUnstartedServer(t)
 		srv.RootPath = rootPath
 		srv.Listener = ln
 
@@ -1563,7 +1563,7 @@ func FuzzRestconfErrorEnvelopeCrossFormat(f *testing.F) {
 		ln := wiretest.NewPipeListener()
 		defer ln.Close()
 
-		srv := restconftest.NewUnstartedServer()
+		srv := restconftest.NewUnstartedServer(t)
 		srv.Listener = ln
 		srv.SetOperation("fuzz:err", func(body []byte) ([]byte, int, *restconftest.Error) {
 			e := wantErr

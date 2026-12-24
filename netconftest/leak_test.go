@@ -21,8 +21,7 @@ func TestAbruptDisconnectNoGoroutineLeak(t *testing.T) {
 	base := leaktest.Snapshot()
 
 	ln := wiretest.NewPipeListener()
-	srv := NewUnstartedServer()
-	srv.t = t
+	srv := NewUnstartedServer(t)
 	srv.Listener = ln
 
 	delayed := make(chan struct{}, 2)

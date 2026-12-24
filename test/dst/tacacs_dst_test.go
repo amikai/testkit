@@ -104,13 +104,13 @@ func runTACACSDST(t *testing.T, seed uint64, steps int) tacacsSimResult {
 		})
 
 		tcpLn := vnet.MustListen("tcp", "127.0.0.1:4900")
-		tcpSrv := tacacstest.NewUnstartedServer()
+		tcpSrv := tacacstest.NewUnstartedServer(t)
 		tcpSrv.Listener = tcpLn
 		tcpSrv.Secret = tcpSecret
 
 		tlsLn := vnet.MustListen("tcp", "127.0.0.1:4949")
 		tlsSrvRng := rand.New(rand.NewPCG(seed, 0x9887))
-		tlsSrv := tacacstest.NewUnstartedServer()
+		tlsSrv := tacacstest.NewUnstartedServer(t)
 		tlsSrv.Listener = tlsLn
 		tlsSrv.AllowUnencrypted = true
 		tlsSrv.TLS = &tls.Config{
@@ -457,7 +457,7 @@ func TestDSTTACACSChaos(t *testing.T) {
 			})
 			defer ln.Close()
 
-			srv := tacacstest.NewUnstartedServer()
+			srv := tacacstest.NewUnstartedServer(t)
 			srv.Listener = ln
 			srv.Secret = secret
 			srv.SetUser("ops", "s3cr3t", "gen-a=99", "gen-b=99", "priv-lvl=15")

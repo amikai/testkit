@@ -106,9 +106,8 @@ func buildPAPWire(t testing.TB, id uint8, reqAuth [16]byte, secret, user, pass s
 func startMemServer(t *testing.T, secret string) (*Server, *wiretest.PacketConn) {
 	t.Helper()
 	srvConn, cliConn := wiretest.NewPacketPair(18121, 18122)
-	srv := NewUnstartedServer()
+	srv := NewUnstartedServer(t)
 	srv.Secret = secret
-	srv.t = t
 	srv.Conn = srvConn
 	srv.Start()
 	t.Cleanup(func() {
@@ -473,7 +472,7 @@ func TestOnPacketPanicAndGoexitRecovery(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		rec := &recordingTB{TB: t}
 		srvConn, cliConn := wiretest.NewPacketPair(18121, 18122)
-		srv := NewUnstartedServer()
+		srv := NewUnstartedServer(t)
 		srv.Secret = "secret"
 		srv.t = rec
 		srv.Conn = srvConn
@@ -551,7 +550,7 @@ func TestMalformedAndUnsupportedPacketsDiscardedAndCounted(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		rec := &recordingTB{TB: t}
 		srvConn, cliConn := wiretest.NewPacketPair(18121, 18122)
-		memSrv := NewUnstartedServer()
+		memSrv := NewUnstartedServer(t)
 		memSrv.Secret = "secret"
 		memSrv.t = rec
 		memSrv.Conn = srvConn
@@ -679,9 +678,8 @@ func TestSynctestWireFaultRetry(t *testing.T) {
 			Delay:     25 * time.Millisecond,
 			Direction: wiretest.DirInbound,
 		})
-		srv := NewUnstartedServer()
+		srv := NewUnstartedServer(t)
 		srv.Secret = secret
-		srv.t = t
 		srv.Conn = faulty
 		srv.SetUser("alice", "pw")
 		srv.Start()
@@ -732,7 +730,7 @@ func TestLifecycleAndEdgeCases(t *testing.T) {
 	srv.Close()
 	srv.Close()
 
-	unstarted := NewUnstartedServer()
+	unstarted := NewUnstartedServer(t)
 	unstarted.Secret = "secret"
 	unstarted.Close()
 	unstarted.Close()
@@ -755,13 +753,13 @@ func TestLifecycleAndEdgeCases(t *testing.T) {
 		s.Start()
 	})
 	assertPanics("start_after_close", func(*testing.T) {
-		s := NewUnstartedServer()
+		s := NewUnstartedServer(t)
 		s.Secret = "secret"
 		s.Close()
 		s.Start()
 	})
 	assertPanics("nil_local_addr", func(*testing.T) {
-		s := NewUnstartedServer()
+		s := NewUnstartedServer(t)
 		s.Secret = "secret"
 		s.Conn = nilAddrConn{}
 		s.Start()
@@ -775,7 +773,7 @@ func TestLifecycleAndEdgeCases(t *testing.T) {
 		{&net.UDPAddr{IP: net.IPv6unspecified, Port: 18121}, "[::1]:18121"},
 	} {
 		srvConn, cliConn := wiretest.NewPacketPairWithAddrs(tc.local, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1).To4(), Port: 18122})
-		s := NewUnstartedServer()
+		s := NewUnstartedServer(t)
 		s.Secret = "secret"
 		s.Conn = srvConn
 		s.Start()
@@ -790,7 +788,7 @@ func TestLifecycleAndEdgeCases(t *testing.T) {
 
 	rec := &recordingTB{TB: t, errCh: make(chan struct{}, 1)}
 	fc := &failingReadConn{err: errors.New("boom read")}
-	fs := NewUnstartedServer()
+	fs := NewUnstartedServer(t)
 	fs.Secret = "secret"
 	fs.t = rec
 	fs.Conn = fc
@@ -965,7 +963,7 @@ func TestAddrBoundariesConcurrentCloseAndTransportErrors(t *testing.T) {
 		{customRadiusAddr("127.0.0.3:18178"), "127.0.0.3:18178"},
 	} {
 		sc := &scriptedRadiusConn{localAddr: tc.addr, closedCh: make(chan struct{})}
-		s := NewUnstartedServer()
+		s := NewUnstartedServer(t)
 		s.Secret = "secret"
 		s.Conn = sc
 		s.Start()
@@ -994,7 +992,7 @@ func TestAddrBoundariesConcurrentCloseAndTransportErrors(t *testing.T) {
 		closeUnblk: unblk,
 		closedCh:   make(chan struct{}),
 	}
-	slowSrv := NewUnstartedServer()
+	slowSrv := NewUnstartedServer(t)
 	slowSrv.Secret = "secret"
 	slowSrv.Conn = slowConn
 	slowSrv.Start()
@@ -1039,7 +1037,7 @@ func TestAddrBoundariesConcurrentCloseAndTransportErrors(t *testing.T) {
 		},
 		closedCh: make(chan struct{}),
 	}
-	errSrv := NewUnstartedServer()
+	errSrv := NewUnstartedServer(t)
 	errSrv.Secret = "secret"
 	errSrv.t = rec
 	errSrv.Conn = sc
@@ -1103,7 +1101,7 @@ func TestStandaloneOnPacketPanicAndGoexitRecovery(t *testing.T) {
 		srvConn, cliConn := wiretest.NewPacketPair(18160, 18161)
 		defer cliConn.Close()
 
-		srv := NewUnstartedServer()
+		srv := NewUnstartedServer(nil)
 		srv.Secret = "secret"
 		srv.Conn = srvConn
 		srv.SetOnPacket(func(ex *Exchange) {
@@ -1148,8 +1146,7 @@ func TestSynctestRadSecSegmentedStreamAndCoA(t *testing.T) {
 			Direction:  wiretest.DirBoth,
 		})
 
-		srv := NewUnstartedServer()
-		srv.t = t
+		srv := NewUnstartedServer(t)
 		srv.Listener = faultLn
 		srv.TLS = &tls.Config{}
 		srv.SetUser("alice", "pw-sync", StringAttr(AttrReplyMessage, "radsec-synctest"))
@@ -1234,7 +1231,7 @@ func (l *failingAcceptListener) Addr() net.Addr {
 
 func TestRequestsResetAndWaitForRequest(t *testing.T) {
 	t.Run("nil_predicate_panics", func(t *testing.T) {
-		srv := NewUnstartedServer()
+		srv := NewUnstartedServer(t)
 		srv.Secret = "secret"
 		defer func() {
 			if recover() == nil {
@@ -1249,7 +1246,7 @@ func TestRequestsResetAndWaitForRequest(t *testing.T) {
 		recTB := &recordingTB{TB: t}
 
 		// Dual UDP + RadSec TLS server, plus a separate plaintext TCP server.
-		srv := NewUnstartedServer()
+		srv := NewUnstartedServer(t)
 		srv.Secret = secret
 		srv.t = recTB
 		srv.Conn = listenLoopbackUDP()
@@ -1257,7 +1254,6 @@ func TestRequestsResetAndWaitForRequest(t *testing.T) {
 		srv.TLS = &tls.Config{MinVersion: tls.VersionTLS12}
 		srv.SetUser("alice", "pw")
 		srv.Start()
-		t.Cleanup(srv.Close)
 
 		if got := srv.Requests(); got != nil {
 			t.Fatalf("initial Requests() = %v, want nil", got)
@@ -1569,9 +1565,8 @@ func TestRequestsResetAndWaitForRequest(t *testing.T) {
 			// External closure of an injected Server.Listener without calling Server.Close
 			// must wake blocked WaitForRequest callers immediately instead of hanging.
 			pipeLn := wiretest.NewPipeListener()
-			streamSrv := NewUnstartedServer()
+			streamSrv := NewUnstartedServer(t)
 			streamSrv.Secret = secret
-			streamSrv.t = t
 			streamSrv.Listener = pipeLn
 			streamSrv.Start()
 			defer streamSrv.Close()
@@ -1611,7 +1606,7 @@ func TestRequestsResetAndWaitForRequest(t *testing.T) {
 		defer cancel()
 
 		udpBoom := errors.New("radius udp read failure")
-		udpSrv := NewUnstartedServer()
+		udpSrv := NewUnstartedServer(nil)
 		udpSrv.Secret = "secret"
 		udpSrv.Conn = &failingReadConn{err: udpBoom}
 		udpSrv.Start()
@@ -1621,7 +1616,7 @@ func TestRequestsResetAndWaitForRequest(t *testing.T) {
 		}
 
 		acceptBoom := errors.New("radius stream accept failure")
-		tcpSrv := NewUnstartedServer()
+		tcpSrv := NewUnstartedServer(nil)
 		tcpSrv.Secret = "secret"
 		tcpSrv.Listener = &failingAcceptListener{err: acceptBoom}
 		tcpSrv.Start()

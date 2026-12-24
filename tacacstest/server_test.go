@@ -212,7 +212,7 @@ func TestServerTLSMinVersionEnforcesTLS13(t *testing.T) {
 			t.Fatalf("expected panic when Server.TLS.MinVersion < TLS 1.3")
 		}
 	}()
-	srv := tacacstest.NewUnstartedServer()
+	srv := tacacstest.NewUnstartedServer(t)
 	srv.TLS = &tls.Config{MinVersion: tls.VersionTLS12}
 	srv.Start()
 }
@@ -332,7 +332,7 @@ func TestServerStartPanicsWithoutSecretOrTLS(t *testing.T) {
 			t.Fatalf("expected panic when Secret empty and TLS nil and AllowUnencrypted false")
 		}
 	}()
-	s := tacacstest.NewUnstartedServer()
+	s := tacacstest.NewUnstartedServer(t)
 	s.Start()
 }
 
@@ -345,7 +345,7 @@ func TestServerSynctestSegmentedDelayAndDisconnect(t *testing.T) {
 			Direction:  wiretest.DirInbound,
 		})
 
-		srv := tacacstest.NewUnstartedServer()
+		srv := tacacstest.NewUnstartedServer(t)
 		srv.Listener = wrapped
 		srv.Secret = "synctest-key"
 		srv.SetUser("alice", "pw")
@@ -392,7 +392,7 @@ func TestServerSynctestDisconnectAndCloseCancellation(t *testing.T) {
 			Direction:            wiretest.DirInbound,
 		})
 
-		srv := tacacstest.NewUnstartedServer()
+		srv := tacacstest.NewUnstartedServer(t)
 		srv.Listener = wrapped
 		srv.Secret = "k"
 		srv.SetUser("alice", "pw")
@@ -574,7 +574,7 @@ func TestOnRequestPanicGoexitAndLifecycleGuards(t *testing.T) {
 	}
 	tlsSrv.Close()
 
-	plainUnenc := tacacstest.NewUnstartedServer()
+	plainUnenc := tacacstest.NewUnstartedServer(t)
 	plainUnenc.AllowUnencrypted = true
 	plainUnenc.MaxBodyLength = 32
 	plainUnenc.SetUser("temp", "pw")
@@ -632,7 +632,7 @@ func TestOnRequestPanicGoexitAndLifecycleGuards(t *testing.T) {
 		{&net.TCPAddr{IP: net.IPv4zero, Port: 4900}, "127.0.0.1:4900"},
 		{&net.TCPAddr{IP: net.IPv6unspecified, Port: 4901}, "[::1]:4901"},
 	} {
-		s := tacacstest.NewUnstartedServer()
+		s := tacacstest.NewUnstartedServer(t)
 		s.Secret = "k"
 		s.Listener = &customAddrPipeListener{PipeListener: wiretest.NewPipeListener(), addr: tc.addr}
 		s.Start()
@@ -657,13 +657,13 @@ func TestOnRequestPanicGoexitAndLifecycleGuards(t *testing.T) {
 		s.Start()
 	})
 	assertPanics("start_after_close", func() {
-		s := tacacstest.NewUnstartedServer()
+		s := tacacstest.NewUnstartedServer(t)
 		s.Secret = "k"
 		s.Close()
 		s.Start()
 	})
 	assertPanics("waitforrequest_nil", func() {
-		s := tacacstest.NewUnstartedServer()
+		s := tacacstest.NewUnstartedServer(t)
 		_, _ = s.WaitForRequest(context.Background(), nil)
 	})
 }
@@ -693,7 +693,7 @@ func TestStandaloneOnRequestPanicAndGoexit(t *testing.T) {
 
 	synctest.Test(t, func(t *testing.T) {
 		ln := wiretest.NewPipeListener()
-		srv := tacacstest.NewUnstartedServer()
+		srv := tacacstest.NewUnstartedServer(nil)
 		srv.Listener = ln
 		srv.Secret = "standalone-secret"
 		srv.SetUser("alice", "pw")
@@ -759,7 +759,7 @@ func TestClientTLSConfigIsolationAndCustomCertNil(t *testing.T) {
 	t.Parallel()
 
 	// Unstarted server returns nil.
-	unstarted := tacacstest.NewUnstartedServer()
+	unstarted := tacacstest.NewUnstartedServer(t)
 	if unstarted.ClientTLSConfig() != nil {
 		t.Fatal("unstarted server must return nil ClientTLSConfig")
 	}
@@ -788,7 +788,7 @@ func TestClientTLSConfigIsolationAndCustomCertNil(t *testing.T) {
 
 	// Caller-supplied certificate config (GetCertificate callback) skips loopback
 	// cert generation and yields nil Certificate/CertPool/ClientTLSConfig.
-	custom := tacacstest.NewUnstartedServer()
+	custom := tacacstest.NewUnstartedServer(t)
 	custom.AllowUnencrypted = true
 	custom.TLS = &tls.Config{
 		MinVersion: tls.VersionTLS13,
@@ -806,7 +806,7 @@ func TestClientTLSConfigIsolationAndCustomCertNil(t *testing.T) {
 func TestRequestsResetRequestsAndExternalListenerClose(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ln := wiretest.NewPipeListener()
-		srv := tacacstest.NewUnstartedServer()
+		srv := tacacstest.NewUnstartedServer(t)
 		srv.Listener = ln
 		srv.TLS = &tls.Config{}
 		srv.AllowUnencrypted = true

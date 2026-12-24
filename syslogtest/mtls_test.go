@@ -121,7 +121,7 @@ func (nilAddrSyslogListener) Addr() net.Addr { return nil }
 func TestSyslogNilAddrOrderingCustomServerCertAndPanicGuards(t *testing.T) {
 	t.Parallel()
 
-	badLnSrv := NewUnstartedServer()
+	badLnSrv := NewUnstartedServer(t)
 	badLnSrv.Listener = nilAddrSyslogListener{PipeListener: wiretest.NewPipeListener()}
 	badLnSrv.TLS = &tls.Config{}
 	func() {
@@ -141,14 +141,13 @@ func TestSyslogNilAddrOrderingCustomServerCertAndPanicGuards(t *testing.T) {
 		t.Fatal(err)
 	}
 	ln := wiretest.NewPipeListener()
-	customMTLS := NewUnstartedServer()
+	customMTLS := NewUnstartedServer(t)
 	customMTLS.Listener = ln
 	customMTLS.TLS = &tls.Config{
 		Certificates: []tls.Certificate{customSrvCert},
 		ClientAuth:   tls.RequireAndVerifyClientCert,
 	}
 	customMTLS.Start()
-	t.Cleanup(customMTLS.Close)
 
 	if customMTLS.Certificate() != nil || customMTLS.CertPool() != nil || customMTLS.ClientTLSConfig() != nil {
 		t.Fatal("custom server cert must return nil Certificate, CertPool, and ClientTLSConfig")
@@ -191,7 +190,7 @@ func TestSyslogNilAddrOrderingCustomServerCertAndPanicGuards(t *testing.T) {
 		fn()
 	}
 
-	unstarted := NewUnstartedServer()
+	unstarted := NewUnstartedServer(t)
 	assertPanics("unstarted", func() { _ = unstarted.IssueClientCert("x") })
 
 	udp := NewUDPServer(t)
@@ -200,20 +199,18 @@ func TestSyslogNilAddrOrderingCustomServerCertAndPanicGuards(t *testing.T) {
 	oneWay := NewTLSServer(t)
 	assertPanics("one_way_tls", func() { _ = oneWay.IssueClientCert("x") })
 
-	anyAuth := NewUnstartedServer()
+	anyAuth := NewUnstartedServer(t)
 	anyAuth.Listener = wiretest.NewPipeListener()
 	anyAuth.TLS = &tls.Config{ClientAuth: tls.RequireAnyClientCert}
 	anyAuth.Start()
-	t.Cleanup(anyAuth.Close)
 	assertPanics("require_any_client_cert", func() { _ = anyAuth.IssueClientCert("x") })
 
-	customCA := NewUnstartedServer()
+	customCA := NewUnstartedServer(t)
 	customCA.Listener = wiretest.NewPipeListener()
 	customCA.TLS = &tls.Config{
 		ClientAuth: tls.RequireAndVerifyClientCert,
 		ClientCAs:  rootPool,
 	}
 	customCA.Start()
-	t.Cleanup(customCA.Close)
 	assertPanics("custom_client_cas", func() { _ = customCA.IssueClientCert("x") })
 }

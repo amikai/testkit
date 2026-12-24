@@ -103,7 +103,7 @@ func runSegmentedDNSTCPStream(tb metaDNSTB, chunks [][]byte, wantReplies int) ([
 	ln := wiretest.NewPipeListener()
 	ln.SetReadBufferSize(-1)
 
-	srv := dnstest.NewUnstartedServer()
+	srv := dnstest.NewUnstartedServer(nil)
 	srv.Listener = ln
 	srv.AddRecord(dnstest.RecordA("api.example.com", "192.0.2.10", 60))
 	srv.AddRecord(dnstest.RecordCNAME("www.example.com", "api.example.com", 60))
@@ -304,7 +304,7 @@ func TestMetamorphicDNSCNAMEChainUnrolling(t *testing.T) {
 
 	rapid.Check(t, func(rt *rapid.T) {
 		ln := wiretest.NewPipeListener()
-		srv := dnstest.NewUnstartedServer()
+		srv := dnstest.NewUnstartedServer(nil)
 		srv.Listener = ln
 		srv.Start()
 		defer srv.Close()

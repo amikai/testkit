@@ -60,7 +60,7 @@ type mibModelMachine struct {
 
 func newMIBModelMachine() *mibModelMachine {
 	srvConn, cliConn := wiretest.NewPacketPair(16101, 16102)
-	agent := snmptest.NewUnstartedAgent()
+	agent := snmptest.NewUnstartedAgent(nil)
 	agent.Conn = srvConn
 	agent.SetReadCommunity(testReadCommunity)
 	agent.SetWriteCommunity(testWriteCommunity)
@@ -1195,7 +1195,7 @@ func runV3USMInvariantsProp(rt *rapid.T) {
 		agentEngineID := []byte{0x80, 0x00, 0x1f, 0x88, 0x04, 0x72, 0x61, 0x70, 0x69, 0x64}
 		wrongEngineID := []byte{0x80, 0x00, 0x1f, 0x88, 0x04, 0x77, 0x72, 0x6f, 0x6e, 0x67}
 
-		agent := snmptest.NewUnstartedAgent()
+		agent := snmptest.NewUnstartedAgent(nil)
 		agent.Conn = srvConn
 		agent.SetEngineID(agentEngineID)
 		agentBoots := int32(rapid.IntRange(1, 10).Draw(rt, "initBoots"))

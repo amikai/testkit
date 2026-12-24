@@ -1606,7 +1606,7 @@ func TestFormalSessionConcurrencyInvariants(t *testing.T) {
 					Delay:     5 * time.Millisecond,
 					Direction: wiretest.DirOutbound,
 				})
-				srv := NewUnstartedServer()
+				srv := NewUnstartedServer(t)
 				srv.Listener = fln
 				srv.Start()
 				defer srv.Close()
@@ -1662,7 +1662,7 @@ func TestFormalSessionConcurrencyInvariants(t *testing.T) {
 					Delay:     5 * time.Millisecond,
 					Direction: wiretest.DirOutbound,
 				})
-				srv := NewUnstartedServer()
+				srv := NewUnstartedServer(t)
 				srv.Listener = fln
 				srv.Start()
 				defer srv.Close()
@@ -1726,7 +1726,7 @@ func TestFormalSessionConcurrencyInvariants(t *testing.T) {
 					Delay:     5 * time.Millisecond,
 					Direction: wiretest.DirOutbound,
 				})
-				srv := NewUnstartedServer()
+				srv := NewUnstartedServer(t)
 				srv.Listener = fln
 				srv.SetOnRPC(func(r *Request) {
 					if r.Operation == "get" {

@@ -14,7 +14,7 @@ import (
 )
 
 func Example() {
-	srv := netconftest.NewUnstartedServer()
+	srv := netconftest.NewUnstartedServer(nil)
 	srv.Start()
 	defer srv.Close()
 	srv.SetUser("admin", "admin")
@@ -86,7 +86,7 @@ func Example() {
 }
 
 func ExampleServer_SetOnRPC() {
-	srv := netconftest.NewUnstartedServer()
+	srv := netconftest.NewUnstartedServer(nil)
 	srv.Start()
 	defer srv.Close()
 	srv.SetUser("admin", "admin")
@@ -165,7 +165,7 @@ func ExampleServer_SetOnRPC() {
 }
 
 func ExampleServer_Notify() {
-	srv := netconftest.NewUnstartedServer()
+	srv := netconftest.NewUnstartedServer(nil)
 	srv.Start()
 	defer srv.Close()
 	srv.SetUser("admin", "admin")

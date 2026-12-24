@@ -11,17 +11,17 @@ import (
 	"github.com/amikai/testkit/wiretest"
 )
 
-func TestServerRequireMessageAuthenticatorStartupField(t *testing.T) {
+func TestServerRequireMessageAuthenticatorBeforeStart(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		const secret = "field-secret"
 		srvConn, cliConn := wiretest.NewPacketPair(18120, 18121)
 		defer cliConn.Close()
 
-		srv := radiustest.NewUnstartedServer()
+		srv := radiustest.NewUnstartedServer(t)
 		srv.Secret = secret
 		srv.Conn = srvConn
-		srv.RequireMessageAuthenticator = true
+		srv.SetRequireMessageAuthenticator(true)
 		srv.SetUser("alice", "pw")
 		srv.Start()
 		defer srv.Close()
@@ -71,14 +71,14 @@ func TestServerRequireMessageAuthenticatorStartupField(t *testing.T) {
 			t.Fatalf("signed reply = (%+v, %v)", resp, err)
 		}
 
-		// Pre-Start SetRequireMessageAuthenticator(false) must override RequireMessageAuthenticator = true.
+		// The last SetRequireMessageAuthenticator call before Start wins.
 		srvConn2, cliConn2 := wiretest.NewPacketPair(18122, 18123)
 		defer cliConn2.Close()
 
-		srv2 := radiustest.NewUnstartedServer()
+		srv2 := radiustest.NewUnstartedServer(t)
 		srv2.Secret = secret
 		srv2.Conn = srvConn2
-		srv2.RequireMessageAuthenticator = true
+		srv2.SetRequireMessageAuthenticator(true)
 		srv2.SetRequireMessageAuthenticator(false)
 		srv2.SetUser("alice", "pw")
 		srv2.Start()

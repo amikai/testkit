@@ -110,7 +110,7 @@ func newTACACSStateMachine(rt *rapid.T) *tacacsStateMachine {
 	useTLS := rapid.Bool().Draw(rt, "useTLS")
 	disableSC := rapid.Bool().Draw(rt, "disableSC")
 	ln := wiretest.NewPipeListener()
-	srv := tacacstest.NewUnstartedServer()
+	srv := tacacstest.NewUnstartedServer(nil)
 	srv.Listener = ln
 	srv.DisableSingleConnect = disableSC
 

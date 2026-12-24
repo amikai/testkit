@@ -26,8 +26,7 @@ func TestAbruptDisconnectAndCloseInterruptsDelayedPacketsNoLeak(t *testing.T) {
 	// 1. Abrupt TLS 1.3 handshake failures (immediate close, plaintext garbage,
 	// and TLS 1.2 ClientHello rejected by RFC 9887 server) leak zero goroutines.
 	tlsLn := wiretest.NewPipeListener()
-	tlsSrv := NewUnstartedServer()
-	tlsSrv.t = t
+	tlsSrv := NewUnstartedServer(t)
 	tlsSrv.Listener = tlsLn
 	tlsSrv.TLS = &tls.Config{}
 	tlsSrv.AllowUnencrypted = true
@@ -60,8 +59,7 @@ func TestAbruptDisconnectAndCloseInterruptsDelayedPacketsNoLeak(t *testing.T) {
 	// mid-ASCII-session, blocked WaitForRequest callers, and 1-hour delayed replies
 	// interrupted by Close().
 	tcpLn := wiretest.NewPipeListener()
-	srv := NewUnstartedServer()
-	srv.t = t
+	srv := NewUnstartedServer(t)
 	srv.Listener = tcpLn
 	srv.Secret = "leak-secret"
 	srv.SetUser("alice", "pw")

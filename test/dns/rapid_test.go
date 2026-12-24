@@ -57,7 +57,7 @@ func newDNSStateMachine() *dnsStateMachine {
 	srvUDP, cliUDP := wiretest.NewPacketPair(53100, 53101)
 	tcpLn := wiretest.NewPipeListener()
 
-	srv := dnstest.NewUnstartedServer()
+	srv := dnstest.NewUnstartedServer(nil)
 	srv.PacketConn = srvUDP
 	srv.Listener = tcpLn
 	srv.Start()

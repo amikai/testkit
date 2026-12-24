@@ -10,7 +10,7 @@ import (
 )
 
 func Example() {
-	srv := NewUnstartedServer()
+	srv := NewUnstartedServer(nil)
 	srv.Start()
 	defer srv.Close()
 
@@ -50,7 +50,7 @@ func Example() {
 }
 
 func ExampleServer_WaitForRequest() {
-	srv := NewUnstartedServer()
+	srv := NewUnstartedServer(nil)
 	srv.Start()
 	defer srv.Close()
 
@@ -85,7 +85,7 @@ func ExampleServer_WaitForRequest() {
 }
 
 func ExampleNewUnstartedServer_mtls() {
-	srv := NewUnstartedServer()
+	srv := NewUnstartedServer(nil)
 	srv.TLS = &tls.Config{
 		MinVersion: tls.VersionTLS12,
 		ClientAuth: tls.RequireAndVerifyClientCert,

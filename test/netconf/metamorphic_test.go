@@ -69,10 +69,9 @@ func newMetaNCRig(t *testing.T) *metaNCRig {
 	ln := wiretest.NewPipeListener()
 	ln.SetReadBufferSize(-1)
 
-	srv := netconftest.NewUnstartedServer()
+	srv := netconftest.NewUnstartedServer(t)
 	srv.Listener = ln
 	srv.Start()
-	t.Cleanup(srv.Close)
 
 	srv.SetConfig(netconftest.Running, metaNCInitCfg)
 	srv.SetConfig(netconftest.Startup, metaNCInitCfg)

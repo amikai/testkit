@@ -241,7 +241,7 @@ func TestMetamorphicModbusStreamSegmentationAndPipelining(t *testing.T) {
 					dialFn = fln.DialContext
 				}
 
-				srv := modbustest.NewUnstartedServer()
+				srv := modbustest.NewUnstartedServer(nil)
 				srv.Listener = ln
 				srv.SetDiscreteInputs(0, true, false, true, false, true)
 				srv.SetInputRegisters(0, 0xCAFE, 0xBABE)
@@ -341,9 +341,9 @@ func TestMetamorphicModbusPlainTCPVsTLS12VsTLS13MTLS(t *testing.T) {
 
 			runTransport := func(mode int) ([][]byte, []uint16, []bool, string) {
 				ln := wiretest.NewPipeListener()
-				srv := modbustest.NewUnstartedServer()
+				srv := modbustest.NewUnstartedServer(nil)
 				srv.Listener = ln
-				srv.StrictAddressing = strict
+				srv.SetStrictAddressing(strict)
 				srv.SetCoils(0, true, false, true, true)
 				srv.SetHoldingRegisters(0, 0x1000, 0x2000, 0x3000)
 				srv.Unit(2).SetHoldingRegisters(0, 0xAAAA, 0xBBBB, 0xCCCC)
@@ -513,7 +513,7 @@ func TestMetamorphicModbusRangeDecompositionAndCompositeEquivalence(t *testing.T
 
 			// World A: Atomic bulk operations + native FC 0x16 & FC 0x17.
 			lnA := wiretest.NewPipeListener()
-			srvA := modbustest.NewUnstartedServer()
+			srvA := modbustest.NewUnstartedServer(nil)
 			srvA.Listener = lnA
 			srvA.Start()
 			defer srvA.Close()
@@ -559,7 +559,7 @@ func TestMetamorphicModbusRangeDecompositionAndCompositeEquivalence(t *testing.T
 
 			// World B: Partitioned sub-range writes/reads + sequential decompositions.
 			lnB := wiretest.NewPipeListener()
-			srvB := modbustest.NewUnstartedServer()
+			srvB := modbustest.NewUnstartedServer(nil)
 			srvB.Listener = lnB
 			srvB.Start()
 			defer srvB.Close()
@@ -661,7 +661,7 @@ func TestMetamorphicModbusOutOfOrderHookArrivalInvariance(t *testing.T) {
 
 			runSchedule := func(hookDelays []time.Duration) ([]modbustest.RecordedRequest, []uint16) {
 				ln := wiretest.NewPipeListener()
-				srv := modbustest.NewUnstartedServer()
+				srv := modbustest.NewUnstartedServer(nil)
 				srv.Listener = ln
 
 				entered := make([]chan struct{}, k)

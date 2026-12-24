@@ -86,11 +86,9 @@ type Server struct {
 // [Server.Close] with t.Cleanup.
 func NewServer(t testing.TB, secret string) *Server {
 	t.Helper()
-	s := NewUnstartedServer()
+	s := NewUnstartedServer(t)
 	s.Secret = secret
-	s.t = t
 	s.Start()
-	t.Cleanup(s.Close)
 	return s
 }
 
@@ -99,12 +97,10 @@ func NewServer(t testing.TB, secret string) *Server {
 // [Server.Close] with t.Cleanup.
 func NewTLSServer(t testing.TB) *Server {
 	t.Helper()
-	s := NewUnstartedServer()
+	s := NewUnstartedServer(t)
 	s.TLS = &tls.Config{MinVersion: tls.VersionTLS13}
 	s.AllowUnencrypted = true
-	s.t = t
 	s.Start()
-	t.Cleanup(s.Close)
 	return s
 }
 
@@ -113,24 +109,31 @@ func NewTLSServer(t testing.TB) *Server {
 // generated client CA, and registers [Server.Close] with t.Cleanup.
 func NewMTLSServer(t testing.TB) *Server {
 	t.Helper()
-	s := NewUnstartedServer()
+	s := NewUnstartedServer(t)
 	s.TLS = &tls.Config{
 		MinVersion: tls.VersionTLS13,
 		ClientAuth: tls.RequireAndVerifyClientCert,
 	}
 	s.AllowUnencrypted = true
-	s.t = t
 	s.Start()
-	t.Cleanup(s.Close)
 	return s
 }
 
 // NewUnstartedServer returns an unstarted [Server].
-func NewUnstartedServer() *Server {
-	return &Server{
+//
+// Errors are reported on t, and [Server.Close] is registered with t.Cleanup.
+// Pass nil outside a test: errors then go to the [log] package and the caller
+// must call Close.
+func NewUnstartedServer(t testing.TB) *Server {
+	s := &Server{
 		notify: make(chan struct{}),
 		conns:  make(map[net.Conn]struct{}),
 	}
+	s.t = t
+	if t != nil {
+		t.Cleanup(s.Close)
+	}
+	return s
 }
 
 // Start binds a loopback TCP listener if Listener is nil and begins serving.

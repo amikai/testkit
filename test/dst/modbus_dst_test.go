@@ -253,13 +253,13 @@ func runModbusDST(t *testing.T, seed uint64, steps int) modbusSimResult {
 		})
 
 		tcpLn := vnet.MustListen("tcp", "127.0.0.1:5020")
-		tcpSrv := modbustest.NewUnstartedServer()
+		tcpSrv := modbustest.NewUnstartedServer(t)
 		tcpSrv.Listener = tcpLn
 		tcpSrv.SetAllowedUnits(1, 2)
 
 		mtlsLn := vnet.MustListen("tcp", "127.0.0.1:8802")
 		mtlsSrvRng := rand.New(rand.NewPCG(seed, 0x8802))
-		mtlsSrv := modbustest.NewUnstartedServer()
+		mtlsSrv := modbustest.NewUnstartedServer(t)
 		mtlsSrv.Listener = mtlsLn
 		mtlsSrv.SetAllowedUnits(1, 2)
 		mtlsSrv.TLS = &tls.Config{
@@ -789,7 +789,7 @@ func TestDSTModbusChaos(t *testing.T) {
 			})
 			defer ln.Close()
 
-			srv := modbustest.NewUnstartedServer()
+			srv := modbustest.NewUnstartedServer(t)
 			srv.Listener = ln
 			srv.SetOnRequest(func(ex *modbustest.Exchange) {
 				// Sleep inside OnRequest in inverse arrival modulus so concurrent

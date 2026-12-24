@@ -15,7 +15,7 @@ import (
 )
 
 func Example() {
-	srv := restconftest.NewUnstartedServer()
+	srv := restconftest.NewUnstartedServer(nil)
 	srv.TLS = &tls.Config{}
 	srv.Start()
 	defer srv.Close()
@@ -61,7 +61,7 @@ func Example() {
 }
 
 func ExampleServer_SetDatastoreResource() {
-	srv := restconftest.NewUnstartedServer()
+	srv := restconftest.NewUnstartedServer(nil)
 	srv.Start()
 	defer srv.Close()
 
@@ -102,7 +102,7 @@ func ExampleServer_Client_wiretestNet() {
 	vnet := wiretest.NewNet(7)
 	defer vnet.Close()
 
-	dns := dnstest.NewUnstartedServer()
+	dns := dnstest.NewUnstartedServer(nil)
 	dns.PacketConn = vnet.MustListenPacket("udp", "127.0.0.1:5300")
 	dns.Listener = vnet.MustListen("tcp", "127.0.0.1:5300")
 	dns.AddRecord(dnstest.RecordA("router.internal.test", "10.0.0.10", 60))
@@ -110,7 +110,7 @@ func ExampleServer_Client_wiretestNet() {
 	defer dns.Close()
 	vnet.SetResolver(dns.Resolver())
 
-	rc := restconftest.NewUnstartedServer()
+	rc := restconftest.NewUnstartedServer(nil)
 	rc.TLS = &tls.Config{}
 	rc.Listener = vnet.MustListen("tcp", "10.0.0.10:8443")
 	rc.SetResource("ietf-system:system", []byte(`{"hostname":"r1"}`))

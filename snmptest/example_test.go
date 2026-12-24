@@ -11,7 +11,7 @@ import (
 )
 
 func Example() {
-	agent := snmptest.NewUnstartedAgent()
+	agent := snmptest.NewUnstartedAgent(nil)
 	agent.Start()
 	defer agent.Close()
 
@@ -57,7 +57,7 @@ func Example() {
 }
 
 func ExampleAgent_SetUser() {
-	agent := snmptest.NewUnstartedAgent()
+	agent := snmptest.NewUnstartedAgent(nil)
 	agent.Start()
 	defer agent.Close()
 
@@ -120,7 +120,7 @@ func ExampleAgent_SetUser() {
 }
 
 func ExampleNewUnstartedTrapReceiver() {
-	recv := snmptest.NewUnstartedTrapReceiver()
+	recv := snmptest.NewUnstartedTrapReceiver(nil)
 	recv.Start()
 	defer recv.Close()
 

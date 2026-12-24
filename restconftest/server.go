@@ -73,10 +73,8 @@ type Server struct {
 // registers [Server.Close] with t.Cleanup.
 func NewServer(t testing.TB) *Server {
 	t.Helper()
-	s := NewUnstartedServer()
-	s.t = t
+	s := NewUnstartedServer(t)
 	s.Start()
-	t.Cleanup(s.Close)
 	return s
 }
 
@@ -84,11 +82,9 @@ func NewServer(t testing.TB) *Server {
 // loopback certificate bound to t and registers [Server.Close] with t.Cleanup.
 func NewTLSServer(t testing.TB) *Server {
 	t.Helper()
-	s := NewUnstartedServer()
-	s.t = t
+	s := NewUnstartedServer(t)
 	s.TLS = &tls.Config{}
 	s.Start()
-	t.Cleanup(s.Close)
 	return s
 }
 
@@ -97,22 +93,29 @@ func NewTLSServer(t testing.TB) *Server {
 // client CA, and registers [Server.Close] with t.Cleanup.
 func NewMTLSServer(t testing.TB) *Server {
 	t.Helper()
-	s := NewUnstartedServer()
-	s.t = t
+	s := NewUnstartedServer(t)
 	s.TLS = &tls.Config{ClientAuth: tls.RequireAndVerifyClientCert}
 	s.Start()
-	t.Cleanup(s.Close)
 	return s
 }
 
 // NewUnstartedServer returns an unstarted [Server].
-func NewUnstartedServer() *Server {
-	return &Server{
+//
+// Errors are reported on t, and [Server.Close] is registered with t.Cleanup.
+// Pass nil outside a test: errors then go to the [log] package and the caller
+// must call Close.
+func NewUnstartedServer(t testing.TB) *Server {
+	s := &Server{
 		RootPath: "/restconf",
 		notify:   make(chan struct{}),
 		conns:    make(map[net.Conn]struct{}),
 		core:     newServerCore("/restconf"),
 	}
+	s.t = t
+	if t != nil {
+		t.Cleanup(s.Close)
+	}
+	return s
 }
 
 // Start binds a loopback TCP listener if Listener is nil and begins serving

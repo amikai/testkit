@@ -359,8 +359,7 @@ func TestDoHSynctestVirtualNetDropAndDelay(t *testing.T) {
 		vnet := wiretest.NewNet(77)
 		defer vnet.Close()
 
-		srv := NewUnstartedServer()
-		srv.t = t
+		srv := NewUnstartedServer(t)
 		srv.DoH = true
 		srv.DoHPath = "custom-dns"
 		srv.TLS = &tls.Config{}
@@ -405,8 +404,7 @@ func TestDoHSynctestVirtualNetDropAndDelay(t *testing.T) {
 		}
 
 		// Plaintext DoH supports cleartext HTTP/2 (h2c prior knowledge, used by BIND 9 dig +http-plain).
-		h2cSrv := NewUnstartedServer()
-		h2cSrv.t = t
+		h2cSrv := NewUnstartedServer(t)
 		h2cSrv.DoH = true
 		h2cSrv.Listener = vnet.MustListen("tcp", "10.0.0.55:80")
 		h2cSrv.AddRecord(RecordA("virtual.doh.test", "192.0.2.101", 60))
@@ -435,8 +433,7 @@ func TestDoHSynctestVirtualNetDropAndDelay(t *testing.T) {
 		h2cSrv.Close()
 
 		// Plaintext HTTP/1.1 DoH drop hook aborts connection immediately.
-		plainSrv := NewUnstartedServer()
-		plainSrv.t = t
+		plainSrv := NewUnstartedServer(t)
 		plainSrv.DoH = true
 		plainSrv.Listener = vnet.MustListen("tcp", "10.0.0.54:80")
 		plainSrv.SetOnQuery(func(ex *Exchange) {

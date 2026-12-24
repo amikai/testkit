@@ -205,7 +205,7 @@ func (l *halfDeadListener) Accept() (net.Conn, error) {
 func TestWriteErrorsDoNotEndTheSession(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ln := &halfDeadListener{PipeListener: wiretest.NewPipeListener()}
-		srv := sshtest.NewUnstartedServer()
+		srv := sshtest.NewUnstartedServer(t)
 		srv.Listener = ln
 		srv.Start()
 		defer srv.Close()
@@ -246,7 +246,7 @@ func TestWiretestNet(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		n := wiretest.NewNet(1)
 		defer n.Close()
-		srv := sshtest.NewUnstartedServer()
+		srv := sshtest.NewUnstartedServer(t)
 		srv.Listener = n.MustListen("tcp", "10.0.0.1:22")
 		srv.SetOutput("show a", "A")
 		srv.Start()

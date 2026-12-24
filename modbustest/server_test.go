@@ -30,8 +30,7 @@ func TestServerAllFunctionCodesOverOneByteSegmentedStream(t *testing.T) {
 		})
 		defer segLn.Close()
 
-		srv := NewUnstartedServer()
-		srv.t = t
+		srv := NewUnstartedServer(t)
 		srv.Listener = segLn
 		srv.SetCoils(10, true, false, true, false, true)
 		srv.SetDiscreteInputs(20, false, true, true, false)
@@ -239,7 +238,7 @@ func TestRequestsResetWaitForRequestAndHookIsolation(t *testing.T) {
 		var errBuf bytes.Buffer
 		var errMu sync.Mutex
 
-		srv := NewUnstartedServer()
+		srv := NewUnstartedServer(nil)
 		srv.Listener = pipeLn
 		srv.ErrorLog = log.New(&syncWriter{mu: &errMu, w: &errBuf}, "", 0)
 		srv.SetHoldingRegisters(0, 10)
@@ -488,7 +487,7 @@ func TestExternalListenerCloseWakesWaitForRequestInSynctest(t *testing.T) {
 
 	synctest.Test(t, func(t *testing.T) {
 		pipeLn := wiretest.NewPipeListener()
-		srv := NewUnstartedServer()
+		srv := NewUnstartedServer(t)
 		srv.Listener = pipeLn
 		srv.ErrorLog = log.New(io.Discard, "", 0)
 		srv.Start()
@@ -560,7 +559,7 @@ func TestDeviceIdentificationMaxObjectLenBoundary(t *testing.T) {
 	}
 
 	pipeLn := wiretest.NewPipeListener()
-	srv := NewUnstartedServer()
+	srv := NewUnstartedServer(t)
 	srv.Listener = pipeLn
 
 	// 245 bytes must panic.
@@ -629,7 +628,7 @@ func TestRequestsAndWaitForRequestArrivalOrderWithOutOfOrderHooks(t *testing.T) 
 
 	synctest.Test(t, func(t *testing.T) {
 		pipeLn := wiretest.NewPipeListener()
-		srv := NewUnstartedServer()
+		srv := NewUnstartedServer(t)
 		srv.Listener = pipeLn
 
 		seq1Entered := make(chan struct{})

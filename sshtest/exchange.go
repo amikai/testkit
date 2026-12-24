@@ -23,7 +23,7 @@ const (
 // sessions. The command is recorded when the hook returns, so do not wait for it
 // there. Do not block, do not call [Server.Close] or t.Fatal, and do not retain
 // [*Exchange] after the hook returns. Use Delay to postpone replies. A panic in a
-// hook is reported (through t.Errorf under [NewServer]) and ends its session.
+// hook is reported through t.Errorf and ends its session.
 type Exchange struct {
 	// Command is a copy. Changing it does not change the recorded command.
 	Command
@@ -32,9 +32,8 @@ type Exchange struct {
 	Output string
 
 	// NextMode names the mode the session moves to, or is empty to stay. An
-	// unknown name is reported through t.Errorf under [NewServer], or logged for
-	// a server from [NewUnstartedServer], and the session stays in its mode. Exec
-	// requests ignore it.
+	// unknown name is reported through t.Errorf, or logged if the server has no
+	// t, and the session stays in its mode. Exec requests ignore it.
 	NextMode string
 
 	// ExitStatus is the exit status of an exec request. Shells ignore it.

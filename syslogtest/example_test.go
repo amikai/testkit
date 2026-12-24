@@ -11,7 +11,7 @@ import (
 )
 
 func Example() {
-	srv := syslogtest.NewUnstartedServer()
+	srv := syslogtest.NewUnstartedServer(nil)
 	srv.Start()
 	defer srv.Close()
 
@@ -41,7 +41,7 @@ func Example() {
 }
 
 func ExampleNewUnstartedServer_tls() {
-	srv := syslogtest.NewUnstartedServer()
+	srv := syslogtest.NewUnstartedServer(nil)
 	srv.TLS = &tls.Config{}
 	srv.Start()
 	defer srv.Close()

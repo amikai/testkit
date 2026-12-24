@@ -49,7 +49,7 @@ type connMeta struct{ ssh.ConnMetadata }
 func (connMeta) User() string { return "admin" }
 
 func TestPasswordAcceptedWithoutUsers(t *testing.T) {
-	s := NewUnstartedServer()
+	s := NewUnstartedServer(t)
 	s.Start()
 	defer s.Close()
 	if _, err := s.sshConfig().PasswordCallback(connMeta{}, []byte("anything")); err != nil {
@@ -139,7 +139,7 @@ func TestReadEOMLimit(t *testing.T) {
 // replaces its confirmed commit. It must leave the renewed commit alone. This
 // uses real time because synctest does not advance past a mutex wait.
 func TestConfirmTimerIgnoresSupersededCommit(t *testing.T) {
-	s := NewUnstartedServer()
+	s := NewUnstartedServer(t)
 	s.ctx, s.cancel = context.WithCancel(t.Context())
 	defer s.wg.Wait()
 	defer s.cancel()

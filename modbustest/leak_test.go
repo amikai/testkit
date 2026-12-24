@@ -25,8 +25,7 @@ func TestAbruptDisconnectAndCloseInterruptsDelayedRequestsNoLeak(t *testing.T) {
 	// 1. Abrupt TLS handshake failures (immediate close, plaintext bytes, and
 	// missing client cert against mTLS server) leak zero goroutines.
 	tlsLn := wiretest.NewPipeListener()
-	tlsSrv := NewUnstartedServer()
-	tlsSrv.t = t
+	tlsSrv := NewUnstartedServer(t)
 	tlsSrv.Listener = tlsLn
 	tlsSrv.TLS = &tls.Config{
 		MinVersion: tls.VersionTLS12,
@@ -58,8 +57,7 @@ func TestAbruptDisconnectAndCloseInterruptsDelayedRequestsNoLeak(t *testing.T) {
 	// 2. Plain TCP server with partial MBAP headers, mid-PDU TCP RST, blocked
 	// WaitForRequest callers, and 30-minute delayed responses interrupted by Close().
 	tcpLn := wiretest.NewPipeListener()
-	srv := NewUnstartedServer()
-	srv.t = t
+	srv := NewUnstartedServer(t)
 	srv.Listener = tcpLn
 	srv.SetHoldingRegisters(0, 42)
 	srv.SetDelay(30 * time.Minute)

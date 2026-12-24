@@ -194,7 +194,7 @@ func TestBase10ReportsUnframableComment(t *testing.T) {
 
 func TestCloseUnstartedClosesListener(t *testing.T) {
 	ln := wiretest.NewPipeListener()
-	srv := netconftest.NewUnstartedServer()
+	srv := netconftest.NewUnstartedServer(t)
 	srv.Listener = ln
 	srv.Close()
 	if _, err := ln.Accept(); err == nil {
@@ -307,7 +307,7 @@ func TestExitStatusOnlyForCleanEnd(t *testing.T) {
 
 func TestSynctestHandlerGoexitEndsSession(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		srv, dial := newPipeServer(t)
+		srv, dial := newStandalonePipeServer(t)
 		c := dial()
 		c.rpc(`<lock><target><running/></target></lock>`).ok(t)
 		exited := make(chan struct{})
@@ -333,7 +333,7 @@ func TestSynctestHandlerGoexitEndsSession(t *testing.T) {
 
 func TestSynctestUnframableNotificationIsDroppedAlone(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		srv, dial := newPipeServer(t)
+		srv, dial := newStandalonePipeServer(t)
 		peer := dial()
 		c := newClient(t, peer.conn)
 		c.hello(netconftest.CapBase10)
@@ -408,7 +408,7 @@ func (l *gatedListener) Close() error {
 
 func TestConcurrentCloseWaitsForFirst(t *testing.T) {
 	ln := &gatedListener{Listener: wiretest.NewPipeListener(), entered: make(chan struct{}), proceed: make(chan struct{})}
-	srv := netconftest.NewUnstartedServer()
+	srv := netconftest.NewUnstartedServer(t)
 	srv.Listener = ln
 	first, second := make(chan struct{}), make(chan struct{})
 	go func() { srv.Close(); close(first) }()
@@ -466,10 +466,9 @@ func TestSynctestTransportWriteErrorReleasesLocks(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		pipe := wiretest.NewPipeListener()
 		first := make(chan *writeFaultConn, 1)
-		s := netconftest.NewUnstartedServer()
+		s := netconftest.NewUnstartedServer(t)
 		s.Listener = &firstConnFaultListener{Listener: pipe, first: first}
 		s.Start()
-		t.Cleanup(s.Close)
 		dialPeer := func() *client {
 			raw, err := pipe.DialContext(t.Context(), "tcp", s.Addr)
 			if err != nil {
@@ -495,10 +494,9 @@ func TestSynctestTransportWriteErrorReleasesLocks(t *testing.T) {
 }
 
 func TestHelloBaseCapabilityParametersIgnored(t *testing.T) {
-	s := netconftest.NewUnstartedServer()
+	s := netconftest.NewUnstartedServer(t)
 	s.Capabilities = []string{netconftest.CapBase11}
 	s.Start()
-	t.Cleanup(s.Close)
 	c := dial(t, s)
 	c.recv()
 	c.send(`<hello xmlns="` + baseNS + `"><capabilities><capability>` + netconftest.CapBase11 + `?extension=1</capability></capabilities></hello>`)
@@ -537,10 +535,9 @@ func TestHelloMatchesByExpandedName(t *testing.T) {
 }
 
 func TestNoInterleaveRefusesRPCsWhileSubscribed(t *testing.T) {
-	s := netconftest.NewUnstartedServer()
+	s := netconftest.NewUnstartedServer(t)
 	s.Capabilities = []string{netconftest.CapBase10, netconftest.CapNotification}
 	s.Start()
-	t.Cleanup(s.Close)
 	c := dial(t, s)
 	c.hello(netconftest.CapBase10)
 	c.rpc(subscribe).ok(t)
@@ -566,7 +563,7 @@ func TestQualifiedAttributeDoesNotOverrideMessageID(t *testing.T) {
 }
 
 func TestStartAcceptsParameterizedBase(t *testing.T) {
-	srv := netconftest.NewUnstartedServer()
+	srv := netconftest.NewUnstartedServer(t)
 	srv.Capabilities = []string{netconftest.CapBase11 + "?extension=1"}
 	srv.Start()
 	defer srv.Close()
@@ -577,7 +574,7 @@ func TestStartAcceptsParameterizedBase(t *testing.T) {
 }
 
 func TestInterleaveRefusalIsRecorded(t *testing.T) {
-	srv := netconftest.NewUnstartedServer()
+	srv := netconftest.NewUnstartedServer(t)
 	srv.Capabilities = []string{netconftest.CapBase11, netconftest.CapNotification}
 	srv.Start()
 	defer srv.Close()
@@ -757,9 +754,9 @@ func TestURLIsUnsupportedNotSameDatastore(t *testing.T) {
 func TestAbortEndsSessionDespiteStalledNotification(t *testing.T) {
 	for _, fault := range []string{"disconnect", "panic"} {
 		t.Run(fault, func(t *testing.T) {
-			srv := netconftest.NewUnstartedServer()
-			srv.Start()
+			srv := netconftest.NewUnstartedServer(nil)
 			t.Cleanup(srv.Close)
+			srv.Start()
 			a, b := open(t, srv), open(t, srv)
 			a.rpc(`<lock><target><running/></target></lock>`).ok(t)
 			a.rpc(subscribe).ok(t)
@@ -805,7 +802,7 @@ func (l customAddrListener) Addr() net.Addr { return l.addr }
 
 func TestUnspecifiedIPv6ListenerRewritesToIPv6Loopback(t *testing.T) {
 	ln := wiretest.NewPipeListener()
-	srv := netconftest.NewUnstartedServer()
+	srv := netconftest.NewUnstartedServer(t)
 	srv.Listener = customAddrListener{
 		Listener: ln,
 		addr:     &net.TCPAddr{IP: net.IPv6unspecified, Port: 8300},

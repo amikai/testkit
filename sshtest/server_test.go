@@ -576,7 +576,7 @@ func TestStartPanics(t *testing.T) {
 		want string
 	}{
 		{"started", func() *sshtest.Server { return sshtest.NewServer(t) }, "already started"},
-		{"closed", func() *sshtest.Server { s := sshtest.NewUnstartedServer(); s.Close(); return s }, "already closed"},
+		{"closed", func() *sshtest.Server { s := sshtest.NewUnstartedServer(t); s.Close(); return s }, "already closed"},
 		{"no name", withModes(sshtest.Mode{Prompt: ">"}), "has no Name"},
 		{"no prompt", withModes(sshtest.Mode{Name: "a"}), "has no Prompt"},
 		{"duplicate", withModes(sshtest.Mode{Name: "a", Prompt: ">"}, sshtest.Mode{Name: "a", Prompt: "#"}), "duplicate mode"},
@@ -598,7 +598,7 @@ func TestStartPanics(t *testing.T) {
 
 func withModes(modes ...sshtest.Mode) func() *sshtest.Server {
 	return func() *sshtest.Server {
-		s := sshtest.NewUnstartedServer()
+		s := sshtest.NewUnstartedServer(nil)
 		s.Modes = modes
 		return s
 	}

@@ -122,8 +122,7 @@ func TestServerDoTLifecycle(t *testing.T) {
 func TestSynctestVirtualDelayAndCloseCancellation(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ln := wiretest.NewPipeListener()
-		srv := NewUnstartedServer()
-		srv.t = t
+		srv := NewUnstartedServer(t)
 		srv.Listener = ln
 		srv.AddRecord(RecordA("clock.example.com", "192.0.2.7", 60))
 		srv.SetDelay(5 * time.Second)
@@ -206,8 +205,7 @@ func TestConstructorsZoneMutationsAndWaitForQuery(t *testing.T) {
 		srvUDP, cliUDP := wiretest.NewPacketPair(53020, 53021)
 		defer cliUDP.Close()
 
-		srv := NewUnstartedServer()
-		srv.t = t
+		srv := NewUnstartedServer(t)
 		srv.PacketConn = srvUDP
 		srv.AddRecord(RecordA("api.example.com", "192.0.2.10", 60))
 		srv.Start()
@@ -302,7 +300,7 @@ func TestOnQueryPanicGoexitAndLifecycleGuards(t *testing.T) {
 		srvUDP, cliUDP := wiretest.NewPacketPair(53030, 53031)
 		defer cliUDP.Close()
 
-		srv := NewUnstartedServer()
+		srv := NewUnstartedServer(t)
 		srv.t = rec
 		srv.PacketConn = srvUDP
 		srv.AddRecord(RecordA("svc.example.com", "192.0.2.55", 60))
@@ -355,7 +353,7 @@ func TestOnQueryPanicGoexitAndLifecycleGuards(t *testing.T) {
 		{&net.UDPAddr{IP: net.IPv6unspecified, Port: 5354}, "[::1]:5354"},
 	} {
 		sc, cc := wiretest.NewPacketPairWithAddrs(tc.local, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1).To4(), Port: 5355})
-		s := NewUnstartedServer()
+		s := NewUnstartedServer(t)
 		s.PacketConn = sc
 		s.Start()
 		got := s.Addr
@@ -378,24 +376,24 @@ func TestOnQueryPanicGoexitAndLifecycleGuards(t *testing.T) {
 	assertPanics("double_start", func() {
 		sc, cc := wiretest.NewPacketPair(53040, 53041)
 		defer cc.Close()
-		s := NewUnstartedServer()
+		s := NewUnstartedServer(t)
 		s.PacketConn = sc
 		s.Start()
 		defer s.Close()
 		s.Start()
 	})
 	assertPanics("start_after_close", func() {
-		s := NewUnstartedServer()
+		s := NewUnstartedServer(t)
 		s.Close()
 		s.Start()
 	})
 	assertPanics("nil_addr_transport", func() {
-		s := NewUnstartedServer()
+		s := NewUnstartedServer(t)
 		s.PacketConn = nilAddrDNSConn{}
 		s.Start()
 	})
 	assertPanics("wait_nil_predicate", func() {
-		s := NewUnstartedServer()
+		s := NewUnstartedServer(t)
 		_, _ = s.WaitForQuery(t.Context(), nil)
 	})
 }
@@ -435,7 +433,7 @@ func TestServerResolverModesTLSAndStandaloneHookGuards(t *testing.T) {
 
 		synctest.Test(t, func(t *testing.T) {
 			ln := wiretest.NewPipeListener()
-			srv := NewUnstartedServer()
+			srv := NewUnstartedServer(t)
 			srv.Listener = ln
 			srv.TLS = &tls.Config{}
 			srv.AddRecord(RecordA("bubble.dot.test", "192.0.2.66", 60))
@@ -471,7 +469,7 @@ func TestServerResolverModesTLSAndStandaloneHookGuards(t *testing.T) {
 				t.Fatal(err)
 			}
 			customLn := wiretest.NewPipeListener()
-			customSrv := NewUnstartedServer()
+			customSrv := NewUnstartedServer(t)
 			customSrv.Listener = customLn
 			customSrv.TLS = &tls.Config{Certificates: []tls.Certificate{customCert}}
 			customSrv.AddRecord(RecordA("custom.dot.test", "192.0.2.67", 60))
@@ -492,7 +490,7 @@ func TestServerResolverModesTLSAndStandaloneHookGuards(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		osWrappedSrv := NewUnstartedServer()
+		osWrappedSrv := NewUnstartedServer(t)
 		osWrappedSrv.PacketConn = wiretest.WrapPacketConn(realUDP, wiretest.PacketFault{})
 		osWrappedSrv.AddRecord(RecordA("wrapped.os.test", "192.0.2.33", 60))
 		osWrappedSrv.Start()
@@ -507,7 +505,7 @@ func TestServerResolverModesTLSAndStandaloneHookGuards(t *testing.T) {
 			vnet := wiretest.NewNet(99)
 			defer vnet.Close()
 
-			dual := NewUnstartedServer()
+			dual := NewUnstartedServer(t)
 			dual.PacketConn = wiretest.WrapPacketConn(vnet.MustListenPacket("udp", "10.0.0.53:53"), wiretest.PacketFault{
 				Delay: 2 * time.Millisecond,
 			})
@@ -522,7 +520,7 @@ func TestServerResolverModesTLSAndStandaloneHookGuards(t *testing.T) {
 				t.Fatalf("virtual TC=1 LookupTXT = (%v, %v)", txts, err)
 			}
 
-			splitDual := NewUnstartedServer()
+			splitDual := NewUnstartedServer(t)
 			splitDual.PacketConn = vnet.MustListenPacket("udp", "10.0.0.55:5353")
 			splitDual.Listener = vnet.MustListen("tcp", "10.0.0.55:5354")
 			splitDual.AddRecord(RecordA("split.virtual.test", "192.0.2.55", 60))
@@ -541,7 +539,7 @@ func TestServerResolverModesTLSAndStandaloneHookGuards(t *testing.T) {
 				t.Fatalf("split-port TC=1 TCP fallback LookupTXT = (%v, %v)", splitTXTs, err)
 			}
 
-			udpOnly := NewUnstartedServer()
+			udpOnly := NewUnstartedServer(t)
 			udpOnly.PacketConn = vnet.MustListenPacket("udp", "10.0.0.54:53")
 			udpOnly.SetUDPSizeLimit(32)
 			udpOnly.AddRecord(RecordTXT("trunc.virtual.test", 60, "no-tcp-listener-bound-on-this-virtual-ip"))
@@ -566,7 +564,7 @@ func TestServerResolverModesTLSAndStandaloneHookGuards(t *testing.T) {
 			srvUDP, cliUDP := wiretest.NewPacketPair(53060, 53061)
 			defer cliUDP.Close()
 
-			srv := NewUnstartedServer()
+			srv := NewUnstartedServer(nil)
 			srv.PacketConn = srvUDP
 			srv.AddRecord(RecordA("standalone.test", "192.0.2.123", 60))
 			srv.SetOnQuery(func(ex *Exchange) {
@@ -615,7 +613,7 @@ func TestUnencodableResponseIsReported(t *testing.T) {
 		srvUDP, cliUDP := wiretest.NewPacketPair(53040, 53041)
 		defer cliUDP.Close()
 
-		srv := NewUnstartedServer()
+		srv := NewUnstartedServer(t)
 		srv.t = rec
 		srv.PacketConn = srvUDP
 		srv.SetOnQuery(func(ex *Exchange) {

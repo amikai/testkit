@@ -170,12 +170,12 @@ func runDNSDST(t *testing.T, seed uint64, steps int) dnsSimResult {
 
 		udpConn := vnet.MustListenPacket("udp", "127.0.0.1:5300")
 		tcpLn := vnet.MustListen("tcp", "127.0.0.1:5300")
-		dualSrv := dnstest.NewUnstartedServer()
+		dualSrv := dnstest.NewUnstartedServer(t)
 		dualSrv.PacketConn = udpConn
 		dualSrv.Listener = tcpLn
 
 		tlsLn := vnet.MustListen("tcp", "127.0.0.1:5853")
-		dotSrv := dnstest.NewUnstartedServer()
+		dotSrv := dnstest.NewUnstartedServer(t)
 		dotSrv.Listener = tlsLn
 		dotSrv.TLS = &tls.Config{
 			Certificates:           []tls.Certificate{cert},
@@ -521,7 +521,7 @@ func TestDSTDNSChaos(t *testing.T) {
 			udpConn := vnet.MustListenPacket("udp", "127.0.0.1:5300")
 			tcpLn := vnet.MustListen("tcp", "127.0.0.1:5300")
 
-			srv := dnstest.NewUnstartedServer()
+			srv := dnstest.NewUnstartedServer(t)
 			srv.PacketConn = udpConn
 			srv.Listener = tcpLn
 			srv.SetRecords("txt.example.com",
@@ -625,7 +625,7 @@ func TestDSTDNSChaos(t *testing.T) {
 
 			dnsUDP := vnet.MustListenPacket("udp", "127.0.0.1:5300")
 			dnsTCP := vnet.MustListen("tcp", "127.0.0.1:5300")
-			dnsSrv := dnstest.NewUnstartedServer()
+			dnsSrv := dnstest.NewUnstartedServer(t)
 			dnsSrv.PacketConn = dnsUDP
 			dnsSrv.Listener = dnsTCP
 			dnsSrv.SetUDPSizeLimit(36)
@@ -670,14 +670,14 @@ func TestDSTDNSChaos(t *testing.T) {
 			}
 
 			primaryLn := vnet.MustListen("tcp", "127.0.0.1:8001")
-			primarySrv := restconftest.NewUnstartedServer()
+			primarySrv := restconftest.NewUnstartedServer(t)
 			primarySrv.Listener = primaryLn
 			primarySrv.SetToken("failover-tok")
 			primarySrv.SetResource("ietf-system:system", []byte(`{"role":"primary"}`))
 			primarySrv.Start()
 
 			backupLn := vnet.MustListen("tcp", "127.0.0.1:8002")
-			backupSrv := restconftest.NewUnstartedServer()
+			backupSrv := restconftest.NewUnstartedServer(t)
 			backupSrv.Listener = backupLn
 			backupSrv.SetToken("failover-tok")
 			backupSrv.SetResource("ietf-system:system", []byte(`{"role":"backup"}`))

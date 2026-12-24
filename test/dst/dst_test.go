@@ -122,7 +122,7 @@ func runSNMPDST(t *testing.T, seed uint64, steps int) snmpSimResult {
 		oidReadOnly := "1.3.6.1.2.1.1.2.0"
 
 		agentConn := vnet.MustListenPacket("udp", "127.0.0.1:16100")
-		agent := snmptest.NewUnstartedAgent()
+		agent := snmptest.NewUnstartedAgent(t)
 		agent.Conn = agentConn
 		agent.Set(oidSysDescr, snmptest.OctetString("dst-router"))
 		agent.SetReadOnly(oidReadOnly, snmptest.ObjectID("1.3.6.1.4.1.8072.3.2.10"))
@@ -130,7 +130,7 @@ func runSNMPDST(t *testing.T, seed uint64, steps int) snmpSimResult {
 		agent.SetUser(privUser)
 
 		trapConn := vnet.MustListenPacket("udp", "127.0.0.1:16200")
-		trapRecv := snmptest.NewUnstartedTrapReceiver()
+		trapRecv := snmptest.NewUnstartedTrapReceiver(t)
 		trapRecv.Conn = trapConn
 		trapRecv.SetUser(authUser)
 		trapRecv.SetUser(privUser)
@@ -608,7 +608,7 @@ func TestDSTSNMPChaos(t *testing.T) {
 				CorruptRate:  0.10,
 			})
 
-			agent := snmptest.NewUnstartedAgent()
+			agent := snmptest.NewUnstartedAgent(t)
 			agent.Conn = vnet.MustListenPacket("udp", "127.0.0.1:16100")
 			agent.Set("1.3.6.1.2.1.1.1.0", snmptest.OctetString("concurrent-snmp"))
 			agent.Start()
@@ -729,7 +729,7 @@ func runRADIUSDST(t *testing.T, seed uint64, steps int) radiusSimResult {
 		})
 
 		srvConn := vnet.MustListenPacket("udp", "127.0.0.1:18120")
-		srv := radiustest.NewUnstartedServer()
+		srv := radiustest.NewUnstartedServer(t)
 		srv.Secret = secret
 		srv.Conn = srvConn
 		srv.SetUser("pap-alice", "pap-s3cret", radiustest.StringAttr(radiustest.AttrFilterID, "pap-ok"))
@@ -1078,7 +1078,7 @@ func runNTPAndSyslogUDPDST(t *testing.T, seed uint64, steps int) ntpSyslogSimRes
 		})
 
 		ntpConn := vnet.MustListenPacket("udp", "127.0.0.1:12300")
-		ntpSrv := ntptest.NewUnstartedServer()
+		ntpSrv := ntptest.NewUnstartedServer(t)
 		ntpSrv.Conn = ntpConn
 		activeOffset := 3 * time.Second
 		ntpSrv.SetOffset(activeOffset)
@@ -1091,7 +1091,7 @@ func runNTPAndSyslogUDPDST(t *testing.T, seed uint64, steps int) ntpSyslogSimRes
 		ntpAddr := ntpConn.LocalAddr()
 
 		sysConn := vnet.MustListenPacket("udp", "127.0.0.1:51400")
-		sysSrv := syslogtest.NewUnstartedServer()
+		sysSrv := syslogtest.NewUnstartedServer(t)
 		sysSrv.PacketConn = sysConn
 		sysSrv.Start()
 		sysAddr := sysConn.LocalAddr()
@@ -1549,14 +1549,14 @@ func runStreamProtocolsDST(t *testing.T, seed uint64, rounds int) streamSimResul
 		}
 		lnSMTPPlain := vnet.MustListen("tcp", "127.0.0.1:2525")
 		lnSMTPPlain.SetConfig(smtpChaosCfg)
-		smtpPlain := smtptest.NewUnstartedServer()
+		smtpPlain := smtptest.NewUnstartedServer(t)
 		smtpPlain.Listener = lnSMTPPlain
 		smtpPlain.Start()
 		defer smtpPlain.Close()
 
 		lnSMTPTLS := vnet.MustListen("tcp", "127.0.0.1:2587")
 		lnSMTPTLS.SetConfig(smtpChaosCfg)
-		smtpTLS := smtptest.NewUnstartedServer()
+		smtpTLS := smtptest.NewUnstartedServer(t)
 		smtpTLS.Listener = lnSMTPTLS
 		smtpTLS.TLS = &tls.Config{
 			Certificates:           []tls.Certificate{cert},
@@ -1570,7 +1570,7 @@ func runStreamProtocolsDST(t *testing.T, seed uint64, rounds int) streamSimResul
 		defer smtpTLS.Close()
 
 		lnSysTCP := vnet.MustListen("tcp", "127.0.0.1:6514")
-		sysTCP := syslogtest.NewUnstartedServer()
+		sysTCP := syslogtest.NewUnstartedServer(t)
 		sysTCP.Listener = lnSysTCP
 		sysTCP.Start()
 		defer sysTCP.Close()
@@ -1588,7 +1588,7 @@ func runStreamProtocolsDST(t *testing.T, seed uint64, rounds int) streamSimResul
 			ResetRate:         0.50,
 			Direction:         wiretest.DirInbound,
 		})
-		ncSrv := netconftest.NewUnstartedServer()
+		ncSrv := netconftest.NewUnstartedServer(t)
 		ncSrv.Listener = lnNC
 		ncSrv.SetConfig(netconftest.Running, `<cfg xmlns="urn:dst"><ver>0</ver></cfg>`)
 		ncSrv.Start()
@@ -1908,7 +1908,7 @@ func TestDSTSMTPOutboundDisconnectAtLeastOnce(t *testing.T) {
 		ln := wiretest.NewPipeListener()
 		defer ln.Close()
 
-		srv := smtptest.NewUnstartedServer()
+		srv := smtptest.NewUnstartedServer(t)
 		srv.Listener = ln
 		srv.Start()
 		defer srv.Close()
@@ -1956,7 +1956,7 @@ func TestDSTSMTPOutboundDisconnectAtLeastOnce(t *testing.T) {
 			ln := wiretest.NewStreamListener(seed, cfg)
 			defer ln.Close()
 
-			srv := smtptest.NewUnstartedServer()
+			srv := smtptest.NewUnstartedServer(t)
 			srv.Listener = ln
 			srv.Start()
 			defer srv.Close()

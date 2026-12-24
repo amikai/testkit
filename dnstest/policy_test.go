@@ -8,16 +8,16 @@ import (
 	"github.com/amikai/testkit/wiretest"
 )
 
-func TestServerUDPSizeLimitStartupField(t *testing.T) {
+func TestServerUDPSizeLimitBeforeStart(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		vnet := wiretest.NewNet(1)
 		defer vnet.Close()
 
-		srv := dnstest.NewUnstartedServer()
+		srv := dnstest.NewUnstartedServer(t)
 		srv.PacketConn = vnet.MustListenPacket("udp", "10.0.0.53:53")
 		srv.Listener = vnet.MustListen("tcp", "10.0.0.53:53")
-		srv.UDPSizeLimit = 32
+		srv.SetUDPSizeLimit(32)
 		srv.AddRecord(dnstest.RecordTXT("field.virtual.test", 60, "startup-field-tc-fallback-to-tcp"))
 		srv.Start()
 		defer srv.Close()
@@ -31,11 +31,11 @@ func TestServerUDPSizeLimitStartupField(t *testing.T) {
 			t.Fatalf("expected UDP TC=1 truncation followed by TCP retry, got %+v", qs)
 		}
 
-		// Pre-Start SetUDPSizeLimit(0) must override a non-zero UDPSizeLimit field.
-		srv2 := dnstest.NewUnstartedServer()
+		// The last SetUDPSizeLimit call before Start wins.
+		srv2 := dnstest.NewUnstartedServer(t)
 		srv2.PacketConn = vnet.MustListenPacket("udp", "10.0.0.54:53")
 		srv2.Listener = vnet.MustListen("tcp", "10.0.0.54:53")
-		srv2.UDPSizeLimit = 32
+		srv2.SetUDPSizeLimit(32)
 		srv2.SetUDPSizeLimit(0)
 		srv2.AddRecord(dnstest.RecordTXT("field.virtual.test", 60, "startup-field-disabled-via-setter"))
 		srv2.Start()

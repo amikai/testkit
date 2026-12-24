@@ -140,9 +140,9 @@ func newModbusStateMachine(rt *rapid.T) *modbusStateMachine {
 	maxPDU := rapid.SampledFrom([]int{96, modbustest.MaxPDULength}).Draw(rt, "maxPDU")
 
 	ln := wiretest.NewPipeListener()
-	srv := modbustest.NewUnstartedServer()
+	srv := modbustest.NewUnstartedServer(nil)
 	srv.Listener = ln
-	srv.StrictAddressing = strict
+	srv.SetStrictAddressing(strict)
 	srv.MaxPDULength = maxPDU
 
 	switch mode {

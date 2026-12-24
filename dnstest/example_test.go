@@ -11,7 +11,7 @@ import (
 )
 
 func Example() {
-	srv := dnstest.NewUnstartedServer()
+	srv := dnstest.NewUnstartedServer(nil)
 	srv.Start()
 	defer srv.Close()
 
@@ -47,7 +47,7 @@ func Example() {
 }
 
 func ExampleServer_SetOnQuery() {
-	srv := dnstest.NewUnstartedServer()
+	srv := dnstest.NewUnstartedServer(nil)
 	srv.Start()
 	defer srv.Close()
 
@@ -80,7 +80,7 @@ func ExampleServer_Resolver_wiretestNet() {
 	vnet := wiretest.NewNet(42)
 	defer vnet.Close()
 
-	dns := dnstest.NewUnstartedServer()
+	dns := dnstest.NewUnstartedServer(nil)
 	dns.PacketConn = vnet.MustListenPacket("udp", "127.0.0.1:5300")
 	dns.Listener = vnet.MustListen("tcp", "127.0.0.1:5300")
 	dns.AddRecord(dnstest.RecordA("svc.internal.test", "10.0.0.10", 60))

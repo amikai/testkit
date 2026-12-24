@@ -116,7 +116,7 @@ func expectNoReply(t *testing.T, conn net.Conn, wire []byte) {
 }
 
 func TestAgentLifecycleAndAddrHelpers(t *testing.T) {
-	unstarted := NewUnstartedAgent()
+	unstarted := NewUnstartedAgent(t)
 	if unstarted.Host() != "" || unstarted.Port() != 0 {
 		t.Fatalf("unstarted Host/Port = (%q, %d), want (\"\", 0)", unstarted.Host(), unstarted.Port())
 	}
@@ -993,7 +993,7 @@ func (c *scriptedPacketConn) Close() error {
 
 func TestAgentV3OperationsEngineIDAndTransportErrors(t *testing.T) {
 	customEngine := []byte{0x80, 0x00, 0x1f, 0x88, 0x04, 0xca, 0xfe}
-	unstarted := NewUnstartedAgent()
+	unstarted := NewUnstartedAgent(t)
 	unstarted.SetEngineID(customEngine)
 	unstarted.SetCommunity("shared-rw")
 	func() {
@@ -1222,7 +1222,7 @@ func TestAgentWaitResetAndTransportFailures(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		srvConn, cliConn := wiretest.NewPacketPair(16311, 16312)
 		defer cliConn.Close()
-		agent := NewUnstartedAgent()
+		agent := NewUnstartedAgent(t)
 		agent.Conn = srvConn
 		agent.Set("1.3.6.1.2.1.1.1.0", OctetString("v"))
 		agent.Start()
@@ -1272,7 +1272,7 @@ func TestAgentWaitResetAndTransportFailures(t *testing.T) {
 		srvConn, cliConn := wiretest.NewPacketPair(16321, 16322)
 		defer cliConn.Close()
 		sc := &scriptedPacketConn{PacketConn: srvConn, shortWrite: true}
-		agent := NewUnstartedAgent()
+		agent := NewUnstartedAgent(t)
 		agent.t = spy
 		agent.Conn = sc
 		agent.Set("1.3.6.1.2.1.1.1.0", OctetString("short"))
@@ -1307,7 +1307,7 @@ func TestAgentWaitResetAndTransportFailures(t *testing.T) {
 	srvConn2, cliConn2 := wiretest.NewPacketPair(16331, 16332)
 	defer cliConn2.Close()
 	readBoom := errors.New("socket read boom")
-	failAgent := NewUnstartedAgent()
+	failAgent := NewUnstartedAgent(nil)
 	failAgent.Conn = &scriptedPacketConn{PacketConn: srvConn2, readErr: readBoom}
 	failAgent.Start()
 	defer failAgent.Close()
@@ -1345,7 +1345,7 @@ func TestAgentStandaloneOnPacketPanicAndGoexit(t *testing.T) {
 		srvConn, cliConn := wiretest.NewPacketPair(16360, 16361)
 		defer cliConn.Close()
 
-		agent := NewUnstartedAgent()
+		agent := NewUnstartedAgent(nil)
 		agent.Conn = srvConn
 		agent.Set("1.3.6.1.2.1.1.1.0", OctetString("healthy"))
 		agent.SetOnPacket(func(ex *Exchange) {
