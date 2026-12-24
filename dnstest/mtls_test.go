@@ -88,10 +88,10 @@ func TestDNSDoTAndDoHMTLSAndConnectionState(t *testing.T) {
 	}
 	defer conn.Close()
 
-	qWire, err := MarshalMessage(Message{
+	qWire, err := (Message{
 		Header:    Header{ID: 0x4242, Opcode: OpcodeQuery},
 		Questions: []Question{{Name: "mtls.example.com.", Type: TypeA, Class: ClassIN}},
-	})
+	}).MarshalBinary()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -117,7 +117,7 @@ func TestDNSDoTAndDoHMTLSAndConnectionState(t *testing.T) {
 
 	synctest.Test(t, func(t *testing.T) {
 		ln := wiretest.NewPipeListener()
-		doh := NewUnstartedServer()
+		doh := NewUnstartedServer(t)
 		doh.DoH = true
 		doh.Listener = ln
 		doh.TLS = &tls.Config{ClientAuth: tls.RequireAndVerifyClientCert}
@@ -125,10 +125,10 @@ func TestDNSDoTAndDoHMTLSAndConnectionState(t *testing.T) {
 		doh.Start()
 		defer doh.Close()
 
-		dohWire, _ := MarshalMessage(Message{
+		dohWire, _ := (Message{
 			Header:    Header{ID: 0, Opcode: OpcodeQuery},
 			Questions: []Question{{Name: "doh-mtls.test.", Type: TypeA, Class: ClassIN}},
-		})
+		}).MarshalBinary()
 
 		defCli := doh.HTTPClient()
 		respDef, err := defCli.Post(doh.URL, MediaTypeDNSMessage, bytes.NewReader(dohWire))
@@ -191,7 +191,7 @@ func TestDNSIssueClientCertCustomServerCertAndPanicGuards(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	customMTLS := NewUnstartedServer()
+	customMTLS := NewUnstartedServer(t)
 	customMTLS.mode = modeTLS
 	customMTLS.TLS = &tls.Config{
 		Certificates: []tls.Certificate{customSrvCert},
@@ -199,7 +199,6 @@ func TestDNSIssueClientCertCustomServerCertAndPanicGuards(t *testing.T) {
 	}
 	customMTLS.AddRecord(RecordA("custom.example.com", "192.0.2.210", 60))
 	customMTLS.Start()
-	t.Cleanup(customMTLS.Close)
 
 	if customMTLS.Certificate() != nil || customMTLS.CertPool() != nil || customMTLS.ClientTLSConfig() != nil {
 		t.Fatal("custom server cert must return nil Certificate, CertPool, and ClientTLSConfig")
@@ -218,10 +217,10 @@ func TestDNSIssueClientCertCustomServerCertAndPanicGuards(t *testing.T) {
 	defer c.Close()
 	_ = c.SetDeadline(time.Now().Add(2 * time.Second))
 
-	qWire, err := MarshalMessage(Message{
+	qWire, err := (Message{
 		Header:    Header{ID: 0x5151, Opcode: OpcodeQuery},
 		Questions: []Question{{Name: "custom.example.com.", Type: TypeA, Class: ClassIN}},
-	})
+	}).MarshalBinary()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -250,7 +249,7 @@ func TestDNSIssueClientCertCustomServerCertAndPanicGuards(t *testing.T) {
 		fn()
 	}
 
-	unstarted := NewUnstartedServer()
+	unstarted := NewUnstartedServer(t)
 	assertPanics("unstarted", func() { _ = unstarted.IssueClientCert("x") })
 
 	udp := NewUDPServer(t)
@@ -259,20 +258,18 @@ func TestDNSIssueClientCertCustomServerCertAndPanicGuards(t *testing.T) {
 	oneWay := NewTLSServer(t)
 	assertPanics("one_way_tls", func() { _ = oneWay.IssueClientCert("x") })
 
-	anyAuth := NewUnstartedServer()
+	anyAuth := NewUnstartedServer(t)
 	anyAuth.mode = modeTLS
 	anyAuth.TLS = &tls.Config{ClientAuth: tls.RequireAnyClientCert}
 	anyAuth.Start()
-	t.Cleanup(anyAuth.Close)
 	assertPanics("require_any_client_cert", func() { _ = anyAuth.IssueClientCert("x") })
 
-	customCA := NewUnstartedServer()
+	customCA := NewUnstartedServer(t)
 	customCA.mode = modeTLS
 	customCA.TLS = &tls.Config{
 		ClientAuth: tls.RequireAndVerifyClientCert,
 		ClientCAs:  rootPool,
 	}
 	customCA.Start()
-	t.Cleanup(customCA.Close)
 	assertPanics("custom_client_cas", func() { _ = customCA.IssueClientCert("x") })
 }

@@ -283,11 +283,11 @@ func TestMetamorphicRestconfJSONVsXMLEquivalence(t *testing.T) {
 			lnB := wiretest.NewPipeListener()
 			defer lnB.Close()
 
-			srvA := restconftest.NewUnstartedServer()
+			srvA := restconftest.NewUnstartedServer(nil)
 			srvA.RootPath = rootPath
 			srvA.Listener = lnA
 
-			srvB := restconftest.NewUnstartedServer()
+			srvB := restconftest.NewUnstartedServer(nil)
 			srvB.RootPath = rootPath
 			srvB.Listener = lnB
 
@@ -300,12 +300,13 @@ func TestMetamorphicRestconfJSONVsXMLEquivalence(t *testing.T) {
 				srvB.SetToken("tok-meta")
 			}
 
-			srvA.SetOperation("example:transform", func(reqBody []byte) ([]byte, int, *restconftest.Error) {
+			srvA.SetOperation("example:transform", func(reqBody []byte) ([]byte, error) {
 				m := map[string]string{}
 				if len(bytes.TrimSpace(reqBody)) > 0 {
 					decoded, err := metaRestconfDecodeJSONLogicalMap(reqBody)
 					if err != nil {
-						return nil, http.StatusBadRequest, &restconftest.Error{
+						return nil, &restconftest.Error{
+							Status:       http.StatusBadRequest,
 							ErrorType:    "protocol",
 							ErrorTag:     "malformed-message",
 							ErrorMessage: "bad rpc input",
@@ -314,14 +315,15 @@ func TestMetamorphicRestconfJSONVsXMLEquivalence(t *testing.T) {
 					maps.Copy(m, decoded)
 				}
 				m["rpc"] = "ok"
-				return metaRestconfEncodeJSONMap(m), http.StatusOK, nil
+				return metaRestconfEncodeJSONMap(m), nil
 			})
-			srvB.SetOperation("example:transform", func(reqBody []byte) ([]byte, int, *restconftest.Error) {
+			srvB.SetOperation("example:transform", func(reqBody []byte) ([]byte, error) {
 				m := map[string]string{}
 				if len(bytes.TrimSpace(reqBody)) > 0 {
 					decoded, err := metaRestconfDecodeXMLLogicalMap(reqBody)
 					if err != nil {
-						return nil, http.StatusBadRequest, &restconftest.Error{
+						return nil, &restconftest.Error{
+							Status:       http.StatusBadRequest,
 							ErrorType:    "protocol",
 							ErrorTag:     "malformed-message",
 							ErrorMessage: "bad rpc input",
@@ -330,15 +332,16 @@ func TestMetamorphicRestconfJSONVsXMLEquivalence(t *testing.T) {
 					maps.Copy(m, decoded)
 				}
 				m["rpc"] = "ok"
-				return metaRestconfEncodeXMLMap("output", m), http.StatusOK, nil
+				return metaRestconfEncodeXMLMap("output", m), nil
 			})
 
-			noopOp := func([]byte) ([]byte, int, *restconftest.Error) {
-				return nil, http.StatusNoContent, nil
+			noopOp := func([]byte) ([]byte, error) {
+				return nil, nil
 			}
-			failOp := func([]byte) ([]byte, int, *restconftest.Error) {
+			failOp := func([]byte) ([]byte, error) {
 				e := customErr
-				return nil, customErrStatus, &e
+				e.Status = customErrStatus
+				return nil, &e
 			}
 			srvA.SetOperation("example:noop", noopOp)
 			srvB.SetOperation("example:noop", noopOp)
@@ -633,7 +636,7 @@ func TestMetamorphicRestconfHEADVsGETConsistency(t *testing.T) {
 			ln := wiretest.NewPipeListener()
 			defer ln.Close()
 
-			srv := restconftest.NewUnstartedServer()
+			srv := restconftest.NewUnstartedServer(nil)
 			srv.RootPath = rootPath
 			srv.Listener = ln
 
@@ -643,8 +646,8 @@ func TestMetamorphicRestconfHEADVsGETConsistency(t *testing.T) {
 			if authMode == 2 || authMode == 3 {
 				srv.SetToken("tok-head")
 			}
-			srv.SetOperation("example:ping", func([]byte) ([]byte, int, *restconftest.Error) {
-				return []byte(`{"example:pong":true}`), http.StatusOK, nil
+			srv.SetOperation("example:ping", func([]byte) ([]byte, error) {
+				return []byte(`{"example:pong":true}`), nil
 			})
 
 			type seededItem struct {
@@ -848,13 +851,13 @@ func TestMetamorphicRestconfStreamSegmentationInvariance(t *testing.T) {
 					dialFn = fln.DialContext
 				}
 
-				srv := restconftest.NewUnstartedServer()
+				srv := restconftest.NewUnstartedServer(nil)
 				srv.RootPath = rootPath
 				srv.Listener = ln
 				srv.SetUser("admin", "seg-pass")
 				srv.SetToken("seg-token")
-				srv.SetOperation("example:echo", func(body []byte) ([]byte, int, *restconftest.Error) {
-					return bytes.Clone(body), http.StatusOK, nil
+				srv.SetOperation("example:echo", func(body []byte) ([]byte, error) {
+					return bytes.Clone(body), nil
 				})
 				srv.Start()
 

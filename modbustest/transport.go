@@ -111,7 +111,7 @@ func ReadFrame(r io.Reader, maxPDU int) (Frame, []byte, error) {
 		return Frame{}, nil, err
 	}
 
-	hdr, err := DecodeMBAPHeader(hdrBuf[:])
+	hdr, err := ParseMBAPHeader(hdrBuf[:])
 	if err != nil {
 		return Frame{}, nil, err
 	}

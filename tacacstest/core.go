@@ -441,7 +441,7 @@ func (c *coreConfig) processPacket(
 	switch hdr.Type {
 	case TypeAuthentication:
 		if hdr.SeqNo == 1 {
-			start, err := DecodeAuthenStart(bodyRaw)
+			start, err := ParseAuthenStart(bodyRaw)
 			if err != nil {
 				return packetPlan{request: rec, err: err}
 			}
@@ -461,7 +461,7 @@ func (c *coreConfig) processPacket(
 
 			c.handleAuthenStart(ex, sess, start)
 		} else {
-			cont, err := DecodeAuthenContinue(bodyRaw)
+			cont, err := ParseAuthenContinue(bodyRaw)
 			if err != nil {
 				return packetPlan{request: rec, err: err}
 			}
@@ -481,7 +481,7 @@ func (c *coreConfig) processPacket(
 		if hdr.SeqNo != 1 {
 			return packetPlan{request: rec, err: fmt.Errorf("%w: authorization expects seq 1, got %d", ErrBadSequence, hdr.SeqNo)}
 		}
-		req, err := DecodeAuthorRequest(bodyRaw)
+		req, err := ParseAuthorRequest(bodyRaw)
 		if err != nil {
 			return packetPlan{request: rec, err: err}
 		}
@@ -512,7 +512,7 @@ func (c *coreConfig) processPacket(
 		if hdr.SeqNo != 1 {
 			return packetPlan{request: rec, err: fmt.Errorf("%w: accounting expects seq 1, got %d", ErrBadSequence, hdr.SeqNo)}
 		}
-		req, err := DecodeAcctRequest(bodyRaw)
+		req, err := ParseAcctRequest(bodyRaw)
 		if err != nil {
 			return packetPlan{request: rec, err: err}
 		}
@@ -727,13 +727,13 @@ func (c *coreConfig) commitPlan(conn *connState, plan packetPlan, defaultClose b
 	switch {
 	case ex.authenResp != nil:
 		rec.Status = uint8(ex.authenResp.Status)
-		body, err = ex.authenResp.Encode()
+		body, err = ex.authenResp.MarshalBinary()
 	case ex.authorResp != nil:
 		rec.Status = uint8(ex.authorResp.Status)
-		body, err = ex.authorResp.Encode()
+		body, err = ex.authorResp.MarshalBinary()
 	case ex.acctResp != nil:
 		rec.Status = uint8(ex.acctResp.Status)
-		body, err = ex.acctResp.Encode()
+		body, err = ex.acctResp.MarshalBinary()
 	default:
 		return nil, rec, closeConn, errors.New("tacacstest: no response body configured")
 	}
@@ -741,7 +741,7 @@ func (c *coreConfig) commitPlan(conn *connState, plan packetPlan, defaultClose b
 		return nil, rec, closeConn, err
 	}
 
-	wire, err := EncodePacket(ex.ResponseHeader, ex.ResponseSecret, body)
+	wire, err := MarshalPacket(ex.ResponseHeader, ex.ResponseSecret, body)
 	if err != nil {
 		return nil, rec, closeConn, err
 	}

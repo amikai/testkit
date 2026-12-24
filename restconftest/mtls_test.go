@@ -217,7 +217,7 @@ func TestRESTCONFRequireAnyAndRequestClientCertSelfSignedAndVerifyIfGiven(t *tes
 	synctest.Test(t, func(t *testing.T) {
 		for _, mode := range []tls.ClientAuthType{tls.RequestClientCert, tls.RequireAnyClientCert} {
 			ln := wiretest.NewPipeListener()
-			anySrv := NewUnstartedServer()
+			anySrv := NewUnstartedServer(t)
 			anySrv.Listener = ln
 			anySrv.TLS = &tls.Config{ClientAuth: mode}
 			anySrv.SetClientCertUser("alice")
@@ -252,7 +252,7 @@ func TestRESTCONFRequireAnyAndRequestClientCertSelfSignedAndVerifyIfGiven(t *tes
 		}
 
 		ln2 := wiretest.NewPipeListener()
-		optSrv := NewUnstartedServer()
+		optSrv := NewUnstartedServer(t)
 		optSrv.Listener = ln2
 		optSrv.TLS = &tls.Config{ClientAuth: tls.VerifyClientCertIfGiven}
 		optSrv.SetClientCertUser("cert-admin")
@@ -309,14 +309,13 @@ func TestRESTCONFIssueClientCertCustomServerCertAndPanicGuards(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	customMTLS := NewUnstartedServer()
+	customMTLS := NewUnstartedServer(t)
 	customMTLS.TLS = &tls.Config{
 		Certificates: []tls.Certificate{customSrvCert},
 		ClientAuth:   tls.RequireAndVerifyClientCert,
 	}
 	customMTLS.SetClientCertUser("custom-ops")
 	customMTLS.Start()
-	t.Cleanup(customMTLS.Close)
 
 	if customMTLS.Certificate() != nil || customMTLS.CertPool() != nil || customMTLS.ClientTLSConfig() != nil {
 		t.Fatal("custom server cert must return nil Certificate, CertPool, and ClientTLSConfig")
@@ -353,7 +352,7 @@ func TestRESTCONFIssueClientCertCustomServerCertAndPanicGuards(t *testing.T) {
 
 	assertPanics("empty_client_cert_user", func() { customMTLS.SetClientCertUser("") })
 
-	unstarted := NewUnstartedServer()
+	unstarted := NewUnstartedServer(t)
 	assertPanics("unstarted", func() { _ = unstarted.IssueClientCert("x") })
 
 	httpSrv := NewServer(t)
@@ -362,18 +361,16 @@ func TestRESTCONFIssueClientCertCustomServerCertAndPanicGuards(t *testing.T) {
 	oneWay := NewTLSServer(t)
 	assertPanics("one_way_https", func() { _ = oneWay.IssueClientCert("x") })
 
-	anyAuth := NewUnstartedServer()
+	anyAuth := NewUnstartedServer(t)
 	anyAuth.TLS = &tls.Config{ClientAuth: tls.RequireAnyClientCert}
 	anyAuth.Start()
-	t.Cleanup(anyAuth.Close)
 	assertPanics("require_any_client_cert", func() { _ = anyAuth.IssueClientCert("x") })
 
-	customCA := NewUnstartedServer()
+	customCA := NewUnstartedServer(t)
 	customCA.TLS = &tls.Config{
 		ClientAuth: tls.RequireAndVerifyClientCert,
 		ClientCAs:  rootPool,
 	}
 	customCA.Start()
-	t.Cleanup(customCA.Close)
 	assertPanics("custom_client_cas", func() { _ = customCA.IssueClientCert("x") })
 }

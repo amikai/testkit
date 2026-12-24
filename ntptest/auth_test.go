@@ -99,8 +99,7 @@ func TestSymmetricAuthCodecAndServerVerification(t *testing.T) {
 		srvConn, cliConn := wiretest.NewPacketPair(12370, 12371)
 		defer cliConn.Close()
 
-		srv := NewUnstartedServer()
-		srv.t = t
+		srv := NewUnstartedServer(t)
 		srv.Conn = srvConn
 		srv.SetOffset(4 * time.Second)
 
@@ -262,11 +261,11 @@ func TestSymmetricAuthCodecAndServerVerification(t *testing.T) {
 
 	// Constructor/SetKey panic checks.
 	for _, fn := range []func(){
-		func() { NewUnstartedServer().SetKey(0, AuthMD5, []byte("secret")) },
-		func() { NewUnstartedServer().SetKey(1, AuthMD5, nil) },
-		func() { NewUnstartedServer().SetKey(1, AuthAES128, []byte("too-short")) },
-		func() { NewUnstartedServer().SetKey(1, AuthAES256, make([]byte, 16)) },
-		func() { NewUnstartedServer().SetKey(1, AuthAlgorithm(99), []byte("secret")) },
+		func() { NewUnstartedServer(t).SetKey(0, AuthMD5, []byte("secret")) },
+		func() { NewUnstartedServer(t).SetKey(1, AuthMD5, nil) },
+		func() { NewUnstartedServer(t).SetKey(1, AuthAES128, []byte("too-short")) },
+		func() { NewUnstartedServer(t).SetKey(1, AuthAES256, make([]byte, 16)) },
+		func() { NewUnstartedServer(t).SetKey(1, AuthAlgorithm(99), []byte("secret")) },
 	} {
 		func() {
 			defer func() {
@@ -286,8 +285,7 @@ func TestNTPv4ExtensionFieldsWithUntruncatedSHA2AndActionPrecedence(t *testing.T
 		srvConn, cliConn := wiretest.NewPacketPair(12380, 12381)
 		defer cliConn.Close()
 
-		srv := NewUnstartedServer()
-		srv.t = t
+		srv := NewUnstartedServer(t)
 		srv.Conn = srvConn
 
 		kSHA256 := []byte("chrony-sha256-secret-with-ef-012")

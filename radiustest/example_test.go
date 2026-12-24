@@ -13,7 +13,7 @@ import (
 
 func Example() {
 	const secret = "testing123"
-	srv := radiustest.NewUnstartedServer()
+	srv := radiustest.NewUnstartedServer(nil)
 	srv.Secret = secret
 	srv.Start()
 	defer srv.Close()
@@ -71,7 +71,7 @@ func Example() {
 
 func ExampleServer_SetOnPacket() {
 	const secret = "testing123"
-	srv := radiustest.NewUnstartedServer()
+	srv := radiustest.NewUnstartedServer(nil)
 	srv.Secret = secret
 	srv.Start()
 	defer srv.Close()
@@ -161,7 +161,7 @@ func ExampleServer_SetOnPacket() {
 
 func ExampleServer_WaitForRequest() {
 	const secret = "testing123"
-	srv := radiustest.NewUnstartedServer()
+	srv := radiustest.NewUnstartedServer(nil)
 	srv.Secret = secret
 	srv.Start()
 	defer srv.Close()

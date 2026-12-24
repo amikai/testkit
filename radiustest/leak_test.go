@@ -24,9 +24,8 @@ func TestCloseInterruptsDelayedPacketNoLeak(t *testing.T) {
 	base := leaktest.Snapshot()
 
 	srvConn, cliConn := wiretest.NewPacketPair(1812, 51000)
-	srv := NewUnstartedServer()
+	srv := NewUnstartedServer(t)
 	srv.Secret = "shared-secret"
-	srv.t = t
 	srv.Conn = srvConn
 	srv.SetDelay(time.Hour)
 
@@ -119,7 +118,7 @@ func TestParsePacketOversizedLengthAllocationBomb(t *testing.T) {
 			if len(pkt.Attributes) != 1 {
 				t.Fatalf("%s: len(Attributes) = %d, want 1", tc.name, len(pkt.Attributes))
 			}
-			if _, _, ok := ParseVSA(pkt.Attributes[0]); ok {
+			if _, _, err := ParseVSA(pkt.Attributes[0]); err == nil {
 				t.Fatalf("%s: ParseVSA unexpectedly succeeded", tc.name)
 			}
 		}
@@ -138,8 +137,8 @@ func TestParsePacketOversizedLengthAllocationBomb(t *testing.T) {
 				if callErr != nil {
 					t.Fatalf("%s: ParsePacket err = %v", tc.name, callErr)
 				}
-				_, _, ok := ParseVSA(p.Attributes[0])
-				if ok {
+				_, _, err := ParseVSA(p.Attributes[0])
+				if err == nil {
 					t.Fatalf("%s: ParseVSA unexpectedly succeeded", tc.name)
 				}
 			}
@@ -158,9 +157,8 @@ func TestRadSecAbruptDisconnectAndCloseNoLeak(t *testing.T) {
 	base := leaktest.Snapshot()
 
 	ln := wiretest.NewPipeListener()
-	srv := NewUnstartedServer()
+	srv := NewUnstartedServer(t)
 	srv.Secret = DefaultRadSecSecret
-	srv.t = t
 	srv.Listener = ln
 	srv.TLS = &tls.Config{}
 
@@ -227,9 +225,8 @@ func TestRadSecAbruptDisconnectAndCloseNoLeak(t *testing.T) {
 func TestSynctestRadSecMultiplexingDisconnectCancelAndVirtualUDP(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ln := wiretest.NewPipeListener()
-		srv := NewUnstartedServer()
+		srv := NewUnstartedServer(t)
 		srv.Secret = DefaultRadSecSecret
-		srv.t = t
 		srv.Listener = ln
 		srv.TLS = &tls.Config{}
 
@@ -364,9 +361,8 @@ func TestSynctestRadSecMultiplexingDisconnectCancelAndVirtualUDP(t *testing.T) {
 		vnet := wiretest.NewNet(7)
 		defer vnet.Close()
 
-		udpSrv := NewUnstartedServer()
+		udpSrv := NewUnstartedServer(t)
 		udpSrv.Secret = "vnet-udp-secret"
-		udpSrv.t = t
 		udpSrv.Conn = vnet.MustListenPacket("udp", "10.0.0.1:1812")
 		udpSrv.Start()
 		defer udpSrv.Close()

@@ -3,8 +3,8 @@
 //
 // Use [NewServer], [NewTLSServer], or [NewMTLSServer] in tests, or
 // [NewUnstartedServer] to configure [Server.Listener], [Server.TLS],
-// [Server.StrictAddressing], [Server.MaxPDULength], [Server.ErrorLog], data
-// tables, delays, or hooks before calling [Server.Start].
+// [Server.MaxPDULength], [Server.ErrorLog], data tables, delays, or hooks before
+// calling [Server.Start].
 //
 // # Supported Modbus Surface
 //
@@ -24,7 +24,7 @@
 //     [MEIReadDeviceID] (0x0E) supporting Basic, Regular, Extended, and
 //     Specific object access ([Server.SetDeviceIdentification]).
 //   - Data model and multi-unit gateways: sparse 64K default tables with
-//     optional [Server.StrictAddressing], isolated per-unit tables via
+//     optional [Server.SetStrictAddressing], isolated per-unit tables via
 //     [Server.Unit], unit allowlists returning
 //     [ExceptionGatewayTargetDeviceFailedToRespond] (0x0B) via
 //     [Server.SetAllowedUnits], and 32/64-bit [WordOrder] register codecs.

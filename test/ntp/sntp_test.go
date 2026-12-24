@@ -88,7 +88,7 @@ func TestMacOSSNTPInterop(t *testing.T) {
 		require.NoError(t, err, "listen udp4 0.0.0.0:123")
 	}
 
-	srv := ntptest.NewUnstartedServer()
+	srv := ntptest.NewUnstartedServer(t)
 	srv.Conn = loopbackOnlyConn{rawConn}
 	srv.Start()
 	defer srv.Close()

@@ -188,11 +188,10 @@ func TestHeloArgumentSyntax(t *testing.T) {
 }
 
 func TestEHLOAdvertisement(t *testing.T) {
-	srv := smtptest.NewUnstartedServer()
+	srv := smtptest.NewUnstartedServer(t)
 	srv.Hostname = "mx.test"
 	srv.MaxMessageSize = 4096
 	srv.Start()
-	t.Cleanup(srv.Close)
 
 	w := dialWire(t, srv)
 	if msg := w.expect(220); msg != "mx.test ESMTP smtptest ready" {
@@ -405,10 +404,9 @@ func TestDataLineLength(t *testing.T) {
 }
 
 func TestMessageSizeLimit(t *testing.T) {
-	srv := smtptest.NewUnstartedServer()
+	srv := smtptest.NewUnstartedServer(t)
 	srv.MaxMessageSize = 100
 	srv.Start()
-	t.Cleanup(srv.Close)
 	w := greet(t, srv)
 
 	w.cmd("MAIL FROM:<a@example.com> SIZE=101", 552)
@@ -500,7 +498,7 @@ func TestMailAuthParameterWhenOffered(t *testing.T) {
 func TestSTARTTLSInjectionDefense(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ln := wiretest.NewPipeListener()
-		srv := smtptest.NewUnstartedServer()
+		srv := smtptest.NewUnstartedServer(t)
 		srv.Listener = ln
 		srv.TLS = &tls.Config{}
 		srv.Start()
@@ -813,10 +811,9 @@ func TestSMTPUTF8(t *testing.T) {
 }
 
 func TestChunkingBDAT(t *testing.T) {
-	srv := smtptest.NewUnstartedServer()
+	srv := smtptest.NewUnstartedServer(t)
 	srv.MaxMessageSize = 128
 	srv.Start()
-	t.Cleanup(srv.Close)
 
 	w := dialWire(t, srv)
 	w.expect(220)
@@ -945,10 +942,9 @@ func TestChunkingBDAT(t *testing.T) {
 	}
 
 	// MaxMessageSize == math.MaxInt64 must not overflow BDAT size accounting.
-	maxSrv := smtptest.NewUnstartedServer()
+	maxSrv := smtptest.NewUnstartedServer(t)
 	maxSrv.MaxMessageSize = math.MaxInt64
 	maxSrv.Start()
-	t.Cleanup(maxSrv.Close)
 	mw := greet(t, maxSrv)
 	mw.cmd("MAIL FROM:<max@example.com>", 250)
 	mw.cmd("RCPT TO:<b@example.com>", 250)

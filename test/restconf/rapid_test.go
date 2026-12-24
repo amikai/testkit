@@ -183,7 +183,7 @@ func rapidRestconfNewModel(rt *rapid.T) *rapidRestconfModel {
 	rootPath := rapid.SampledFrom([]string{"/restconf", "/api/restconf", "/"}).Draw(rt, "rootPath")
 
 	ln := wiretest.NewPipeListener()
-	srv := restconftest.NewUnstartedServer()
+	srv := restconftest.NewUnstartedServer(nil)
 	srv.RootPath = rootPath
 	srv.Listener = ln
 
@@ -222,16 +222,17 @@ func rapidRestconfNewModel(rt *rapid.T) *rapidRestconfModel {
 		tokens:     make(map[string]bool),
 	}
 
-	srv.SetOperation("example:ping", func(body []byte) ([]byte, int, *restconftest.Error) {
+	srv.SetOperation("example:ping", func(body []byte) ([]byte, error) {
 		m.lastPingBody = bytes.Clone(body)
-		return []byte(`{"example:pong":true}`), http.StatusOK, nil
+		return []byte(`{"example:pong":true}`), nil
 	})
-	srv.SetOperation("example:noop", func(body []byte) ([]byte, int, *restconftest.Error) {
-		return nil, http.StatusNoContent, nil
+	srv.SetOperation("example:noop", func(body []byte) ([]byte, error) {
+		return nil, nil
 	})
-	srv.SetOperation("example:fail", func(body []byte) ([]byte, int, *restconftest.Error) {
+	srv.SetOperation("example:fail", func(body []byte) ([]byte, error) {
 		e := rapidRestconfOpCustomErr
-		return nil, http.StatusUnprocessableEntity, &e
+		e.Status = http.StatusUnprocessableEntity
+		return nil, &e
 	})
 
 	opSeed := []byte(`{"clock":"utc","uptime":42}`)

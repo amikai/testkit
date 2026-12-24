@@ -8,8 +8,8 @@
 // [NewUDPServer], [NewTCPServer], [NewTLSServer],
 // [NewMTLSServer], or [NewDoHServer] for a single transport, and
 // [NewUnstartedServer] to configure [Server.PacketConn], [Server.Listener],
-// [Server.TLS], [Server.DoH], [Server.DoHPath], [Server.UDPSizeLimit], records,
-// delays, or hooks before calling [Server.Start].
+// [Server.TLS], [Server.DoH], [Server.DoHPath], records, delays, or hooks
+// before calling [Server.Start].
 //
 // # Supported DNS Surface
 //

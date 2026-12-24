@@ -35,13 +35,12 @@ func bubble(t *testing.T, configure func(*sshtest.Server), f func(t *testing.T, 
 	t.Helper()
 	synctest.Test(t, func(t *testing.T) {
 		ln := wiretest.NewPipeListener()
-		srv := sshtest.NewUnstartedServer()
+		srv := sshtest.NewUnstartedServer(t)
 		srv.Listener = ln
 		if configure != nil {
 			configure(srv)
 		}
 		srv.Start()
-		t.Cleanup(srv.Close)
 		f(t, srv, func() *ssh.Client {
 			t.Helper()
 			raw, err := ln.DialContext(t.Context(), "tcp", srv.Addr)

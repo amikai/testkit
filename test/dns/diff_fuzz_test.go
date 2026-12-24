@@ -100,7 +100,7 @@ func (c *dnsFuzzCursor) drawRecord() dnstest.Record {
 	case 6:
 		return dnstest.RecordMX(owner, c.pickName(true), c.u16(), ttl)
 	case 7:
-		return dnstest.RecordSRV(owner, c.pickName(false), c.u16(), c.u16(), c.u16(), ttl)
+		return dnstest.RecordSRV(owner, dnstest.SRV{Target: c.pickName(false), Priority: c.u16(), Weight: c.u16(), Port: c.u16()}, ttl)
 	case 8:
 		tags := []string{"issue", "issuewild", "iodef"}
 		flag := uint8(0)
@@ -126,13 +126,15 @@ func (c *dnsFuzzCursor) drawRecord() dnstest.Record {
 	default:
 		return dnstest.RecordSOA(
 			owner,
-			c.pickName(true),
-			c.pickName(true),
-			c.u32(),
-			c.u32()&0x7fffffff,
-			c.u32()&0x7fffffff,
-			c.u32()&0x7fffffff,
-			c.u32()&0x7fffffff,
+			dnstest.SOA{
+				MName:   c.pickName(true),
+				RName:   c.pickName(true),
+				Serial:  c.u32(),
+				Refresh: c.u32() & 0x7fffffff,
+				Retry:   c.u32() & 0x7fffffff,
+				Expire:  c.u32() & 0x7fffffff,
+				Minimum: c.u32() & 0x7fffffff,
+			},
 			ttl,
 		)
 	}
@@ -275,7 +277,7 @@ func assertRecordAgreesWithMiekg(t *testing.T, label string, rec dnstest.Record,
 			t.Fatalf("%s: MX RDATA = %x vs (%d, %q)", label, rec.Data, v.Preference, v.Mx)
 		}
 	case *dns.SRV:
-		want := dnstest.RecordSRV(rec.Name, strings.ToLower(v.Target), v.Priority, v.Weight, v.Port, rec.TTL)
+		want := dnstest.RecordSRV(rec.Name, dnstest.SRV{Target: strings.ToLower(v.Target), Priority: v.Priority, Weight: v.Weight, Port: v.Port}, rec.TTL)
 		if len(rec.Data) < 7 || !bytes.Equal(rec.Data[:6], want.Data[:6]) {
 			t.Fatalf("%s: SRV prefix = %x vs %x", label, rec.Data, want.Data)
 		}
@@ -284,7 +286,7 @@ func assertRecordAgreesWithMiekg(t *testing.T, label string, rec dnstest.Record,
 			t.Fatalf("%s: SRV RDATA = %x vs (%d,%d,%d,%q)", label, rec.Data, v.Priority, v.Weight, v.Port, v.Target)
 		}
 	case *dns.SOA:
-		want := dnstest.RecordSOA(rec.Name, strings.ToLower(v.Ns), strings.ToLower(v.Mbox), v.Serial, v.Refresh, v.Retry, v.Expire, v.Minttl, rec.TTL)
+		want := dnstest.RecordSOA(rec.Name, dnstest.SOA{MName: strings.ToLower(v.Ns), RName: strings.ToLower(v.Mbox), Serial: v.Serial, Refresh: v.Refresh, Retry: v.Retry, Expire: v.Expire, Minimum: v.Minttl}, rec.TTL)
 		mName, n1 := asciiLowerWireName(rec.Data)
 		rName, n2 := asciiLowerWireName(rec.Data[n1:])
 		normSOA := append(append(mName, rName...), rec.Data[n1+n2:]...)
@@ -404,9 +406,9 @@ func TestDiffDNSCompressedRDataAndAllRecordTypes(t *testing.T) {
 		cur := &dnsFuzzCursor{b: buf}
 		msg := synthesizeStructuredMessage(cur)
 
-		wire, err := dnstest.MarshalMessage(msg)
+		wire, err := msg.MarshalBinary()
 		if err != nil {
-			t.Fatalf("seed %d MarshalMessage: %v", seed, err)
+			t.Fatalf("seed %d MarshalBinary: %v", seed, err)
 		}
 		mk := new(dns.Msg)
 		if err := mk.Unpack(wire); err != nil {
@@ -425,7 +427,7 @@ func TestDiffDNSCompressedRDataAndAllRecordTypes(t *testing.T) {
 		}
 		assertMessagesAgreeWithMiekg(t, "compressed", dtFromComp, mk)
 
-		reWire, err := dnstest.MarshalMessage(dtFromComp)
+		reWire, err := dtFromComp.MarshalBinary()
 		if err != nil || !bytes.Equal(reWire, wire) {
 			t.Fatalf("seed %d re-marshaled compressed message diverged:\ngot:  %x\nwant: %x", seed, reWire, wire)
 		}
@@ -447,18 +449,18 @@ func FuzzDiffDNSWireAndMiekg(f *testing.F) {
 			dnstest.RecordA("api.example.com", "192.0.2.10", 60),
 			dnstest.RecordAAAA("api.example.com", "2001:db8::10", 60),
 			dnstest.RecordMX("example.com", "mail.example.com", 10, 60),
-			dnstest.RecordSOA("example.com", "ns1.example.com", "admin.example.com", 1, 3600, 600, 86400, 60, 60),
+			dnstest.RecordSOA("example.com", dnstest.SOA{MName: "ns1.example.com", RName: "admin.example.com", Serial: 1, Refresh: 3600, Retry: 600, Expire: 86400, Minimum: 60}, 60),
 		},
 		Authorities: []dnstest.Record{
 			dnstest.RecordNS("example.com", "ns1.example.com", 300),
 		},
 		Additionals: []dnstest.Record{
 			dnstest.RecordTXT("txt.example.com", 60, "v=spf1 -all", "mode=diff"),
-			dnstest.RecordSRV("_https._tcp.example.com", "api.example.com", 10, 20, 443, 60),
+			dnstest.RecordSRV("_https._tcp.example.com", dnstest.SRV{Target: "api.example.com", Priority: 10, Weight: 20, Port: 443}, 60),
 			{Name: ".", Type: dnstest.TypeOPT, Class: dnstest.Class(1232)},
 		},
 	}
-	if raw, err := dnstest.MarshalMessage(seedMsg); err == nil {
+	if raw, err := seedMsg.MarshalBinary(); err == nil {
 		f.Add(raw)
 		mk := new(dns.Msg)
 		if mk.Unpack(raw) == nil {
@@ -485,17 +487,17 @@ func FuzzDiffDNSWireAndMiekg(f *testing.F) {
 		}
 
 		if dtErr == nil {
-			reWire, mErr := dnstest.MarshalMessage(dtRaw)
+			reWire, mErr := dtRaw.MarshalBinary()
 			if mErr != nil {
-				t.Fatalf("dnstest MarshalMessage failed after ParseMessage succeeded: %v", mErr)
+				t.Fatalf("dnstest MarshalBinary failed after ParseMessage succeeded: %v", mErr)
 			}
 			dtAgain, pErr := dnstest.ParseMessage(reWire)
 			if pErr != nil {
 				t.Fatalf("dnstest re-parse failed: %v", pErr)
 			}
-			reWire2, mErr2 := dnstest.MarshalMessage(dtAgain)
+			reWire2, mErr2 := dtAgain.MarshalBinary()
 			if mErr2 != nil || !bytes.Equal(reWire, reWire2) {
-				t.Fatalf("dnstest MarshalMessage non-idempotent: err=%v", mErr2)
+				t.Fatalf("dnstest MarshalBinary non-idempotent: err=%v", mErr2)
 			}
 
 			if mkErr == nil && !mkRaw.Truncated {
@@ -529,9 +531,9 @@ func FuzzDiffDNSWireAndMiekg(f *testing.F) {
 		// 2. Structured bidirectional Marshal <-> miekg Unpack <-> miekg Pack(Compress=true) <-> ParseMessage.
 		cur := &dnsFuzzCursor{b: data}
 		synth := synthesizeStructuredMessage(cur)
-		synthWire, err := dnstest.MarshalMessage(synth)
+		synthWire, err := synth.MarshalBinary()
 		if err != nil {
-			t.Fatalf("structured MarshalMessage failed: %v", err)
+			t.Fatalf("structured MarshalBinary failed: %v", err)
 		}
 
 		mkSynth := new(dns.Msg)
@@ -551,7 +553,7 @@ func FuzzDiffDNSWireAndMiekg(f *testing.F) {
 		}
 		assertMessagesAgreeWithMiekg(t, "structured_roundtrip", dtSynth, mkSynth)
 
-		canonicalWire, err := dnstest.MarshalMessage(dtSynth)
+		canonicalWire, err := dtSynth.MarshalBinary()
 		if err != nil || !bytes.Equal(canonicalWire, synthWire) {
 			t.Fatalf("canonical re-marshal mismatch after miekg Compress=%v:\ngot:  %x\nwant: %x",
 				mkSynth.Compress, canonicalWire, synthWire)

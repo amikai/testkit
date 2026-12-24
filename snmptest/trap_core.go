@@ -133,7 +133,7 @@ func parseTrapDatagram(raw []byte) trapParsedDatagram {
 	}
 	switch ver {
 	case Version1, Version2c:
-		pkt, err := UnmarshalPacket(raw)
+		pkt, err := ParsePacket(raw)
 		if err != nil {
 			return trapParsedDatagram{kind: trapKindParseErr, version: ver, err: err}
 		}
@@ -157,24 +157,27 @@ func parseTrapDatagram(raw []byte) trapParsedDatagram {
 }
 
 type trapSnapshot struct {
-	engineID    []byte
-	engineBoots int32
-	engTime     int32
-	user        V3User
-	hasUser     bool
-	usm         *usmProcessor
+	engine usmEngine
+	user   *V3User // nil when no registered user matches
+	usm    *usmProcessor
 }
 
 func (c *trapCore) snapshotFor(now time.Time, p trapParsedDatagram) trapSnapshot {
 	snap := trapSnapshot{usm: c.usm}
 	switch p.kind {
 	case trapKindV3Reportable:
-		snap.engineID = bytes.Clone(c.engineID)
-		snap.engineBoots = c.engineBoots
-		snap.engTime = elapsedEngineTime(c.startTime, now)
-		snap.user, snap.hasUser = c.lookupUser(p.v3.header.UserName, snap.engineID)
+		snap.engine = usmEngine{
+			id:    bytes.Clone(c.engineID),
+			boots: c.engineBoots,
+			time:  elapsedEngineTime(c.startTime, now),
+		}
+		if u, ok := c.lookupUser(p.v3.header.UserName, snap.engine.id); ok {
+			snap.user = &u
+		}
 	case trapKindV3NonReportable:
-		snap.user, snap.hasUser = c.lookupUser(p.v3.header.UserName, p.v3.header.EngineID)
+		if u, ok := c.lookupUser(p.v3.header.UserName, p.v3.header.EngineID); ok {
+			snap.user = &u
+		}
 	}
 	return snap
 }
@@ -235,7 +238,7 @@ func evalTrapV1V2c(pkt Packet, remoteAP netip.AddrPort, raw []byte) trapEvalResu
 func evalTrapV3NonReportable(parsed parsedV3Raw, snap trapSnapshot, remoteAP netip.AddrPort, raw []byte) trapEvalResult {
 	h := parsed.header
 	lookup := func(string, []byte) (V3User, bool) {
-		if !snap.hasUser {
+		if snap.user == nil {
 			return V3User{}, false
 		}
 		return snap.user.Clone(), true
@@ -298,7 +301,7 @@ func evalTrapV3NonReportable(parsed parsedV3Raw, snap trapSnapshot, remoteAP net
 
 func evalTrapV3Reportable(stats *usmStats, parsed parsedV3Raw, snap trapSnapshot, remoteAP netip.AddrPort, raw []byte) trapEvalResult {
 	h := parsed.header
-	res := snap.usm.verifyAuthoritativeV3(raw, parsed, snap.engineID, snap.engineBoots, snap.engTime, snap.user, snap.hasUser, stats)
+	res := snap.usm.verifyAuthoritativeV3(raw, parsed, snap.engine, snap.user, stats)
 	if !res.ok {
 		var out trapEvalResult
 		if !res.malformed {
@@ -336,7 +339,7 @@ func evalTrapV3Reportable(stats *usmStats, parsed parsedV3Raw, snap trapSnapshot
 	if pkt.PDUType == PDUInformRequest {
 		ctxEngineID := pkt.V3.ContextEngineID
 		if len(ctxEngineID) == 0 {
-			ctxEngineID = snap.engineID
+			ctxEngineID = snap.engine.id
 		}
 		ex.action = actionReply
 		ex.Response = Packet{
@@ -349,9 +352,9 @@ func evalTrapV3Reportable(stats *usmStats, parsed parsedV3Raw, snap trapSnapshot
 				MaxSize:         v3DefaultMaxSize,
 				Flags:           pkt.V3.Flags & (v3FlagAuth | v3FlagPriv),
 				SecurityModel:   v3SecurityUSM,
-				EngineID:        bytes.Clone(snap.engineID),
-				EngineBoots:     snap.engineBoots,
-				EngineTime:      snap.engTime,
+				EngineID:        bytes.Clone(snap.engine.id),
+				EngineBoots:     snap.engine.boots,
+				EngineTime:      snap.engine.time,
 				UserName:        res.user.Name,
 				ContextEngineID: bytes.Clone(ctxEngineID),
 				ContextName:     pkt.V3.ContextName,
@@ -382,7 +385,7 @@ func encodeTrapExchange(usm *usmProcessor, ex *TrapExchange, respUser *V3User) (
 	if ex.Response.Version == Version3 {
 		wire, err = usm.encodeV3Message(ex.Response, respUser)
 	} else {
-		wire, err = MarshalPacket(ex.Response)
+		wire, err = ex.Response.MarshalBinary()
 	}
 	if err != nil {
 		return nil, delay, false, err

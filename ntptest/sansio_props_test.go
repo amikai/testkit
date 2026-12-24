@@ -40,7 +40,7 @@ func TestNTPCoreStatefulRandomWalk(t *testing.T) {
 			}
 
 			res := core.step(now, peer, raw)
-			if !res.send || res.encodeErr != nil || res.discardReason != "" {
+			if !res.send || res.encodeErr != nil || res.discardErr != nil {
 				t.Fatalf("seed=%d step=%d failed: %+v", seed, stepIdx, res)
 			}
 			resp, err := ParsePacket(res.wire)

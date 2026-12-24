@@ -62,7 +62,7 @@ func TestDNSCoreStatefulRandomWalk(t *testing.T) {
 			case 4:
 				return RecordMX(owner, "mail.example.com", uint16(10+(idx%5)*10), 90)
 			default:
-				return RecordSRV(owner, "svc.example.com", 10, 20, uint16(8000+idx%100), 60)
+				return RecordSRV(owner, SRV{Target: "svc.example.com", Priority: 10, Weight: 20, Port: uint16(8000 + idx%100)}, 60)
 			}
 		}
 
@@ -128,10 +128,10 @@ func TestDNSCoreStatefulRandomWalk(t *testing.T) {
 				}
 
 				reqID := uint16(1000 + stepIdx)
-				qWire, err := MarshalMessage(Message{
+				qWire, err := (Message{
 					Header:    Header{ID: reqID, Opcode: OpcodeQuery, RecursionDesired: true},
 					Questions: []Question{{Name: qname, Type: qt, Class: ClassIN}},
-				})
+				}).MarshalBinary()
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -199,14 +199,14 @@ func TestDNSCoreMetamorphicCaseInsensitivityAndIsolation(t *testing.T) {
 		cMixed.addRecord(RecordCNAME(scrambleASCII(aliasName, 0x5555), scrambleASCII(targetName, 0xAAAA), 60))
 		cMixed.addRecord(RecordA(scrambleASCII(targetName, 0xFFFF), "192.0.2.10", 60))
 
-		q1, _ := MarshalMessage(Message{
+		q1, _ := (Message{
 			Header:    Header{ID: 0x10, Opcode: OpcodeQuery},
 			Questions: []Question{{Name: aliasName, Type: TypeA, Class: ClassIN}},
-		})
-		q2, _ := MarshalMessage(Message{
+		}).MarshalBinary()
+		q2, _ := (Message{
 			Header:    Header{ID: 0x10, Opcode: OpcodeQuery},
 			Questions: []Question{{Name: scrambleASCII(aliasName, 0x33CC), Type: TypeA, Class: ClassIN}},
-		})
+		}).MarshalBinary()
 
 		r1 := cLower.step(now, coreQuery{Wire: q1, Network: "tcp"})
 		r2 := cMixed.step(now, coreQuery{Wire: q2, Network: "tcp"})
@@ -230,10 +230,10 @@ func TestDNSCoreMetamorphicCaseInsensitivityAndIsolation(t *testing.T) {
 		core.addRecord(rec)
 		rawIP[3] = 99
 
-		qWire, _ := MarshalMessage(Message{
+		qWire, _ := (Message{
 			Header:    Header{ID: 1, Opcode: OpcodeQuery},
 			Questions: []Question{{Name: "api.example.com.", Type: TypeANY, Class: ClassIN}},
-		})
+		}).MarshalBinary()
 		res := core.step(now, coreQuery{Wire: qWire, Network: "udp"})
 		parsed, err := ParseMessage(res.Wire)
 		if err != nil || len(parsed.Answers) != 1 {
@@ -289,10 +289,10 @@ func TestDNSCoreMetamorphicCaseInsensitivityAndIsolation(t *testing.T) {
 		core.addRecord(RecordA(hops[len(hops)-1], "192.0.2.99", 60))
 
 		// 7-hop CNAME chain (hops[2] -> hops[9]) resolves 7 CNAMEs + 1 A = 8 records.
-		q7, _ := MarshalMessage(Message{
+		q7, _ := (Message{
 			Header:    Header{ID: 7, Opcode: OpcodeQuery},
 			Questions: []Question{{Name: NormalizeName(hops[2]), Type: TypeA, Class: ClassIN}},
-		})
+		}).MarshalBinary()
 		r7 := core.step(now, coreQuery{Wire: q7, Network: "tcp"})
 		m7, _ := ParseMessage(r7.Wire)
 		if len(m7.Answers) != 8 || m7.Answers[7].Type != TypeA {
@@ -300,10 +300,10 @@ func TestDNSCoreMetamorphicCaseInsensitivityAndIsolation(t *testing.T) {
 		}
 
 		// 9-hop CNAME chain (hops[0] -> hops[9]) stops at maxCNAMEHops (8 CNAME records) cleanly.
-		q9, _ := MarshalMessage(Message{
+		q9, _ := (Message{
 			Header:    Header{ID: 9, Opcode: OpcodeQuery},
 			Questions: []Question{{Name: NormalizeName(hops[0]), Type: TypeA, Class: ClassIN}},
-		})
+		}).MarshalBinary()
 		r9 := core.step(now, coreQuery{Wire: q9, Network: "tcp"})
 		m9, _ := ParseMessage(r9.Wire)
 		if m9.Header.RCode != RCodeNoError || len(m9.Answers) != maxCNAMEHops {
@@ -311,11 +311,11 @@ func TestDNSCoreMetamorphicCaseInsensitivityAndIsolation(t *testing.T) {
 		}
 
 		// Exact UDP size boundary: len(full) fits, len(full)-1 truncates while preserving OPT.
-		qEDNS, _ := MarshalMessage(Message{
+		qEDNS, _ := (Message{
 			Header:      Header{ID: 11, Opcode: OpcodeQuery},
 			Questions:   []Question{{Name: "web.example.com.", Type: TypeA, Class: ClassIN}},
 			Additionals: []Record{makeOPTRecord(1232)},
-		})
+		}).MarshalBinary()
 		core.udpLimit = 0
 		full := core.step(now, coreQuery{Wire: qEDNS, Network: "udp"})
 		if full.Truncated {
@@ -384,7 +384,7 @@ func TestDNSCodecBoundaryAndPanicGuards(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseMessage special bytes: %v", err)
 	}
-	reSpecial, err := MarshalMessage(spMsg)
+	reSpecial, err := spMsg.MarshalBinary()
 	if err != nil || !bytes.Equal(reSpecial, rawSpecial) {
 		t.Fatalf("special label roundtrip = (%x, %v), want %x", reSpecial, err, rawSpecial)
 	}
@@ -450,11 +450,11 @@ func TestDNSCoreGoldenWireVector(t *testing.T) {
 	core.addRecord(RecordCNAME("www.example.com", "web.example.com", 120))
 	core.addRecord(RecordA("web.example.com", "192.0.2.42", 60))
 
-	qWire, err := MarshalMessage(Message{
+	qWire, err := (Message{
 		Header:      Header{ID: 0x1337, Opcode: OpcodeQuery, RecursionDesired: true},
 		Questions:   []Question{{Name: "www.example.com.", Type: TypeA, Class: ClassIN}},
 		Additionals: []Record{makeOPTRecord(1232)},
-	})
+	}).MarshalBinary()
 	if err != nil {
 		t.Fatal(err)
 	}

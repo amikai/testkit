@@ -121,7 +121,7 @@ func metaRunSMTPStream(tb metaSMTPTB, maxSize int64, chunks [][]byte) ([]byte, [
 	ln := wiretest.NewPipeListener()
 	ln.SetReadBufferSize(-1)
 
-	srv := smtptest.NewUnstartedServer()
+	srv := smtptest.NewUnstartedServer(nil)
 	srv.Listener = ln
 	srv.Hostname = "meta.smtp.test"
 	srv.MaxMessageSize = maxSize

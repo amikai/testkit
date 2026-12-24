@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -203,9 +205,30 @@ func TestServerCoreSansIOEndpoints(t *testing.T) {
 	t.Run("crud_patch_nmda_and_operations", func(t *testing.T) {
 		core := newServerCore("/restconf")
 		core.setResource(DatastoreOperational, "ietf-system:system-state", []byte(`{"clock":"utc"}`), formatJSON, now)
-		core.setOperation("example:reboot", func(body []byte) ([]byte, int, *Error) {
-			return []byte(`{"example:output":{"ok":true}}`), 200, nil
+		core.setOperation("example:reboot", func(body []byte) ([]byte, error) {
+			return []byte(`{"example:output":{"ok":true}}`), nil
 		})
+
+		// Operation errors: *Error anywhere in the chain keeps its status, and any
+		// other error is reported as operation-failed.
+		for _, tc := range []struct {
+			err    error
+			status int
+			body   string
+		}{
+			{fmt.Errorf("wrapped: %w", &Error{Status: 409, ErrorType: "application", ErrorTag: "in-use"}), 409,
+				`{"ietf-restconf:errors":{"error":[{"error-type":"application","error-tag":"in-use"}]}}`},
+			{&Error{ErrorType: "protocol", ErrorTag: "invalid-value"}, 500,
+				`{"ietf-restconf:errors":{"error":[{"error-type":"protocol","error-tag":"invalid-value"}]}}`},
+			{errors.New("fan stuck"), 500,
+				`{"ietf-restconf:errors":{"error":[{"error-type":"application","error-tag":"operation-failed","error-message":"fan stuck"}]}}`},
+		} {
+			core.setOperation("example:fail", func([]byte) ([]byte, error) { return nil, tc.err })
+			got := core.step(now, coreRequest{Method: "POST", Path: "/restconf/operations/example:fail"})
+			if got.StatusCode != tc.status || string(got.Body) != tc.body {
+				t.Errorf("operation error %v = %d %s, want %d %s", tc.err, got.StatusCode, got.Body, tc.status, tc.body)
+			}
+		}
 
 		// Operational datastore is read-only (RFC 8527).
 		roPut := core.step(now, coreRequest{

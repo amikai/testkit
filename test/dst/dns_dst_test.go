@@ -170,12 +170,12 @@ func runDNSDST(t *testing.T, seed uint64, steps int) dnsSimResult {
 
 		udpConn := vnet.MustListenPacket("udp", "127.0.0.1:5300")
 		tcpLn := vnet.MustListen("tcp", "127.0.0.1:5300")
-		dualSrv := dnstest.NewUnstartedServer()
+		dualSrv := dnstest.NewUnstartedServer(t)
 		dualSrv.PacketConn = udpConn
 		dualSrv.Listener = tcpLn
 
 		tlsLn := vnet.MustListen("tcp", "127.0.0.1:5853")
-		dotSrv := dnstest.NewUnstartedServer()
+		dotSrv := dnstest.NewUnstartedServer(t)
 		dotSrv.Listener = tlsLn
 		dotSrv.TLS = &tls.Config{
 			Certificates:           []tls.Certificate{cert},
@@ -225,10 +225,10 @@ func runDNSDST(t *testing.T, seed uint64, steps int) dnsSimResult {
 			c.tcpRetries++
 			c.nextID++
 			reqID := c.nextID
-			qWire, err := dnstest.MarshalMessage(dnstest.Message{
+			qWire, err := (dnstest.Message{
 				Header:    dnstest.Header{ID: reqID, Opcode: dnstest.OpcodeQuery, RecursionDesired: true},
 				Questions: []dnstest.Question{q},
-			})
+			}).MarshalBinary()
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -297,7 +297,7 @@ func runDNSDST(t *testing.T, seed uint64, steps int) dnsSimResult {
 			if c.rng.IntN(3) == 0 {
 				msg.Additionals = []dnstest.Record{{Name: ".", Type: dnstest.TypeOPT, Class: dnstest.Class(1232)}}
 			}
-			wire, err := dnstest.MarshalMessage(msg)
+			wire, err := msg.MarshalBinary()
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -423,10 +423,10 @@ func runDNSDST(t *testing.T, seed uint64, steps int) dnsSimResult {
 					q = dnstest.Question{Name: "www.example.com.", Type: dnstest.TypeA, Class: dnstest.ClassIN}
 				}
 				c.nextID++
-				w, _ := dnstest.MarshalMessage(dnstest.Message{
+				w, _ := (dnstest.Message{
 					Header:    dnstest.Header{ID: c.nextID, Opcode: dnstest.OpcodeQuery, RecursionDesired: true},
 					Questions: []dnstest.Question{q},
-				})
+				}).MarshalBinary()
 				if _, err := c.ep.WriteTo(w, udpAddr); err != nil {
 					t.Fatal(err)
 				}
@@ -521,7 +521,7 @@ func TestDSTDNSChaos(t *testing.T) {
 			udpConn := vnet.MustListenPacket("udp", "127.0.0.1:5300")
 			tcpLn := vnet.MustListen("tcp", "127.0.0.1:5300")
 
-			srv := dnstest.NewUnstartedServer()
+			srv := dnstest.NewUnstartedServer(t)
 			srv.PacketConn = udpConn
 			srv.Listener = tcpLn
 			srv.SetRecords("txt.example.com",
@@ -547,10 +547,10 @@ func TestDSTDNSChaos(t *testing.T) {
 
 					for iter := 1; iter <= 5; iter++ {
 						reqID := uint16(cid*100 + iter)
-						qWire, _ := dnstest.MarshalMessage(dnstest.Message{
+						qWire, _ := (dnstest.Message{
 							Header:    dnstest.Header{ID: reqID, Opcode: dnstest.OpcodeQuery, RecursionDesired: true},
 							Questions: []dnstest.Question{q},
-						})
+						}).MarshalBinary()
 						resolved := false
 						for attempt := range 8 {
 							if attempt == 4 {
@@ -625,7 +625,7 @@ func TestDSTDNSChaos(t *testing.T) {
 
 			dnsUDP := vnet.MustListenPacket("udp", "127.0.0.1:5300")
 			dnsTCP := vnet.MustListen("tcp", "127.0.0.1:5300")
-			dnsSrv := dnstest.NewUnstartedServer()
+			dnsSrv := dnstest.NewUnstartedServer(t)
 			dnsSrv.PacketConn = dnsUDP
 			dnsSrv.Listener = dnsTCP
 			dnsSrv.SetUDPSizeLimit(36)
@@ -670,14 +670,14 @@ func TestDSTDNSChaos(t *testing.T) {
 			}
 
 			primaryLn := vnet.MustListen("tcp", "127.0.0.1:8001")
-			primarySrv := restconftest.NewUnstartedServer()
+			primarySrv := restconftest.NewUnstartedServer(t)
 			primarySrv.Listener = primaryLn
 			primarySrv.SetToken("failover-tok")
 			primarySrv.SetResource("ietf-system:system", []byte(`{"role":"primary"}`))
 			primarySrv.Start()
 
 			backupLn := vnet.MustListen("tcp", "127.0.0.1:8002")
-			backupSrv := restconftest.NewUnstartedServer()
+			backupSrv := restconftest.NewUnstartedServer(t)
 			backupSrv.Listener = backupLn
 			backupSrv.SetToken("failover-tok")
 			backupSrv.SetResource("ietf-system:system", []byte(`{"role":"backup"}`))
@@ -733,7 +733,7 @@ func TestDSTDNSChaos(t *testing.T) {
 					primaryLn.Stats().Accepted, len(primarySrv.Requests()))
 			}
 
-			vnet.Isolate(primaryLn.Addr(), true)
+			vnet.Isolate(primaryLn.Addr())
 			failoverStart := time.Now()
 			gotFailover, err := fetchWithFailover()
 			if err != nil || gotFailover != `{"role":"backup"}` {

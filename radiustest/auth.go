@@ -66,8 +66,8 @@ func authenticateRequest(req Packet, secret, userName string, u user, hasUser bo
 		if a.Type != AttrVendorSpecific {
 			continue
 		}
-		vid, subs, ok := ParseVSA(a)
-		if !ok || vid != VendorMicrosoft {
+		vid, subs, err := ParseVSA(a)
+		if err != nil || vid != VendorMicrosoft {
 			continue
 		}
 		for _, sa := range subs {

@@ -61,12 +61,6 @@ type Server struct {
 	// extension. Zero means 10 MiB; negative values panic at [Server.Start].
 	MaxMessageSize int64
 
-	// RequireTLS rejects commands other than EHLO, HELO, NOOP, RSET, STARTTLS,
-	// and QUIT with 530 on plaintext sessions when [Server.Start] or
-	// [Server.StartTLS] is called (and may be toggled dynamically with
-	// [Server.SetRequireTLS]).
-	RequireTLS bool
-
 	t           testing.TB
 	transcripts *transcriptStore
 
@@ -86,12 +80,11 @@ type Server struct {
 	hostname    string
 	maxSize     int64
 
-	users         map[string]string
-	requireTLS    bool
-	requireTLSSet bool
-	onExchange    func(*Exchange)
-	connSeq       int
-	exchangeSeq   int
+	users       map[string]string
+	requireTLS  bool
+	onExchange  func(*Exchange)
+	connSeq     int
+	exchangeSeq int
 
 	msgs   []Message
 	seq    int
@@ -124,9 +117,8 @@ type Message struct {
 // inside a [testing/synctest] bubble.
 func NewServer(t testing.TB) *Server {
 	t.Helper()
-	s := newTestServer(t)
+	s := NewUnstartedServer(t)
 	s.Start()
-	t.Cleanup(s.closeTest)
 	return s
 }
 
@@ -136,10 +128,9 @@ func NewServer(t testing.TB) *Server {
 // [testing/synctest] bubble.
 func NewSTARTTLSServer(t testing.TB) *Server {
 	t.Helper()
-	s := newTestServer(t)
+	s := NewUnstartedServer(t)
 	s.TLS = &tls.Config{}
 	s.Start()
-	t.Cleanup(s.closeTest)
 	return s
 }
 
@@ -149,9 +140,8 @@ func NewSTARTTLSServer(t testing.TB) *Server {
 // [testing/synctest] bubble.
 func NewTLSServer(t testing.TB) *Server {
 	t.Helper()
-	s := newTestServer(t)
+	s := NewUnstartedServer(t)
 	s.StartTLS()
-	t.Cleanup(s.closeTest)
 	return s
 }
 
@@ -161,17 +151,9 @@ func NewTLSServer(t testing.TB) *Server {
 // t.Cleanup. Do not call inside a [testing/synctest] bubble.
 func NewMTLSServer(t testing.TB) *Server {
 	t.Helper()
-	s := newTestServer(t)
+	s := NewUnstartedServer(t)
 	s.TLS = &tls.Config{ClientAuth: tls.RequireAndVerifyClientCert}
 	s.StartTLS()
-	t.Cleanup(s.closeTest)
-	return s
-}
-
-func newTestServer(t testing.TB) *Server {
-	s := NewUnstartedServer()
-	s.t = t
-	s.transcripts = &transcriptStore{}
 	return s
 }
 
@@ -183,12 +165,22 @@ func (s *Server) closeTest() {
 }
 
 // NewUnstartedServer returns an unstarted [Server]. Configure [Server.Listener],
-// [Server.TLS], [Server.Hostname], [Server.MaxMessageSize], and
-// [Server.RequireTLS] before calling [Server.Start] or [Server.StartTLS].
-func NewUnstartedServer() *Server {
-	return &Server{
+// [Server.TLS], [Server.Hostname], and [Server.MaxMessageSize] before calling
+// [Server.Start] or [Server.StartTLS].
+//
+// Errors are reported on t, [Server.Close] is registered with t.Cleanup, and
+// session transcripts are logged if t fails. Pass nil outside a test: errors
+// then go to the [log] package and the caller must call Close.
+func NewUnstartedServer(t testing.TB) *Server {
+	s := &Server{
 		notify: make(chan struct{}),
 	}
+	if t != nil {
+		s.t = t
+		s.transcripts = &transcriptStore{}
+		t.Cleanup(s.closeTest)
+	}
+	return s
 }
 
 // Start begins serving plaintext SMTP, advertising STARTTLS when TLS is
@@ -224,9 +216,6 @@ func (s *Server) start(implicit bool) {
 	s.maxSize = s.MaxMessageSize
 	if s.maxSize == 0 {
 		s.maxSize = defaultMaxSize
-	}
-	if !s.requireTLSSet {
-		s.requireTLS = s.RequireTLS
 	}
 
 	if s.notify == nil {
@@ -395,7 +384,6 @@ func (s *Server) DeleteUser(username string) {
 func (s *Server) SetRequireTLS(require bool) {
 	s.mu.Lock()
 	s.requireTLS = require
-	s.requireTLSSet = true
 	s.mu.Unlock()
 }
 

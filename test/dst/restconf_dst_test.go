@@ -161,12 +161,12 @@ func runRestconfDST(t *testing.T, seed uint64, steps int) restconfSimResult {
 		})
 
 		httpLn := vnet.MustListen("tcp", "127.0.0.1:8080")
-		httpSrv := restconftest.NewUnstartedServer()
+		httpSrv := restconftest.NewUnstartedServer(t)
 		httpSrv.Listener = httpLn
 
 		httpsLn := vnet.MustListen("tcp", "127.0.0.1:8443")
 		tlsSrvRng := rand.New(rand.NewPCG(seed, 0x8040))
-		httpsSrv := restconftest.NewUnstartedServer()
+		httpsSrv := restconftest.NewUnstartedServer(t)
 		httpsSrv.Listener = httpsLn
 		// SessionTicketsDisabled avoids post-handshake NewSessionTicket draws from tlsSrvRng.
 		httpsSrv.TLS = &tls.Config{
@@ -181,15 +181,15 @@ func runRestconfDST(t *testing.T, seed uint64, steps int) restconfSimResult {
 		var currentGen atomic.Int64
 		currentGen.Store(1)
 
-		verifyGenRPC := func(body []byte) ([]byte, int, *restconftest.Error) {
+		verifyGenRPC := func(body []byte) ([]byte, error) {
 			g := int(currentGen.Load())
 			trimmed := bytes.TrimSpace(body)
 			if len(trimmed) > 0 && trimmed[0] == '<' {
 				out := fmt.Sprintf(`<output xmlns="urn:example"><gen_a>%d</gen_a><gen_b>%d</gen_b></output>`, g, g)
-				return []byte(out), http.StatusOK, nil
+				return []byte(out), nil
 			}
 			out := fmt.Sprintf(`{"ietf-restconf:output":{"gen_a":%d,"gen_b":%d}}`, g, g)
-			return []byte(out), http.StatusOK, nil
+			return []byte(out), nil
 		}
 
 		for _, s := range []*restconftest.Server{httpSrv, httpsSrv} {
@@ -654,7 +654,7 @@ func TestDSTRestconfChaos(t *testing.T) {
 			})
 			defer ln.Close()
 
-			srv := restconftest.NewUnstartedServer()
+			srv := restconftest.NewUnstartedServer(t)
 			srv.Listener = ln
 			srv.SetUser("ops", "cas-secret")
 			srv.Start()

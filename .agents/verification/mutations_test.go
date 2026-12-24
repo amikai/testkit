@@ -27,6 +27,7 @@ var wire = []mutation{
 	{"busy-reader", "pipe.go", []edit{{"writeClosedCh = nil\n\t\t\treadable = nil", "readable = nil"}}, "BlockedWaitOmitsPeerCloseAndReadable", "NoSynctestBusySpin"},
 	{"partition-leak", "pipe.go", []edit{{"!h.blocked && h.readClosed", "h.readClosed"}}, "PartitionGatesPeerObservations", "PartitionBlackholeIsolation"},
 	{"heal-reverse", "net.go", []edit{{"st.srvToCli.setBlocked(n.isBlockedLocked(st.srvAP, st.cliAP))", ""}}, "UnblockNotifiesReadAndWriteWake", "NoStrandedWaiterAfterHealOrClose"},
+	{"rejoin-wake", "net.go", []edit{{"delete(n.isolated, sel)\n\tn.syncActiveStreamsLocked()\n\tnotifyChan(&n.partWake)", "delete(n.isolated, sel)\n\tn.syncActiveStreamsLocked()"}}, "UnblockNotifiesReadAndWriteWake", "NoStrandedWaiterAfterHealOrClose"},
 	{"heal-wake", "pipe.go", []edit{{"h.deadBytes = 0\n\t\tnotifyChan(&h.readWake)", "h.deadBytes = 0"}}, "UnblockNotifiesReadAndWriteWake", "NoStrandedWaiterAfterHealOrClose"},
 	{"reset-buffer", "pipe.go", []edit{{"h.writeReset = true\n\th.buf = bytes.Buffer{}", "h.writeReset = true"}}, "HalfClosePreservesAndResetDiscards", "HalfCloseAndResetSemantics"},
 	{"port-leak", "net.go", []edit{{"delete(n.streams, srvConn)\n\tdelete(n.tcpClientPorts, localAP)", "delete(n.streams, srvConn)"}}, "StreamTeardownUnregistersFromNet", "StreamRegistryCleanOnTeardown"},

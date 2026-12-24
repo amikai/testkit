@@ -10,16 +10,16 @@ import (
 )
 
 func FuzzParseAndEncodeFrame(f *testing.F) {
-	w1, _ := EncodeFrame(Frame{
+	w1, _ := (Frame{
 		Header:   MBAPHeader{TransactionID: 1, UnitID: 1},
 		Function: FuncReadHoldingRegisters,
 		Data:     []byte{0x00, 0x00, 0x00, 0x0A},
-	})
-	w2, _ := EncodeFrame(Frame{
+	}).MarshalBinary()
+	w2, _ := (Frame{
 		Header:   MBAPHeader{TransactionID: 2, UnitID: 255},
 		Function: FuncWriteMultipleRegisters | ExceptionBit,
 		Data:     []byte{byte(ExceptionIllegalDataAddress)},
-	})
+	}).MarshalBinary()
 	f.Add(w1)
 	f.Add(w2)
 	f.Add([]byte{0, 1, 0, 0, 0, 2, 1, 0x03})
@@ -29,22 +29,22 @@ func FuzzParseAndEncodeFrame(f *testing.F) {
 		if err != nil {
 			return
 		}
-		reencoded, err := EncodeFrame(frame)
+		reencoded, err := frame.MarshalBinary()
 		if err != nil {
-			t.Fatalf("EncodeFrame failed on parsed frame %+v: %v", frame, err)
+			t.Fatalf("MarshalBinary failed on parsed frame %+v: %v", frame, err)
 		}
 		if !bytes.Equal(reencoded, raw) {
-			t.Fatalf("ParseFrame/EncodeFrame round-trip mismatch:\n got %#x\nwant %#x", reencoded, raw)
+			t.Fatalf("ParseFrame/MarshalBinary round-trip mismatch:\n got %#x\nwant %#x", reencoded, raw)
 		}
 	})
 }
 
 func FuzzServerCoreStep(f *testing.F) {
-	r1, _ := EncodeFrame(Frame{Header: MBAPHeader{TransactionID: 1, UnitID: 1}, Function: FuncReadCoils, Data: []byte{0, 0, 0, 16}})
-	r2, _ := EncodeFrame(Frame{Header: MBAPHeader{TransactionID: 2, UnitID: 1}, Function: FuncWriteMultipleRegisters, Data: []byte{0, 4, 0, 2, 4, 0x12, 0x34, 0x56, 0x78}})
-	r3, _ := EncodeFrame(Frame{Header: MBAPHeader{TransactionID: 3, UnitID: 1}, Function: FuncMaskWriteRegister, Data: []byte{0, 4, 0xFF, 0x00, 0x00, 0xAA}})
-	r4, _ := EncodeFrame(Frame{Header: MBAPHeader{TransactionID: 4, UnitID: 1}, Function: FuncReadWriteMultipleRegisters, Data: []byte{0, 4, 0, 2, 0, 4, 0, 1, 2, 0x99, 0x88}})
-	r5, _ := EncodeFrame(Frame{Header: MBAPHeader{TransactionID: 5, UnitID: 1}, Function: FuncEncapsulatedInterface, Data: []byte{MEIReadDeviceID, ReadDevIDBasic, 0x00}})
+	r1, _ := (Frame{Header: MBAPHeader{TransactionID: 1, UnitID: 1}, Function: FuncReadCoils, Data: []byte{0, 0, 0, 16}}).MarshalBinary()
+	r2, _ := (Frame{Header: MBAPHeader{TransactionID: 2, UnitID: 1}, Function: FuncWriteMultipleRegisters, Data: []byte{0, 4, 0, 2, 4, 0x12, 0x34, 0x56, 0x78}}).MarshalBinary()
+	r3, _ := (Frame{Header: MBAPHeader{TransactionID: 3, UnitID: 1}, Function: FuncMaskWriteRegister, Data: []byte{0, 4, 0xFF, 0x00, 0x00, 0xAA}}).MarshalBinary()
+	r4, _ := (Frame{Header: MBAPHeader{TransactionID: 4, UnitID: 1}, Function: FuncReadWriteMultipleRegisters, Data: []byte{0, 4, 0, 2, 0, 4, 0, 1, 2, 0x99, 0x88}}).MarshalBinary()
+	r5, _ := (Frame{Header: MBAPHeader{TransactionID: 5, UnitID: 1}, Function: FuncEncapsulatedInterface, Data: []byte{MEIReadDeviceID, ReadDevIDBasic, 0x00}}).MarshalBinary()
 	f.Add(r1, false)
 	f.Add(r2, false)
 	f.Add(r3, true)
@@ -61,7 +61,7 @@ func FuzzServerCoreStep(f *testing.F) {
 		core.defaultData.setHoldingRegisters(4, []uint16{0x1111, 0x2222})
 
 		res := core.step(now, peer, nil, raw)
-		if res.discardReason != "" {
+		if res.discardErr != nil {
 			if res.send || len(core.requests) != 0 {
 				t.Fatalf("discarded frame still sent or recorded: %+v", res)
 			}
@@ -100,11 +100,11 @@ func (cr *chunkedReader) Read(p []byte) (int, error) {
 }
 
 func FuzzReadFrameSegmented(f *testing.F) {
-	w1, _ := EncodeFrame(Frame{
+	w1, _ := (Frame{
 		Header:   MBAPHeader{TransactionID: 9, UnitID: 3},
 		Function: FuncReadHoldingRegisters,
 		Data:     []byte{0, 10, 0, 5},
-	})
+	}).MarshalBinary()
 	f.Add(append(bytes.Clone(w1), w1...), uint8(1))
 	f.Add(w1[:5], uint8(2))
 

@@ -95,12 +95,12 @@ func TestAgentCoreAmplificationAndBombGuards(t *testing.T) {
 	}
 
 	// 1. GetBulk amplification bomb: MaxRepetitions = math.MaxInt32.
-	bulkWire, err := MarshalPacket(Packet{
+	bulkWire, err := (Packet{
 		Version: Version2c, Community: "public", PDUType: PDUGetBulkRequest, RequestID: 900,
 		NonRepeaters:   0,
 		MaxRepetitions: math.MaxInt32,
 		VarBinds:       []VarBind{{OID: OID{1, 3, 6, 1, 4, 1, 9999}, Value: Null()}},
-	})
+	}).MarshalBinary()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -124,7 +124,7 @@ func TestAgentCoreAmplificationAndBombGuards(t *testing.T) {
 		nested = append(hdr, nested...)
 	}
 	bombRes := core.step(t0, peer, nested)
-	if bombRes.send || bombRes.discardReason == "" {
+	if bombRes.send || bombRes.discardErr == nil {
 		t.Fatalf("deeply nested BER bomb was not rejected: %+v", bombRes)
 	}
 }
@@ -286,10 +286,10 @@ func TestAgentCoreBlackBoxHookPrecedenceAndCopyIsolation(t *testing.T) {
 	oidRW := MustParseOID("1.3.6.1.4.1.9999.1.0")
 	oidRO := MustParseOID("1.3.6.1.4.1.9999.2.0")
 
-	setWire, err := MarshalPacket(Packet{
+	setWire, err := (Packet{
 		Version: Version2c, Community: "private", PDUType: PDUSetRequest, RequestID: 700,
 		VarBinds: []VarBind{{OID: oidRW, Value: Integer(55)}},
-	})
+	}).MarshalBinary()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -328,10 +328,10 @@ func TestAgentCoreBlackBoxHookPrecedenceAndCopyIsolation(t *testing.T) {
 	}
 
 	// 3. SetError(ErrNoError, 0) on invalid read-only SET must never mutate read-only OID.
-	roSetWire, _ := MarshalPacket(Packet{
+	roSetWire, _ := (Packet{
 		Version: Version2c, Community: "private", PDUType: PDUSetRequest, RequestID: 701,
 		VarBinds: []VarBind{{OID: oidRO, Value: Integer(99)}},
-	})
+	}).MarshalBinary()
 	core3 := newAgentCore(newUSMProcessorWithSeed(3))
 	core3.startTime = t0
 	core3.mib.set(oidRO, Integer(7), true)
@@ -357,26 +357,26 @@ func TestAgentCoreBlackBoxHookPrecedenceAndCopyIsolation(t *testing.T) {
 		c.writeCommunity = "wr-" + comm
 		c.mib.set(oidRW, Integer(10), false)
 
-		getW, _ := MarshalPacket(Packet{
+		getW, _ := (Packet{
 			Version: Version2c, Community: comm, PDUType: PDUGetRequest, RequestID: 1,
 			VarBinds: []VarBind{{OID: oidRW, Value: Null()}},
-		})
+		}).MarshalBinary()
 		if r := c.step(t0, peer, getW); !r.send {
 			t.Fatalf("GET with readCommunity %q was dropped", comm)
 		}
 		// Write community is also accepted for reads.
-		getWithWrite, _ := MarshalPacket(Packet{
+		getWithWrite, _ := (Packet{
 			Version: Version2c, Community: "wr-" + comm, PDUType: PDUGetRequest, RequestID: 2,
 			VarBinds: []VarBind{{OID: oidRW, Value: Null()}},
-		})
+		}).MarshalBinary()
 		if r := c.step(t0, peer, getWithWrite); !r.send {
 			t.Fatalf("GET with writeCommunity %q was dropped", "wr-"+comm)
 		}
 		// Read community must NOT be accepted for SET.
-		setWithRead, _ := MarshalPacket(Packet{
+		setWithRead, _ := (Packet{
 			Version: Version2c, Community: comm, PDUType: PDUSetRequest, RequestID: 3,
 			VarBinds: []VarBind{{OID: oidRW, Value: Integer(99)}},
-		})
+		}).MarshalBinary()
 		if r := c.step(t0, peer, setWithRead); r.send {
 			t.Fatalf("SET with readCommunity %q should be dropped", comm)
 		}

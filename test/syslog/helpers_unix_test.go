@@ -33,10 +33,9 @@ func newUnixDatagramServer(t *testing.T) (*syslogtest.Server, string) {
 	sock := filepath.Join(shortSocketDir(t), "dgram.sock")
 	pc, err := net.ListenPacket("unixgram", sock)
 	require.NoError(t, err)
-	srv := syslogtest.NewUnstartedServer()
+	srv := syslogtest.NewUnstartedServer(t)
 	srv.PacketConn = pc
 	srv.Start()
-	t.Cleanup(srv.Close)
 	return srv, sock
 }
 
@@ -45,9 +44,8 @@ func newUnixStreamServer(t *testing.T) (*syslogtest.Server, string) {
 	sock := filepath.Join(shortSocketDir(t), "stream.sock")
 	ln, err := net.Listen("unix", sock)
 	require.NoError(t, err)
-	srv := syslogtest.NewUnstartedServer()
+	srv := syslogtest.NewUnstartedServer(t)
 	srv.Listener = ln
 	srv.Start()
-	t.Cleanup(srv.Close)
 	return srv, sock
 }

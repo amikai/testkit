@@ -34,7 +34,7 @@ func TestSimonVetterModbusInterop(t *testing.T) {
 	t.Run("segmented_tcp_encodings_and_stale_txid_discard", func(t *testing.T) {
 		t.Parallel()
 
-		srv := modbustest.NewUnstartedServer()
+		srv := modbustest.NewUnstartedServer(t)
 		srv.Listener = listenLoopbackSegmented(t, 2)
 		srv.SetCoils(0, true, false, true, true, false, true, false, false, true, true)
 		srv.SetDiscreteInputs(10, false, true, false, true)
@@ -42,7 +42,6 @@ func TestSimonVetterModbusInterop(t *testing.T) {
 		srv.Unit(2).SetHoldingRegisters(0, 0x7788)
 		srv.SetAllowedUnits(1, 2)
 		srv.Start()
-		t.Cleanup(srv.Close)
 
 		cli, err := svmodbus.NewClient(&svmodbus.ClientConfiguration{
 			URL:     "tcp://" + srv.Addr,
@@ -146,12 +145,12 @@ func TestSimonVetterModbusInterop(t *testing.T) {
 		}
 		srv.SetHoldingRegisters(300, 0xBEEF)
 		srv.SetOnRequest(func(ex *modbustest.Exchange) {
-			stale, _ := modbustest.EncodeFrame(modbustest.Frame{
+			stale, _ := (modbustest.Frame{
 				Header:   modbustest.MBAPHeader{TransactionID: ex.Request.Header.TransactionID + 900, UnitID: 1},
 				Function: modbustest.FuncReadHoldingRegisters,
 				Data:     []byte{2, 0xDE, 0xAD},
-			})
-			realWire, _ := modbustest.EncodeFrame(ex.Response)
+			}).MarshalBinary()
+			realWire, _ := ex.Response.MarshalBinary()
 			ex.SendRaw(append(stale, realWire...))
 		})
 		if reg, err := cli.ReadRegister(300, svmodbus.HOLDING_REGISTER); err != nil || reg != 0xBEEF {

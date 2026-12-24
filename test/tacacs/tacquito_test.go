@@ -26,12 +26,11 @@ func TestTacquitoClientInterop(t *testing.T) {
 			Delay:      time.Millisecond,
 		})
 
-		srv := tacacstest.NewUnstartedServer()
+		srv := tacacstest.NewUnstartedServer(t)
 		srv.Listener = segLn
 		srv.Secret = secret
 		srv.SetUser("alice", "s3cr3t", "service=shell", "cmd=show", "priv-lvl=15")
 		srv.Start()
-		t.Cleanup(srv.Close)
 
 		newCli := func(t *testing.T) *tacquito.Client {
 			t.Helper()

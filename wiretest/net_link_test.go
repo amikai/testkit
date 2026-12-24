@@ -325,7 +325,7 @@ func TestNetHoldReleaseMicroburstAndStall(t *testing.T) {
 		if vnet.HeldPackets() != 2 {
 			t.Fatalf("HeldPackets() with DupRate=1 = %d, want 2", vnet.HeldPackets())
 		}
-		vnet.Isolate(srv.LocalAddr(), true)
+		vnet.Isolate(srv.LocalAddr())
 		_, _ = cli.WriteTo([]byte("sent-while-isolated"), srv.LocalAddr())
 		if vnet.HeldPackets() != 2 {
 			t.Fatalf("isolated send should drop, HeldPackets() = %d", vnet.HeldPackets())
@@ -340,7 +340,7 @@ func TestNetHoldReleaseMicroburstAndStall(t *testing.T) {
 			t.Fatalf("PacketStats after isolated ReleaseAll = %+v, want Held=5 Released=3 Partitioned=3", pst)
 		}
 		vnet.ClearLinkPacketConfig(cli.LocalAddr(), srv.LocalAddr())
-		vnet.Isolate(srv.LocalAddr(), false)
+		vnet.Rejoin(srv.LocalAddr())
 
 		// 3. Delayed packets released via ReleaseAll start/preempt the scheduler at release time.
 		vnet.SetLinkPacketConfig(cli.LocalAddr(), srv.LocalAddr(), wiretest.PacketConfig{
@@ -516,9 +516,9 @@ func TestNetPartialHealAndValidationPanics(t *testing.T) {
 
 		primaryHost := &net.IPAddr{IP: net.ParseIP("10.0.1.1")}
 		secondaryHost := &net.IPAddr{IP: net.ParseIP("10.0.1.2")}
-		vnet.Isolate(primaryHost, true)
+		vnet.Isolate(primaryHost)
 		vnet.SetPartition(cli.LocalAddr(), secondaryUDP.LocalAddr(), true)
-		vnet.Isolate(secondaryTCP.Addr(), true)
+		vnet.Isolate(secondaryTCP.Addr())
 		vnet.Hold(secondaryUDP.LocalAddr(), cli.LocalAddr())
 		_, _ = secondaryUDP.WriteTo([]byte("queued-from-secondary"), cli.LocalAddr())
 
@@ -859,6 +859,38 @@ func TestNetReleaseRemovesOnlyCoveredHolds(t *testing.T) {
 		check(n.ReleaseAll(), 0, 0, "b3")
 		if stats := n.PacketStats(); stats.Held != 5 || stats.Released != 5 || stats.Delivered != 7 {
 			t.Fatalf("unexpected packet accounting: %+v", stats)
+		}
+	})
+}
+
+func TestNetRejoinKeepsPartitions(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		vnet := wiretest.NewNet(1)
+		defer vnet.Close()
+		a := vnet.MustListenPacket("udp", "10.0.0.1:1000")
+		b := vnet.MustListenPacket("udp", "10.0.0.2:2000")
+
+		delivered := func(from, to *wiretest.PacketEndpoint) bool {
+			t.Helper()
+			if _, err := from.WriteTo([]byte("x"), to.LocalAddr()); err != nil {
+				t.Fatal(err)
+			}
+			_, _, ok := to.TryReadFrom(make([]byte, 1))
+			return ok
+		}
+
+		vnet.SetPartition(a.LocalAddr(), b.LocalAddr(), true)
+		vnet.Isolate(b.LocalAddr())
+		if delivered(b, a) {
+			t.Error("isolated endpoint sent a datagram")
+		}
+		vnet.Rejoin(b.LocalAddr())
+		if !delivered(b, a) {
+			t.Error("rejoined endpoint cannot send")
+		}
+		if delivered(a, b) {
+			t.Error("Rejoin cleared a SetPartition rule")
 		}
 	})
 }

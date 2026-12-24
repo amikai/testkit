@@ -297,17 +297,18 @@ func TestRestconfCoreStatefulNMDARandomWalk(t *testing.T) {
 			DatastoreOperational: shadow.snapshotDatastore(DatastoreOperational),
 		}
 
-		core.setOperation("example:echo-json", func(body []byte) ([]byte, int, *Error) {
-			return []byte(`{"example:output":{"ok":true}}`), 200, nil
+		core.setOperation("example:echo-json", func(body []byte) ([]byte, error) {
+			return []byte(`{"example:output":{"ok":true}}`), nil
 		})
-		core.setOperation("example:echo-xml", func(body []byte) ([]byte, int, *Error) {
-			return []byte(`<output xmlns="urn:example"><ok>true</ok></output>`), 200, nil
+		core.setOperation("example:echo-xml", func(body []byte) ([]byte, error) {
+			return []byte(`<output xmlns="urn:example"><ok>true</ok></output>`), nil
 		})
-		core.setOperation("example:noop", func(body []byte) ([]byte, int, *Error) {
-			return nil, 0, nil
+		core.setOperation("example:noop", func(body []byte) ([]byte, error) {
+			return nil, nil
 		})
-		core.setOperation("example:fail", func(body []byte) ([]byte, int, *Error) {
-			return nil, 409, &Error{
+		core.setOperation("example:fail", func(body []byte) ([]byte, error) {
+			return nil, &Error{
+				Status:       409,
 				ErrorType:    "application",
 				ErrorTag:     "resource-denied",
 				ErrorMessage: "operation locked",
@@ -1160,9 +1161,9 @@ func TestRestconfCoreDefensiveCloneAndAcceptSpecificity(t *testing.T) {
 		}
 
 		opOutBuf := []byte(`{"out":"clean"}`)
-		core.setOperation("example:clone-check", func(opBody []byte) ([]byte, int, *Error) {
+		core.setOperation("example:clone-check", func(opBody []byte) ([]byte, error) {
 			opBody[2] = 'K'
-			return opOutBuf, 200, nil
+			return opOutBuf, nil
 		})
 		core.onRequest = func(ex *Exchange) {
 			opOutBuf[2] = 'M'

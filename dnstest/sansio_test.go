@@ -110,15 +110,15 @@ func TestDNSWireCodecAndCompression(t *testing.T) {
 				RecordNS("example.com", "ns1.example.com", 300),
 				RecordTXT("example.com", 60, "v=spf1 -all", "k=v"),
 				RecordMX("example.com", "mail.example.com", 10, 60),
-				RecordSRV("_https._tcp.example.com", "web.example.com", 10, 20, 443, 60),
-				RecordSOA("example.com", "ns1.example.com", "hostmaster.example.com", 1, 3600, 600, 86400, 60, 60),
+				RecordSRV("_https._tcp.example.com", SRV{Target: "web.example.com", Priority: 10, Weight: 20, Port: 443}, 60),
+				RecordSOA("example.com", SOA{MName: "ns1.example.com", RName: "hostmaster.example.com", Serial: 1, Refresh: 3600, Retry: 600, Expire: 86400, Minimum: 60}, 60),
 			},
 			Additionals: []Record{makeOPTRecord(1232)},
 		}
 
-		wire, err := MarshalMessage(msg)
+		wire, err := msg.MarshalBinary()
 		if err != nil {
-			t.Fatalf("MarshalMessage: %v", err)
+			t.Fatalf("MarshalBinary: %v", err)
 		}
 		got, err := ParseMessage(wire)
 		if err != nil {
@@ -174,9 +174,9 @@ func TestServerCoreSansIO(t *testing.T) {
 		if edns {
 			m.Additionals = []Record{makeOPTRecord(1232)}
 		}
-		w, err := MarshalMessage(m)
+		w, err := m.MarshalBinary()
 		if err != nil {
-			t.Fatalf("MarshalMessage: %v", err)
+			t.Fatalf("MarshalBinary: %v", err)
 		}
 		return w
 	}
@@ -260,9 +260,9 @@ func TestServerCoreSansIO(t *testing.T) {
 		}
 
 		// SendRaw with a valid DNS message updates recorded RCode and Truncated.
-		refusedWire, err := MarshalMessage(Message{
+		refusedWire, err := (Message{
 			Header: Header{ID: 0x4242, Response: true, Truncated: true, RCode: RCodeRefused},
-		})
+		}).MarshalBinary()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -287,10 +287,10 @@ func TestDNSCoreStepAllocBounds(t *testing.T) {
 	core := newServerCore()
 	core.addRecord(RecordA("app.example.com", "192.0.2.42", 60))
 
-	qWire, err := MarshalMessage(Message{
+	qWire, err := (Message{
 		Header:    Header{ID: 1, Opcode: OpcodeQuery, RecursionDesired: true},
 		Questions: []Question{{Name: "app.example.com.", Type: TypeA, Class: ClassIN}},
-	})
+	}).MarshalBinary()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -312,10 +312,10 @@ func BenchmarkDNSCoreStepA(b *testing.B) {
 	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 	core := newServerCore()
 	core.addRecord(RecordA("app.example.com", "192.0.2.42", 60))
-	qWire, _ := MarshalMessage(Message{
+	qWire, _ := (Message{
 		Header:    Header{ID: 1, Opcode: OpcodeQuery, RecursionDesired: true},
 		Questions: []Question{{Name: "app.example.com.", Type: TypeA, Class: ClassIN}},
-	})
+	}).MarshalBinary()
 	req := coreQuery{Wire: qWire, Network: "udp"}
 
 	b.ReportAllocs()

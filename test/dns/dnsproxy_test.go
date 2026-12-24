@@ -72,13 +72,12 @@ func TestAdguardDNSProxyUpstreamInterop(t *testing.T) {
 			Delay:      time.Millisecond,
 		})
 
-		srv := dnstest.NewUnstartedServer()
+		srv := dnstest.NewUnstartedServer(t)
 		srv.Listener = segLn
 		srv.TLS = &tls.Config{}
 		srv.AddRecord(dnstest.RecordA("dot.example.com", "192.0.2.77", 60))
 		srv.AddRecord(dnstest.RecordAAAA("dot.example.com", "2001:db8::77", 60))
 		srv.Start()
-		t.Cleanup(srv.Close)
 
 		u, err := upstream.AddressToUpstream("tls://"+srv.Addr, &upstream.Options{
 			RootCAs: srv.CertPool(),

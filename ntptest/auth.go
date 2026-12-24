@@ -206,51 +206,59 @@ func VerifyMAC(pkt []byte, keyID uint32, algo AuthAlgorithm, key []byte) bool {
 	}
 	ver := (pkt[0] >> 3) & 0x07
 	table := map[uint32]symKey{keyID: {algo: algo, secret: key}}
-	gotID, authed, _, discard := verifyIncomingMAC(pkt, ver, table, true)
-	return discard == "" && authed && gotID == keyID
+	mac, err := verifyIncomingMAC(pkt, ver, table, true)
+	return err == nil && mac.authenticated && mac.keyID == keyID
 }
 
 func isValidMACLen(rem int) bool {
 	return rem == 20 || rem == 24 || rem == 36 || rem == 68
 }
 
-func verifyMACAt(raw []byte, off int, ver uint8, keys map[uint32]symKey) (keyID uint32, authed bool, digestLen int, discard string) {
+// macInfo describes a verified symmetric MAC. The zero value means the packet
+// carried no MAC that needed checking.
+type macInfo struct {
+	keyID         uint32
+	authenticated bool
+	digestLen     int
+}
+
+func verifyMACAt(raw []byte, off int, ver uint8, keys map[uint32]symKey) (macInfo, error) {
 	rem := len(raw) - off
 	candID := binary.BigEndian.Uint32(raw[off : off+4])
 	k, ok := keys[candID]
 	if !ok {
-		return 0, false, 0, fmt.Sprintf("unknown symmetric key ID %d", candID)
+		return macInfo{}, fmt.Errorf("unknown symmetric key ID %d", candID)
 	}
 	dLen := rem - 4
 	wantWire := wireDigestLen(ver, k.algo)
 	wantFull := fullDigestLen(k.algo)
 	if dLen != wantWire && dLen != wantFull {
-		return 0, false, 0, fmt.Sprintf("symmetric MAC digest length %d does not match %s", dLen, k.algo)
+		return macInfo{}, fmt.Errorf("symmetric MAC digest length %d does not match %s", dLen, k.algo)
 	}
 	full, err := ComputeMAC(k.algo, k.secret, raw[:off])
 	if err != nil || subtle.ConstantTimeCompare(raw[off+4:], full[:dLen]) != 1 {
-		return 0, false, 0, fmt.Sprintf("invalid symmetric MAC for key %d", candID)
+		return macInfo{}, fmt.Errorf("invalid symmetric MAC for key %d", candID)
 	}
-	return candID, true, dLen, ""
+	return macInfo{keyID: candID, authenticated: true, digestLen: dLen}, nil
 }
 
 // verifyIncomingMAC inspects trailing bytes after the 48-byte NTP header when
 // symmetric keys are configured or requireAuth is true.
-func verifyIncomingMAC(raw []byte, ver uint8, keys map[uint32]symKey, requireAuth bool) (keyID uint32, authed bool, digestLen int, discard string) {
+func verifyIncomingMAC(raw []byte, ver uint8, keys map[uint32]symKey, requireAuth bool) (macInfo, error) {
 	if len(keys) == 0 && !requireAuth {
-		return 0, false, 0, ""
+		return macInfo{}, nil
 	}
 	if len(raw) == HeaderSize {
 		if requireAuth {
-			return 0, false, 0, "missing required symmetric MAC"
+			return macInfo{}, errors.New("missing required symmetric MAC")
 		}
-		return 0, false, 0, ""
+		return macInfo{}, nil
 	}
 
 	if ver != 4 {
 		rem := len(raw) - HeaderSize
 		if !isValidMACLen(rem) {
-			return 0, false, 0, fmt.Sprintf("malformed symmetric MAC length %d", rem)
+			return macInfo{}, fmt.Errorf("malformed symmetric MAC length %d", rem)
 		}
 		return verifyMACAt(raw, HeaderSize, ver, keys)
 	}
@@ -262,7 +270,7 @@ func verifyIncomingMAC(raw []byte, ver uint8, keys map[uint32]symKey, requireAut
 	off := HeaderSize
 	for len(raw)-off > 24 {
 		rem := len(raw) - off
-		var macDiscard string
+		var macErr error
 		matchedKeyLen := false
 		if rem == 36 || rem == 68 {
 			candID := binary.BigEndian.Uint32(raw[off : off+4])
@@ -272,20 +280,20 @@ func verifyIncomingMAC(raw []byte, ver uint8, keys map[uint32]symKey, requireAut
 					matchedKeyLen = true
 				}
 			}
-			id, ok, dLen, errMsg := verifyMACAt(raw, off, ver, keys)
-			if ok {
-				return id, true, dLen, ""
+			mac, err := verifyMACAt(raw, off, ver, keys)
+			if err == nil {
+				return mac, nil
 			}
-			macDiscard = errMsg
+			macErr = err
 		}
 
 		efLen := int(binary.BigEndian.Uint16(raw[off+2 : off+4]))
 		if efLen < 16 || efLen%4 != 0 || off+efLen > len(raw) ||
 			(off+efLen == len(raw) && (efLen < 28 || matchedKeyLen)) {
-			if macDiscard != "" {
-				return 0, false, 0, macDiscard
+			if macErr != nil {
+				return macInfo{}, macErr
 			}
-			return 0, false, 0, fmt.Sprintf("malformed NTPv4 extension field or MAC (trailing=%d)", len(raw)-HeaderSize)
+			return macInfo{}, fmt.Errorf("malformed NTPv4 extension field or MAC (trailing=%d)", len(raw)-HeaderSize)
 		}
 		off += efLen
 	}
@@ -293,12 +301,12 @@ func verifyIncomingMAC(raw []byte, ver uint8, keys map[uint32]symKey, requireAut
 	rem := len(raw) - off
 	if rem == 0 {
 		if requireAuth {
-			return 0, false, 0, "missing required symmetric MAC"
+			return macInfo{}, errors.New("missing required symmetric MAC")
 		}
-		return 0, false, 0, ""
+		return macInfo{}, nil
 	}
 	if rem != 20 && rem != 24 {
-		return 0, false, 0, fmt.Sprintf("malformed symmetric MAC length %d", rem)
+		return macInfo{}, fmt.Errorf("malformed symmetric MAC length %d", rem)
 	}
 	return verifyMACAt(raw, off, ver, keys)
 }

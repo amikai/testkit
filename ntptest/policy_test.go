@@ -11,16 +11,16 @@ import (
 	"github.com/amikai/testkit/wiretest"
 )
 
-func TestServerRequireAuthStartupField(t *testing.T) {
+func TestServerRequireAuthBeforeStart(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		srvConn, cliConn := wiretest.NewPacketPair(12301, 12302)
 		defer cliConn.Close()
 
 		key := []byte("0123456789abcdef")
-		srv := ntptest.NewUnstartedServer()
+		srv := ntptest.NewUnstartedServer(t)
 		srv.Conn = srvConn
-		srv.RequireAuth = true
+		srv.SetRequireAuth(true)
 		srv.SetKey(1, ntptest.AuthAES128, key)
 		srv.Start()
 		defer srv.Close()
@@ -51,13 +51,13 @@ func TestServerRequireAuthStartupField(t *testing.T) {
 			t.Fatalf("signed reply = (n=%d, err=%v)", n, err)
 		}
 
-		// Pre-Start SetRequireAuth(false) must override RequireAuth = true.
+		// The last SetRequireAuth call before Start wins.
 		srvConn2, cliConn2 := wiretest.NewPacketPair(12303, 12304)
 		defer cliConn2.Close()
 
-		srv2 := ntptest.NewUnstartedServer()
+		srv2 := ntptest.NewUnstartedServer(t)
 		srv2.Conn = srvConn2
-		srv2.RequireAuth = true
+		srv2.SetRequireAuth(true)
 		srv2.SetRequireAuth(false)
 		srv2.Start()
 		defer srv2.Close()

@@ -45,7 +45,7 @@ func TestFormalNTPProtocolMatrix(t *testing.T) {
 				t.Fatalf("ver=%d mode=%d: seq=%d reqCount=%d", ver, mode, res.seq, core.reqCount)
 			}
 			if wantValid {
-				if res.discardReason != "" || !res.send || res.encodeErr != nil {
+				if res.discardErr != nil || !res.send || res.encodeErr != nil {
 					t.Fatalf("ver=%d mode=%d: expected valid reply, got %+v", ver, mode, res)
 				}
 				resp, err := ParsePacket(res.wire)
@@ -53,7 +53,7 @@ func TestFormalNTPProtocolMatrix(t *testing.T) {
 					t.Fatalf("ver=%d mode=%d: bad reply (%+v, %v)", ver, mode, resp, err)
 				}
 			} else {
-				if res.discardReason == "" || res.send {
+				if res.discardErr == nil || res.send {
 					t.Fatalf("ver=%d mode=%d: expected discard, got %+v", ver, mode, res)
 				}
 				discarded++
@@ -101,7 +101,7 @@ func TestFormalNTPProtocolMatrix(t *testing.T) {
 				}
 
 				res := core.step(t1, peer, reqWire)
-				if res.encodeErr != nil || res.discardReason != "" {
+				if res.encodeErr != nil || res.discardErr != nil {
 					t.Fatalf("off=%v d=%v hk=%d: unexpected err/discard %+v", off, d, hk, res)
 				}
 

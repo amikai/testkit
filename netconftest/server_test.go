@@ -72,7 +72,7 @@ func TestBase10UsesEndOfMessageFraming(t *testing.T) {
 }
 
 func TestBase11OnlyServerRejectsBase10Client(t *testing.T) {
-	srv := netconftest.NewUnstartedServer()
+	srv := netconftest.NewUnstartedServer(t)
 	srv.Capabilities = []string{netconftest.CapBase11}
 	srv.Start()
 	defer srv.Close()
@@ -271,7 +271,7 @@ func TestEditConfigChecksTargetOnly(t *testing.T) {
 }
 
 func TestCapabilitiesGateDatastoresAndOperations(t *testing.T) {
-	srv := netconftest.NewUnstartedServer()
+	srv := netconftest.NewUnstartedServer(t)
 	srv.Capabilities = []string{netconftest.CapBase11}
 	srv.Start()
 	defer srv.Close()
@@ -287,7 +287,7 @@ func TestCapabilitiesGateDatastoresAndOperations(t *testing.T) {
 }
 
 func TestStartPanicsWithoutBaseCapability(t *testing.T) {
-	srv := netconftest.NewUnstartedServer()
+	srv := netconftest.NewUnstartedServer(t)
 	srv.Capabilities = []string{netconftest.CapCandidate}
 	defer func() {
 		if recover() == nil {
@@ -792,10 +792,9 @@ func TestProtocolErrorDetails(t *testing.T) {
 		c.rpc(`<get/>`).data(t)
 	})
 	t.Run("support_before_unknown", func(t *testing.T) {
-		srv := netconftest.NewUnstartedServer()
+		srv := netconftest.NewUnstartedServer(t)
 		srv.Capabilities = []string{netconftest.CapBase11}
 		srv.Start()
-		t.Cleanup(srv.Close)
 		c := open(t, srv)
 		c.rpc(`<commit><bogus/></commit>`).err(t, "operation-not-supported")
 	})
@@ -873,10 +872,9 @@ func badElementQName(t *testing.T, raw string) xml.Name {
 
 func TestConfirmedCommitCapabilities(t *testing.T) {
 	t.Run("without_confirmed_commit_capability", func(t *testing.T) {
-		srv := netconftest.NewUnstartedServer()
+		srv := netconftest.NewUnstartedServer(t)
 		srv.Capabilities = []string{netconftest.CapBase11, netconftest.CapCandidate}
 		srv.Start()
-		t.Cleanup(srv.Close)
 
 		srv.SetConfig(netconftest.Running, runningCfg)
 		srv.SetConfig(netconftest.Candidate, otherCfg)
@@ -898,14 +896,13 @@ func TestConfirmedCommitCapabilities(t *testing.T) {
 	})
 
 	t.Run("confirmed_commit_1_0_only", func(t *testing.T) {
-		srv := netconftest.NewUnstartedServer()
+		srv := netconftest.NewUnstartedServer(t)
 		srv.Capabilities = []string{
 			netconftest.CapBase11,
 			netconftest.CapCandidate,
 			netconftest.CapConfirmedCommit10,
 		}
 		srv.Start()
-		t.Cleanup(srv.Close)
 
 		srv.SetConfig(netconftest.Running, runningCfg)
 		srv.SetConfig(netconftest.Candidate, otherCfg)
@@ -929,10 +926,9 @@ func TestConfirmedCommitCapabilities(t *testing.T) {
 	})
 
 	t.Run("without_candidate_capability", func(t *testing.T) {
-		srv := netconftest.NewUnstartedServer()
+		srv := netconftest.NewUnstartedServer(t)
 		srv.Capabilities = []string{netconftest.CapBase11, netconftest.CapConfirmedCommit}
 		srv.Start()
-		t.Cleanup(srv.Close)
 
 		c := open(t, srv)
 		c.rpc(`<commit><confirmed/></commit>`).err(t, "operation-not-supported")

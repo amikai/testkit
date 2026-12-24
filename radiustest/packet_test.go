@@ -121,9 +121,9 @@ func TestVSAEncodeDecode(t *testing.T) {
 		VendorAttribute{Type: 11, Value: []byte("0123456789abcdef")},
 		VendorAttribute{Type: 26, Value: []byte("success")},
 	)
-	vid, subs, ok := ParseVSA(vsa)
-	if !ok || vid != VendorMicrosoft || len(subs) != 2 {
-		t.Fatalf("ParseVSA = (%d, %+v, %v)", vid, subs, ok)
+	vid, subs, err := ParseVSA(vsa)
+	if err != nil || vid != VendorMicrosoft || len(subs) != 2 {
+		t.Fatalf("ParseVSA = (%d, %+v, %v)", vid, subs, err)
 	}
 	if subs[0].Type != 11 || string(subs[0].Value) != "0123456789abcdef" {
 		t.Fatalf("sub[0] = %+v", subs[0])
@@ -147,15 +147,15 @@ func TestVSAEncodeDecode(t *testing.T) {
 	if len(maxVSA.Value) != maxAttrValueLen {
 		t.Fatalf("maxVSA len = %d, want %d", len(maxVSA.Value), maxAttrValueLen)
 	}
-	if vid2, subs2, ok2 := ParseVSA(maxVSA); !ok2 || vid2 != VendorMicrosoft || len(subs2) != 1 || len(subs2[0].Value) != 247 {
-		t.Fatalf("ParseVSA(maxVSA) = (%d, len=%d, %v)", vid2, len(subs2), ok2)
+	if vid2, subs2, err2 := ParseVSA(maxVSA); err2 != nil || vid2 != VendorMicrosoft || len(subs2) != 1 || len(subs2[0].Value) != 247 {
+		t.Fatalf("ParseVSA(maxVSA) = (%d, len=%d, %v)", vid2, len(subs2), err2)
 	}
 	emptySubVSA := VSA(VendorMicrosoft, VendorAttribute{Type: 7, Value: nil})
-	if vid3, subs3, ok3 := ParseVSA(emptySubVSA); !ok3 || vid3 != VendorMicrosoft || len(subs3) != 1 || subs3[0].Type != 7 || len(subs3[0].Value) != 0 {
-		t.Fatalf("ParseVSA(emptySubVSA) = (%d, %+v, %v)", vid3, subs3, ok3)
+	if vid3, subs3, err3 := ParseVSA(emptySubVSA); err3 != nil || vid3 != VendorMicrosoft || len(subs3) != 1 || subs3[0].Type != 7 || len(subs3[0].Value) != 0 {
+		t.Fatalf("ParseVSA(emptySubVSA) = (%d, %+v, %v)", vid3, subs3, err3)
 	}
-	if vid4, subs4, ok4 := ParseVSA(Attribute{Type: AttrVendorSpecific, Value: []byte{0, 0, 1, 55}}); !ok4 || vid4 != VendorMicrosoft || len(subs4) != 0 {
-		t.Fatalf("ParseVSA(4-byte vendor-only) = (%d, %+v, %v)", vid4, subs4, ok4)
+	if vid4, subs4, err4 := ParseVSA(Attribute{Type: AttrVendorSpecific, Value: []byte{0, 0, 1, 55}}); err4 != nil || vid4 != VendorMicrosoft || len(subs4) != 0 {
+		t.Fatalf("ParseVSA(4-byte vendor-only) = (%d, %+v, %v)", vid4, subs4, err4)
 	}
 
 	for _, bad := range []Attribute{
@@ -165,8 +165,8 @@ func TestVSAEncodeDecode(t *testing.T) {
 		{Type: AttrVendorSpecific, Value: []byte{0, 0, 1, 55, 11, 1}},
 		{Type: AttrVendorSpecific, Value: []byte{0, 0, 1, 55, 11, 10, 0}},
 	} {
-		if _, _, ok := ParseVSA(bad); ok {
-			t.Errorf("ParseVSA(%+v) unexpectedly succeeded", bad)
+		if _, _, err := ParseVSA(bad); !errors.Is(err, ErrInvalidAttribute) {
+			t.Errorf("ParseVSA(%+v) err = %v, want ErrInvalidAttribute", bad, err)
 		}
 	}
 

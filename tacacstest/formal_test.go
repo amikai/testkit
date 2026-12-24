@@ -99,58 +99,58 @@ func buildFormalPacket(c *connState, step formalStep, isTLS bool) (Header, []byt
 
 	switch step.kind {
 	case actStartASCIIEmpty:
-		body, _ := (AuthenStart{Action: AuthenActionLogin, Type: AuthenTypeASCII, Service: AuthenServiceLogin}).Encode()
+		body, _ := (AuthenStart{Action: AuthenActionLogin, Type: AuthenTypeASCII, Service: AuthenServiceLogin}).MarshalBinary()
 		return Header{Version: ver, Type: TypeAuthentication, SeqNo: 1, Flags: flags, SessionID: step.sid}, body, nil, true
 	case actStartASCIIUser:
-		body, _ := (AuthenStart{Action: AuthenActionLogin, Type: AuthenTypeASCII, Service: AuthenServiceLogin, User: "alice"}).Encode()
+		body, _ := (AuthenStart{Action: AuthenActionLogin, Type: AuthenTypeASCII, Service: AuthenServiceLogin, User: "alice"}).MarshalBinary()
 		return Header{Version: ver, Type: TypeAuthentication, SeqNo: 1, Flags: flags, SessionID: step.sid}, body, nil, true
 	case actStartEnable:
-		body, _ := (AuthenStart{Action: AuthenActionLogin, Type: AuthenTypeASCII, Service: AuthenServiceEnable, User: "alice"}).Encode()
+		body, _ := (AuthenStart{Action: AuthenActionLogin, Type: AuthenTypeASCII, Service: AuthenServiceEnable, User: "alice"}).MarshalBinary()
 		return Header{Version: ver, Type: TypeAuthentication, SeqNo: 1, Flags: flags, SessionID: step.sid}, body, nil, true
 	case actStartPAPOK:
-		body, _ := (AuthenStart{Action: AuthenActionLogin, Type: AuthenTypePAP, Service: AuthenServiceLogin, User: "alice", Data: []byte("pw")}).Encode()
+		body, _ := (AuthenStart{Action: AuthenActionLogin, Type: AuthenTypePAP, Service: AuthenServiceLogin, User: "alice", Data: []byte("pw")}).MarshalBinary()
 		return Header{Version: verOne, Type: TypeAuthentication, SeqNo: 1, Flags: flags, SessionID: step.sid}, body, nil, true
 	case actStartPAPBad:
-		body, _ := (AuthenStart{Action: AuthenActionLogin, Type: AuthenTypePAP, Service: AuthenServiceLogin, User: "alice", Data: []byte("bad")}).Encode()
+		body, _ := (AuthenStart{Action: AuthenActionLogin, Type: AuthenTypePAP, Service: AuthenServiceLogin, User: "alice", Data: []byte("bad")}).MarshalBinary()
 		return Header{Version: verOne, Type: TypeAuthentication, SeqNo: 1, Flags: flags, SessionID: step.sid}, body, nil, true
 	case actStartCHAPOK:
-		body, _ := (AuthenStart{Action: AuthenActionLogin, Type: AuthenTypeCHAP, Service: AuthenServiceLogin, User: "alice", Data: formalCHAP(1, "pw", []byte("ch"))}).Encode()
+		body, _ := (AuthenStart{Action: AuthenActionLogin, Type: AuthenTypeCHAP, Service: AuthenServiceLogin, User: "alice", Data: formalCHAP(1, "pw", []byte("ch"))}).MarshalBinary()
 		return Header{Version: verOne, Type: TypeAuthentication, SeqNo: 1, Flags: flags, SessionID: step.sid}, body, nil, true
 	case actStartCHAPBad:
-		body, _ := (AuthenStart{Action: AuthenActionLogin, Type: AuthenTypeCHAP, Service: AuthenServiceLogin, User: "alice", Data: formalCHAP(1, "bad", []byte("ch"))}).Encode()
+		body, _ := (AuthenStart{Action: AuthenActionLogin, Type: AuthenTypeCHAP, Service: AuthenServiceLogin, User: "alice", Data: formalCHAP(1, "bad", []byte("ch"))}).MarshalBinary()
 		return Header{Version: verOne, Type: TypeAuthentication, SeqNo: 1, Flags: flags, SessionID: step.sid}, body, nil, true
 	case actStartAuthorOK:
-		body, _ := (AuthorRequest{User: "alice", Args: []string{"service=shell"}}).Encode()
+		body, _ := (AuthorRequest{User: "alice", Args: []string{"service=shell"}}).MarshalBinary()
 		return Header{Version: ver, Type: TypeAuthorization, SeqNo: 1, Flags: flags, SessionID: step.sid}, body, nil, true
 	case actStartAuthorBad:
-		body, _ := (AuthorRequest{User: "nobody", Args: []string{"service=shell"}}).Encode()
+		body, _ := (AuthorRequest{User: "nobody", Args: []string{"service=shell"}}).MarshalBinary()
 		return Header{Version: ver, Type: TypeAuthorization, SeqNo: 1, Flags: flags, SessionID: step.sid}, body, nil, true
 	case actStartAcct:
-		body, _ := (AcctRequest{Flags: AcctFlagStart, User: "alice", Args: []string{"task_id=1"}}).Encode()
+		body, _ := (AcctRequest{Flags: AcctFlagStart, User: "alice", Args: []string{"task_id=1"}}).MarshalBinary()
 		return Header{Version: ver, Type: TypeAccounting, SeqNo: 1, Flags: flags, SessionID: step.sid}, body, nil, true
 	case actStartUnencrypted:
-		body, _ := (AuthenStart{Action: AuthenActionLogin, Type: AuthenTypePAP, Service: AuthenServiceLogin, User: "alice", Data: []byte("pw")}).Encode()
+		body, _ := (AuthenStart{Action: AuthenActionLogin, Type: AuthenTypePAP, Service: AuthenServiceLogin, User: "alice", Data: []byte("pw")}).MarshalBinary()
 		return Header{Version: verOne, Type: TypeAuthentication, SeqNo: 1, Flags: flags | FlagUnencrypted, SessionID: step.sid}, body, nil, true
 	case actTLSMissingUnencrypted:
 		if !isTLS {
 			return Header{}, nil, nil, false
 		}
-		body, _ := (AuthenStart{Action: AuthenActionLogin, Type: AuthenTypePAP, Service: AuthenServiceLogin, User: "alice", Data: []byte("pw")}).Encode()
+		body, _ := (AuthenStart{Action: AuthenActionLogin, Type: AuthenTypePAP, Service: AuthenServiceLogin, User: "alice", Data: []byte("pw")}).MarshalBinary()
 		return Header{Version: verOne, Type: TypeAuthentication, SeqNo: 1, Flags: flags &^ FlagUnencrypted, SessionID: step.sid}, body, nil, true
 	case actDuplicateStart:
 		if _, ok := c.sessions[step.sid]; !ok {
 			return Header{}, nil, nil, false
 		}
-		body, _ := (AuthenStart{Action: AuthenActionLogin, Type: AuthenTypeASCII, Service: AuthenServiceLogin, User: "alice"}).Encode()
+		body, _ := (AuthenStart{Action: AuthenActionLogin, Type: AuthenTypeASCII, Service: AuthenServiceLogin, User: "alice"}).MarshalBinary()
 		return Header{Version: ver, Type: TypeAuthentication, SeqNo: 1, Flags: flags, SessionID: step.sid}, body, nil, true
 	case actBadSeqEven:
-		body, _ := (AuthenContinue{UserMsg: "x"}).Encode()
+		body, _ := (AuthenContinue{UserMsg: "x"}).MarshalBinary()
 		return Header{Version: ver, Type: TypeAuthentication, SeqNo: 2, Flags: flags, SessionID: step.sid}, body, nil, true
 	case actBadSeqMissing:
 		if _, ok := c.sessions[step.sid]; ok {
 			return Header{}, nil, nil, false
 		}
-		body, _ := (AuthenContinue{UserMsg: "x"}).Encode()
+		body, _ := (AuthenContinue{UserMsg: "x"}).MarshalBinary()
 		return Header{Version: ver, Type: TypeAuthentication, SeqNo: 3, Flags: flags, SessionID: step.sid}, body, nil, true
 	case actSeq253WrapGuard:
 		sess, ok := c.sessions[step.sid]
@@ -159,7 +159,7 @@ func buildFormalPacket(c *connState, step formalStep, isTLS bool) (Header, []byt
 		}
 		// Jump session cursor to the last non-wrapping odd client sequence (253).
 		sess.nextClientSeq = 253
-		body, _ := (AuthenContinue{UserMsg: "x"}).Encode()
+		body, _ := (AuthenContinue{UserMsg: "x"}).MarshalBinary()
 		return Header{Version: ver, Type: TypeAuthentication, SeqNo: 253, Flags: flags, SessionID: step.sid}, body, func(ex *Exchange) {
 			ex.GetPass("again: ", true)
 		}, true
@@ -177,36 +177,36 @@ func buildFormalPacket(c *connState, step formalStep, isTLS bool) (Header, []byt
 		if sess.phase != phaseAwaitUser {
 			return Header{}, nil, nil, false
 		}
-		body, _ := (AuthenContinue{UserMsg: "alice"}).Encode()
+		body, _ := (AuthenContinue{UserMsg: "alice"}).MarshalBinary()
 		return Header{Version: ver, Type: TypeAuthentication, SeqNo: sess.nextClientSeq, Flags: flags, SessionID: step.sid}, body, nil, true
 	case actContinuePassOK:
 		if sess.phase != phaseAwaitPass || sess.service == AuthenServiceEnable {
 			return Header{}, nil, nil, false
 		}
-		body, _ := (AuthenContinue{UserMsg: "pw"}).Encode()
+		body, _ := (AuthenContinue{UserMsg: "pw"}).MarshalBinary()
 		return Header{Version: ver, Type: TypeAuthentication, SeqNo: sess.nextClientSeq, Flags: flags, SessionID: step.sid}, body, nil, true
 	case actContinuePassBad:
 		if sess.phase != phaseAwaitPass {
 			return Header{}, nil, nil, false
 		}
-		body, _ := (AuthenContinue{UserMsg: "wrong"}).Encode()
+		body, _ := (AuthenContinue{UserMsg: "wrong"}).MarshalBinary()
 		return Header{Version: ver, Type: TypeAuthentication, SeqNo: sess.nextClientSeq, Flags: flags, SessionID: step.sid}, body, nil, true
 	case actContinueEnableOK:
 		if sess.phase != phaseAwaitPass || sess.service != AuthenServiceEnable {
 			return Header{}, nil, nil, false
 		}
-		body, _ := (AuthenContinue{UserMsg: "enpw"}).Encode()
+		body, _ := (AuthenContinue{UserMsg: "enpw"}).MarshalBinary()
 		return Header{Version: ver, Type: TypeAuthentication, SeqNo: sess.nextClientSeq, Flags: flags, SessionID: step.sid}, body, nil, true
 	case actContinueAbort:
-		body, _ := (AuthenContinue{Flags: AuthenContinueFlagAbort}).Encode()
+		body, _ := (AuthenContinue{Flags: AuthenContinueFlagAbort}).MarshalBinary()
 		return Header{Version: ver, Type: TypeAuthentication, SeqNo: sess.nextClientSeq, Flags: flags, SessionID: step.sid}, body, nil, true
 	case actHookDrop:
-		body, _ := (AuthenContinue{UserMsg: "pw"}).Encode()
+		body, _ := (AuthenContinue{UserMsg: "pw"}).MarshalBinary()
 		return Header{Version: ver, Type: TypeAuthentication, SeqNo: sess.nextClientSeq, Flags: flags, SessionID: step.sid}, body, func(ex *Exchange) {
 			ex.Drop()
 		}, true
 	case actHookShortCircuitPass:
-		body, _ := (AuthenContinue{UserMsg: "override"}).Encode()
+		body, _ := (AuthenContinue{UserMsg: "override"}).MarshalBinary()
 		return Header{Version: ver, Type: TypeAuthentication, SeqNo: sess.nextClientSeq, Flags: flags, SessionID: step.sid}, body, func(ex *Exchange) {
 			ex.Pass("hook")
 		}, true
@@ -402,9 +402,9 @@ func TestFormalBFSStateMachine(t *testing.T) {
 								cov.seq253Closed = true
 
 							default:
-								rh, _, derr := DecodePacket(wire, cfg.secret, MaxBodyLength)
+								rh, _, derr := ParsePacket(wire, cfg.secret, MaxBodyLength)
 								if derr != nil {
-									t.Fatalf("reply DecodePacket failed: %v (kind=%d tls=%v)", derr, kind, isTLS)
+									t.Fatalf("reply ParsePacket failed: %v (kind=%d tls=%v)", derr, kind, isTLS)
 								}
 								if rh.SeqNo != hdr.SeqNo+1 || rh.SeqNo%2 != 0 || rh.SeqNo == 0 {
 									t.Fatalf("bad reply seq_no=%d for req=%d", rh.SeqNo, hdr.SeqNo)
@@ -468,9 +468,9 @@ func TestFormalTACACSProtocolDecisionTable(t *testing.T) {
 		Service: AuthenServiceLogin,
 		User:    "alice",
 		Data:    []byte("pw"),
-	}).Encode()
-	authorBody, _ := (AuthorRequest{User: "alice", Args: []string{"service=shell"}}).Encode()
-	acctBody, _ := (AcctRequest{Flags: AcctFlagStart, User: "alice", Args: []string{"task_id=1"}}).Encode()
+	}).MarshalBinary()
+	authorBody, _ := (AuthorRequest{User: "alice", Args: []string{"service=shell"}}).MarshalBinary()
+	acctBody, _ := (AcctRequest{Flags: AcctFlagStart, User: "alice", Args: []string{"task_id=1"}}).MarshalBinary()
 
 	for _, isTLS := range []bool{false, true} {
 		for _, allowUnenc := range []bool{false, true} {
@@ -540,9 +540,9 @@ func TestFormalTACACSProtocolDecisionTable(t *testing.T) {
 							if err != nil {
 								t.Fatalf("commitPlan failed: %v", err)
 							}
-							rh, _, derr := DecodePacket(wire, cfg.secret, MaxBodyLength)
+							rh, _, derr := ParsePacket(wire, cfg.secret, MaxBodyLength)
 							if derr != nil {
-								t.Fatalf("DecodePacket reply failed: %v", derr)
+								t.Fatalf("ParsePacket reply failed: %v", derr)
 							}
 
 							switch {
@@ -577,12 +577,12 @@ func TestFormalTACACSProtocolDecisionTable(t *testing.T) {
 func FuzzServerCoreStep(f *testing.F) {
 	const secret = "fuzz-secret"
 	ver := VersionByte(MajorVersion, MinorVersionDefault)
-	startBody, _ := (AuthenStart{Action: AuthenActionLogin, Type: AuthenTypeASCII, Service: AuthenServiceLogin}).Encode()
-	f1, _ := EncodePacket(Header{Version: ver, Type: TypeAuthentication, SeqNo: 1, Flags: FlagSingleConnect, SessionID: 1}, secret, startBody)
-	cont1, _ := (AuthenContinue{UserMsg: "alice"}).Encode()
-	f2, _ := EncodePacket(Header{Version: ver, Type: TypeAuthentication, SeqNo: 3, Flags: FlagSingleConnect, SessionID: 1}, secret, cont1)
-	cont2, _ := (AuthenContinue{UserMsg: "pw"}).Encode()
-	f3, _ := EncodePacket(Header{Version: ver, Type: TypeAuthentication, SeqNo: 5, Flags: FlagSingleConnect, SessionID: 1}, secret, cont2)
+	startBody, _ := (AuthenStart{Action: AuthenActionLogin, Type: AuthenTypeASCII, Service: AuthenServiceLogin}).MarshalBinary()
+	f1, _ := MarshalPacket(Header{Version: ver, Type: TypeAuthentication, SeqNo: 1, Flags: FlagSingleConnect, SessionID: 1}, secret, startBody)
+	cont1, _ := (AuthenContinue{UserMsg: "alice"}).MarshalBinary()
+	f2, _ := MarshalPacket(Header{Version: ver, Type: TypeAuthentication, SeqNo: 3, Flags: FlagSingleConnect, SessionID: 1}, secret, cont1)
+	cont2, _ := (AuthenContinue{UserMsg: "pw"}).MarshalBinary()
+	f3, _ := MarshalPacket(Header{Version: ver, Type: TypeAuthentication, SeqNo: 5, Flags: FlagSingleConnect, SessionID: 1}, secret, cont2)
 
 	f.Add(append(append(bytes.Clone(f1), f2...), f3...), false, false, true)
 	f.Add(f1, true, true, false)
@@ -602,13 +602,13 @@ func FuzzServerCoreStep(f *testing.F) {
 		state := newConnState()
 		r := bytes.NewReader(stream)
 		for step := 1; step <= 16; step++ {
-			hdr, wireRaw, obfBody, err := ReadPacketFrame(r, 4096)
+			hdr, wireRaw, err := ReadPacketFrame(r, 4096)
 			if err != nil {
 				return
 			}
-			bodyRaw := obfBody
+			bodyRaw := wireRaw[HeaderLength:]
 			if !isTLS {
-				bodyRaw = CryptBody(hdr, cfg.secret, obfBody)
+				bodyRaw = CryptBody(hdr, cfg.secret, bodyRaw)
 			}
 			plan := cfg.processPacket(step, netip.AddrPort{}, state, hdr, wireRaw, bodyRaw, isTLS)
 			if plan.exchange == nil {
@@ -630,9 +630,9 @@ func FuzzServerCoreStep(f *testing.F) {
 				}
 			}
 			if len(replyWire) > 0 {
-				rh, _, derr := DecodePacket(replyWire, cfg.secret, MaxBodyLength)
+				rh, _, derr := ParsePacket(replyWire, cfg.secret, MaxBodyLength)
 				if derr != nil {
-					t.Fatalf("reply DecodePacket failed: %v", derr)
+					t.Fatalf("reply ParsePacket failed: %v", derr)
 				}
 				if rh.SeqNo != hdr.SeqNo+1 || rh.SeqNo%2 != 0 || rh.SessionID != hdr.SessionID {
 					t.Fatalf("invalid reply header %+v for req %+v", rh, hdr)

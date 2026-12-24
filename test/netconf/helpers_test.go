@@ -46,10 +46,9 @@ var framings = []framing{
 // datastore, so a candidate edit reaches running only through commit.
 func newServer(t *testing.T, caps []string) *netconftest.Server {
 	t.Helper()
-	srv := netconftest.NewUnstartedServer()
+	srv := netconftest.NewUnstartedServer(t)
 	srv.Capabilities = caps
 	srv.Start()
-	t.Cleanup(srv.Close)
 	srv.SetUser(user, pass)
 	srv.SetConfig(netconftest.Running, runningCfg)
 	srv.SetState(stateData)

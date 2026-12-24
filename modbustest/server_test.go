@@ -30,8 +30,7 @@ func TestServerAllFunctionCodesOverOneByteSegmentedStream(t *testing.T) {
 		})
 		defer segLn.Close()
 
-		srv := NewUnstartedServer()
-		srv.t = t
+		srv := NewUnstartedServer(t)
 		srv.Listener = segLn
 		srv.SetCoils(10, true, false, true, false, true)
 		srv.SetDiscreteInputs(20, false, true, true, false)
@@ -239,7 +238,7 @@ func TestRequestsResetWaitForRequestAndHookIsolation(t *testing.T) {
 		var errBuf bytes.Buffer
 		var errMu sync.Mutex
 
-		srv := NewUnstartedServer()
+		srv := NewUnstartedServer(nil)
 		srv.Listener = pipeLn
 		srv.ErrorLog = log.New(&syncWriter{mu: &errMu, w: &errBuf}, "", 0)
 		srv.SetHoldingRegisters(0, 10)
@@ -269,11 +268,11 @@ func TestRequestsResetWaitForRequestAndHookIsolation(t *testing.T) {
 			case 4:
 				ex.ReplyPDU(FuncReadHoldingRegisters, []byte{2, 0xBE, 0xEF})
 			case 5:
-				rawFrame, _ := EncodeFrame(Frame{
+				rawFrame, _ := (Frame{
 					Header:   MBAPHeader{TransactionID: 5, UnitID: 1},
 					Function: FuncWriteSingleRegister | ExceptionBit,
 					Data:     []byte{byte(ExceptionAcknowledge)},
-				})
+				}).MarshalBinary()
 				ex.SendRaw(rawFrame)
 			case 6:
 				panic("simulated hook boom")
@@ -291,11 +290,11 @@ func TestRequestsResetWaitForRequestAndHookIsolation(t *testing.T) {
 		}
 
 		// Tx 1: write register 0 = 55 with 5s Delay + TransactionID override 1001.
-		w1, _ := EncodeFrame(Frame{
+		w1, _ := (Frame{
 			Header:   MBAPHeader{TransactionID: 1, UnitID: 1},
 			Function: FuncWriteSingleRegister,
 			Data:     u16Pair(0, 55),
-		})
+		}).MarshalBinary()
 		startVirtual := time.Now()
 		if _, err := conn.Write(w1); err != nil {
 			t.Fatal(err)
@@ -331,11 +330,11 @@ func TestRequestsResetWaitForRequestAndHookIsolation(t *testing.T) {
 
 		// Tx 2 (Drop), Tx 3 (ReplyException), Tx 4 (ReplyPDU), Tx 5 (SendRaw): none may mutate register 0!
 		for _, tx := range []uint16{2, 3, 4, 5} {
-			w, _ := EncodeFrame(Frame{
+			w, _ := (Frame{
 				Header:   MBAPHeader{TransactionID: tx, UnitID: 1},
 				Function: FuncWriteSingleRegister,
 				Data:     u16Pair(0, 999),
-			})
+			}).MarshalBinary()
 			if _, err := conn.Write(w); err != nil {
 				t.Fatal(err)
 			}
@@ -371,11 +370,11 @@ func TestRequestsResetWaitForRequestAndHookIsolation(t *testing.T) {
 		}
 
 		// Tx 6: hook panics -> recovered to ErrorLog, connection closed, write NOT committed, NOT recorded.
-		w6, _ := EncodeFrame(Frame{
+		w6, _ := (Frame{
 			Header:   MBAPHeader{TransactionID: 6, UnitID: 1},
 			Function: FuncWriteSingleRegister,
 			Data:     u16Pair(0, 888),
-		})
+		}).MarshalBinary()
 		_, _ = conn.Write(w6)
 		if _, _, err := ReadFrame(conn, MaxPDULength); !errors.Is(err, io.EOF) {
 			t.Fatalf("expected EOF after hook panic, got %v", err)
@@ -488,7 +487,7 @@ func TestExternalListenerCloseWakesWaitForRequestInSynctest(t *testing.T) {
 
 	synctest.Test(t, func(t *testing.T) {
 		pipeLn := wiretest.NewPipeListener()
-		srv := NewUnstartedServer()
+		srv := NewUnstartedServer(t)
 		srv.Listener = pipeLn
 		srv.ErrorLog = log.New(io.Discard, "", 0)
 		srv.Start()
@@ -560,7 +559,7 @@ func TestDeviceIdentificationMaxObjectLenBoundary(t *testing.T) {
 	}
 
 	pipeLn := wiretest.NewPipeListener()
-	srv := NewUnstartedServer()
+	srv := NewUnstartedServer(t)
 	srv.Listener = pipeLn
 
 	// 245 bytes must panic.
@@ -597,11 +596,11 @@ func TestDeviceIdentificationMaxObjectLenBoundary(t *testing.T) {
 		{name: "basic", readCode: ReadDevIDBasic},
 		{name: "specific", readCode: ReadDevIDSpecific},
 	} {
-		reqWire, err := EncodeFrame(Frame{
+		reqWire, err := (Frame{
 			Header:   MBAPHeader{TransactionID: 1, UnitID: 1},
 			Function: FuncEncapsulatedInterface,
 			Data:     []byte{MEIReadDeviceID, tc.readCode, 0x00},
-		})
+		}).MarshalBinary()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -629,7 +628,7 @@ func TestRequestsAndWaitForRequestArrivalOrderWithOutOfOrderHooks(t *testing.T) 
 
 	synctest.Test(t, func(t *testing.T) {
 		pipeLn := wiretest.NewPipeListener()
-		srv := NewUnstartedServer()
+		srv := NewUnstartedServer(t)
 		srv.Listener = pipeLn
 
 		seq1Entered := make(chan struct{})
@@ -664,11 +663,11 @@ func TestRequestsAndWaitForRequestArrivalOrderWithOutOfOrderHooks(t *testing.T) 
 
 		// 1. Seq=1 enters OnRequest and pauses; Seq=2 arrives, finishes, and replies first;
 		// then Seq=1 is released. Both Requests() and WaitForRequest must observe [1, 2].
-		w1, _ := EncodeFrame(Frame{
+		w1, _ := (Frame{
 			Header:   MBAPHeader{TransactionID: 101, UnitID: 1},
 			Function: FuncReadHoldingRegisters,
 			Data:     u16Pair(0, 1),
-		})
+		}).MarshalBinary()
 		if _, err := conn1.Write(w1); err != nil {
 			t.Fatal(err)
 		}
@@ -710,11 +709,11 @@ func TestRequestsAndWaitForRequestArrivalOrderWithOutOfOrderHooks(t *testing.T) 
 		}()
 		synctest.Wait()
 
-		w3, _ := EncodeFrame(Frame{
+		w3, _ := (Frame{
 			Header:   MBAPHeader{TransactionID: 103, UnitID: 1},
 			Function: FuncReadHoldingRegisters,
 			Data:     u16Pair(0, 1),
-		})
+		}).MarshalBinary()
 		if _, err := conn1.Write(w3); err != nil {
 			t.Fatal(err)
 		}

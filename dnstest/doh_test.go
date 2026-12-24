@@ -43,9 +43,9 @@ func TestRecordCAASVCBAndHTTPSWireValidation(t *testing.T) {
 		Questions: []Question{{Name: "example.com.", Type: TypeHTTPS, Class: ClassIN}},
 		Answers:   []Record{caa, svcbAlias, httpsSvc},
 	}
-	wire, err := MarshalMessage(msg)
+	wire, err := msg.MarshalBinary()
 	if err != nil {
-		t.Fatalf("MarshalMessage: %v", err)
+		t.Fatalf("MarshalBinary: %v", err)
 	}
 	parsed, err := ParseMessage(wire)
 	if err != nil {
@@ -71,10 +71,10 @@ func TestRecordCAASVCBAndHTTPSWireValidation(t *testing.T) {
 			TTL:   60,
 			Data:  []byte{0, 1, 0, 0, 3, 0, 2, 0x01, 0xbb, 0, 1, 0, 3, 2, 'h', '2'},
 		}
-		badWire, err := MarshalMessage(Message{
+		badWire, err := (Message{
 			Header:  Header{ID: 1, Response: true},
 			Answers: []Record{badOrder},
-		})
+		}).MarshalBinary()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -90,10 +90,10 @@ func TestRecordCAASVCBAndHTTPSWireValidation(t *testing.T) {
 			TTL:   60,
 			Data:  []byte{0, 1, 0xC0, 0x0C},
 		}
-		compWire, err := MarshalMessage(Message{
+		compWire, err := (Message{
 			Header:  Header{ID: 2, Response: true},
 			Answers: []Record{compSVCB},
-		})
+		}).MarshalBinary()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -109,10 +109,10 @@ func TestRecordCAASVCBAndHTTPSWireValidation(t *testing.T) {
 			TTL:   60,
 			Data:  []byte{0, 10, 'i', 's', 's'},
 		}
-		caaWire, err := MarshalMessage(Message{
+		caaWire, err := (Message{
 			Header:  Header{ID: 3, Response: true},
 			Answers: []Record{truncCAA},
-		})
+		}).MarshalBinary()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -128,10 +128,10 @@ func TestRecordCAASVCBAndHTTPSWireValidation(t *testing.T) {
 			TTL:   60,
 			Data:  []byte{0, 0, 'v', 'a', 'l'},
 		}
-		emptyCAAWire, err := MarshalMessage(Message{
+		emptyCAAWire, err := (Message{
 			Header:  Header{ID: 4, Response: true},
 			Answers: []Record{emptyTagCAA},
-		})
+		}).MarshalBinary()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -178,10 +178,10 @@ func TestDoHServerHTTP2GETPOSTAndErrorHandling(t *testing.T) {
 	cli := srv.HTTPClient()
 
 	makeQuery := func(qtype Type) []byte {
-		w, err := MarshalMessage(Message{
+		w, err := (Message{
 			Header:    Header{ID: 0, Opcode: OpcodeQuery, RecursionDesired: true},
 			Questions: []Question{{Name: "doh.example.com.", Type: qtype, Class: ClassIN}},
-		})
+		}).MarshalBinary()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -359,8 +359,7 @@ func TestDoHSynctestVirtualNetDropAndDelay(t *testing.T) {
 		vnet := wiretest.NewNet(77)
 		defer vnet.Close()
 
-		srv := NewUnstartedServer()
-		srv.t = t
+		srv := NewUnstartedServer(t)
 		srv.DoH = true
 		srv.DoHPath = "custom-dns"
 		srv.TLS = &tls.Config{}
@@ -375,10 +374,10 @@ func TestDoHSynctestVirtualNetDropAndDelay(t *testing.T) {
 		}
 
 		cli := srv.HTTPClient()
-		qWire, err := MarshalMessage(Message{
+		qWire, err := (Message{
 			Header:    Header{ID: 0, Opcode: OpcodeQuery},
 			Questions: []Question{{Name: "virtual.doh.test.", Type: TypeA, Class: ClassIN}},
-		})
+		}).MarshalBinary()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -405,8 +404,7 @@ func TestDoHSynctestVirtualNetDropAndDelay(t *testing.T) {
 		}
 
 		// Plaintext DoH supports cleartext HTTP/2 (h2c prior knowledge, used by BIND 9 dig +http-plain).
-		h2cSrv := NewUnstartedServer()
-		h2cSrv.t = t
+		h2cSrv := NewUnstartedServer(t)
 		h2cSrv.DoH = true
 		h2cSrv.Listener = vnet.MustListen("tcp", "10.0.0.55:80")
 		h2cSrv.AddRecord(RecordA("virtual.doh.test", "192.0.2.101", 60))
@@ -435,8 +433,7 @@ func TestDoHSynctestVirtualNetDropAndDelay(t *testing.T) {
 		h2cSrv.Close()
 
 		// Plaintext HTTP/1.1 DoH drop hook aborts connection immediately.
-		plainSrv := NewUnstartedServer()
-		plainSrv.t = t
+		plainSrv := NewUnstartedServer(t)
 		plainSrv.DoH = true
 		plainSrv.Listener = vnet.MustListen("tcp", "10.0.0.54:80")
 		plainSrv.SetOnQuery(func(ex *Exchange) {
@@ -462,10 +459,10 @@ func TestDoHSynctestVirtualNetDropAndDelay(t *testing.T) {
 func TestDoHHTTP2ConcurrentCloseNoWaitGroupRace(t *testing.T) {
 	base := leaktest.Snapshot()
 
-	qWire, err := MarshalMessage(Message{
+	qWire, err := (Message{
 		Header:    Header{ID: 0, Opcode: OpcodeQuery},
 		Questions: []Question{{Name: "race.doh.test.", Type: TypeA, Class: ClassIN}},
-	})
+	}).MarshalBinary()
 	if err != nil {
 		t.Fatal(err)
 	}

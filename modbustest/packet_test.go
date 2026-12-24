@@ -60,12 +60,12 @@ func TestFrameEncodeParseAndReadFrame(t *testing.T) {
 		t.Fatalf("ExceptionCode.String() = %q", got)
 	}
 
-	// Error cases in ParseFrame / EncodeFrame.
-	if _, err := EncodeFrame(Frame{Header: MBAPHeader{ProtocolID: 1}}); !errors.Is(err, ErrInvalidProtocolID) {
-		t.Fatalf("non-zero ProtocolID EncodeFrame err = %v", err)
+	// Error cases in ParseFrame / MarshalBinary.
+	if _, err := (Frame{Header: MBAPHeader{ProtocolID: 1}}).MarshalBinary(); !errors.Is(err, ErrInvalidProtocolID) {
+		t.Fatalf("non-zero ProtocolID MarshalBinary err = %v", err)
 	}
-	if _, err := EncodeFrame(Frame{Data: make([]byte, 65534)}); !errors.Is(err, ErrFrameTooLarge) {
-		t.Fatalf("oversized EncodeFrame err = %v", err)
+	if _, err := (Frame{Data: make([]byte, 65534)}).MarshalBinary(); !errors.Is(err, ErrFrameTooLarge) {
+		t.Fatalf("oversized MarshalBinary err = %v", err)
 	}
 	if _, err := ParseFrame(wire[:6]); !errors.Is(err, ErrTruncatedFrame) {
 		t.Fatalf("short header ParseFrame err = %v", err)
@@ -95,11 +95,11 @@ func TestFrameEncodeParseAndReadFrame(t *testing.T) {
 		t.Fatalf("partial header ReadFrame err = %v, want ErrTruncatedFrame", err)
 	}
 	largePayload := bytes.Repeat([]byte{0xAB, 0xCD}, 3000) // 6000 bytes (> 4KiB window)
-	largeWire, err := EncodeFrame(Frame{
+	largeWire, err := (Frame{
 		Header:   MBAPHeader{TransactionID: 77, UnitID: 2},
 		Function: FuncReadHoldingRegisters,
 		Data:     largePayload,
-	})
+	}).MarshalBinary()
 	if err != nil {
 		t.Fatal(err)
 	}

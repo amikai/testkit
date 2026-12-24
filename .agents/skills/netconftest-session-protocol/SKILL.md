@@ -10,7 +10,7 @@ Checks the concurrent session and datastore protocol of `netconftest` with TLA+ 
 ## Coverage and Sync Record
 
 - **Pinned covered-file SHA-256 digests (LF-normalized, enforced in CI via `--strict-drift`):**
-  - `netconftest/server.go`: `2b34feab707d8245c8c046fb6eea86be18a4a7332ae152b0e55020602f9e34c6` (`(*Server).Close`, `(*Server).SetConfig`, `(*Server).Config`, `(*Server).stopConfirmedLocked`, `(*Server).rollbackConfirmedLocked`, `(*Server).startConfirmTimerLocked`, `(*Server).Notify`, `(*Server).RPCs`, `(*Server).ResetRPCs`, `(*Server).WaitForRPC`)
+  - `netconftest/server.go`: `804cb5b1267b40656b6fea4255e394828568388de2ae176d12192131ee810732` (`(*Server).Close`, `(*Server).SetConfig`, `(*Server).Config`, `(*Server).stopConfirmedLocked`, `(*Server).rollbackConfirmedLocked`, `(*Server).startConfirmTimerLocked`, `(*Server).Notify`, `(*Server).RPCs`, `(*Server).ResetRPCs`, `(*Server).WaitForRPC`)
   - `netconftest/session.go`: `4e924fe3421676c1dd4d4e78872a5a469284bac8f57da9a15b2425f020a491f4` (`type session`, `type chanMutex`, `(*Server).runSession`, `(*Server).endSession`, `(*session).teardownLocked`, `(*Server).releaseLocksLocked`, `(*Server).unlockLocked`, `(*session).handleMessage`, `(*session).handleParseError`, `(*session).respond`, `(*Server).recordLocked`, `(*session).abortWith`, `(*session).queueNotificationLocked`, `(*session).deliverNotifications`, `(*session).sleep`)
   - `netconftest/ops.go`: `71ec6a7218bf82835fb2fb0bd1c616c9bca3d3c45de43f4d8a3a0d4d6873a7a0` (`(*session).builtinLocked`, `(*Server).parseCommitParamsLocked`, `(*session).commitLocked`, `(*session).cancelCommitLocked`, `(*session).killSessionLocked`, `(*session).writableLocked`, `(*session).notLockedByOtherLocked`)
 

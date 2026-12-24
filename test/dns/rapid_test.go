@@ -57,7 +57,7 @@ func newDNSStateMachine() *dnsStateMachine {
 	srvUDP, cliUDP := wiretest.NewPacketPair(53100, 53101)
 	tcpLn := wiretest.NewPipeListener()
 
-	srv := dnstest.NewUnstartedServer()
+	srv := dnstest.NewUnstartedServer(nil)
 	srv.PacketConn = srvUDP
 	srv.Listener = tcpLn
 	srv.Start()
@@ -105,13 +105,13 @@ func drawRapidDNSRecord(rt *rapid.T, owner string) dnstest.Record {
 	case 4:
 		return dnstest.RecordMX(owner, "mail.example.com", 10, ttl)
 	case 5:
-		return dnstest.RecordSRV(owner, "web.example.com", 10, 20, 443, ttl)
+		return dnstest.RecordSRV(owner, dnstest.SRV{Target: "web.example.com", Priority: 10, Weight: 20, Port: 443}, ttl)
 	case 6:
 		return dnstest.RecordCAA(owner, 0, "issue", "letsencrypt.org", ttl)
 	case 7:
 		return dnstest.RecordHTTPS(owner, 1, ".", ttl, dnstest.SvcALPN("h3", "h2"), dnstest.SvcPort(443))
 	default:
-		return dnstest.RecordSOA(owner, "ns1.example.com", "admin.example.com", 1, 3600, 600, 86400, 60, ttl)
+		return dnstest.RecordSOA(owner, dnstest.SOA{MName: "ns1.example.com", RName: "admin.example.com", Serial: 1, Refresh: 3600, Retry: 600, Expire: 86400, Minimum: 60}, ttl)
 	}
 }
 
@@ -279,13 +279,13 @@ func (m *dnsStateMachine) ConfigureFaultsAndDelays(rt *rapid.T) {
 		hd := m.hookDelay
 		m.srv.SetOnQuery(func(ex *dnstest.Exchange) {
 			ex.Delay = hd
-			raw, _ := dnstest.MarshalMessage(dnstest.Message{
+			raw, _ := (dnstest.Message{
 				Header: dnstest.Header{
 					ID:       ex.Query.Header.ID,
 					Response: true,
 					RCode:    dnstest.RCodeRefused,
 				},
-			})
+			}).MarshalBinary()
 			ex.SendRaw(raw)
 		})
 	}
@@ -337,9 +337,9 @@ func (m *dnsStateMachine) QueryUDPWithTCPFallback(rt *rapid.T) {
 	if withEDNS {
 		qMsg.Additionals = []dnstest.Record{{Name: ".", Type: dnstest.TypeOPT, Class: dnstest.Class(1232)}}
 	}
-	qWire, err := dnstest.MarshalMessage(qMsg)
+	qWire, err := qMsg.MarshalBinary()
 	if err != nil {
-		rt.Fatalf("MarshalMessage: %v", err)
+		rt.Fatalf("MarshalBinary: %v", err)
 	}
 
 	t0 := time.Now()
@@ -391,7 +391,7 @@ func (m *dnsStateMachine) QueryUDPWithTCPFallback(rt *rapid.T) {
 
 		m.nextID++
 		qMsg.Header.ID = m.nextID
-		tcpWire, _ := dnstest.MarshalMessage(qMsg)
+		tcpWire, _ := qMsg.MarshalBinary()
 		m.expectedSeq++
 		m.retainedQueries++
 		if err := writeRapidTCPDNS(conn, tcpWire); err != nil {
@@ -420,10 +420,10 @@ func (m *dnsStateMachine) QueryTCPPipelined(rt *rapid.T) {
 		}
 		defer conn.Close()
 		m.nextID++
-		qWire, _ := dnstest.MarshalMessage(dnstest.Message{
+		qWire, _ := (dnstest.Message{
 			Header:    dnstest.Header{ID: m.nextID, Opcode: dnstest.OpcodeQuery},
 			Questions: []dnstest.Question{{Name: "api.example.com.", Type: dnstest.TypeA, Class: dnstest.ClassIN}},
-		})
+		}).MarshalBinary()
 		m.expectedSeq++
 		m.retainedQueries++
 		_ = writeRapidTCPDNS(conn, qWire)
@@ -452,10 +452,10 @@ func (m *dnsStateMachine) QueryTCPPipelined(rt *rapid.T) {
 			Class: dnstest.ClassIN,
 		}
 		questions[i] = q
-		w, err := dnstest.MarshalMessage(dnstest.Message{
+		w, err := (dnstest.Message{
 			Header:    dnstest.Header{ID: ids[i], Opcode: dnstest.OpcodeQuery, RecursionDesired: true},
 			Questions: []dnstest.Question{q},
-		})
+		}).MarshalBinary()
 		if err != nil {
 			rt.Fatal(err)
 		}
@@ -495,10 +495,10 @@ func (m *dnsStateMachine) SendMalformedOrResponsePacket(rt *rapid.T) {
 		synctest.Wait()
 
 	case 1: // QR=1 response packet -> dropped silently (anti-reflection, not recorded)
-		qr1, _ := dnstest.MarshalMessage(dnstest.Message{
+		qr1, _ := (dnstest.Message{
 			Header:    dnstest.Header{ID: 0x9999, Response: true},
 			Questions: []dnstest.Question{{Name: "api.example.com.", Type: dnstest.TypeA, Class: dnstest.ClassIN}},
-		})
+		}).MarshalBinary()
 		if _, err := m.cliUDP.Write(qr1); err != nil {
 			rt.Fatal(err)
 		}
@@ -534,10 +534,10 @@ func (m *dnsStateMachine) SendMalformedOrResponsePacket(rt *rapid.T) {
 	default: // OpcodeStatus -> NOTIMP (unless overridden by hook)
 		m.expectedSeq++
 		m.retainedQueries++
-		stWire, _ := dnstest.MarshalMessage(dnstest.Message{
+		stWire, _ := (dnstest.Message{
 			Header:    dnstest.Header{ID: 0x6655, Opcode: dnstest.OpcodeStatus},
 			Questions: []dnstest.Question{{Name: "api.example.com.", Type: dnstest.TypeA, Class: dnstest.ClassIN}},
-		})
+		}).MarshalBinary()
 		if _, err := m.cliUDP.Write(stWire); err != nil {
 			rt.Fatal(err)
 		}

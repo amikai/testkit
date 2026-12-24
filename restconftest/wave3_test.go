@@ -1082,8 +1082,7 @@ func TestWave3Round2EdgeCases(t *testing.T) {
 	}
 
 	// 5. Medium 7: /.well-known/host-meta escapes XML special characters in RootPath.
-	xrdSrv := NewUnstartedServer()
-	xrdSrv.t = t
+	xrdSrv := NewUnstartedServer(t)
 	xrdSrv.RootPath = `/rest&conf"v1<2>`
 	xrdSrv.Start()
 	defer xrdSrv.Close()

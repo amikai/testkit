@@ -646,7 +646,7 @@ func TestFormalUSMAuthoritativeDecisionTable(t *testing.T) {
 									parsed.header = baseParsed.header.Clone()
 
 									var stats usmStats
-									res := proc.verifyAuthoritativeV3(raw, parsed, agentEngineID, agentBoots, formalEngTime, user, hu, &stats)
+									res := proc.verifyAuthoritativeV3(raw, parsed, usmEngine{id: agentEngineID, boots: agentBoots, time: formalEngTime}, userIf(user, hu), &stats)
 									gotOutcome := assertFormalUSMDecision(t, in, reqEngineID, agentEngineID, agentBoots, formalEngTime, formalReqID, user, res, &stats)
 									outcomeCounts[gotOutcome]++
 								}
@@ -1094,15 +1094,15 @@ func TestFormalMIBSetAtomicityBFS(t *testing.T) {
 	prepared := make([]preparedSetPDU, 0, len(versions)*len(pduVarBinds))
 	for _, ver := range versions {
 		for _, vbs := range pduVarBinds {
-			raw, err := MarshalPacket(Packet{
+			raw, err := (Packet{
 				Version:   ver,
 				Community: "private",
 				PDUType:   PDUSetRequest,
 				RequestID: 501,
 				VarBinds:  vbs,
-			})
+			}).MarshalBinary()
 			if err != nil {
-				t.Fatalf("MarshalPacket(ver=%s, vbs=%+v): %v", ver, vbs, err)
+				t.Fatalf("MarshalBinary(ver=%s, vbs=%+v): %v", ver, vbs, err)
 			}
 			prepared = append(prepared, preparedSetPDU{
 				ver:     ver,
@@ -1158,12 +1158,12 @@ func TestFormalMIBSetAtomicityBFS(t *testing.T) {
 
 			step := core.step(now, peerAP, pdu.rawWire)
 			if !step.send || len(step.wire) == 0 {
-				t.Fatalf("state=%s ver=%s vbs=%+v: Agent core produced no response (discard=%q err=%v)", st, pdu.ver, pdu.vbs, step.discardReason, step.encodeErr)
+				t.Fatalf("state=%s ver=%s vbs=%+v: Agent core produced no response (discard=%v err=%v)", st, pdu.ver, pdu.vbs, step.discardErr, step.encodeErr)
 			}
 
-			resp, err := UnmarshalPacket(step.wire)
+			resp, err := ParsePacket(step.wire)
 			if err != nil {
-				t.Fatalf("state=%s ver=%s: UnmarshalPacket(response): %v", st, pdu.ver, err)
+				t.Fatalf("state=%s ver=%s: ParsePacket(response): %v", st, pdu.ver, err)
 			}
 
 			wantNext, wantErr, wantIdx := expectedFormalSetTransition(t, st, pdu.ver, oidA, oidB, pdu.vbs)
@@ -1627,9 +1627,9 @@ func TestFormalTrapReceiverProtocolMatrix(t *testing.T) {
 		{OID: oidSnmpTrap, Value: ObjectID("1.3.6.1.6.3.1.1.5.3")},
 	}
 	mustMarshal := func(p Packet) []byte {
-		b, err := MarshalPacket(p)
+		b, err := p.MarshalBinary()
 		if err != nil {
-			t.Fatalf("MarshalPacket: %v", err)
+			t.Fatalf("MarshalBinary: %v", err)
 		}
 		return b
 	}
@@ -1831,7 +1831,7 @@ func TestFormalTrapReceiverProtocolMatrix(t *testing.T) {
 					if tc.wantAckV3 {
 						ack, err = clientUSM.decodeV3Message(res.wire, lookup)
 					} else {
-						ack, err = UnmarshalPacket(res.wire)
+						ack, err = ParsePacket(res.wire)
 					}
 					if err != nil || ack.PDUType != PDUGetResponse || ack.RequestID != tc.wantAckRequestID {
 						t.Fatalf("%s bad Inform ACK: (%+v, %v)", tc.name, ack, err)

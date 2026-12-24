@@ -122,15 +122,6 @@ type Server struct {
 	// [Server.IssueClientCertWithRole].
 	TLS *tls.Config
 
-	// StrictAddressing controls unmapped-address handling when [Server.Start]
-	// is called (and may be toggled dynamically with
-	// [Server.SetStrictAddressing]). When false (the default), all 65,536
-	// addresses in each table read as zero and accept writes unless
-	// addr+quantity overflows 65,536. When true, reads or writes touching any
-	// address not previously defined via Set* return
-	// [ExceptionIllegalDataAddress] (0x02) atomically without partial writes.
-	StrictAddressing bool
-
 	// MaxPDULength caps accepted Modbus PDU sizes in bytes. Zero defaults to
 	// [MaxPDULength] (253). Values above 65534 clamp to 65534.
 	MaxPDULength int
@@ -142,21 +133,20 @@ type Server struct {
 
 	t testing.TB
 
-	mu                  sync.Mutex
-	started             bool
-	closed              bool
-	serveErr            error
-	ctx                 context.Context
-	cancel              context.CancelFunc
-	closeDone           chan struct{}
-	notify              chan struct{}
-	wg                  sync.WaitGroup
-	streamLn            net.Listener
-	conns               map[net.Conn]struct{}
-	pki                 *tlstest.PKI
-	errorLog            *log.Logger
-	strictAddressingSet bool
-	core                serverCore
+	mu        sync.Mutex
+	started   bool
+	closed    bool
+	serveErr  error
+	ctx       context.Context
+	cancel    context.CancelFunc
+	closeDone chan struct{}
+	notify    chan struct{}
+	wg        sync.WaitGroup
+	streamLn  net.Listener
+	conns     map[net.Conn]struct{}
+	pki       *tlstest.PKI
+	errorLog  *log.Logger
+	core      serverCore
 
 	reqCount atomic.Int64
 }
@@ -165,10 +155,8 @@ type Server struct {
 // [Server.Close] with t.Cleanup.
 func NewServer(t testing.TB) *Server {
 	t.Helper()
-	s := NewUnstartedServer()
-	s.t = t
+	s := NewUnstartedServer(t)
 	s.Start()
-	t.Cleanup(s.Close)
 	return s
 }
 
@@ -177,11 +165,9 @@ func NewServer(t testing.TB) *Server {
 // [Server.Close] with t.Cleanup.
 func NewTLSServer(t testing.TB) *Server {
 	t.Helper()
-	s := NewUnstartedServer()
+	s := NewUnstartedServer(t)
 	s.TLS = &tls.Config{MinVersion: tls.VersionTLS12}
-	s.t = t
 	s.Start()
-	t.Cleanup(s.Close)
 	return s
 }
 
@@ -190,26 +176,32 @@ func NewTLSServer(t testing.TB) *Server {
 // generated client CA, and registers [Server.Close] with t.Cleanup.
 func NewMTLSServer(t testing.TB) *Server {
 	t.Helper()
-	s := NewUnstartedServer()
+	s := NewUnstartedServer(t)
 	s.TLS = &tls.Config{
 		MinVersion: tls.VersionTLS12,
 		ClientAuth: tls.RequireAndVerifyClientCert,
 	}
-	s.t = t
 	s.Start()
-	t.Cleanup(s.Close)
 	return s
 }
 
 // NewUnstartedServer returns an unstarted [Server]. Configure [Server.Listener],
-// [Server.TLS], [Server.StrictAddressing], [Server.MaxPDULength],
-// [Server.ErrorLog], data tables, delays, or hooks before calling
-// [Server.Start].
-func NewUnstartedServer() *Server {
-	return &Server{
+// [Server.TLS], [Server.MaxPDULength], [Server.ErrorLog], data tables, delays,
+// or hooks before calling [Server.Start].
+//
+// Errors are reported on t, and [Server.Close] is registered with t.Cleanup.
+// Pass nil outside a test: errors then go to [Server.ErrorLog] and the caller
+// must call Close.
+func NewUnstartedServer(t testing.TB) *Server {
+	s := &Server{
 		notify: make(chan struct{}),
 		conns:  make(map[net.Conn]struct{}),
 	}
+	s.t = t
+	if t != nil {
+		t.Cleanup(s.Close)
+	}
+	return s
 }
 
 // Start binds a loopback TCP listener if Listener is nil and begins serving.
@@ -228,9 +220,6 @@ func (s *Server) Start() {
 	}
 	if s.conns == nil {
 		s.conns = make(map[net.Conn]struct{})
-	}
-	if !s.strictAddressingSet {
-		s.core.strictAddressing = s.StrictAddressing
 	}
 	if s.MaxPDULength > 0 {
 		s.core.maxPDU = min(s.MaxPDULength, 65534)
@@ -374,12 +363,14 @@ func (s *Server) IssueClientCertWithRole(commonName, role string) tls.Certificat
 	return pki.IssueClientCertWithExtensions("modbustest", commonName, ext)
 }
 
-// SetStrictAddressing dynamically enables or disables strict mapped-address
-// checking across all data tables.
+// SetStrictAddressing controls unmapped-address handling across all data
+// tables. When false (the default), all 65,536 addresses in each table read as
+// zero and accept writes unless addr+quantity overflows 65,536. When true, reads
+// or writes touching any address not previously defined via Set* return
+// [ExceptionIllegalDataAddress] (0x02) atomically without partial writes.
 func (s *Server) SetStrictAddressing(strict bool) {
 	s.mu.Lock()
 	s.core.strictAddressing = strict
-	s.strictAddressingSet = true
 	s.mu.Unlock()
 }
 
@@ -703,7 +694,7 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn, maxPDU int) {
 			s.mu.Unlock()
 			return
 		}
-		res := s.core.commit(prep, true)
+		res := s.core.commit(prep)
 		s.broadcastLocked()
 		s.mu.Unlock()
 

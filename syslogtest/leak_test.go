@@ -18,14 +18,12 @@ func TestAbruptStreamDisconnectNoGoroutineLeak(t *testing.T) {
 	base := leaktest.Snapshot()
 
 	tcpLn := wiretest.NewPipeListener()
-	tcpSrv := NewUnstartedServer()
-	tcpSrv.t = t
+	tcpSrv := NewUnstartedServer(t)
 	tcpSrv.Listener = tcpLn
 	tcpSrv.Start()
 
 	tlsLn := wiretest.NewPipeListener()
-	tlsSrv := NewUnstartedServer()
-	tlsSrv.t = t
+	tlsSrv := NewUnstartedServer(t)
 	tlsSrv.Listener = tlsLn
 	tlsSrv.TLS = &tls.Config{}
 	tlsSrv.Start()

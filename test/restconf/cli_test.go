@@ -21,8 +21,8 @@ func TestCurlRestconfInterop(t *testing.T) {
 	srv.SetUser("admin", "s3cret")
 	srv.SetToken("tok-xyz")
 	srv.SetDatastoreResource(restconftest.DatastoreOperational, "ietf-system:system-state", []byte(`{"clock":"utc"}`))
-	srv.SetOperation("example:ping", func(body []byte) ([]byte, int, *restconftest.Error) {
-		return []byte(`{"example:pong":true}`), 200, nil
+	srv.SetOperation("example:ping", func(body []byte) ([]byte, error) {
+		return []byte(`{"example:pong":true}`), nil
 	})
 	caFile := clitest.WriteCAFile(t, srv.Certificate())
 

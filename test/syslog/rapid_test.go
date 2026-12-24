@@ -56,7 +56,7 @@ type syslogCollectorMachine struct {
 
 func newSyslogCollectorMachine(rt *rapid.T, useSkip bool) *syslogCollectorMachine {
 	useTCP := rapid.Bool().Draw(rt, "useTCP")
-	srv := syslogtest.NewUnstartedServer()
+	srv := syslogtest.NewUnstartedServer(nil)
 	m := &syslogCollectorMachine{
 		useTCP:  useTCP,
 		useSkip: useSkip,

@@ -148,7 +148,7 @@ func TestServerTLSAndMTLS(t *testing.T) {
 			ClientCAs:  clientPool,
 		}
 
-		srv := NewUnstartedServer()
+		srv := NewUnstartedServer(t)
 		srv.TLS = callerCfg
 		srv.Start()
 		defer srv.Close()
@@ -212,7 +212,7 @@ func TestServerUnixSockets(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		srv := NewUnstartedServer()
+		srv := NewUnstartedServer(t)
 		srv.PacketConn = pc
 		srv.Start()
 		defer srv.Close()
@@ -247,7 +247,7 @@ func TestServerUnixSockets(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		srv := NewUnstartedServer()
+		srv := NewUnstartedServer(t)
 		srv.Listener = ln
 		srv.Start()
 		defer srv.Close()
@@ -376,7 +376,7 @@ func TestOnMessageConcurrentAcrossTCPConns(t *testing.T) {
 func TestWaitUnblockedByTerminalReceiveError(t *testing.T) {
 	ft := &fakeTB{TB: t}
 	termErr := errors.New("injected read failure")
-	srv := NewUnstartedServer()
+	srv := NewUnstartedServer(t)
 	srv.t = ft
 	srv.PacketConn = failingPacketConn{err: termErr}
 	srv.Start()
@@ -397,7 +397,7 @@ func TestWaitUnblockedByTerminalReceiveError(t *testing.T) {
 	prevLog := log.Writer()
 	log.SetOutput(io.Discard)
 	defer log.SetOutput(prevLog)
-	noTBSrv := NewUnstartedServer()
+	noTBSrv := NewUnstartedServer(nil)
 	noTBSrv.PacketConn = failingPacketConn{err: termErr}
 	noTBSrv.Start()
 	_, _ = noTBSrv.Wait(ctx, 1)
@@ -535,7 +535,7 @@ func TestServerMisconfigurationAndCloseSafety(t *testing.T) {
 		defer pc.Close()
 		ln, _ := net.Listen("tcp4", "127.0.0.1:0")
 		defer ln.Close()
-		s := NewUnstartedServer()
+		s := NewUnstartedServer(t)
 		s.PacketConn = pc
 		s.Listener = ln
 		s.Start()
@@ -544,7 +544,7 @@ func TestServerMisconfigurationAndCloseSafety(t *testing.T) {
 	assertPanics("packetconn_with_tls", func() {
 		pc, _ := net.ListenPacket("udp4", "127.0.0.1:0")
 		defer pc.Close()
-		s := NewUnstartedServer()
+		s := NewUnstartedServer(t)
 		s.PacketConn = pc
 		s.TLS = &tls.Config{}
 		s.Start()
@@ -556,7 +556,7 @@ func TestServerMisconfigurationAndCloseSafety(t *testing.T) {
 	})
 
 	assertPanics("start_after_close", func() {
-		s := NewUnstartedServer()
+		s := NewUnstartedServer(t)
 		s.Close()
 		s.Start()
 	})
@@ -631,7 +631,7 @@ func TestServerSynctestDeterministic(t *testing.T) {
 	t.Run("UDP_TimeoutArrivalResetAndPartialClose", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			srvConn, cliConn := wiretest.NewPacketPair(51401, 51402)
-			srv := NewUnstartedServer()
+			srv := NewUnstartedServer(t)
 			srv.PacketConn = srvConn
 			srv.Start()
 			defer srv.Close()
@@ -697,7 +697,7 @@ func TestServerSynctestDeterministic(t *testing.T) {
 			clientPool.AddCert(clientLeaf)
 
 			ln := wiretest.NewPipeListener()
-			srv := NewUnstartedServer()
+			srv := NewUnstartedServer(t)
 			srv.Listener = ln
 			srv.TLS = &tls.Config{
 				ClientAuth: tls.RequireAndVerifyClientCert,
@@ -754,7 +754,7 @@ func TestSynctestWireFaultStream(t *testing.T) {
 			MaxSegment:           7,
 			DisconnectAfterBytes: cutLimit,
 		})
-		srv := NewUnstartedServer()
+		srv := NewUnstartedServer(t)
 		srv.Listener = fln
 		srv.Start()
 		defer srv.Close()
@@ -925,7 +925,7 @@ func TestServerBoundaryLifecycleTLSAndAddrHelpers(t *testing.T) {
 				t.Fatal("WaitFor(nil) did not panic")
 			}
 		}()
-		s := NewUnstartedServer()
+		s := NewUnstartedServer(t)
 		_, _ = s.WaitFor(t.Context(), nil)
 	}()
 
@@ -936,7 +936,7 @@ func TestServerBoundaryLifecycleTLSAndAddrHelpers(t *testing.T) {
 			return &tls.Config{Certificates: []tls.Certificate{customCert}}, nil
 		}},
 	} {
-		s := NewUnstartedServer()
+		s := NewUnstartedServer(t)
 		s.Listener = wiretest.NewPipeListener()
 		s.TLS = cfg
 		s.Start()
@@ -947,7 +947,7 @@ func TestServerBoundaryLifecycleTLSAndAddrHelpers(t *testing.T) {
 		s.Close()
 	}
 
-	pipeTLS := NewUnstartedServer()
+	pipeTLS := NewUnstartedServer(t)
 	pipeTLS.Listener = &customAddrListener{PipeListener: wiretest.NewPipeListener(), addr: customSyslogAddr("/tmp/syslog-tls.sock")}
 	pipeTLS.TLS = &tls.Config{}
 	pipeTLS.Start()
@@ -960,7 +960,7 @@ func TestServerBoundaryLifecycleTLSAndAddrHelpers(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ft := &fakeTB{TB: t}
 		ln := wiretest.NewPipeListener()
-		srv := NewUnstartedServer()
+		srv := NewUnstartedServer(t)
 		srv.t = ft
 		srv.Listener = ln
 		srv.Start()
@@ -994,7 +994,7 @@ func TestServerBoundaryLifecycleTLSAndAddrHelpers(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ft := &fakeTB{TB: t}
 		srvConn, cliConn := wiretest.NewPacketPair(51490, 51491)
-		srv := NewUnstartedServer()
+		srv := NewUnstartedServer(t)
 		srv.t = ft
 		srv.PacketConn = srvConn
 		srv.SetOnMessage(func(Message) { runtime.Goexit() })
@@ -1016,7 +1016,7 @@ func TestServerBoundaryLifecycleTLSAndAddrHelpers(t *testing.T) {
 		closeUnblk: unblk,
 		closedCh:   make(chan struct{}),
 	}
-	slowSrv := NewUnstartedServer()
+	slowSrv := NewUnstartedServer(t)
 	slowSrv.PacketConn = sc
 	slowSrv.Start()
 	firstDone := make(chan struct{})
@@ -1104,7 +1104,7 @@ func TestStandaloneOnMessagePanicAndGoexit(t *testing.T) {
 		srvConn, cliConn := wiretest.NewPacketPair(51492, 51493)
 		defer cliConn.Close()
 
-		srv := NewUnstartedServer()
+		srv := NewUnstartedServer(nil)
 		srv.PacketConn = srvConn
 		srv.SetOnMessage(func(m Message) {
 			switch m.Seq {

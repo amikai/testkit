@@ -50,7 +50,7 @@ func TestNTPYear2036EraRollover(t *testing.T) {
 			}
 
 			res := core.step(t1, peer, raw)
-			if !res.send || res.encodeErr != nil || res.discardReason != "" {
+			if !res.send || res.encodeErr != nil || res.discardErr != nil {
 				t.Fatalf("t1=%v off=%v step failed: %+v", t1, off, res)
 			}
 			resp, err := ParsePacket(res.wire)
