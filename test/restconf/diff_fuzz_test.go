@@ -1157,6 +1157,11 @@ func FuzzRestconfDifferentialOracle(f *testing.F) {
 	pair(2, 7, 7, `<interface xmlns="urn:example:if"><step>9</step></interface>`, `<interface xmlns="urn:example:if"/>`)
 	pair(2, 3, 7, "", `<interface xmlns="urn:example:if"><step>1</step></interface>x`)
 	pair(2, 7, 7, "<a/>trailing", "<a/>")
+	// JSON bodies must be UTF-8, in member names and in string values.
+	pair(0, 7, 7, `{"a":1}`, "{\"\x9a\":0}")
+	pair(0, 7, 7, `{"a":1}`, "{\"a\":\"\x9a\"}")
+	pair(0, 7, 7, "{\"\x9a\":0}", `{"a":1}`)
+	f.Add([]byte("0001CA0000010074{\"0\":0.0,\"00\":10000000000000000000,\"000000\":{\"\x9a\":0}}"))
 	for op := range byte(6) { // POST to each entry of opNames
 		f.Add([]byte{0, 0, 0, 1, 3, 2, op, 0, 1, 0, 0, 0, 0, 0, 0})
 	}

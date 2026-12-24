@@ -65,7 +65,7 @@ func parseYANGPatch(ct string, body []byte) (yangPatch, *Error) {
 
 func parseYANGPatchJSON(body []byte) (yangPatch, *Error) {
 	var top map[string]json.RawMessage
-	if err := json.Unmarshal(body, &top); err != nil || top == nil {
+	if !validJSONText(body) || json.Unmarshal(body, &top) != nil || top == nil {
 		e := protocolError("malformed-message", "invalid YANG Patch JSON envelope")
 		return yangPatch{}, &e
 	}
