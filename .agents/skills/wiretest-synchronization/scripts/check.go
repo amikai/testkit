@@ -38,7 +38,7 @@ var coveredFiles = []coveredFile{
 	{path: "wiretest/packet.go", sha256: "01effbb2d3a3c535bd27fcaae98644f080ace0ddedee9ee1821a5ab6bf0a1fdc"},
 	{path: "wiretest/pipe.go", sha256: "18024f0934a93e439ac219224391f15197fa0b97919bfb440ad94f76cf03ae31"},
 	{path: "wiretest/fault.go", sha256: "dd17365b27c77a9094f5e9c0f1241c14804b1739a7f697232be39f20b9f4ca1c"},
-	{path: "wiretest/net.go", sha256: "d7401f4d61563a607e6eb09e118bded71a461204a39ea7c17f39094db6695723"},
+	{path: "wiretest/net.go", sha256: "71ed05e6ba43ed1c21584e31d38a8fec8683e2115e9c2ef2f609dc251015eba0"},
 }
 
 type extractedFacts struct {
@@ -833,6 +833,15 @@ func checkUnblockNotifiesWakes(pipeFile, netFile *ast.File) bool {
 			}
 		}
 		if !wakesPart {
+			return false
+		}
+	}
+
+	for _, method := range []string{"Release", "ReleaseAll", "Heal"} {
+		fn := findMethod(netFile, "Net", method)
+		if fn == nil || fn.Body == nil ||
+			!blockCallsMethod(fn.Body, "syncActiveStreamsLocked") ||
+			!blockNotifiesChanField(fn.Body, "partWake") {
 			return false
 		}
 	}
@@ -1751,12 +1760,39 @@ func checkSchedulerFlushesBeforeLazyStart(netFile *ast.File) bool {
 		}
 	}
 
-	return lockIdx >= 0 &&
+	if !(lockIdx >= 0 &&
 		firstPushIdx > lockIdx &&
 		lastPushIdx >= firstPushIdx &&
 		flushIdx > lastPushIdx &&
 		lazyIfIdx > flushIdx &&
-		unlockIdx > lazyIfIdx
+		unlockIdx > lazyIfIdx) {
+		return false
+	}
+	return checkReleasedFlushBeforeLazyStart(findMethod(netFile, "Net", "scheduleReleasedLocked"))
+}
+
+func checkReleasedFlushBeforeLazyStart(fn *ast.FuncDecl) bool {
+	if fn == nil || fn.Body == nil {
+		return false
+	}
+	pushIdx := -1
+	flushIdx := -1
+	lazyIfIdx := -1
+	for i, stmt := range fn.Body.List {
+		if stmtHasHeapPushField(stmt, "inflight") {
+			pushIdx = i
+		}
+		if pushIdx >= 0 && flushIdx < 0 && isTopLevelMethodCall(stmt, "flushDueLocked") {
+			flushIdx = i
+			continue
+		}
+		if ifs, ok := stmt.(*ast.IfStmt); ok && flushIdx >= 0 && lazyIfIdx < 0 && isLenFieldGreaterZero(ifs.Cond, "inflight") {
+			if checkLazySchedulerStartOnly(ifs.Body) {
+				lazyIfIdx = i
+			}
+		}
+	}
+	return pushIdx >= 0 && flushIdx > pushIdx && lazyIfIdx > flushIdx
 }
 
 func checkLazySchedulerStartOnly(b *ast.BlockStmt) bool {
@@ -1830,13 +1866,45 @@ func checkSchedulerWakesOnEmptyOrEarlierHead(netFile *ast.File) bool {
 		}
 	}
 
-	return lockIdx >= 0 &&
+	if !(lockIdx >= 0 &&
 		hadHeadIdx > lockIdx &&
 		prevHeadIfIdx > hadHeadIdx &&
 		firstPushIdx > prevHeadIfIdx &&
 		lastPushIdx >= firstPushIdx &&
 		wakeIfIdx > lastPushIdx &&
-		unlockIdx > wakeIfIdx
+		unlockIdx > wakeIfIdx) {
+		return false
+	}
+	return checkReleasedWakesOnEmptyOrEarlierHead(findMethod(netFile, "Net", "scheduleReleasedLocked"))
+}
+
+func checkReleasedWakesOnEmptyOrEarlierHead(fn *ast.FuncDecl) bool {
+	if fn == nil || fn.Body == nil {
+		return false
+	}
+	hadHeadIdx := -1
+	prevHeadIfIdx := -1
+	pushIdx := -1
+	wakeIfIdx := -1
+	for i, stmt := range fn.Body.List {
+		if hadHeadIdx < 0 && assignsIdentLenFieldGreaterZero(stmt, "hadHead", "inflight") {
+			hadHeadIdx = i
+			continue
+		}
+		if hadHeadIdx >= 0 && prevHeadIfIdx < 0 && isPrevHeadCaptureIf(stmt) {
+			prevHeadIfIdx = i
+			continue
+		}
+		if stmtHasHeapPushField(stmt, "inflight") {
+			pushIdx = i
+		}
+		if ifs, ok := stmt.(*ast.IfStmt); ok && pushIdx >= 0 && wakeIfIdx < 0 && isLenFieldGreaterZero(ifs.Cond, "inflight") {
+			if checkLazySchedulerWakeOnly(ifs.Body) {
+				wakeIfIdx = i
+			}
+		}
+	}
+	return hadHeadIdx >= 0 && prevHeadIfIdx > hadHeadIdx && pushIdx > prevHeadIfIdx && wakeIfIdx > pushIdx
 }
 
 func checkLazySchedulerWakeOnly(b *ast.BlockStmt) bool {
@@ -2153,6 +2221,7 @@ func checkPacketReadFromSnapshotsAndFlushes(netFile *ast.File) bool {
 	netLocked, _, _ := netCloseLockedRegion(netCloseFn)
 	if netLocked == nil ||
 		!blockAssignsFieldIdent(netLocked, "inflight", "nil") ||
+		!blockAssignsFieldIdent(netLocked, "held", "nil") ||
 		!nodeMentionsSelector(netLocked, "udpEndpoints") ||
 		!blockCallsMethod(netLocked, "closeLocked") {
 		return false
