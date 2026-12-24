@@ -193,7 +193,11 @@ func evalGetNext(entries []mibEntry, ver Version, reqVars []VarBind) ([]VarBind,
 			if !ok {
 				return cloneVarBinds(reqVars), ErrNoSuchName, int32(i + 1)
 			}
-			out[i] = VarBind{OID: next.oid.Clone(), Value: next.eval()}
+			val := next.eval()
+			if isExceptionValue(val.Type()) {
+				return cloneVarBinds(reqVars), ErrNoSuchName, int32(i + 1)
+			}
+			out[i] = VarBind{OID: next.oid.Clone(), Value: val}
 		}
 		return out, ErrNoError, 0
 	}
@@ -221,7 +225,7 @@ func evalGetBulk(entries []mibEntry, nonRepeaters, maxRepetitions int32, maxByte
 	m := int(max(maxRepetitions, 0))
 	r := len(reqVars) - n
 
-	out := make([]VarBind, 0, n+min(r*m, 64))
+	out := make([]VarBind, 0, n+min(min(r, 64)*min(m, 64), 64))
 	totalBytes := 0
 
 	for i := 0; i < n; i++ {
