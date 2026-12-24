@@ -25,12 +25,6 @@ jobs:
           path: ~/.cache/testkit-tla
           key: tla2tools-v1.7.4
 
-      - name: Cache libscrapli downloaded by scrapligo v2
-        uses: actions/cache@v6
-        with:
-          path: ~/.cache/scrapli
-          key: libscrapli-${{ runner.os }}-${{ hashFiles('test/go.mod') }}
-
       - name: Check verification matrix
         run: go test -count=1 -vet=all -run '^TestVerificationMatrix$' ./.agents/verification
 
