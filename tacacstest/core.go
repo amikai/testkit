@@ -255,6 +255,7 @@ func (e *Exchange) SendRaw(b []byte) {
 // returned by [Server.Requests] and [Server.WaitForRequest].
 type RecordedRequest struct {
 	Seq           int
+	ReceivedAt    time.Time
 	RemoteAddr    netip.AddrPort
 	TLS           *tls.ConnectionState // non-nil on TLS connections
 	Header        Header
@@ -267,6 +268,7 @@ type RecordedRequest struct {
 	AuthenService AuthenService
 	Authenticated bool
 	Status        uint8
+	Dropped       bool // true if [Exchange.Drop] suppressed the reply
 }
 
 func cloneRecordedRequest(r RecordedRequest) RecordedRequest {
@@ -669,6 +671,7 @@ func (c *coreConfig) commitPlan(conn *connState, plan packetPlan, defaultClose b
 
 	if ex.action == actionDrop {
 		// Hook Drop leaves session state intact to simulate silent packet loss.
+		rec.Dropped = true
 		return nil, rec, ex.CloseConn, nil
 	}
 	if ex.action == actionAbort {

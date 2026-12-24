@@ -142,20 +142,21 @@ type Server struct {
 
 	t testing.TB
 
-	mu        sync.Mutex
-	started   bool
-	closed    bool
-	serveErr  error
-	ctx       context.Context
-	cancel    context.CancelFunc
-	closeDone chan struct{}
-	notify    chan struct{}
-	wg        sync.WaitGroup
-	streamLn  net.Listener
-	conns     map[net.Conn]struct{}
-	pki       *tlstest.PKI
-	errorLog  *log.Logger
-	core      serverCore
+	mu                  sync.Mutex
+	started             bool
+	closed              bool
+	serveErr            error
+	ctx                 context.Context
+	cancel              context.CancelFunc
+	closeDone           chan struct{}
+	notify              chan struct{}
+	wg                  sync.WaitGroup
+	streamLn            net.Listener
+	conns               map[net.Conn]struct{}
+	pki                 *tlstest.PKI
+	errorLog            *log.Logger
+	strictAddressingSet bool
+	core                serverCore
 
 	reqCount atomic.Int64
 }
@@ -228,8 +229,8 @@ func (s *Server) Start() {
 	if s.conns == nil {
 		s.conns = make(map[net.Conn]struct{})
 	}
-	if s.StrictAddressing {
-		s.core.strictAddressing = true
+	if !s.strictAddressingSet {
+		s.core.strictAddressing = s.StrictAddressing
 	}
 	if s.MaxPDULength > 0 {
 		s.core.maxPDU = min(s.MaxPDULength, 65534)
@@ -377,9 +378,9 @@ func (s *Server) IssueClientCertWithRole(commonName, role string) tls.Certificat
 // checking across all data tables.
 func (s *Server) SetStrictAddressing(strict bool) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.StrictAddressing = strict
 	s.core.strictAddressing = strict
+	s.strictAddressingSet = true
+	s.mu.Unlock()
 }
 
 // SetAllowedUnits restricts accepted MBAP UnitIDs to unitIDs; requests to any
