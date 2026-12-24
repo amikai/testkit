@@ -3,6 +3,7 @@ package netconf_test
 import (
 	"context"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -64,7 +65,11 @@ func TestScrapligoV2Netconf(t *testing.T) {
 			require.False(t, r.Failed, "reply: %s", r.Result)
 			assert.Contains(t, r.Result, runningCfg)
 
-			candidate := netconf.DatastoreTypeCandidate
+			const (
+				running   = netconf.DatastoreTypeRunning
+				candidate = netconf.DatastoreTypeCandidate
+				startup   = netconf.DatastoreTypeStartup
+			)
 			for _, op := range []func() (*netconf.Result, error){
 				func() (*netconf.Result, error) { return d.Lock(ctx, netconf.WithTargetType(candidate)) },
 				func() (*netconf.Result, error) {
@@ -73,6 +78,10 @@ func TestScrapligoV2Netconf(t *testing.T) {
 				func() (*netconf.Result, error) { return d.Commit(ctx) },
 				func() (*netconf.Result, error) { return d.Discard(ctx) },
 				func() (*netconf.Result, error) { return d.Unlock(ctx, netconf.WithTargetType(candidate)) },
+				func() (*netconf.Result, error) {
+					return d.CopyConfig(ctx, netconf.WithSourceType(running), netconf.WithTargetType(startup))
+				},
+				func() (*netconf.Result, error) { return d.DeleteConfig(ctx, netconf.WithTargetType(startup)) },
 			} {
 				r, err := op()
 				require.NoError(t, err)
@@ -87,11 +96,34 @@ func TestScrapligoV2Netconf(t *testing.T) {
 
 			assert.Equal(t, []string{
 				"get-config", "lock", "edit-config", "commit", "discard-changes",
-				"unlock", "get",
+				"unlock", "copy-config", "delete-config", "get",
 			}, operations(srv))
 			assert.Equal(t, tc.caps == nil, srv.Sessions()[0].Chunked)
 		})
 	}
+}
+
+func TestScrapligoV2NetconfRPCError(t *testing.T) {
+	srv := newServer(t, nil)
+	srv.SetOnRPC(func(r *netconftest.Request) {
+		if r.Operation == "edit-config" {
+			r.ReplyError(netconftest.RPCError{
+				Type:    netconftest.ErrorTypeApplication,
+				Tag:     netconftest.ErrorTagInvalidValue,
+				Path:    "/interfaces/interface[name='eth0']/mtu",
+				Message: "MTU out of range",
+			})
+		}
+	})
+	d := openScrapliV2(t, srv)
+
+	r, err := d.EditConfig(t.Context(), editedCfg, netconf.WithTargetType(netconf.DatastoreTypeRunning))
+	require.NoError(t, err)
+	require.True(t, r.Failed)
+	errs := strings.Join(r.Errors, "\n")
+	assert.Equal(t, 1, strings.Count(errs, "<error-tag>"), "errors: %s", errs)
+	assert.Contains(t, errs, "<error-tag>invalid-value</error-tag>")
+	assert.Contains(t, errs, "MTU out of range")
 }
 
 func TestScrapligoV2NetconfV1Dot1DoubleHashLine(t *testing.T) {
