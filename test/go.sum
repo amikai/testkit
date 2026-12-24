@@ -125,8 +125,8 @@ github.com/quic-go/quic-go v0.66.0 h1:NCsBBGZrI2HZC6aKt4I89T5i4Crt39EYNqkh0w2Wgm
 github.com/quic-go/quic-go v0.66.0/go.mod h1:RAro2j2yN9a9EiPACLHT9IB2NXCvGQmmo/alT0yYI0w=
 github.com/robfig/cron/v3 v3.0.1 h1:WdRxkvbJztn8LMz/QEvLN5sBU+xKpSqwwUO1Pjr4qDs=
 github.com/robfig/cron/v3 v3.0.1/go.mod h1:eQICP3HwyT7UooqI/z+Ov+PtYAWygg1TEWWzGIFLtro=
-github.com/scrapli/scrapligo v1.4.5 h1:gU6RdvgocqKl53UQUNDhd7xF0dU3AL8xg+Vxh0Fm/ag=
-github.com/scrapli/scrapligo v1.4.5/go.mod h1:pOWxVyPsQRrWTrkoSSDg05tjOqtWfLffAZtAsCc0w3M=
+github.com/scrapli/scrapligo v1.4.6-0.20261224164902-f410d6a4bcc4 h1:DDVvDPf65LGKS3WCGD6CW1+iRWS4IEfXILN19Rexb6A=
+github.com/scrapli/scrapligo v1.4.6-0.20261224164902-f410d6a4bcc4/go.mod h1:pOWxVyPsQRrWTrkoSSDg05tjOqtWfLffAZtAsCc0w3M=
 github.com/scrapli/scrapligo/v2 v2.0.4 h1:tO/jScancOYUE46JGRZdoWXjKNWv7ZnEEZgn8tDrs1M=
 github.com/scrapli/scrapligo/v2 v2.0.4/go.mod h1:nlSf6K7a3lw0rjFSrQXSi3DPS7y2TUdrpD6cXUN/x2c=
 github.com/simonvetter/modbus v1.6.4 h1:E03lBz/JftDza/+Ue+vxwkNZ/WW1xiqyFCUQ4NhqHn0=

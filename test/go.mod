@@ -24,7 +24,7 @@ require (
 	github.com/prometheus/blackbox_exporter v0.30.0
 	github.com/prometheus/client_golang v1.25.0
 	github.com/prometheus/common v0.74.0
-	github.com/scrapli/scrapligo v1.4.5
+	github.com/scrapli/scrapligo v1.4.6-0.20261224164902-f410d6a4bcc4
 	github.com/scrapli/scrapligo/v2 v2.0.4
 	github.com/simonvetter/modbus v1.6.4
 	github.com/stretchr/testify v1.12.1

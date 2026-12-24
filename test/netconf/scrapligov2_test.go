@@ -19,6 +19,11 @@ import (
 // openScrapliV2 connects scrapligo v2, which drives the native libscrapli
 // library. The first use downloads that library from its GitHub release, so
 // without network access the test is skipped, except in CI.
+//
+// scrapligo v2.0.4 bundles libscrapli v0.0.8, which fails the DoubleHashLine,
+// PreferredVersion10 and Validate tests. The fixes are on libscrapli's main
+// branch but in no release yet, so CI builds commit 4f96bd2. To run them
+// locally, set LIBSCRAPLI_PATH to a build of that commit.
 func openScrapliV2(t *testing.T, srv *netconftest.Server, opts ...options.Option) *netconf.Netconf {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
@@ -127,9 +132,6 @@ func TestScrapligoV2NetconfRPCError(t *testing.T) {
 }
 
 func TestScrapligoV2NetconfV1Dot1DoubleHashLine(t *testing.T) {
-	if os.Getenv("TESTKIT_UPSTREAM_BUGS") == "" {
-		t.Skip("upstream bug: https://github.com/scrapli/scrapligo/issues/266")
-	}
 	srv := newServer(t, nil)
 	srv.SetConfig(netconftest.Running, doubleHashCfg)
 
@@ -142,9 +144,6 @@ func TestScrapligoV2NetconfV1Dot1DoubleHashLine(t *testing.T) {
 }
 
 func TestScrapligoV2NetconfPreferredVersion10(t *testing.T) {
-	if os.Getenv("TESTKIT_UPSTREAM_BUGS") == "" {
-		t.Skip("upstream bug: libscrapli matches the preferred version against \"version_1_0\", so \"1.0\" selects 1.1")
-	}
 	srv := newServer(t, nil)
 	d := openScrapliV2(t, srv, options.WithNetconfPreferredVersion(options.NetconfVersion10))
 	_, err := d.GetConfig(t.Context())
@@ -153,9 +152,6 @@ func TestScrapligoV2NetconfPreferredVersion10(t *testing.T) {
 }
 
 func TestScrapligoV2NetconfValidate(t *testing.T) {
-	if os.Getenv("TESTKIT_UPSTREAM_BUGS") == "" {
-		t.Skip("upstream bug: libscrapli sends validate outside the NETCONF base namespace (RFC 6241, section 8.6.4.1)")
-	}
 	srv := newServer(t, nil)
 	d := openScrapliV2(t, srv)
 	r, err := d.Validate(t.Context(), netconf.WithSource(netconf.DatastoreTypeCandidate))

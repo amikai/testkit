@@ -9,6 +9,11 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    env:
+      # scrapligo v2.0.4 bundles libscrapli v0.0.8. Test against this commit
+      # until a scrapligo v2 release includes the fixes for its issues 266, 268
+      # and 269, then remove this variable and the build step.
+      LIBSCRAPLI_VERSION: 4f96bd2ea0f4fc7c1820ae258e78f3dfb6285ce0
     steps:
       - name: Check out code
         uses: actions/checkout@v7
@@ -25,11 +30,23 @@ jobs:
           path: ~/.cache/testkit-tla
           key: tla2tools-v1.7.4
 
-      - name: Cache libscrapli downloaded by scrapligo v2
+      - name: Cache libscrapli
         uses: actions/cache@v6
         with:
           path: ~/.cache/scrapli
-          key: libscrapli-${{ runner.os }}-${{ hashFiles('test/go.mod') }}
+          key: libscrapli-${{ runner.os }}-${{ env.LIBSCRAPLI_VERSION }}
+
+      # scrapligo v2 would build the commit itself, but it gives up after a
+      # minute. It uses the library from its cache when the file exists.
+      - name: Build libscrapli
+        run: |
+          lib="libscrapli-x86_64-linux-gnu.so.$LIBSCRAPLI_VERSION"
+          if [ ! -s "$HOME/.cache/scrapli/$lib" ]; then
+            mkdir -p "$HOME/.cache/scrapli"
+            docker run --rm -v "$HOME/.cache/scrapli:/out" \
+              -e TAG="$LIBSCRAPLI_VERSION" -e TARGET=x86_64-linux-gnu -e OUT_NAME="$lib" \
+              ghcr.io/scrapli/libscrapli/builder:latest
+          fi
 
       - name: Check verification matrix
         run: go test -count=1 -vet=all -run '^TestVerificationMatrix$' ./.agents/verification

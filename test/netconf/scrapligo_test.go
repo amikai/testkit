@@ -1,7 +1,6 @@
 package netconf_test
 
 import (
-	"os"
 	"testing"
 	"time"
 
@@ -112,9 +111,6 @@ func TestScrapligoNetconfRPCError(t *testing.T) {
 const doubleHashCfg = `<interfaces xmlns="` + ifNS + `"><interface><name>eth0</name><description>` + "\n##\nuplink" + `</description></interface></interfaces>`
 
 func TestScrapligoNetconfV1Dot1DoubleHashLine(t *testing.T) {
-	if os.Getenv("TESTKIT_UPSTREAM_BUGS") == "" {
-		t.Skip("upstream bug: https://github.com/scrapli/scrapligo/issues/266")
-	}
 	srv := newServer(t, nil)
 	srv.SetConfig(netconftest.Running, doubleHashCfg)
 
