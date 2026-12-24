@@ -244,7 +244,7 @@ func (m *tacacsStateMachine) sendAndRead(rt *rapid.T, conn net.Conn, hdr tacacst
 	}
 
 	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
-	rHdr, _, obfBody, err := tacacstest.ReadPacketFrame(conn, tacacstest.MaxBodyLength)
+	rHdr, frame, err := tacacstest.ReadPacketFrame(conn, tacacstest.MaxBodyLength)
 	_ = conn.SetReadDeadline(time.Time{})
 	if err != nil {
 		rt.Fatalf("ReadPacketFrame: %v", err)
@@ -264,7 +264,7 @@ func (m *tacacsStateMachine) sendAndRead(rt *rapid.T, conn net.Conn, hdr tacacst
 		rt.Fatalf("reply echoed FlagSingleConnect while DisableSingleConnect=true")
 	}
 
-	plain := tacacstest.CryptBody(rHdr, m.secret, obfBody)
+	plain := tacacstest.CryptBody(rHdr, m.secret, frame[tacacstest.HeaderLength:])
 	return rHdr, plain
 }
 
@@ -776,11 +776,11 @@ func (m *tacacsStateMachine) InjectProtocolError(rt *rapid.T) {
 			}
 			return
 		}
-		rHdr, _, obf, err := tacacstest.ReadPacketFrame(conn, tacacstest.MaxBodyLength)
+		rHdr, frame, err := tacacstest.ReadPacketFrame(conn, tacacstest.MaxBodyLength)
 		if err != nil {
 			rt.Fatalf("ReadPacketFrame on FlagUnencrypted violation: %v", err)
 		}
-		plain := tacacstest.CryptBody(rHdr, m.secret, obf)
+		plain := tacacstest.CryptBody(rHdr, m.secret, frame[tacacstest.HeaderLength:])
 		rep, err := tacacstest.DecodeAuthenReply(plain)
 		if err != nil {
 			rt.Fatal(err)

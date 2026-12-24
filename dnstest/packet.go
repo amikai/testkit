@@ -290,13 +290,21 @@ func RecordMX(name, exchange string, preference uint16, ttl uint32) Record {
 	}
 }
 
+// SRV is the data of an SRV resource record (RFC 2782).
+type SRV struct {
+	Target   string
+	Priority uint16
+	Weight   uint16
+	Port     uint16
+}
+
 // RecordSRV constructs an SRV resource record (RFC 2782).
-func RecordSRV(name, target string, priority, weight, port uint16, ttl uint32) Record {
-	encodedTarget := mustEncodeName(target)
+func RecordSRV(name string, srv SRV, ttl uint32) Record {
+	encodedTarget := mustEncodeName(srv.Target)
 	buf := make([]byte, 6+len(encodedTarget))
-	binary.BigEndian.PutUint16(buf[0:2], priority)
-	binary.BigEndian.PutUint16(buf[2:4], weight)
-	binary.BigEndian.PutUint16(buf[4:6], port)
+	binary.BigEndian.PutUint16(buf[0:2], srv.Priority)
+	binary.BigEndian.PutUint16(buf[2:4], srv.Weight)
+	binary.BigEndian.PutUint16(buf[4:6], srv.Port)
 	copy(buf[6:], encodedTarget)
 	return Record{
 		Name:  NormalizeName(name),
@@ -307,18 +315,30 @@ func RecordSRV(name, target string, priority, weight, port uint16, ttl uint32) R
 	}
 }
 
+// SOA is the data of an SOA resource record (RFC 1035 §3.3.13). Refresh, Retry,
+// Expire, and Minimum are in seconds.
+type SOA struct {
+	MName   string // primary name server
+	RName   string // mailbox of the zone's administrator, as a domain name
+	Serial  uint32
+	Refresh uint32
+	Retry   uint32
+	Expire  uint32
+	Minimum uint32 // negative-caching TTL (RFC 2308)
+}
+
 // RecordSOA constructs an SOA resource record (RFC 1035 §3.3.13).
-func RecordSOA(name, mname, rname string, serial, refresh, retry, expire, minTTL, ttl uint32) Record {
-	encM := mustEncodeName(mname)
-	encR := mustEncodeName(rname)
+func RecordSOA(name string, soa SOA, ttl uint32) Record {
+	encM := mustEncodeName(soa.MName)
+	encR := mustEncodeName(soa.RName)
 	buf := make([]byte, len(encM)+len(encR)+20)
 	off := copy(buf, encM)
 	off += copy(buf[off:], encR)
-	binary.BigEndian.PutUint32(buf[off:off+4], serial)
-	binary.BigEndian.PutUint32(buf[off+4:off+8], refresh)
-	binary.BigEndian.PutUint32(buf[off+8:off+12], retry)
-	binary.BigEndian.PutUint32(buf[off+12:off+16], expire)
-	binary.BigEndian.PutUint32(buf[off+16:off+20], minTTL)
+	binary.BigEndian.PutUint32(buf[off:off+4], soa.Serial)
+	binary.BigEndian.PutUint32(buf[off+4:off+8], soa.Refresh)
+	binary.BigEndian.PutUint32(buf[off+8:off+12], soa.Retry)
+	binary.BigEndian.PutUint32(buf[off+12:off+16], soa.Expire)
+	binary.BigEndian.PutUint32(buf[off+16:off+20], soa.Minimum)
 	return Record{
 		Name:  NormalizeName(name),
 		Type:  TypeSOA,

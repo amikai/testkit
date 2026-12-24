@@ -105,9 +105,9 @@ func TestMSCHAPv2RFC2759Vector(t *testing.T) {
 	if res.method != AuthMSCHAPv2 || !res.authenticated || res.msSuccess == nil {
 		t.Fatalf("authenticateRequest(MS-CHAPv2) = %+v", res)
 	}
-	vid, subs, ok := ParseVSA(*res.msSuccess)
-	if !ok || vid != VendorMicrosoft || len(subs) != 1 || subs[0].Type != msAttrCHAP2Success {
-		t.Fatalf("msSuccess VSA = (%d, %+v, %v)", vid, subs, ok)
+	vid, subs, err := ParseVSA(*res.msSuccess)
+	if err != nil || vid != VendorMicrosoft || len(subs) != 1 || subs[0].Type != msAttrCHAP2Success {
+		t.Fatalf("msSuccess VSA = (%d, %+v, %v)", vid, subs, err)
 	}
 	if subs[0].Value[0] != 0x2a || string(subs[0].Value[1:]) != wantAuthResponse {
 		t.Fatalf("MS-CHAP2-Success = ident=%#x str=%q, want ident=0x2a str=%q", subs[0].Value[0], subs[0].Value[1:], wantAuthResponse)
@@ -127,8 +127,8 @@ func TestMSCHAPv2RFC2759Vector(t *testing.T) {
 	if domainRes.method != AuthMSCHAPv2 || !domainRes.authenticated || domainRes.msSuccess == nil {
 		t.Fatalf("authenticateRequest(CORP\\User) = %+v", domainRes)
 	}
-	_, dSubs, dOK := ParseVSA(*domainRes.msSuccess)
-	if !dOK || len(dSubs) != 1 || string(dSubs[0].Value[1:]) != wantAuthResponse {
+	_, dSubs, err := ParseVSA(*domainRes.msSuccess)
+	if err != nil || len(dSubs) != 1 || string(dSubs[0].Value[1:]) != wantAuthResponse {
 		t.Fatalf("domain MS-CHAP2-Success = %+v, want %q", dSubs, wantAuthResponse)
 	}
 }

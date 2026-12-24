@@ -100,7 +100,7 @@ func (c *dnsFuzzCursor) drawRecord() dnstest.Record {
 	case 6:
 		return dnstest.RecordMX(owner, c.pickName(true), c.u16(), ttl)
 	case 7:
-		return dnstest.RecordSRV(owner, c.pickName(false), c.u16(), c.u16(), c.u16(), ttl)
+		return dnstest.RecordSRV(owner, dnstest.SRV{Target: c.pickName(false), Priority: c.u16(), Weight: c.u16(), Port: c.u16()}, ttl)
 	case 8:
 		tags := []string{"issue", "issuewild", "iodef"}
 		flag := uint8(0)
@@ -126,13 +126,15 @@ func (c *dnsFuzzCursor) drawRecord() dnstest.Record {
 	default:
 		return dnstest.RecordSOA(
 			owner,
-			c.pickName(true),
-			c.pickName(true),
-			c.u32(),
-			c.u32()&0x7fffffff,
-			c.u32()&0x7fffffff,
-			c.u32()&0x7fffffff,
-			c.u32()&0x7fffffff,
+			dnstest.SOA{
+				MName:   c.pickName(true),
+				RName:   c.pickName(true),
+				Serial:  c.u32(),
+				Refresh: c.u32() & 0x7fffffff,
+				Retry:   c.u32() & 0x7fffffff,
+				Expire:  c.u32() & 0x7fffffff,
+				Minimum: c.u32() & 0x7fffffff,
+			},
 			ttl,
 		)
 	}
@@ -275,7 +277,7 @@ func assertRecordAgreesWithMiekg(t *testing.T, label string, rec dnstest.Record,
 			t.Fatalf("%s: MX RDATA = %x vs (%d, %q)", label, rec.Data, v.Preference, v.Mx)
 		}
 	case *dns.SRV:
-		want := dnstest.RecordSRV(rec.Name, strings.ToLower(v.Target), v.Priority, v.Weight, v.Port, rec.TTL)
+		want := dnstest.RecordSRV(rec.Name, dnstest.SRV{Target: strings.ToLower(v.Target), Priority: v.Priority, Weight: v.Weight, Port: v.Port}, rec.TTL)
 		if len(rec.Data) < 7 || !bytes.Equal(rec.Data[:6], want.Data[:6]) {
 			t.Fatalf("%s: SRV prefix = %x vs %x", label, rec.Data, want.Data)
 		}
@@ -284,7 +286,7 @@ func assertRecordAgreesWithMiekg(t *testing.T, label string, rec dnstest.Record,
 			t.Fatalf("%s: SRV RDATA = %x vs (%d,%d,%d,%q)", label, rec.Data, v.Priority, v.Weight, v.Port, v.Target)
 		}
 	case *dns.SOA:
-		want := dnstest.RecordSOA(rec.Name, strings.ToLower(v.Ns), strings.ToLower(v.Mbox), v.Serial, v.Refresh, v.Retry, v.Expire, v.Minttl, rec.TTL)
+		want := dnstest.RecordSOA(rec.Name, dnstest.SOA{MName: strings.ToLower(v.Ns), RName: strings.ToLower(v.Mbox), Serial: v.Serial, Refresh: v.Refresh, Retry: v.Retry, Expire: v.Expire, Minimum: v.Minttl}, rec.TTL)
 		mName, n1 := asciiLowerWireName(rec.Data)
 		rName, n2 := asciiLowerWireName(rec.Data[n1:])
 		normSOA := append(append(mName, rName...), rec.Data[n1+n2:]...)
@@ -447,14 +449,14 @@ func FuzzDiffDNSWireAndMiekg(f *testing.F) {
 			dnstest.RecordA("api.example.com", "192.0.2.10", 60),
 			dnstest.RecordAAAA("api.example.com", "2001:db8::10", 60),
 			dnstest.RecordMX("example.com", "mail.example.com", 10, 60),
-			dnstest.RecordSOA("example.com", "ns1.example.com", "admin.example.com", 1, 3600, 600, 86400, 60, 60),
+			dnstest.RecordSOA("example.com", dnstest.SOA{MName: "ns1.example.com", RName: "admin.example.com", Serial: 1, Refresh: 3600, Retry: 600, Expire: 86400, Minimum: 60}, 60),
 		},
 		Authorities: []dnstest.Record{
 			dnstest.RecordNS("example.com", "ns1.example.com", 300),
 		},
 		Additionals: []dnstest.Record{
 			dnstest.RecordTXT("txt.example.com", 60, "v=spf1 -all", "mode=diff"),
-			dnstest.RecordSRV("_https._tcp.example.com", "api.example.com", 10, 20, 443, 60),
+			dnstest.RecordSRV("_https._tcp.example.com", dnstest.SRV{Target: "api.example.com", Priority: 10, Weight: 20, Port: 443}, 60),
 			{Name: ".", Type: dnstest.TypeOPT, Class: dnstest.Class(1232)},
 		},
 	}

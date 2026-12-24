@@ -2,11 +2,13 @@ package restconftest
 
 import (
 	"bytes"
+	"cmp"
 	"crypto/subtle"
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -43,9 +45,14 @@ func (d Datastore) readOnly() bool {
 }
 
 // OperationFunc handles a POST {root}/operations/{name} RPC request.
-// It receives the raw request body and returns the response payload (nil for
-// 204 No Content), or a non-nil *Error with an HTTP status code.
-type OperationFunc func(body []byte) (output []byte, status int, rpcErr *Error)
+// It receives the raw request body and returns the response payload. The reply
+// is 200 OK, or 204 No Content if output is empty.
+//
+// An [*Error] in err's chain is sent as the ietf-restconf:errors entry with
+// [Error.Status]. Any other error is sent as 500 with error-tag
+// "operation-failed" and err's text as error-message. To reply with another
+// status, use [Server.SetOnRequest].
+type OperationFunc func(body []byte) (output []byte, err error)
 
 // RecordedRequest captures one HTTP request received by a [Server].
 type RecordedRequest struct {
@@ -1036,26 +1043,25 @@ func setErrorResp(ex *Exchange, status int, format wireFormat, err Error) {
 	ex.ResponseBody = marshalErrors(format, err)
 }
 
-func applyOperationResult(ex *Exchange, output []byte, status int, rpcErr *Error) {
-	if rpcErr != nil {
-		if status == 0 {
-			status = 500
+func applyOperationResult(ex *Exchange, output []byte, err error) {
+	if err != nil {
+		rpcErr, ok := errors.AsType[*Error](err)
+		if !ok {
+			rpcErr = &Error{
+				ErrorType:    "application",
+				ErrorTag:     "operation-failed",
+				ErrorMessage: err.Error(),
+			}
 		}
-		setErrorResp(ex, status, ex.format, *rpcErr)
+		setErrorResp(ex, cmp.Or(rpcErr.Status, 500), ex.format, *rpcErr)
 		return
 	}
 	if len(output) == 0 {
-		if status == 0 {
-			status = 204
-		}
-		ex.StatusCode = status
+		ex.StatusCode = 204
 		ex.ResponseBody = nil
 		return
 	}
-	if status == 0 {
-		status = 200
-	}
-	ex.StatusCode = status
+	ex.StatusCode = 200
 	ex.ResponseHeaders["Content-Type"] = []string{ex.format.mediaType()}
 	ex.ResponseBody = bytes.Clone(output)
 }
@@ -1132,8 +1138,8 @@ func (c *serverCore) recordRequest(now time.Time, ex *Exchange) {
 func (c *serverCore) step(now time.Time, req coreRequest) coreResponse {
 	prep := c.prepare(now, req)
 	if prep.opFn != nil {
-		out, status, rpcErr := prep.opFn(prep.opBody)
-		applyOperationResult(prep.ex, out, status, rpcErr)
+		out, err := prep.opFn(prep.opBody)
+		applyOperationResult(prep.ex, out, err)
 	}
 	if prep.onRequest != nil {
 		hookSnap := snapshotExchangeForHook(prep.ex)

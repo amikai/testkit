@@ -733,7 +733,7 @@ func TestDSTDNSChaos(t *testing.T) {
 					primaryLn.Stats().Accepted, len(primarySrv.Requests()))
 			}
 
-			vnet.Isolate(primaryLn.Addr(), true)
+			vnet.Isolate(primaryLn.Addr())
 			failoverStart := time.Now()
 			gotFailover, err := fetchWithFailover()
 			if err != nil || gotFailover != `{"role":"backup"}` {

@@ -108,8 +108,8 @@ func runSegmentedDNSTCPStream(tb metaDNSTB, chunks [][]byte, wantReplies int) ([
 	srv.AddRecord(dnstest.RecordA("api.example.com", "192.0.2.10", 60))
 	srv.AddRecord(dnstest.RecordCNAME("www.example.com", "api.example.com", 60))
 	srv.AddRecord(dnstest.RecordTXT("txt.example.com", 60, "v=test1", "k=v"))
-	srv.AddRecord(dnstest.RecordSRV("_https._tcp.example.com", "api.example.com", 10, 20, 443, 60))
-	srv.AddRecord(dnstest.RecordSOA("example.com", "ns1.example.com", "admin.example.com", 1, 3600, 600, 86400, 60, 60))
+	srv.AddRecord(dnstest.RecordSRV("_https._tcp.example.com", dnstest.SRV{Target: "api.example.com", Priority: 10, Weight: 20, Port: 443}, 60))
+	srv.AddRecord(dnstest.RecordSOA("example.com", dnstest.SOA{MName: "ns1.example.com", RName: "admin.example.com", Serial: 1, Refresh: 3600, Retry: 600, Expire: 86400, Minimum: 60}, 60))
 	srv.Start()
 	defer srv.Close()
 
@@ -175,7 +175,7 @@ func TestMetamorphicDNSCompressionCaseAndTransportEquivalence(t *testing.T) {
 		s.AddRecord(dnstest.RecordCNAME("alias.example.com", "www.example.com", 60))
 		s.AddRecord(dnstest.RecordTXT("txt.example.com", 60, "v=meta1", "transport=all"))
 		s.AddRecord(dnstest.RecordMX("example.com", "mail.example.com", 10, 60))
-		s.AddRecord(dnstest.RecordSRV("_https._tcp.example.com", "api.example.com", 10, 20, 443, 60))
+		s.AddRecord(dnstest.RecordSRV("_https._tcp.example.com", dnstest.SRV{Target: "api.example.com", Priority: 10, Weight: 20, Port: 443}, 60))
 	}
 	populate(dualSrv)
 	populate(tlsSrv)

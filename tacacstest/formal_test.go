@@ -602,13 +602,13 @@ func FuzzServerCoreStep(f *testing.F) {
 		state := newConnState()
 		r := bytes.NewReader(stream)
 		for step := 1; step <= 16; step++ {
-			hdr, wireRaw, obfBody, err := ReadPacketFrame(r, 4096)
+			hdr, wireRaw, err := ReadPacketFrame(r, 4096)
 			if err != nil {
 				return
 			}
-			bodyRaw := obfBody
+			bodyRaw := wireRaw[HeaderLength:]
 			if !isTLS {
-				bodyRaw = CryptBody(hdr, cfg.secret, obfBody)
+				bodyRaw = CryptBody(hdr, cfg.secret, bodyRaw)
 			}
 			plan := cfg.processPacket(step, netip.AddrPort{}, state, hdr, wireRaw, bodyRaw, isTLS)
 			if plan.exchange == nil {

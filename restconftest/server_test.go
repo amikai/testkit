@@ -28,8 +28,8 @@ func TestServerHTTPAndHTTPSLifecycle(t *testing.T) {
 	t.Run("https_crud_auth_and_wait", func(t *testing.T) {
 		srv := NewTLSServer(t)
 		srv.SetToken("secret-token")
-		srv.SetOperation("example:ping", func(body []byte) ([]byte, int, *Error) {
-			return []byte(`{"example:pong":true}`), 200, nil
+		srv.SetOperation("example:ping", func(body []byte) ([]byte, error) {
+			return []byte(`{"example:pong":true}`), nil
 		})
 
 		client := srv.Client()
@@ -383,14 +383,14 @@ func TestCallbackPanicAndGoexitInterception(t *testing.T) {
 	srv := NewServer(ft)
 	client := srv.Client()
 
-	srv.SetOperation("example:act", func(body []byte) ([]byte, int, *Error) {
+	srv.SetOperation("example:act", func(body []byte) ([]byte, error) {
 		switch string(body) {
 		case "panic":
 			panic("op-exploded")
 		case "goexit":
 			runtime.Goexit()
 		}
-		return []byte(`{"example:ok":true}`), 200, nil
+		return []byte(`{"example:ok":true}`), nil
 	})
 
 	for _, mode := range []string{"panic", "goexit"} {
@@ -478,7 +478,7 @@ func TestCallbackPanicAndGoexitInterception(t *testing.T) {
 			panic("standalone-hook-panic")
 		}
 	})
-	standalone.SetOperation("example:boom", func([]byte) ([]byte, int, *Error) {
+	standalone.SetOperation("example:boom", func([]byte) ([]byte, error) {
 		panic("standalone-op-panic")
 	})
 
@@ -869,9 +869,9 @@ func TestClientVirtualDialingAndStandaloneGoexit(t *testing.T) {
 					runtime.Goexit()
 				}
 			})
-			srv.SetOperation("example:exit", func([]byte) ([]byte, int, *Error) {
+			srv.SetOperation("example:exit", func([]byte) ([]byte, error) {
 				runtime.Goexit()
-				return nil, 200, nil
+				return nil, nil
 			})
 			srv.Start()
 			defer srv.Close()

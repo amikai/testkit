@@ -388,7 +388,7 @@ func ExampleNet() {
 		}
 	}()
 
-	vnet.Isolate(ln.Addr(), true)
+	vnet.Isolate(ln.Addr())
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Millisecond)
 	_, blockedErr := vnet.DialContext(ctx, "tcp", "127.0.0.1:8080")
 	cancel()

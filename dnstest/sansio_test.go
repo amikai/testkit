@@ -110,8 +110,8 @@ func TestDNSWireCodecAndCompression(t *testing.T) {
 				RecordNS("example.com", "ns1.example.com", 300),
 				RecordTXT("example.com", 60, "v=spf1 -all", "k=v"),
 				RecordMX("example.com", "mail.example.com", 10, 60),
-				RecordSRV("_https._tcp.example.com", "web.example.com", 10, 20, 443, 60),
-				RecordSOA("example.com", "ns1.example.com", "hostmaster.example.com", 1, 3600, 600, 86400, 60, 60),
+				RecordSRV("_https._tcp.example.com", SRV{Target: "web.example.com", Priority: 10, Weight: 20, Port: 443}, 60),
+				RecordSOA("example.com", SOA{MName: "ns1.example.com", RName: "hostmaster.example.com", Serial: 1, Refresh: 3600, Retry: 600, Expire: 86400, Minimum: 60}, 60),
 			},
 			Additionals: []Record{makeOPTRecord(1232)},
 		}

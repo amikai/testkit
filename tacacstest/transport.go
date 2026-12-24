@@ -1,7 +1,6 @@
 package tacacstest
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -95,24 +94,25 @@ func writeAll(w io.Writer, b []byte) error {
 // ReadPacketFrame reads a single TACACS+ header and body from r, enforcing
 // maxBody and reading large bodies in 4 KiB windows so truncated oversized
 // headers cannot trigger upfront allocation spikes. It returns the parsed
-// header, the complete raw wire frame, and the obfuscated body bytes.
-func ReadPacketFrame(r io.Reader, maxBody uint32) (Header, []byte, []byte, error) {
+// header and the complete wire frame. The obfuscated body is
+// frame[HeaderLength:].
+func ReadPacketFrame(r io.Reader, maxBody uint32) (hdr Header, frame []byte, err error) {
 	if maxBody == 0 {
 		maxBody = MaxBodyLength
 	}
 	var hdrBuf [HeaderLength]byte
 	if _, err := io.ReadFull(r, hdrBuf[:]); err != nil {
 		if errors.Is(err, io.ErrUnexpectedEOF) {
-			return Header{}, nil, nil, ErrTruncatedPacket
+			return Header{}, nil, ErrTruncatedPacket
 		}
-		return Header{}, nil, nil, err
+		return Header{}, nil, err
 	}
-	hdr, err := decodeHeaderRaw(hdrBuf[:])
+	hdr, err = decodeHeaderRaw(hdrBuf[:])
 	if err != nil {
-		return Header{}, nil, nil, err
+		return Header{}, nil, err
 	}
 	if hdr.Length > maxBody {
-		return Header{}, nil, nil, fmt.Errorf("%w: %d > %d", ErrBodyTooLarge, hdr.Length, maxBody)
+		return Header{}, nil, fmt.Errorf("%w: %d > %d", ErrBodyTooLarge, hdr.Length, maxBody)
 	}
 
 	bodyLen := int(hdr.Length)
@@ -123,12 +123,12 @@ func ReadPacketFrame(r io.Reader, maxBody uint32) (Header, []byte, []byte, error
 		if bodyLen > 0 {
 			if _, err := io.ReadFull(r, body); err != nil {
 				if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-					return Header{}, nil, nil, ErrTruncatedPacket
+					return Header{}, nil, ErrTruncatedPacket
 				}
-				return Header{}, nil, nil, err
+				return Header{}, nil, err
 			}
 		}
-		return hdr, wire, bytes.Clone(body), nil
+		return hdr, wire, nil
 	}
 
 	wire := make([]byte, HeaderLength, tacacsReadWindow)
@@ -147,11 +147,11 @@ func ReadPacketFrame(r io.Reader, maxBody uint32) (Header, []byte, []byte, error
 		wire = wire[:start+step]
 		if _, err := io.ReadFull(r, wire[start:]); err != nil {
 			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-				return Header{}, nil, nil, ErrTruncatedPacket
+				return Header{}, nil, ErrTruncatedPacket
 			}
-			return Header{}, nil, nil, err
+			return Header{}, nil, err
 		}
 		rem -= step
 	}
-	return hdr, wire, bytes.Clone(wire[HeaderLength:]), nil
+	return hdr, wire, nil
 }

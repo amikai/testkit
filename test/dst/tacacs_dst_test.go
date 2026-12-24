@@ -199,7 +199,7 @@ func runTACACSDST(t *testing.T, seed uint64, steps int) tacacsSimResult {
 				c.resetConn()
 				return tacacstest.Header{}, nil, false
 			}
-			rh, _, obf, err := tacacstest.ReadPacketFrame(conn, tacacstest.MaxBodyLength)
+			rh, frame, err := tacacstest.ReadPacketFrame(conn, tacacstest.MaxBodyLength)
 			_ = conn.SetDeadline(time.Time{})
 			if err != nil {
 				c.resetConn()
@@ -212,7 +212,7 @@ func runTACACSDST(t *testing.T, seed uint64, steps int) tacacsSimResult {
 			if c.useTLS && rh.Flags&tacacstest.FlagUnencrypted == 0 {
 				t.Fatalf("TLS 1.3 reply missing FlagUnencrypted: %+v", rh)
 			}
-			return rh, tacacstest.CryptBody(rh, secret, obf), true
+			return rh, tacacstest.CryptBody(rh, secret, frame[tacacstest.HeaderLength:]), true
 		}
 
 		ver0 := tacacstest.VersionByte(tacacstest.MajorVersion, tacacstest.MinorVersionDefault)
@@ -495,7 +495,7 @@ func TestDSTTACACSChaos(t *testing.T) {
 								_ = c.Close()
 								continue
 							}
-							if _, _, _, err := tacacstest.ReadPacketFrame(c, tacacstest.MaxBodyLength); err != nil {
+							if _, _, err := tacacstest.ReadPacketFrame(c, tacacstest.MaxBodyLength); err != nil {
 								_ = c.Close()
 								continue
 							}
@@ -506,12 +506,12 @@ func TestDSTTACACSChaos(t *testing.T) {
 								_ = c.Close()
 								continue
 							}
-							rh2, _, obf2, err := tacacstest.ReadPacketFrame(c, tacacstest.MaxBodyLength)
+							rh2, frame, err := tacacstest.ReadPacketFrame(c, tacacstest.MaxBodyLength)
 							if err != nil {
 								_ = c.Close()
 								continue
 							}
-							rep2, err := tacacstest.DecodeAuthenReply(tacacstest.CryptBody(rh2, secret, obf2))
+							rep2, err := tacacstest.DecodeAuthenReply(tacacstest.CryptBody(rh2, secret, frame[tacacstest.HeaderLength:]))
 							if err != nil || rep2.Status != tacacstest.AuthenStatusPass {
 								_ = c.Close()
 								t.Errorf("client %d unexpected AuthenReply: (%+v, %v)", cid, rep2, err)
@@ -525,12 +525,12 @@ func TestDSTTACACSChaos(t *testing.T) {
 								_ = c.Close()
 								continue
 							}
-							rah, _, aobf, err := tacacstest.ReadPacketFrame(c, tacacstest.MaxBodyLength)
+							rah, frame, err := tacacstest.ReadPacketFrame(c, tacacstest.MaxBodyLength)
 							_ = c.Close()
 							if err != nil {
 								continue
 							}
-							aresp, err := tacacstest.DecodeAuthorResponse(tacacstest.CryptBody(rah, secret, aobf))
+							aresp, err := tacacstest.DecodeAuthorResponse(tacacstest.CryptBody(rah, secret, frame[tacacstest.HeaderLength:]))
 							if err == nil && aresp.Status == tacacstest.AuthorStatusPassAdd {
 								if g, ok := parseTACACSGenArgs(aresp.Args); ok && g == 99 {
 									succeeded = true

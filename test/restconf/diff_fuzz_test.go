@@ -868,29 +868,21 @@ func (o *refOracle) step(method, path, rawQuery string, hdr http.Header, body []
 		if !exists {
 			return errResp(http.StatusNotImplemented, outMedia, "operation-not-supported", "unknown operation "+opName)
 		}
-		opOut, status, rpcErr := fn(bytes.Clone(body))
-		if rpcErr != nil {
-			if status == 0 {
-				status = http.StatusInternalServerError
-			}
+		opOut, err := fn(bytes.Clone(body))
+		if rpcErr, ok := errors.AsType[*restconftest.Error](err); ok {
 			eCopy := *rpcErr
+			eCopy.Status = 0 // not on the wire
 			return refOutcome{
-				status:      status,
+				status:      rpcErr.Status,
 				contentType: outMedia,
 				wantErr:     &eCopy,
 			}
 		}
 		if len(opOut) == 0 {
-			if status == 0 {
-				status = http.StatusNoContent
-			}
-			return refOutcome{status: status}
-		}
-		if status == 0 {
-			status = http.StatusOK
+			return refOutcome{status: http.StatusNoContent}
 		}
 		return refOutcome{
-			status:      status,
+			status:      http.StatusOK,
 			contentType: outMedia,
 			body:        bytes.Clone(opOut),
 		}
@@ -1230,14 +1222,15 @@ func FuzzRestconfDifferentialOracle(f *testing.F) {
 			oracle.tokens["tok-live"] = true
 		}
 
-		pingOp := func(reqBody []byte) ([]byte, int, *restconftest.Error) {
-			return []byte(`{"example:pong":true}`), http.StatusOK, nil
+		pingOp := func(reqBody []byte) ([]byte, error) {
+			return []byte(`{"example:pong":true}`), nil
 		}
-		noopOp := func(reqBody []byte) ([]byte, int, *restconftest.Error) {
-			return nil, http.StatusNoContent, nil
+		noopOp := func(reqBody []byte) ([]byte, error) {
+			return nil, nil
 		}
-		failOp := func(reqBody []byte) ([]byte, int, *restconftest.Error) {
-			return nil, http.StatusUnprocessableEntity, &restconftest.Error{
+		failOp := func(reqBody []byte) ([]byte, error) {
+			return nil, &restconftest.Error{
+				Status:       http.StatusUnprocessableEntity,
 				ErrorType:    "application",
 				ErrorTag:     "operation-failed",
 				ErrorAppTag:  "hw-busy",
@@ -1565,9 +1558,10 @@ func FuzzRestconfErrorEnvelopeCrossFormat(f *testing.F) {
 
 		srv := restconftest.NewUnstartedServer(t)
 		srv.Listener = ln
-		srv.SetOperation("fuzz:err", func(body []byte) ([]byte, int, *restconftest.Error) {
+		srv.SetOperation("fuzz:err", func(body []byte) ([]byte, error) {
 			e := wantErr
-			return nil, wantStatus, &e
+			e.Status = wantStatus
+			return nil, &e
 		})
 		srv.Start()
 		defer srv.Close()

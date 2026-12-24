@@ -641,12 +641,12 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		s.mu.Unlock()
 
 		if prep.opFn != nil {
-			out, status, rpcErr, ok := s.invokeOperation(prep.opFn, prep.opBody)
+			out, ok, err := s.invokeOperation(prep.opFn, prep.opBody)
 			if !ok {
 				abortHTTPConn(w)
 				return
 			}
-			applyOperationResult(prep.ex, out, status, rpcErr)
+			applyOperationResult(prep.ex, out, err)
 		}
 		var hookSnap hookExchangeSnapshot
 		if prep.onRequest != nil {
@@ -708,7 +708,7 @@ func abortHTTPConn(w http.ResponseWriter) {
 	panic(http.ErrAbortHandler)
 }
 
-func (s *Server) invokeOperation(fn OperationFunc, body []byte) (output []byte, status int, rpcErr *Error, ok bool) {
+func (s *Server) invokeOperation(fn OperationFunc, body []byte) (output []byte, ok bool, err error) {
 	normalReturn := false
 	defer func() {
 		if rec := recover(); rec != nil {
@@ -719,9 +719,9 @@ func (s *Server) invokeOperation(fn OperationFunc, body []byte) (output []byte, 
 			ok = false
 		}
 	}()
-	output, status, rpcErr = fn(body)
+	output, err = fn(body)
 	normalReturn = true
-	return output, status, rpcErr, true
+	return output, true, err
 }
 
 func (s *Server) invokeOnRequest(fn func(*Exchange), ex *Exchange) (ok bool) {

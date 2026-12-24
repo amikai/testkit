@@ -117,13 +117,13 @@ func TestMetamorphicTACACSStreamSegmentationAndPipelining(t *testing.T) {
 
 				out := make([]decodedTACACSFrame, len(frames))
 				for i := range frames {
-					rh, _, obf, err := tacacstest.ReadPacketFrame(conn, tacacstest.MaxBodyLength)
+					rh, frame, err := tacacstest.ReadPacketFrame(conn, tacacstest.MaxBodyLength)
 					if err != nil {
 						rt.Fatalf("read reply[%d]: %v", i, err)
 					}
 					out[i] = decodedTACACSFrame{
 						hdr:  rh,
-						body: tacacstest.CryptBody(rh, secret, obf),
+						body: tacacstest.CryptBody(rh, secret, frame[tacacstest.HeaderLength:]),
 					}
 				}
 				if werr := <-writeErrCh; werr != nil {
@@ -233,11 +233,11 @@ func TestMetamorphicTACACSTCPMD5VsTLS13UnencryptedEquivalence(t *testing.T) {
 					if _, err := conn.Write(w); err != nil {
 						rt.Fatal(err)
 					}
-					rh, _, obf, err := tacacstest.ReadPacketFrame(conn, tacacstest.MaxBodyLength)
+					rh, frame, err := tacacstest.ReadPacketFrame(conn, tacacstest.MaxBodyLength)
 					if err != nil {
 						rt.Fatal(err)
 					}
-					return tacacstest.CryptBody(rh, secret, obf)
+					return tacacstest.CryptBody(rh, secret, frame[tacacstest.HeaderLength:])
 				}
 
 				ver0 := tacacstest.VersionByte(tacacstest.MajorVersion, tacacstest.MinorVersionDefault)
@@ -343,11 +343,11 @@ func TestMetamorphicTACACSMultiplexedInterleavingInvariance(t *testing.T) {
 				if _, err := conn.Write(w); err != nil {
 					rt.Fatal(err)
 				}
-				rh, _, obf, err := tacacstest.ReadPacketFrame(conn, tacacstest.MaxBodyLength)
+				rh, frame, err := tacacstest.ReadPacketFrame(conn, tacacstest.MaxBodyLength)
 				if err != nil {
 					rt.Fatal(err)
 				}
-				rep, err := tacacstest.DecodeAuthenReply(tacacstest.CryptBody(rh, secret, obf))
+				rep, err := tacacstest.DecodeAuthenReply(tacacstest.CryptBody(rh, secret, frame[tacacstest.HeaderLength:]))
 				if err != nil {
 					rt.Fatal(err)
 				}

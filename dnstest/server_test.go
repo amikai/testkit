@@ -26,7 +26,7 @@ func TestServerDualUDPAndTCPWithStdlibResolver(t *testing.T) {
 	srv.AddRecord(RecordAAAA("web.example.com", "2001:db8::10", 60))
 	srv.AddRecord(RecordCNAME("www.example.com", "web.example.com", 60))
 	srv.AddRecord(RecordTXT("txt.example.com", 60, "hello-dnstest"))
-	srv.AddRecord(RecordSRV("_api._tcp.example.com", "web.example.com", 10, 5, 8443, 60))
+	srv.AddRecord(RecordSRV("_api._tcp.example.com", SRV{Target: "web.example.com", Priority: 10, Weight: 5, Port: 8443}, 60))
 	srv.AddRecord(RecordMX("example.com", "mail.example.com", 10, 60))
 	srv.AddRecord(RecordPTR("10.2.0.192.in-addr.arpa", "web.example.com", 60))
 

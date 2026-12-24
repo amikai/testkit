@@ -118,7 +118,7 @@ func TestParsePacketOversizedLengthAllocationBomb(t *testing.T) {
 			if len(pkt.Attributes) != 1 {
 				t.Fatalf("%s: len(Attributes) = %d, want 1", tc.name, len(pkt.Attributes))
 			}
-			if _, _, ok := ParseVSA(pkt.Attributes[0]); ok {
+			if _, _, err := ParseVSA(pkt.Attributes[0]); err == nil {
 				t.Fatalf("%s: ParseVSA unexpectedly succeeded", tc.name)
 			}
 		}
@@ -137,8 +137,8 @@ func TestParsePacketOversizedLengthAllocationBomb(t *testing.T) {
 				if callErr != nil {
 					t.Fatalf("%s: ParsePacket err = %v", tc.name, callErr)
 				}
-				_, _, ok := ParseVSA(p.Attributes[0])
-				if ok {
+				_, _, err := ParseVSA(p.Attributes[0])
+				if err == nil {
 					t.Fatalf("%s: ParseVSA unexpectedly succeeded", tc.name)
 				}
 			}

@@ -181,15 +181,15 @@ func runRestconfDST(t *testing.T, seed uint64, steps int) restconfSimResult {
 		var currentGen atomic.Int64
 		currentGen.Store(1)
 
-		verifyGenRPC := func(body []byte) ([]byte, int, *restconftest.Error) {
+		verifyGenRPC := func(body []byte) ([]byte, error) {
 			g := int(currentGen.Load())
 			trimmed := bytes.TrimSpace(body)
 			if len(trimmed) > 0 && trimmed[0] == '<' {
 				out := fmt.Sprintf(`<output xmlns="urn:example"><gen_a>%d</gen_a><gen_b>%d</gen_b></output>`, g, g)
-				return []byte(out), http.StatusOK, nil
+				return []byte(out), nil
 			}
 			out := fmt.Sprintf(`{"ietf-restconf:output":{"gen_a":%d,"gen_b":%d}}`, g, g)
-			return []byte(out), http.StatusOK, nil
+			return []byte(out), nil
 		}
 
 		for _, s := range []*restconftest.Server{httpSrv, httpsSrv} {

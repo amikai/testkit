@@ -211,7 +211,7 @@ func runNwaplesBidirectionalRoundtrip(t *testing.T, cur *tacFuzzCursor, secret s
 						return nil, tacacstest.Header{}, nil, nil, ctx.Err()
 					}
 				}
-				_, wireRaw, _, err := tacacstest.ReadPacketFrame(activeConn, tacacstest.MaxBodyLength)
+				_, wireRaw, err := tacacstest.ReadPacketFrame(activeConn, tacacstest.MaxBodyLength)
 				if err != nil {
 					_ = activeConn.Close()
 					activeConn = nil
@@ -289,7 +289,7 @@ func runNwaplesBidirectionalRoundtrip(t *testing.T, cur *tacFuzzCursor, secret s
 		}
 
 		// Read Continue or Abort on the SAME connection.
-		h2, w2, _, err := tacacstest.ReadPacketFrame(c, tacacstest.MaxBodyLength)
+		h2, w2, err := tacacstest.ReadPacketFrame(c, tacacstest.MaxBodyLength)
 		if err != nil {
 			errCh <- fmt.Errorf("read AuthenContinue: %w", err)
 			return

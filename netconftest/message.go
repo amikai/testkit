@@ -75,6 +75,15 @@ type RPCError struct {
 	Info     string        // raw XML placed inside error-info, omitted when empty
 }
 
+// Error implements the error interface.
+func (e RPCError) Error() string {
+	msg := "netconftest: rpc-error " + string(e.Tag)
+	if e.Message != "" {
+		msg += ": " + e.Message
+	}
+	return msg
+}
+
 func (e RPCError) validate() error {
 	if e.Type == "" || e.Tag == "" {
 		return errors.New("netconftest: RPCError requires Type and Tag")

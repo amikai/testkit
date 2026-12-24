@@ -160,3 +160,14 @@ func TestConfirmTimerIgnoresSupersededCommit(t *testing.T) {
 		t.Fatalf("superseded timer changed the renewed commit: pending=%v running=%q", s.confirmed == renewed, s.running)
 	}
 }
+
+func TestRPCErrorIsError(t *testing.T) {
+	err := fmt.Errorf("commit: %w", RPCError{Type: "protocol", Tag: "in-use", Message: "locked by session 4"})
+	got, ok := errors.AsType[RPCError](err)
+	if !ok || got.Tag != "in-use" {
+		t.Fatalf("AsType = %+v, %v", got, ok)
+	}
+	if want := "commit: netconftest: rpc-error in-use: locked by session 4"; err.Error() != want {
+		t.Errorf("Error() = %q, want %q", err, want)
+	}
+}

@@ -167,8 +167,8 @@ func TestNetBlockedOperationsCloseNoLeak(t *testing.T) {
 		t.Fatalf("cliConn.Write: %v", err)
 	}
 
-	vnet.Isolate(partLn.Addr(), true)
-	vnet.Isolate(activeLn.Addr(), true)
+	vnet.Isolate(partLn.Addr())
+	vnet.Isolate(activeLn.Addr())
 
 	ops := []func() error{
 		func() error {

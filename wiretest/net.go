@@ -1072,25 +1072,37 @@ func (n *Net) SetPartition(from, to net.Addr, blocked bool) {
 	n.mu.Unlock()
 }
 
-// Isolate blocks or unblocks all inbound and outbound UDP and TCP traffic
-// involving addr. Passing port 0 or [*net.IPAddr] isolates the entire virtual
-// host IP. Isolate panics if addr is nil or invalid.
-func (n *Net) Isolate(addr net.Addr, blocked bool) {
+// Isolate blocks all inbound and outbound UDP and TCP traffic involving addr.
+// Passing port 0 or [*net.IPAddr] isolates the entire virtual host IP. Call
+// [Net.Rejoin] with the same address to undo it. Isolate panics if addr is nil
+// or invalid.
+func (n *Net) Isolate(addr net.Addr) {
+	sel := mustAddrSelector("Isolate", addr)
+	n.mu.Lock()
+	n.isolated[sel] = true
+	n.syncActiveStreamsLocked()
+	n.mu.Unlock()
+}
+
+// Rejoin removes the [Net.Isolate] rule set for exactly addr, unblocks newly
+// reachable TCP streams, and wakes blocked TCP dials. [Net.SetPartition] rules
+// stay in force; use [Net.Heal] to clear those too. Rejoin panics if addr is nil
+// or invalid.
+func (n *Net) Rejoin(addr net.Addr) {
+	sel := mustAddrSelector("Rejoin", addr)
+	n.mu.Lock()
+	delete(n.isolated, sel)
+	n.syncActiveStreamsLocked()
+	notifyChan(&n.partWake)
+	n.mu.Unlock()
+}
+
+func mustAddrSelector(method string, addr net.Addr) netip.AddrPort {
 	sel, ok := parseAddrSelector(addr)
 	if !ok {
-		panic(fmt.Sprintf("wiretest: Isolate requires valid address, got %v", addr))
+		panic(fmt.Sprintf("wiretest: %s requires valid address, got %v", method, addr))
 	}
-	n.mu.Lock()
-	if blocked {
-		n.isolated[sel] = true
-	} else {
-		delete(n.isolated, sel)
-	}
-	n.syncActiveStreamsLocked()
-	if !blocked {
-		notifyChan(&n.partWake)
-	}
-	n.mu.Unlock()
+	return sel
 }
 
 // Hold stalls UDP and TCP traffic on the directed link (from, to). Each
@@ -1195,11 +1207,7 @@ func (n *Net) Heal(addrs ...net.Addr) {
 	}
 	sels := make([]netip.AddrPort, len(addrs))
 	for i, addr := range addrs {
-		sel, ok := parseAddrSelector(addr)
-		if !ok {
-			panic(fmt.Sprintf("wiretest: Heal requires valid address, got %v", addr))
-		}
-		sels[i] = sel
+		sels[i] = mustAddrSelector("Heal", addr)
 	}
 	matchesAny := func(ap netip.AddrPort) bool {
 		for _, sel := range sels {

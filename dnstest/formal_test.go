@@ -430,7 +430,7 @@ func FuzzParseMessage(f *testing.F) {
 		Header:      Header{ID: 1, Opcode: OpcodeQuery, RecursionDesired: true},
 		Questions:   []Question{{Name: "example.com.", Type: TypeA, Class: ClassIN}},
 		Answers:     []Record{RecordA("example.com", "192.0.2.1", 60), RecordMX("example.com", "mail.example.com", 10, 60)},
-		Authorities: []Record{RecordSOA("example.com", "ns1.example.com", "ops.example.com", 1, 60, 60, 60, 60, 60)},
+		Authorities: []Record{RecordSOA("example.com", SOA{MName: "ns1.example.com", RName: "ops.example.com", Serial: 1, Refresh: 60, Retry: 60, Expire: 60, Minimum: 60}, 60)},
 		Additionals: []Record{makeOPTRecord(1232)},
 	})
 	f.Add(qWire)

@@ -38,7 +38,7 @@ var coveredFiles = []coveredFile{
 	{path: "wiretest/packet.go", sha256: "01effbb2d3a3c535bd27fcaae98644f080ace0ddedee9ee1821a5ab6bf0a1fdc"},
 	{path: "wiretest/pipe.go", sha256: "18024f0934a93e439ac219224391f15197fa0b97919bfb440ad94f76cf03ae31"},
 	{path: "wiretest/fault.go", sha256: "dd17365b27c77a9094f5e9c0f1241c14804b1739a7f697232be39f20b9f4ca1c"},
-	{path: "wiretest/net.go", sha256: "f2a4ad79d40b17fcd9116566404a6a888ecbbe5b76b8d3193a16ef4e9a1620ee"},
+	{path: "wiretest/net.go", sha256: "ed0042c17e6e75c65d28b3cd6e54332107ca505f4e1341fab59b29906023f8be"},
 }
 
 type extractedFacts struct {
@@ -858,23 +858,26 @@ func checkUnblockNotifiesWakes(pipeFile, netFile *ast.File) bool {
 		return false
 	}
 
-	for _, method := range []string{"SetPartition", "Isolate"} {
-		fn := findMethod(netFile, "Net", method)
-		if fn == nil || fn.Body == nil || !callsMethodUnderMu(fn.Body, "syncActiveStreamsLocked") {
-			return false
-		}
-		wakesPart := false
-		for _, stmt := range fn.Body.List {
-			if ifs, ok := stmt.(*ast.IfStmt); ok && isNegatedIdent(ifs.Cond, "blocked") && blockNotifiesChanField(ifs.Body, "partWake") {
-				wakesPart = true
-			}
-		}
-		if !wakesPart {
-			return false
+	part := findMethod(netFile, "Net", "SetPartition")
+	if part == nil || part.Body == nil || !callsMethodUnderMu(part.Body, "syncActiveStreamsLocked") {
+		return false
+	}
+	wakesPart := false
+	for _, stmt := range part.Body.List {
+		if ifs, ok := stmt.(*ast.IfStmt); ok && isNegatedIdent(ifs.Cond, "blocked") && blockNotifiesChanField(ifs.Body, "partWake") {
+			wakesPart = true
 		}
 	}
+	if !wakesPart {
+		return false
+	}
 
-	for _, method := range []string{"Release", "ReleaseAll", "Heal", "HealAll"} {
+	iso := findMethod(netFile, "Net", "Isolate")
+	if iso == nil || iso.Body == nil || !callsMethodUnderMu(iso.Body, "syncActiveStreamsLocked") {
+		return false
+	}
+
+	for _, method := range []string{"Rejoin", "Release", "ReleaseAll", "Heal", "HealAll"} {
 		fn := findMethod(netFile, "Net", method)
 		if fn == nil || fn.Body == nil ||
 			!callsMethodUnderMu(fn.Body, "syncActiveStreamsLocked") ||
@@ -1133,8 +1136,10 @@ func checkPartitionGatesPeerObs(pipeFile, netFile *ast.File) bool {
 
 	setPartFn := findMethod(netFile, "Net", "SetPartition")
 	isoFn := findMethod(netFile, "Net", "Isolate")
+	rejoinFn := findMethod(netFile, "Net", "Rejoin")
 	return setPartFn != nil && blockCallsMethod(setPartFn.Body, "syncActiveStreamsLocked") &&
-		isoFn != nil && blockCallsMethod(isoFn.Body, "syncActiveStreamsLocked")
+		isoFn != nil && blockCallsMethod(isoFn.Body, "syncActiveStreamsLocked") &&
+		rejoinFn != nil && blockCallsMethod(rejoinFn.Body, "syncActiveStreamsLocked")
 }
 
 func checkStreamTeardownRegistry(pipeFile, netFile *ast.File) bool {

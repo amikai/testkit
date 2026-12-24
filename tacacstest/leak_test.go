@@ -182,7 +182,7 @@ func TestTACACSAllocationBombsBounded(t *testing.T) {
 				Length:    tc.length,
 			}
 			wire := hdr.Encode()
-			if _, _, _, err := ReadPacketFrame(bytes.NewReader(wire), tc.maxBody); !errors.Is(err, ErrTruncatedPacket) {
+			if _, _, err := ReadPacketFrame(bytes.NewReader(wire), tc.maxBody); !errors.Is(err, ErrTruncatedPacket) {
 				t.Fatalf("%s: ReadPacketFrame err = %v, want ErrTruncatedPacket", tc.name, err)
 			}
 
@@ -190,7 +190,7 @@ func TestTACACSAllocationBombsBounded(t *testing.T) {
 			var before, after runtime.MemStats
 			runtime.ReadMemStats(&before)
 			for range runs {
-				if _, _, _, err := ReadPacketFrame(bytes.NewReader(wire), tc.maxBody); err == nil {
+				if _, _, err := ReadPacketFrame(bytes.NewReader(wire), tc.maxBody); err == nil {
 					t.Fatalf("%s: ReadPacketFrame unexpectedly succeeded", tc.name)
 				}
 			}

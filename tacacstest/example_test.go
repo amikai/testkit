@@ -52,11 +52,11 @@ func Example() {
 		panic(err)
 	}
 
-	rHdr, _, obfBody, err := tacacstest.ReadPacketFrame(conn, tacacstest.MaxBodyLength)
+	rHdr, frame, err := tacacstest.ReadPacketFrame(conn, tacacstest.MaxBodyLength)
 	if err != nil {
 		panic(err)
 	}
-	rep, err := tacacstest.DecodeAuthenReply(tacacstest.CryptBody(rHdr, secret, obfBody))
+	rep, err := tacacstest.DecodeAuthenReply(tacacstest.CryptBody(rHdr, secret, frame[tacacstest.HeaderLength:]))
 	if err != nil {
 		panic(err)
 	}
@@ -125,11 +125,11 @@ func ExampleServer_SetOnRequest() {
 	}
 
 	sendPAP(2)
-	rHdr, _, obfBody, err := tacacstest.ReadPacketFrame(conn, tacacstest.MaxBodyLength)
+	rHdr, frame, err := tacacstest.ReadPacketFrame(conn, tacacstest.MaxBodyLength)
 	if err != nil {
 		panic(err)
 	}
-	rep, err := tacacstest.DecodeAuthenReply(tacacstest.CryptBody(rHdr, secret, obfBody))
+	rep, err := tacacstest.DecodeAuthenReply(tacacstest.CryptBody(rHdr, secret, frame[tacacstest.HeaderLength:]))
 	if err != nil {
 		panic(err)
 	}
@@ -185,11 +185,11 @@ func ExampleNewUnstartedServer_tls() {
 		panic(err)
 	}
 
-	_, _, plainBody, err := tacacstest.ReadPacketFrame(conn, tacacstest.MaxBodyLength)
+	_, frame, err := tacacstest.ReadPacketFrame(conn, tacacstest.MaxBodyLength)
 	if err != nil {
 		panic(err)
 	}
-	rep, err := tacacstest.DecodeAuthenReply(plainBody)
+	rep, err := tacacstest.DecodeAuthenReply(frame[tacacstest.HeaderLength:])
 	if err != nil {
 		panic(err)
 	}

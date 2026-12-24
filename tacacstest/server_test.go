@@ -33,11 +33,11 @@ func exchangeFrame(t *testing.T, conn net.Conn, secret string, hdr tacacstest.He
 	if _, err := conn.Write(wire); err != nil {
 		t.Fatal(err)
 	}
-	rHdr, _, obfBody, err := tacacstest.ReadPacketFrame(conn, tacacstest.MaxBodyLength)
+	rHdr, frame, err := tacacstest.ReadPacketFrame(conn, tacacstest.MaxBodyLength)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return rHdr, tacacstest.CryptBody(rHdr, secret, obfBody)
+	return rHdr, tacacstest.CryptBody(rHdr, secret, frame[tacacstest.HeaderLength:])
 }
 
 func TestServerTCPASCIIAuthorAcctAndSingleConnect(t *testing.T) {
@@ -193,14 +193,14 @@ func TestServerTLS13UnencryptedFlag(t *testing.T) {
 	if _, err := conn2.Write(obfWire); err != nil {
 		t.Fatal(err)
 	}
-	rh, _, obfBody, err := tacacstest.ReadPacketFrame(conn2, tacacstest.MaxBodyLength)
+	rh, frame, err := tacacstest.ReadPacketFrame(conn2, tacacstest.MaxBodyLength)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if rh.Flags&tacacstest.FlagUnencrypted == 0 {
 		t.Fatalf("expected FlagUnencrypted on TLS error reply, got 0x%02x", rh.Flags)
 	}
-	if rep, err := tacacstest.DecodeAuthenReply(obfBody); err != nil || rep.Status != tacacstest.AuthenStatusError {
+	if rep, err := tacacstest.DecodeAuthenReply(frame[tacacstest.HeaderLength:]); err != nil || rep.Status != tacacstest.AuthenStatusError {
 		t.Fatalf("TLS missing-flag reply = (%+v, %v), want AuthenStatusError", rep, err)
 	}
 }

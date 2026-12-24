@@ -152,7 +152,7 @@ func TestGoSNMPWiretestGrayFailureMicroburstAndPartialHeal(t *testing.T) {
 		// Heal(primaryAddr) restores primary while witness remains permanently isolated.
 		vnet.ClearLinkPacketConfig(appHost, primaryAddr)
 		vnet.SetPartition(appHost, primaryAddr, true)
-		vnet.Isolate(witnessAddr, true)
+		vnet.Isolate(witnessAddr)
 		vnet.Heal(primaryAddr)
 
 		priPkt, err := appPrimary.Get([]string{oidSysName})

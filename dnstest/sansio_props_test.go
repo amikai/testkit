@@ -62,7 +62,7 @@ func TestDNSCoreStatefulRandomWalk(t *testing.T) {
 			case 4:
 				return RecordMX(owner, "mail.example.com", uint16(10+(idx%5)*10), 90)
 			default:
-				return RecordSRV(owner, "svc.example.com", 10, 20, uint16(8000+idx%100), 60)
+				return RecordSRV(owner, SRV{Target: "svc.example.com", Priority: 10, Weight: 20, Port: uint16(8000 + idx%100)}, 60)
 			}
 		}
 

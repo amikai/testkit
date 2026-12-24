@@ -343,20 +343,20 @@ func TestReadPacketFrameLimitsAndErrors(t *testing.T) {
 		SessionID: 1,
 		Length:    100,
 	}
-	if _, _, _, err := ReadPacketFrame(bytes.NewReader(hdr.Encode()), 64); !errors.Is(err, ErrBodyTooLarge) {
+	if _, _, err := ReadPacketFrame(bytes.NewReader(hdr.Encode()), 64); !errors.Is(err, ErrBodyTooLarge) {
 		t.Fatalf("oversized err = %v, want ErrBodyTooLarge", err)
 	}
 	// Clean EOF between packets.
-	if _, _, _, err := ReadPacketFrame(bytes.NewReader(nil), 64); !errors.Is(err, io.EOF) {
+	if _, _, err := ReadPacketFrame(bytes.NewReader(nil), 64); !errors.Is(err, io.EOF) {
 		t.Fatalf("empty EOF err = %v, want io.EOF", err)
 	}
 	// Truncated header.
-	if _, _, _, err := ReadPacketFrame(bytes.NewReader(hdr.Encode()[:5]), 64); !errors.Is(err, ErrTruncatedPacket) {
+	if _, _, err := ReadPacketFrame(bytes.NewReader(hdr.Encode()[:5]), 64); !errors.Is(err, ErrTruncatedPacket) {
 		t.Fatalf("truncated header err = %v, want ErrTruncatedPacket", err)
 	}
 	// Truncated body.
 	partial := append(hdr.Encode(), []byte("abc")...)
-	if _, _, _, err := ReadPacketFrame(bytes.NewReader(partial), 128); !errors.Is(err, ErrTruncatedPacket) {
+	if _, _, err := ReadPacketFrame(bytes.NewReader(partial), 128); !errors.Is(err, ErrTruncatedPacket) {
 		t.Fatalf("truncated body err = %v, want ErrTruncatedPacket", err)
 	}
 	// EncodePacket / DecodePacket roundtrip.
@@ -384,17 +384,17 @@ func TestReadPacketFrameLimitsAndErrors(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	lHdr, lRaw, lObf, err := ReadPacketFrame(bytes.NewReader(largeWire), MaxBodyLength)
+	lHdr, lRaw, err := ReadPacketFrame(bytes.NewReader(largeWire), MaxBodyLength)
 	if err != nil {
 		t.Fatalf("ReadPacketFrame large: %v", err)
 	}
 	if int(lHdr.Length) != len(largeBody) || !bytes.Equal(lRaw, largeWire) {
 		t.Fatalf("large ReadPacketFrame wire mismatch: len=%d want=%d", lHdr.Length, len(largeBody))
 	}
-	if dec := CryptBody(lHdr, "k", lObf); !bytes.Equal(dec, largeBody) {
+	if dec := CryptBody(lHdr, "k", lRaw[HeaderLength:]); !bytes.Equal(dec, largeBody) {
 		t.Fatalf("large ReadPacketFrame decrypted body mismatch")
 	}
-	if _, _, _, err := ReadPacketFrame(bytes.NewReader(largeWire[:6000]), MaxBodyLength); !errors.Is(err, ErrTruncatedPacket) {
+	if _, _, err := ReadPacketFrame(bytes.NewReader(largeWire[:6000]), MaxBodyLength); !errors.Is(err, ErrTruncatedPacket) {
 		t.Fatalf("mid-window truncated ReadPacketFrame err = %v, want ErrTruncatedPacket", err)
 	}
 }

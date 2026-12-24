@@ -1,6 +1,7 @@
 package tacacstest
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -522,7 +523,7 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn, isTLS bool, maxB
 	}
 
 	for {
-		hdr, wireRaw, obfBody, err := ReadPacketFrame(conn, maxBody)
+		hdr, wireRaw, err := ReadPacketFrame(conn, maxBody)
 		if err != nil {
 			if ctx.Err() == nil && !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
 				if s.t != nil {
@@ -536,9 +537,9 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn, isTLS bool, maxB
 		seq := int(s.reqCount.Add(1))
 		cfg := s.snapshotConfig()
 		// RFC 9887 §4 obsoletes MD5 obfuscation over TLS.
-		bodyRaw := obfBody
+		bodyRaw := bytes.Clone(wireRaw[HeaderLength:])
 		if !isTLS {
-			bodyRaw = CryptBody(hdr, cfg.secret, obfBody)
+			bodyRaw = CryptBody(hdr, cfg.secret, bodyRaw)
 		}
 
 		plan := cfg.processPacket(seq, remoteAP, state, hdr, wireRaw, bodyRaw, isTLS)

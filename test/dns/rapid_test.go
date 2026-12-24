@@ -105,13 +105,13 @@ func drawRapidDNSRecord(rt *rapid.T, owner string) dnstest.Record {
 	case 4:
 		return dnstest.RecordMX(owner, "mail.example.com", 10, ttl)
 	case 5:
-		return dnstest.RecordSRV(owner, "web.example.com", 10, 20, 443, ttl)
+		return dnstest.RecordSRV(owner, dnstest.SRV{Target: "web.example.com", Priority: 10, Weight: 20, Port: 443}, ttl)
 	case 6:
 		return dnstest.RecordCAA(owner, 0, "issue", "letsencrypt.org", ttl)
 	case 7:
 		return dnstest.RecordHTTPS(owner, 1, ".", ttl, dnstest.SvcALPN("h3", "h2"), dnstest.SvcPort(443))
 	default:
-		return dnstest.RecordSOA(owner, "ns1.example.com", "admin.example.com", 1, 3600, 600, 86400, 60, ttl)
+		return dnstest.RecordSOA(owner, dnstest.SOA{MName: "ns1.example.com", RName: "admin.example.com", Serial: 1, Refresh: 3600, Retry: 600, Expire: 86400, Minimum: 60}, ttl)
 	}
 }
 

@@ -159,7 +159,8 @@ func FuzzDiffRADIUSWireAndCrypto(f *testing.F) {
 					hasMA = true
 				}
 				if a.Type == radiustest.AttrVendorSpecific {
-					vid, subs, ok := radiustest.ParseVSA(a)
+					vid, subs, err := radiustest.ParseVSA(a)
+					ok := err == nil
 					lVID, lVal, vErr := radius.VendorSpecific(radius.Attribute(a.Value))
 					if len(a.Value) < 4 {
 						if ok || vErr == nil {
@@ -293,9 +294,9 @@ func FuzzDiffRADIUSWireAndCrypto(f *testing.F) {
 		if err != nil || !bytes.Equal(vsa.Value, layehVSA) {
 			t.Fatalf("VSA vs NewVendorSpecific mismatch: rt=%x layeh=%x err=%v", vsa.Value, layehVSA, err)
 		}
-		gotVID, gotSubs, ok := radiustest.ParseVSA(vsa)
-		if !ok || gotVID != vendorID || len(gotSubs) != len(subs) {
-			t.Fatalf("ParseVSA round-trip failed: ok=%v vid=%d subs=%d", ok, gotVID, len(gotSubs))
+		gotVID, gotSubs, err := radiustest.ParseVSA(vsa)
+		if err != nil || gotVID != vendorID || len(gotSubs) != len(subs) {
+			t.Fatalf("ParseVSA round-trip failed: err=%v vid=%d subs=%d", err, gotVID, len(gotSubs))
 		}
 
 		isAcct := cur.u8()&1 != 0
