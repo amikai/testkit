@@ -9,3 +9,4 @@
 2026-12-23  found@67b6fa8                meta/time                   https://github.com/meta/time/issues/619                  Mode 6 GetAssociations uses final fragment Count and drops associations in multi-packet responses
 2026-12-23  found@580a1b9                facebookincubator/tacquito  https://github.com/facebookincubator/tacquito/issues/26  SetClientDialerWithLocalAddr swallows net.ResolveTCPAddr errors and dials from default address
 2026-12-23  found@580a1b9                facebookincubator/tacquito  https://github.com/facebookincubator/tacquito/issues/27  Packet.UnmarshalBinary panics with slice bounds out of range on truncated packet body
+2026-12-24  found@c6e7be5                scrapli/scrapligo           https://github.com/scrapli/scrapligo/issues/266          v2.0.4 fails the same NETCONF 1.1 replies with "next index to check out of range" (libscrapli v0.0.8)
