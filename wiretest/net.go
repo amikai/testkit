@@ -1772,7 +1772,7 @@ func (e *PacketEndpoint) WriteTo(p []byte, addr net.Addr) (int, error) {
 	maxD := max(cfg.MaxDelay, minD)
 	delay := minD
 	if span := maxD - minD; span > 0 {
-		delay += time.Duration(rng.Int64N(int64(span) + 1))
+		delay += drawDurationInclusive(rng, span)
 	}
 
 	vn.linkSeq[lk]++
@@ -2101,6 +2101,16 @@ func (l *StreamListener) Addr() net.Addr {
 	return l.pipe.Addr()
 }
 
+func drawDurationInclusive(rng *rand.Rand, maxVal time.Duration) time.Duration {
+	if maxVal <= 0 {
+		return 0
+	}
+	if maxVal == math.MaxInt64 {
+		return time.Duration(rng.Uint64() & math.MaxInt64)
+	}
+	return time.Duration(rng.Int64N(int64(maxVal) + 1))
+}
+
 func drawStreamFault(seed, connSeq uint64, cfg StreamConfig) StreamFault {
 	rng := rand.New(rand.NewPCG(seed, connSeq))
 
@@ -2108,12 +2118,12 @@ func drawStreamFault(seed, connSeq uint64, cfg StreamConfig) StreamFault {
 	maxD := max(cfg.MaxDelay, minD)
 	delay := minD
 	if span := maxD - minD; span > 0 {
-		delay += time.Duration(rng.Int64N(int64(span) + 1))
+		delay += drawDurationInclusive(rng, span)
 	}
 
 	var jitter time.Duration
 	if cfg.MaxJitter > 0 {
-		jitter = time.Duration(rng.Int64N(int64(cfg.MaxJitter) + 1))
+		jitter = drawDurationInclusive(rng, cfg.MaxJitter)
 		if jitter > 0 && delay > math.MaxInt64-(jitter-1) {
 			jitter = 0
 		}
@@ -2381,7 +2391,7 @@ func parseAddrSelector(addr net.Addr) (netip.AddrPort, bool) {
 				if port == 0 {
 					return netip.AddrPort{}, false
 				}
-				return netip.AddrPortFrom(ipv4Loopback, uint16(port)), true
+				return netip.AddrPortFrom(defaultLoopbackFor(ip), uint16(port)), true
 			}
 			return netip.AddrPortFrom(ip, uint16(port)), true
 		}
@@ -2419,7 +2429,7 @@ func selectorFromIPPort(rawIP net.IP, port int) (netip.AddrPort, bool) {
 		if port == 0 {
 			return netip.AddrPort{}, false
 		}
-		return netip.AddrPortFrom(ipv4Loopback, uint16(port)), true
+		return netip.AddrPortFrom(defaultLoopbackFor(ip), uint16(port)), true
 	}
 	return netip.AddrPortFrom(ip, uint16(port)), true
 }
