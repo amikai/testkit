@@ -183,3 +183,72 @@ func TestPlainPatch(t *testing.T) {
 		}
 	})
 }
+
+func TestYANGPatchXMLMergeEdgeCases(t *testing.T) {
+	t.Parallel()
+	srv := NewServer(t)
+	const path = "/restconf/data/example:interfaces"
+	const base = `<interfaces xmlns="urn:example"><interface><name>eth0</name><mtu>1500</mtu></interface></interfaces>`
+
+	do := func(method, contentType, body string, wantStatus int) string {
+		t.Helper()
+		req, err := http.NewRequest(method, srv.URL+path, strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if contentType != "" {
+			req.Header.Set("Content-Type", contentType)
+		}
+		req.Header.Set("Accept", MediaTypeXML)
+		resp, err := srv.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		raw, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resp.StatusCode != wantStatus {
+			t.Fatalf("%s status = %d, want %d: %s", method, resp.StatusCode, wantStatus, raw)
+		}
+		return string(raw)
+	}
+
+	// 1. Merging an empty container in YANG Patch XML preserves existing children.
+	do("PUT", MediaTypeXML, base, 201)
+	emptyContainerPatch := `<yang-patch xmlns="urn:ietf:params:xml:ns:yang:ietf-yang-patch">` +
+		`<patch-id>p-empty</patch-id>` +
+		`<edit><edit-id>e1</edit-id><operation>merge</operation><target>/</target>` +
+		`<value><interfaces xmlns="urn:example"><interface/></interfaces></value>` +
+		`</edit></yang-patch>`
+	do("PATCH", MediaTypeYANGPatchXML, emptyContainerPatch, 200)
+	if got := do("GET", "", "", 200); got != base {
+		t.Fatalf("empty container YANG Patch XML merge wiped children: got %s, want %s", got, base)
+	}
+
+	// 2. Mismatched root element in YANG Patch XML merge returns 400 malformed-message without overwriting resource.
+	mismatchPatch := `<yang-patch xmlns="urn:ietf:params:xml:ns:yang:ietf-yang-patch">` +
+		`<patch-id>p-mismatch</patch-id>` +
+		`<edit><edit-id>e1</edit-id><operation>merge</operation><target>/</target>` +
+		`<value><wrong-root xmlns="urn:example"><x>1</x></wrong-root></value>` +
+		`</edit></yang-patch>`
+	errBody := do("PATCH", MediaTypeYANGPatchXML, mismatchPatch, 400)
+	if !strings.Contains(errBody, "<error-tag>malformed-message</error-tag>") {
+		t.Fatalf("expected malformed-message on mismatched XML root, got: %s", errBody)
+	}
+	if got := do("GET", "", "", 200); got != base {
+		t.Fatalf("rejected mismatched XML root mutated stored resource: got %s, want %s", got, base)
+	}
+
+	// 3. Multi-element <value> in YANG Patch XML merge returns 400 malformed-message (not JSON error).
+	multiRootPatch := `<yang-patch xmlns="urn:ietf:params:xml:ns:yang:ietf-yang-patch">` +
+		`<patch-id>p-multi</patch-id>` +
+		`<edit><edit-id>e1</edit-id><operation>merge</operation><target>/</target>` +
+		`<value><a xmlns="urn:example">1</a><b xmlns="urn:example">2</b></value>` +
+		`</edit></yang-patch>`
+	multiErr := do("PATCH", MediaTypeYANGPatchXML, multiRootPatch, 400)
+	if !strings.Contains(multiErr, "<error-tag>malformed-message</error-tag>") || strings.Contains(multiErr, "JSON") {
+		t.Fatalf("unexpected error for multi-element XML value: %s", multiErr)
+	}
+}

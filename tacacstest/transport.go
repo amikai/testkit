@@ -111,7 +111,7 @@ func ReadPacketFrame(r io.Reader, maxBody uint32) (hdr Header, frame []byte, err
 	if err != nil {
 		return Header{}, nil, err
 	}
-	if hdr.Length > maxBody {
+	if hdr.Length > maxBody || uint64(hdr.Length) > uint64(math.MaxInt-HeaderLength) {
 		return Header{}, nil, fmt.Errorf("%w: %d > %d", ErrBodyTooLarge, hdr.Length, maxBody)
 	}
 
