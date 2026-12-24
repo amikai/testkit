@@ -1323,6 +1323,159 @@ func TestNetTCPClientPortReusableAfterClose(t *testing.T) {
 	})
 }
 
+var (
+	forwardDialOrder = []int{0, 1, 2, 3}
+	reverseDialOrder = []int{3, 2, 1, 0}
+)
+
+func requireSameFaultsPerClient(t *testing.T, forward, reverse []string) {
+	t.Helper()
+	for i := range forward {
+		if forward[i] != reverse[i] {
+			t.Errorf("client %d outcome depends on dial order:\n forward: %s\n reverse: %s", i, forward[i], reverse[i])
+		}
+	}
+	if len(slices.Compact(slices.Sorted(slices.Values(forward)))) == 1 {
+		t.Errorf("every client got the same outcome %s, so the seed test proves nothing", forward[0])
+	}
+}
+
+func TestNetSeedUDPFaultsIgnoreDialOrder(t *testing.T) {
+	run := func(order []int) []string {
+		got := make([]string, len(order))
+		synctest.Test(t, func(t *testing.T) {
+			vnet := wiretest.NewNet(7)
+			defer vnet.Close()
+			vnet.SetPacketConfig(wiretest.PacketConfig{
+				MinDelay: time.Millisecond,
+				MaxDelay: 20 * time.Millisecond,
+				DropRate: 0.2,
+				DupRate:  0.1,
+				QueueCap: 1024,
+			})
+			sink := vnet.MustListenPacket("udp", "10.0.1.1:53")
+			start := time.Now()
+			for _, i := range order {
+				cli, err := vnet.DialFromContext(t.Context(), "udp", fmt.Sprintf("10.0.0.%d:0", i+1), "10.0.1.1:53")
+				if err != nil {
+					t.Fatalf("dial client %d: %v", i, err)
+				}
+				for k := range 20 {
+					if _, err := cli.Write([]byte{byte(k)}); err != nil {
+						t.Fatalf("client %d write %d: %v", i, k, err)
+					}
+				}
+			}
+
+			_ = sink.SetReadDeadline(start.Add(time.Second))
+			var buf [1]byte
+			for {
+				_, from, err := sink.ReadFrom(buf[:])
+				if errors.Is(err, os.ErrDeadlineExceeded) {
+					return
+				}
+				if err != nil {
+					t.Fatalf("sink ReadFrom: %v", err)
+				}
+				client := from.(*net.UDPAddr).IP.To4()[3] - 1
+				got[client] += fmt.Sprintf("%d@%v ", buf[0], time.Since(start))
+			}
+		})
+		return got
+	}
+	requireSameFaultsPerClient(t, run(forwardDialOrder), run(reverseDialOrder))
+}
+
+func TestNetSeedTCPFaultsIgnoreDialOrder(t *testing.T) {
+	run := func(order []int) []string {
+		got := make([]string, len(order))
+		synctest.Test(t, func(t *testing.T) {
+			vnet := wiretest.NewNet(7)
+			defer vnet.Close()
+			vnet.SetStreamConfig(wiretest.StreamConfig{
+				DisconnectRate:    1,
+				MinDisconnectByte: 1,
+				MaxDisconnectByte: 5000,
+				Direction:         wiretest.DirInbound,
+			})
+			ln := vnet.MustListen("tcp", "10.0.1.1:80")
+			for _, i := range order {
+				got[i] = fmt.Sprintf("%d bytes", bytesBeforeCutoff(t, vnet, ln, fmt.Sprintf("10.0.0.%d:0", i+1)))
+			}
+		})
+		return got
+	}
+	requireSameFaultsPerClient(t, run(forwardDialOrder), run(reverseDialOrder))
+}
+
+func TestNetSeedTCPFaultsPerListenerIgnoreDialOrder(t *testing.T) {
+	run := func(order []int) []string {
+		got := make([]string, len(order))
+		synctest.Test(t, func(t *testing.T) {
+			vnet := wiretest.NewNet(7)
+			defer vnet.Close()
+			vnet.SetStreamConfig(wiretest.StreamConfig{
+				DisconnectRate:    1,
+				MinDisconnectByte: 1,
+				MaxDisconnectByte: 5000,
+				Direction:         wiretest.DirInbound,
+			})
+			for _, i := range order {
+				ln := vnet.MustListen("tcp", fmt.Sprintf("10.0.1.%d:80", i+1))
+				got[i] = fmt.Sprintf("%d bytes", bytesBeforeCutoff(t, vnet, ln, "127.0.0.1:0"))
+			}
+		})
+		return got
+	}
+	requireSameFaultsPerClient(t, run(forwardDialOrder), run(reverseDialOrder))
+}
+
+func TestNetSeedTCPReconnectFromFixedPortDrawsNewFault(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		vnet := wiretest.NewNet(7)
+		defer vnet.Close()
+		vnet.SetStreamConfig(wiretest.StreamConfig{
+			DisconnectRate:    1,
+			MinDisconnectByte: 1,
+			MaxDisconnectByte: 5000,
+			Direction:         wiretest.DirInbound,
+		})
+		ln := vnet.MustListen("tcp", "10.0.1.1:80")
+		var cutoffs []int64
+		for range 4 {
+			cutoffs = append(cutoffs, bytesBeforeCutoff(t, vnet, ln, "10.0.0.1:20000"))
+		}
+		if len(slices.Compact(slices.Clone(cutoffs))) == 1 {
+			t.Fatalf("every reconnect from one port was cut after the same byte count: %v", cutoffs)
+		}
+	})
+}
+
+func bytesBeforeCutoff(t *testing.T, vnet *wiretest.Net, ln *wiretest.StreamListener, localAddr string) int64 {
+	t.Helper()
+	read := make(chan int64, 1)
+	go func() {
+		srv, err := ln.Accept()
+		if err != nil {
+			t.Errorf("Accept: %v", err)
+			read <- -1
+			return
+		}
+		n, _ := io.Copy(io.Discard, srv)
+		_ = srv.Close()
+		read <- n
+	}()
+	cli, err := vnet.DialFromContext(t.Context(), "tcp", localAddr, ln.Addr().String())
+	if err != nil {
+		t.Fatalf("dial from %s: %v", localAddr, err)
+	}
+	_, _ = cli.Write(make([]byte, 6000))
+	_ = cli.Close()
+	n := <-read
+	synctest.Wait()
+	return n
+}
+
 // Close must not wait for the scheduler while holding the Net lock. This uses
 // real time because a mutex deadlock would hang a synctest bubble. It is a
 // stress test, so the short delays aim Close at a scheduler timer wakeup.
