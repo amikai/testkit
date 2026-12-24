@@ -413,6 +413,52 @@ func TestCloseConn(t *testing.T) {
 	})
 }
 
+func TestSetModesAfterStart(t *testing.T) {
+	rec := &recordingTB{TB: t}
+	srv := sshtest.NewServer(rec)
+	conn := dialTCP(t, srv)
+	modes := routerModes()
+	srv.SetModes(modes)
+	modes[0].Prompt = "changed>"
+	modes[0].Next["enable"] = "config"
+	srv.SetOnCommand(func(e *sshtest.Exchange) {
+		if e.Line == "go" {
+			e.Output, e.NextMode = "", "nowhere"
+		}
+	})
+	got, err := play(t, conn, "enable\ns3cret\ngo\n")
+	if want := "r1>enable\r\nPassword: \r\nr1#go\r\nr1#"; got != want || err != nil {
+		t.Errorf("transcript = %q, %v; want %q", got, err, want)
+	}
+	if errs := rec.reported(); len(errs) != 1 || !strings.Contains(errs[0], `"nowhere"`) {
+		t.Errorf("reported %q, want one error naming the mode", errs)
+	}
+
+	defer func() {
+		if msg, _ := recover().(string); !strings.Contains(msg, "duplicate mode") {
+			t.Errorf("panic = %q, want duplicate mode", msg)
+		}
+		if got, err := play(t, conn, "disable\n"); err != nil || !strings.HasPrefix(got, "r1>") {
+			t.Errorf("after rejected modes: %q, %v; want the old modes", got, err)
+		}
+	}()
+	srv.SetModes([]sshtest.Mode{{Name: "a", Prompt: ">"}, {Name: "a", Prompt: "#"}})
+}
+
+func TestSetModesKeepsOpenShells(t *testing.T) {
+	bubble(t, func(srv *sshtest.Server) { srv.SetModes(routerModes()) },
+		func(t *testing.T, srv *sshtest.Server, dial func() *ssh.Client) {
+			conn := dial()
+			before := openShell(t, conn)
+			before.want("r1>")
+			srv.SetModes([]sshtest.Mode{{Name: "only", Prompt: "new#"}})
+
+			before.send("enable\ns3cret\n")
+			before.want("enable\r\nPassword: \r\nr1#")
+			openShell(t, conn).want("new#")
+		})
+}
+
 func TestUnknownNextModeIsReported(t *testing.T) {
 	rec := &recordingTB{TB: t}
 	srv := sshtest.NewServer(rec)

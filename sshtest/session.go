@@ -2,7 +2,6 @@ package sshtest
 
 import (
 	"bufio"
-	"cmp"
 	"context"
 	"errors"
 	"io"
@@ -71,7 +70,7 @@ func (s *Server) serveChannel(conn ssh.Conn, ch ssh.Channel, reqs <-chan *ssh.Re
 
 		s.mu.Lock()
 		s.sessionSeq++
-		se := &session{srv: s, id: s.sessionSeq, conn: conn, ch: ch, ctx: ctx}
+		se := &session{srv: s, id: s.sessionSeq, conn: conn, ch: ch, ctx: ctx, modes: s.modes}
 		s.mu.Unlock()
 		if req.Type == "exec" {
 			se.runExec(exec.Line)
@@ -91,6 +90,7 @@ type session struct {
 	ch   ssh.Channel
 	ctx  context.Context // cancelled by Server.Close or the channel closing
 
+	modes   modeSet
 	mode    *mode // current mode, nil for exec
 	pending *mode // mode whose password the next line answers, or nil
 	line    []byte
@@ -102,8 +102,8 @@ type session struct {
 // ignored: a client that disconnects right after a command must still have that
 // command recorded, so only the read side ends the session.
 func (se *session) runShell() {
-	se.mode = se.srv.initial
-	se.write(shellText(se.srv.Banner) + se.mode.Prompt)
+	se.mode = se.modes.initial
+	se.write(shellText(se.srv.banner) + se.mode.Prompt)
 	r := bufio.NewReader(se.ch)
 	for {
 		if r.Buffered() == 0 {
@@ -175,7 +175,7 @@ func (se *session) handleLine(line string) bool {
 	}
 	next := se.mode
 	if e.NextMode != "" {
-		if m := se.srv.modes[e.NextMode]; m != nil {
+		if m := se.modes.byName[e.NextMode]; m != nil {
 			next = m
 		} else {
 			se.srv.reportError("sshtest: command %q: unknown NextMode %q", line, e.NextMode)
@@ -229,7 +229,7 @@ func (se *session) runCommand(line string) (e *Exchange) {
 	}
 	output, known := s.outputs[line]
 	if !known && next == "" {
-		output = cmp.Or(s.UnknownOutput, "% Unknown command")
+		output = s.unknownOutput
 	}
 	h := s.handler
 	s.mu.Unlock()

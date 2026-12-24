@@ -127,17 +127,15 @@ trap, err := recv.WaitFor(ctx, func(tr snmptest.Trap) bool {
 ### sshtest
 
 ```go
-srv := sshtest.NewUnstartedServer()
-srv.Modes = []sshtest.Mode{
+srv := sshtest.NewServer(t)
+srv.SetModes([]sshtest.Mode{
 	{Name: "exec", Prompt: "r1>", Next: map[string]string{"enable": "privileged"}},
 	{Name: "privileged", Prompt: "r1#", Password: "s3cret",
 		Next: map[string]string{"configure terminal": "config"}},
 	{Name: "config", Prompt: "r1(config)#", Next: map[string]string{"end": "privileged"}},
-}
+})
 srv.SetUser("admin", "admin")
 srv.SetOutput("show version", "Version 17.9")
-srv.Start()
-defer srv.Close()
 // Point your SSH CLI client at srv.Addr, then:
 
 cmd, err := srv.WaitForCommand(ctx, func(c sshtest.Command) bool {

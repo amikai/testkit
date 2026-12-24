@@ -74,20 +74,18 @@ func iosxeLevels() network.PrivilegeLevels {
 // terminal while it connects.
 func openIOSXE(t *testing.T) (*sshtest.Server, *network.Driver) {
 	t.Helper()
-	srv := sshtest.NewUnstartedServer()
-	srv.Modes = []sshtest.Mode{
+	srv := sshtest.NewServer(t)
+	srv.SetModes([]sshtest.Mode{
 		{Name: "exec", Prompt: "r1>", Next: map[string]string{"enable": "privileged"}},
 		{Name: "privileged", Prompt: "r1#", Password: enable, Next: map[string]string{
 			"configure terminal": "config",
 			"disable":            "exec",
 		}},
 		{Name: "config", Prompt: "r1(config)#", Next: map[string]string{"end": "privileged"}},
-	}
+	})
 	srv.SetOutput("terminal length 0", "")
 	srv.SetOutput("hostname r1", "")
 	srv.SetOutput("show version", "Cisco IOS XE Software\nVersion 17.9")
-	srv.Start()
-	t.Cleanup(srv.Close)
 
 	host, opts := connect(t, srv)
 	d, err := network.NewDriver(host, append(opts,
@@ -112,10 +110,8 @@ func openIOSXE(t *testing.T) (*sshtest.Server, *network.Driver) {
 // openGeneric opens a driver that sends nothing by itself.
 func openGeneric(t *testing.T) (*sshtest.Server, *generic.Driver) {
 	t.Helper()
-	srv := sshtest.NewUnstartedServer()
-	srv.Modes = []sshtest.Mode{{Name: "privileged", Prompt: "r1#"}}
-	srv.Start()
-	t.Cleanup(srv.Close)
+	srv := sshtest.NewServer(t)
+	srv.SetModes([]sshtest.Mode{{Name: "privileged", Prompt: "r1#"}})
 
 	host, opts := connect(t, srv)
 	d, err := generic.NewDriver(host, append(opts,

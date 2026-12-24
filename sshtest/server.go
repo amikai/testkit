@@ -1,6 +1,7 @@
 package sshtest
 
 import (
+	"cmp"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -34,7 +35,8 @@ type Server struct {
 	// Modes lists the CLI modes from least to most privileged. The order decides
 	// when a [Mode.Password] is asked for. Shells start in Modes[0], so its
 	// Password is never asked for. Empty means one mode named "exec" with the
-	// prompt "device#". [Server.Start] copies Modes.
+	// prompt "device#". [Server.Start] copies Modes. Use [Server.SetModes] to
+	// set modes after Start.
 	Modes []Mode
 
 	// Banner is printed when a shell starts, before the first prompt. Set it
@@ -58,9 +60,9 @@ type Server struct {
 	conns     map[net.Conn]struct{}
 	hostKey   ssh.Signer
 
-	// Built by Start and read-only afterwards.
-	modes   map[string]*mode
-	initial *mode
+	modes         modeSet // replaced as a whole, so sessions can keep theirs
+	banner        string
+	unknownOutput string
 
 	users   map[string]string
 	outputs map[string]string
@@ -96,6 +98,12 @@ type Mode struct {
 type mode struct {
 	Mode
 	rank int
+}
+
+// modeSet is a validated copy of [Server.Modes]. It never changes.
+type modeSet struct {
+	byName  map[string]*mode
+	initial *mode
 }
 
 // Command is one command line the server received.
@@ -140,7 +148,9 @@ func (s *Server) Start() {
 	if s.closed {
 		panic("sshtest: Server already closed")
 	}
-	s.initModes()
+	s.modes = newModeSet(s.Modes)
+	s.banner = s.Banner
+	s.unknownOutput = cmp.Or(s.UnknownOutput, "% Unknown command")
 
 	_, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -162,12 +172,11 @@ func (s *Server) Start() {
 	s.wg.Go(func() { s.serve(ln) })
 }
 
-func (s *Server) initModes() {
-	modes := s.Modes
+func newModeSet(modes []Mode) modeSet {
 	if len(modes) == 0 {
 		modes = []Mode{{Name: "exec", Prompt: "device#"}}
 	}
-	s.modes = make(map[string]*mode, len(modes))
+	byName := make(map[string]*mode, len(modes))
 	for i, m := range modes {
 		if m.Name == "" {
 			panic(fmt.Sprintf("sshtest: Modes[%d] has no Name", i))
@@ -175,20 +184,20 @@ func (s *Server) initModes() {
 		if m.Prompt == "" {
 			panic(fmt.Sprintf("sshtest: mode %q has no Prompt", m.Name))
 		}
-		if s.modes[m.Name] != nil {
+		if byName[m.Name] != nil {
 			panic(fmt.Sprintf("sshtest: duplicate mode %q", m.Name))
 		}
 		m.Next = maps.Clone(m.Next)
-		s.modes[m.Name] = &mode{Mode: m, rank: i}
+		byName[m.Name] = &mode{Mode: m, rank: i}
 	}
-	for _, m := range s.modes {
+	for _, m := range byName {
 		for line, name := range m.Next {
-			if s.modes[name] == nil {
+			if byName[name] == nil {
 				panic(fmt.Sprintf("sshtest: mode %q: Next[%q] names unknown mode %q", m.Name, line, name))
 			}
 		}
 	}
-	s.initial = s.modes[modes[0].Name]
+	return modeSet{byName: byName, initial: byName[modes[0].Name]}
 }
 
 // Close stops accepting connections, closes every connection, interrupts
@@ -260,6 +269,23 @@ func (s *Server) SetUser(user, password string) {
 	}
 	s.users[user] = password
 	s.mu.Unlock()
+}
+
+// SetModes replaces [Server.Modes] with a copy of modes. After [Server.Start] it
+// applies to shells started later, and open shells keep the modes they started
+// with. It panics on modes that Start would reject.
+func (s *Server) SetModes(modes []Mode) {
+	set := newModeSet(modes)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.started {
+		s.modes = set
+		return
+	}
+	s.Modes = slices.Clone(modes)
+	for i := range s.Modes {
+		s.Modes[i].Next = maps.Clone(s.Modes[i].Next)
+	}
 }
 
 // SetOutput sets what line prints, in every mode and for exec requests. The

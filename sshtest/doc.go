@@ -1,7 +1,8 @@
 // Package sshtest provides an in-process fake CLI device reached over SSH, such
 // as a router or switch, for testing clients that automate command lines.
 //
-// Use [NewServer] in tests, or [NewUnstartedServer] to configure fields before
+// Use [NewServer] in tests and [Server.SetModes] to give it the prompts and
+// modes of a device, or [NewUnstartedServer] to configure fields before
 // [Server.Start]. The server has canned output, not a command parser: a line is
 // looked up exactly as sent, so the test decides what the device knows.
 //
