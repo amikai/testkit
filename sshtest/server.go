@@ -35,8 +35,8 @@ type Server struct {
 	// Modes lists the CLI modes from least to most privileged. The order decides
 	// when a [Mode.Password] is asked for. Shells start in Modes[0], so its
 	// Password is never asked for. Empty means one mode named "exec" with the
-	// prompt "device#". [Server.Start] copies Modes. Use [Server.SetModes] to
-	// set modes after Start.
+	// prompt "device#". Set it before [Server.Start], which copies it. Later
+	// changes to this field have no effect; use [Server.SetModes] instead.
 	Modes []Mode
 
 	// Banner is printed when a shell starts, before the first prompt. Set it
@@ -271,9 +271,10 @@ func (s *Server) SetUser(user, password string) {
 	s.mu.Unlock()
 }
 
-// SetModes replaces [Server.Modes] with a copy of modes. After [Server.Start] it
-// applies to shells started later, and open shells keep the modes they started
-// with. It panics on modes that Start would reject.
+// SetModes sets the modes for shells started later. Open shells keep the modes
+// they started with. Before [Server.Start] it stores a copy of modes in
+// [Server.Modes]; after Start it leaves that field unchanged. It panics on modes
+// that Start would reject.
 func (s *Server) SetModes(modes []Mode) {
 	set := newModeSet(modes)
 	s.mu.Lock()
@@ -425,21 +426,30 @@ func (s *Server) serve(ln net.Listener) {
 	}
 }
 
+// sshConfig returns callbacks that read the users when the client logs in, so a
+// [Server.SetUser] during the handshake already counts.
 func (s *Server) sshConfig() *ssh.ServerConfig {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	cfg := &ssh.ServerConfig{NoClientAuth: len(s.users) == 0}
-	cfg.PasswordCallback = func(meta ssh.ConnMetadata, password []byte) (*ssh.Permissions, error) {
-		s.mu.Lock()
-		open := len(s.users) == 0
-		want, ok := s.users[meta.User()]
-		s.mu.Unlock()
-		// Clients such as paramiko skip "none" and send a password at once;
-		// with no users registered, accept it like any other client.
-		if open || (ok && want == string(password)) {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("sshtest: password rejected for %q", meta.User())
+	cfg := &ssh.ServerConfig{
+		NoClientAuth: true,
+		NoClientAuthCallback: func(meta ssh.ConnMetadata) (*ssh.Permissions, error) {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			if len(s.users) == 0 {
+				return nil, nil
+			}
+			return nil, fmt.Errorf("sshtest: password required for %q", meta.User())
+		},
+		PasswordCallback: func(meta ssh.ConnMetadata, password []byte) (*ssh.Permissions, error) {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			want, ok := s.users[meta.User()]
+			// Clients such as paramiko skip "none" and send a password at once;
+			// with no users registered, accept it like any other client.
+			if len(s.users) == 0 || (ok && want == string(password)) {
+				return nil, nil
+			}
+			return nil, fmt.Errorf("sshtest: password rejected for %q", meta.User())
+		},
 	}
 	cfg.AddHostKey(s.hostKey)
 	return cfg

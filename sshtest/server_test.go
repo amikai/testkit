@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -459,6 +460,63 @@ func TestSetModesKeepsOpenShells(t *testing.T) {
 		})
 }
 
+// pausingListener accepts connections whose next write after arm reaches the
+// client but does not return until resume is closed.
+type pausingListener struct {
+	net.Listener
+	armed  atomic.Bool
+	resume chan struct{}
+}
+
+func (l *pausingListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	return &pausingConn{Conn: c, l: l}, err
+}
+
+type pausingConn struct {
+	net.Conn
+	l *pausingListener
+}
+
+func (c *pausingConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	if c.l.armed.CompareAndSwap(true, false) {
+		<-c.l.resume
+	}
+	return n, err
+}
+
+func TestSetModesRightAfterShellReply(t *testing.T) {
+	ln := &pausingListener{}
+	bubble(t, func(srv *sshtest.Server) {
+		ln.Listener, srv.Listener = srv.Listener, ln
+		ln.resume = make(chan struct{})
+		srv.Modes = routerModes()
+	}, func(t *testing.T, srv *sshtest.Server, dial func() *ssh.Client) {
+		sess, err := dial().NewSession()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out screen
+		sess.Stdout = &out
+		synctest.Wait()
+		ln.armed.Store(true)
+		if err := sess.Shell(); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if ln.armed.Load() {
+			t.Fatal("the server did not write a reply")
+		}
+		srv.SetModes([]sshtest.Mode{{Name: "only", Prompt: "new#"}})
+		close(ln.resume)
+		synctest.Wait()
+		if got := out.take(); got != "r1>" {
+			t.Errorf("open shell printed %q, want the old prompt %q", got, "r1>")
+		}
+	})
+}
+
 func TestUnknownNextModeIsReported(t *testing.T) {
 	rec := &recordingTB{TB: t}
 	srv := sshtest.NewServer(rec)
@@ -568,6 +626,21 @@ func TestSetUser(t *testing.T) {
 		if login(cfg) == nil {
 			t.Errorf("login as %q with a bad password worked", cfg.User)
 		}
+	}
+}
+
+func TestSetUserDuringHandshake(t *testing.T) {
+	srv := sshtest.NewServer(t)
+	cfg := srv.ClientConfig("any", "")
+	cfg.Auth = nil
+	check := cfg.HostKeyCallback
+	cfg.HostKeyCallback = func(host string, addr net.Addr, key ssh.PublicKey) error {
+		srv.SetUser("admin", "right")
+		return check(host, addr, key)
+	}
+	if conn, err := ssh.Dial("tcp", srv.Addr, cfg); err == nil {
+		_ = conn.Close()
+		t.Error("login without a password worked after SetUser")
 	}
 }
 

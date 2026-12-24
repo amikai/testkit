@@ -55,23 +55,25 @@ func (s *Server) serveChannel(conn ssh.Conn, ch ssh.Channel, reqs <-chan *ssh.Re
 			_ = req.Reply(false, nil)
 			continue
 		}
+
+		// The client may call SetModes as soon as it sees the reply, so the
+		// session takes its modes first.
+		ctx, cancel := context.WithCancel(s.ctx)
+		s.mu.Lock()
+		s.sessionSeq++
+		se := &session{srv: s, id: s.sessionSeq, conn: conn, ch: ch, ctx: ctx, modes: s.modes}
+		s.mu.Unlock()
 		_ = req.Reply(true, nil)
 
 		// reqs closes once the channel is fully closed or the connection
 		// drops, which ends the session even mid-delay. A client that only
 		// half-closes its side still gets its replies.
-		ctx, cancel := context.WithCancel(s.ctx)
 		s.wg.Go(func() {
 			for r := range reqs {
 				_ = r.Reply(r.Type == "window-change", nil)
 			}
 			cancel()
 		})
-
-		s.mu.Lock()
-		s.sessionSeq++
-		se := &session{srv: s, id: s.sessionSeq, conn: conn, ch: ch, ctx: ctx, modes: s.modes}
-		s.mu.Unlock()
 		if req.Type == "exec" {
 			se.runExec(exec.Line)
 		} else {
