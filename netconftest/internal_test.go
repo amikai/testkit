@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 	"testing/iotest"
+	"time"
 
 	"golang.org/x/crypto/ssh"
 )
@@ -131,5 +132,31 @@ func TestReadEOMLimit(t *testing.T) {
 	ok := append(bytes.Repeat([]byte("a"), 16), eom...)
 	if _, err := readEOM(bufio.NewReader(bytes.NewReader(ok))); err != nil {
 		t.Errorf("small message: %v", err)
+	}
+}
+
+// A timer can fire and then wait for the server lock while a follow-up commit
+// replaces its confirmed commit. It must leave the renewed commit alone. This
+// uses real time because synctest does not advance past a mutex wait.
+func TestConfirmTimerIgnoresSupersededCommit(t *testing.T) {
+	s := NewUnstartedServer()
+	s.ctx, s.cancel = context.WithCancel(t.Context())
+	defer s.wg.Wait()
+	defer s.cancel()
+
+	s.mu.Lock()
+	s.running = "new"
+	s.startConfirmTimerLocked(&confirmedCommit{rollbackRunning: "old"}, time.Millisecond)
+	time.Sleep(100 * time.Millisecond) // let the timer fire and wait for s.mu
+	s.stopConfirmedLocked()
+	renewed := &confirmedCommit{rollbackRunning: "old"}
+	s.startConfirmTimerLocked(renewed, time.Hour)
+	s.mu.Unlock()
+
+	time.Sleep(100 * time.Millisecond) // let the superseded callback run
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.confirmed != renewed || s.running != "new" {
+		t.Fatalf("superseded timer changed the renewed commit: pending=%v running=%q", s.confirmed == renewed, s.running)
 	}
 }

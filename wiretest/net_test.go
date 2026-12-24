@@ -1229,6 +1229,109 @@ func TestNetPartitionedTCPPeerCloseAndResetNoBusySpin(t *testing.T) {
 			}
 		})
 	})
+
+	for _, reset := range []bool{false, true} {
+		t.Run(fmt.Sprintf("Write started after partitioned peer close is buffered/reset=%v", reset), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				vnet := wiretest.NewNet(603)
+				defer vnet.Close()
+
+				ln := vnet.MustListen("tcp", "127.0.0.1:9103")
+				srvCh := make(chan net.Conn, 1)
+				go func() {
+					sc, err := ln.Accept()
+					if err == nil {
+						srvCh <- sc
+					}
+				}()
+
+				cli, err := vnet.Dial("tcp", "127.0.0.1:9103")
+				if err != nil {
+					t.Fatalf("Dial: %v", err)
+				}
+				defer cli.Close()
+				srv := <-srvCh
+
+				vnet.Isolate(ln.Addr(), true)
+				want := io.ErrClosedPipe
+				if reset {
+					want = syscall.ECONNRESET
+					err = srv.(interface{ Reset() error }).Reset()
+				} else {
+					err = srv.Close()
+				}
+				if err != nil {
+					t.Fatalf("peer teardown: %v", err)
+				}
+
+				if n, err := cli.Write([]byte("x")); n != 1 || err != nil {
+					t.Fatalf("partitioned Write = (%d, %v), want (1, nil)", n, err)
+				}
+				vnet.HealAll()
+				if _, err := cli.Write([]byte("x")); !errors.Is(err, want) {
+					t.Fatalf("healed Write err = %v, want %v", err, want)
+				}
+			})
+		})
+	}
+}
+
+func TestNetTCPClientPortReusableAfterClose(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		vnet := wiretest.NewNet(604)
+		defer vnet.Close()
+		ln := vnet.MustListen("tcp", "127.0.0.1:9104")
+
+		for i := range 2 {
+			srvCh := make(chan net.Conn, 1)
+			go func() {
+				sc, err := ln.Accept()
+				if err == nil {
+					srvCh <- sc
+				}
+			}()
+			cli, err := vnet.DialFromContext(t.Context(), "tcp", "127.0.0.1:9200", "127.0.0.1:9104")
+			if err != nil {
+				t.Fatalf("dial %d from fixed local port: %v", i, err)
+			}
+			_ = cli.Close()
+			_ = (<-srvCh).Close()
+			synctest.Wait()
+		}
+	})
+}
+
+// Close must not wait for the scheduler while holding the Net lock. This uses
+// real time because a mutex deadlock would hang a synctest bubble. It is a
+// stress test, so the short delays aim Close at a scheduler timer wakeup.
+func TestNetCloseDuringSchedulerWake(t *testing.T) {
+	const delay = 20 * time.Microsecond
+	for i := range 1000 {
+		vnet := wiretest.NewNet(uint64(i))
+		vnet.SetPacketConfig(wiretest.PacketConfig{MinDelay: delay, MaxDelay: delay})
+		a := vnet.MustListenPacket("udp", "127.0.0.1:0")
+		b := vnet.MustListenPacket("udp", "127.0.0.1:0")
+
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			for range 8 {
+				_, _ = a.WriteTo([]byte("x"), b.LocalAddr())
+			}
+		})
+		time.Sleep(time.Duration(i%60) * time.Microsecond)
+
+		closed := make(chan struct{})
+		go func() {
+			_ = vnet.Close()
+			close(closed)
+		}()
+		select {
+		case <-closed:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("iteration %d: Close deadlocked with the packet scheduler", i)
+		}
+		wg.Wait()
+	}
 }
 
 func TestNetAddressErrorsRebindAndIPv6(t *testing.T) {
