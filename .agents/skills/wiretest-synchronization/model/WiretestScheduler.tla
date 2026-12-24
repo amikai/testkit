@@ -213,7 +213,9 @@ NetRelease ==
             ELSE /\ sawPositiveDelay' = (sawPositiveDelay \/ HasPositiveDelay(held))
                  /\ LET hadHead == Len(inflight) > 0
                         prevHead == IF hadHead THEN Head(inflight) ELSE 0
-                        pushed == PushAllHeld(held, inflight, now)
+                        pushed == IF ReleaseForwardsHeldPackets
+                                  THEN PushAllHeld(held, inflight, now)
+                                  ELSE inflight
                         due == IF SchedulerFlushesBeforeLazyStart THEN DueCount(pushed, now) ELSE 0
                         afterFlush == IF SchedulerFlushesBeforeLazyStart THEN DropDue(pushed, now) ELSE pushed
                         effCap == IF DeliverEnforcesQueueCap THEN QueueCap ELSE (QueueCap + MaxSends + 1)

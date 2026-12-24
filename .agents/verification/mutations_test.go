@@ -26,6 +26,7 @@ var wire = []mutation{
 	{"half-lock-order", "pipe.go", []edit{{"first.order > second.order", "false"}}, "LockHalvesOrdersByHalfOrder", "NoLockOrderCycle"},
 	{"busy-reader", "pipe.go", []edit{{"writeClosedCh = nil\n\t\t\treadable = nil", "readable = nil"}}, "BlockedWaitOmitsPeerCloseAndReadable", "NoSynctestBusySpin"},
 	{"partition-leak", "pipe.go", []edit{{"!h.blocked && h.readClosed", "h.readClosed"}}, "PartitionGatesPeerObservations", "PartitionBlackholeIsolation"},
+	{"heal-reverse", "net.go", []edit{{"st.srvToCli.setBlocked(n.isBlockedLocked(st.srvAP, st.cliAP))", ""}}, "UnblockNotifiesReadAndWriteWake", "NoStrandedWaiterAfterHealOrClose"},
 	{"heal-wake", "pipe.go", []edit{{"h.deadBytes = 0\n\t\tnotifyChan(&h.readWake)", "h.deadBytes = 0"}}, "UnblockNotifiesReadAndWriteWake", "NoStrandedWaiterAfterHealOrClose"},
 	{"reset-buffer", "pipe.go", []edit{{"h.writeReset = true\n\th.buf = bytes.Buffer{}", "h.writeReset = true"}}, "HalfClosePreservesAndResetDiscards", "HalfCloseAndResetSemantics"},
 	{"port-leak", "net.go", []edit{{"delete(n.streams, srvConn)\n\tdelete(n.tcpClientPorts, localAP)", "delete(n.streams, srvConn)"}}, "StreamTeardownUnregistersFromNet", "StreamRegistryCleanOnTeardown"},
@@ -35,6 +36,8 @@ var wire = []mutation{
 	{"timer-wake", "net.go", []edit{{"notifyChan(&vn.schedWake)", ""}}, "SchedulerWakesOnEmptyOrEarlierHead", "NoMissedTimerPreemption"},
 	{"reader-wake", "net.go", []edit{{"notifyChan(&dst.readable)", ""}}, "DeliverNotifiesReadable", "NoStrandedPacketOrReader"},
 	{"queue-cap", "net.go", []edit{{"len(dst.queue) >= qCap", "len(dst.queue) > qCap"}}, "DeliverEnforcesQueueCap", "QueueBoundAndDeliveryAccounting"},
+	{"release-all-empty", "net.go", []edit{{"releasing := n.held\n", "releasing := n.held[:0]\n"}}, "ReleaseForwardsHeldPackets", "QueueBoundAndDeliveryAccounting"},
+	{"release-empty", "net.go", []edit{{"releasing = append(releasing, hp)", "releasing = append(releasing, hp)[:0]"}}, "ReleaseForwardsHeldPackets", "QueueBoundAndDeliveryAccounting"},
 	{"release-partition-drop", "net.go", []edit{{"n.pktStats.Partitioned++\n\t\t\tcontinue", "continue"}}, "HoldReleaseConservesAccounting", "QueueBoundAndDeliveryAccounting"},
 }
 

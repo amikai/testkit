@@ -89,7 +89,8 @@ runnable, and release a waiting Close. The clock advances only when the model
 permits a virtual tick. Reader fairness only resumes a pending read. The model
 never requires a client to start reading or close the network. With bounded
 sends, an open destination must account for each packet as partitioned,
-dropped for capacity, queued or read. A closed destination can discard packets.
+dropped for capacity, held indefinitely, queued or read. A closed destination
+can discard packets.
 A read without data, deadline or close may remain blocked indefinitely.
 
 ## NetconfTimeout
@@ -129,7 +130,7 @@ See [wiretest bounds](../skills/wiretest-synchronization/SKILL.md). Paths are re
 | NoLockOrderCycle | pipe.go PipeConn.lockHalves, pairCloseTracker.fire | LockHalvesOrdersByHalfOrder, CloseTrackerFiresOutsideHalfMu | half-lock-order | TestPipeConnConcurrentBidirectionalDeadlineAndReset |
 | NoSynctestBusySpin | pipe.go pipeHalf.read, acquireWrite, write | BlockedWaitOmitsPeerCloseAndReadable | busy-reader | TestNetPartitionedTCPPeerCloseAndResetNoBusySpin |
 | PartitionBlackholeIsolation | pipe.go pipeHalf.writeErrLocked, read | PartitionGatesPeerObservations | partition-leak | TestNetPartitionedTCPPeerCloseAndResetNoBusySpin |
-| NoStrandedWaiterAfterHealOrClose | pipe.go pipeHalf.setBlocked, packet.go notifyChan, fault.go faultGate.closeLocked | UnblockNotifiesReadAndWriteWake, NotifyChanClosesBeforeReplace, FaultCloseClosesGateChannels | heal-wake | TestNetStdlibHTTPKeepAliveIsolateFailoverAndHeal, TestNetBlockedOperationsCloseNoLeak, TestNetHoldReleaseMicroburstAndStall, TestNetPartialHealAndValidationPanics |
+| NoStrandedWaiterAfterHealOrClose | net.go Net.syncActiveStreamsLocked, pipe.go pipeHalf.setBlocked, packet.go notifyChan, fault.go faultGate.closeLocked | UnblockNotifiesReadAndWriteWake, NotifyChanClosesBeforeReplace, FaultCloseClosesGateChannels | heal-wake, heal-reverse | TestNetStdlibHTTPKeepAliveIsolateFailoverAndHeal, TestNetBlockedOperationsCloseNoLeak, TestNetHoldReleaseMicroburstAndStall, TestNetPartialHealAndValidationPanics |
 | HalfCloseAndResetSemantics | pipe.go pipeHalf.closeWrite, resetWriteLocked | HalfClosePreservesAndResetDiscards | reset-buffer | TestPipeConnHalfClose, TestPipeConnReset |
 | StreamRegistryCleanOnTeardown | net.go Net.removeStream, Close | StreamTeardownUnregistersFromNet | port-leak | TestNetTCPClientPortReusableAfterClose, TestNetAddressErrorsRebindAndIPv6 |
 
@@ -142,7 +143,7 @@ See [wiretest bounds](../skills/wiretest-synchronization/SKILL.md). Paths are re
 | LazySchedulerOnlyForDelayedPackets | net.go PacketEndpoint.WriteTo, Net.flushDueLocked | SchedulerFlushesBeforeLazyStart | lazy-start | TestNetZeroVirtualTimeCloseAndLazyScheduler |
 | NoMissedTimerPreemption | net.go PacketEndpoint.WriteTo, Net.runScheduler, packet.go notifyChan | SchedulerWakesOnEmptyOrEarlierHead, NotifyChanClosesBeforeReplace | timer-wake | TestNetEarlierPacketPreemptsSchedulerTimer |
 | NoStrandedPacketOrReader | net.go Net.deliverLocked, PacketEndpoint.ReadFrom, packet.go notifyChan | DeliverNotifiesReadable, NotifyChanClosesBeforeReplace, PacketReadFromSnapshotsUnderMuAndFlushesDue | reader-wake, notify-close, notify-order | TestNetPacketQueueOverflowAndShortenedDeadline |
-| QueueBoundAndDeliveryAccounting | net.go Net.deliverLocked, PacketEndpoint.WriteTo, Net.scheduleReleasedLocked | DeliverEnforcesQueueCap, HoldReleaseConservesAccounting | queue-cap, release-partition-drop | TestNetPacketQueueOverflowAndShortenedDeadline, TestNetHoldReleaseMicroburstAndStall |
+| QueueBoundAndDeliveryAccounting | net.go Net.deliverLocked, PacketEndpoint.WriteTo, Net.Release, Net.ReleaseAll, Net.scheduleReleasedLocked | DeliverEnforcesQueueCap, HoldReleaseConservesAccounting, ReleaseForwardsHeldPackets | queue-cap, release-partition-drop, release-empty, release-all-empty | TestNetPacketQueueOverflowAndShortenedDeadline, TestNetQueueCapAtDelivery, TestNetHoldReleaseMicroburstAndStall |
 
 ## NetconfSessionProtocol
 

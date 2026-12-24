@@ -38,7 +38,7 @@ var coveredFiles = []coveredFile{
 	{path: "wiretest/packet.go", sha256: "01effbb2d3a3c535bd27fcaae98644f080ace0ddedee9ee1821a5ab6bf0a1fdc"},
 	{path: "wiretest/pipe.go", sha256: "18024f0934a93e439ac219224391f15197fa0b97919bfb440ad94f76cf03ae31"},
 	{path: "wiretest/fault.go", sha256: "dd17365b27c77a9094f5e9c0f1241c14804b1739a7f697232be39f20b9f4ca1c"},
-	{path: "wiretest/net.go", sha256: "b86dda344971f5eb13a6201d196c15df510d947b5b6af97566e8138edbe860d2"},
+	{path: "wiretest/net.go", sha256: "81ae72f13da9933bfa17b328ff613dd90b68e8f79ff6e721cc45d0adf4cfc741"},
 }
 
 type extractedFacts struct {
@@ -56,6 +56,7 @@ type extractedFacts struct {
 	SchedulerWakesOnEmptyOrEarlierHead          bool
 	DeliverEnforcesQueueCap                     bool
 	HoldReleaseConservesAccounting              bool
+	ReleaseForwardsHeldPackets                  bool
 	SchedulerSelectsWithoutDefaultSpin          bool
 	NetCloseAndSchedulerExitCleanly             bool
 	PacketReadFromSnapshotsUnderMuAndFlushesDue bool
@@ -83,6 +84,7 @@ SchedulerFlushesBeforeLazyStart == %s
 SchedulerWakesOnEmptyOrEarlierHead == %s
 DeliverEnforcesQueueCap == %s
 HoldReleaseConservesAccounting == %s
+ReleaseForwardsHeldPackets == %s
 SchedulerSelectsWithoutDefaultSpin == %s
 NetCloseAndSchedulerExitCleanly == %s
 PacketReadFromSnapshotsUnderMuAndFlushesDue == %s
@@ -102,6 +104,7 @@ PacketReadFromSnapshotsUnderMuAndFlushesDue == %s
 		b(f.SchedulerWakesOnEmptyOrEarlierHead),
 		b(f.DeliverEnforcesQueueCap),
 		b(f.HoldReleaseConservesAccounting),
+		b(f.ReleaseForwardsHeldPackets),
 		b(f.SchedulerSelectsWithoutDefaultSpin),
 		b(f.NetCloseAndSchedulerExitCleanly),
 		b(f.PacketReadFromSnapshotsUnderMuAndFlushesDue),
@@ -146,6 +149,7 @@ func run() int {
 	fmt.Printf("  SchedulerWakesOnEmptyOrEarlierHead            = %v\n", facts.SchedulerWakesOnEmptyOrEarlierHead)
 	fmt.Printf("  DeliverEnforcesQueueCap                       = %v\n", facts.DeliverEnforcesQueueCap)
 	fmt.Printf("  HoldReleaseConservesAccounting                = %v\n", facts.HoldReleaseConservesAccounting)
+	fmt.Printf("  ReleaseForwardsHeldPackets                    = %v\n", facts.ReleaseForwardsHeldPackets)
 	fmt.Printf("  DeliverNotifiesReadable                       = %v\n", facts.DeliverNotifiesReadable)
 	fmt.Printf("  NotifyChanClosesBeforeReplace                 = %v\n", facts.NotifyChanClosesBeforeReplace)
 	fmt.Printf("  SchedulerSelectsWithoutDefaultSpin            = %v\n", facts.SchedulerSelectsWithoutDefaultSpin)
@@ -478,12 +482,18 @@ func extractCodeFacts(repoRoot string) (extractedFacts, error) {
 		SchedulerWakesOnEmptyOrEarlierHead:          checkSchedulerWakesOnEmptyOrEarlierHead(netFile),
 		DeliverEnforcesQueueCap:                     queueCap,
 		HoldReleaseConservesAccounting:              checkHoldReleaseAccounting(netFile),
+		ReleaseForwardsHeldPackets:                  checkReleaseForwarding(netFile),
 		DeliverNotifiesReadable:                     readable,
 		NotifyChanClosesBeforeReplace:               checkNotifyChan(packetFile),
 		SchedulerSelectsWithoutDefaultSpin:          checkSchedulerSelectsWithoutDefaultSpin(netFile),
 		NetCloseAndSchedulerExitCleanly:             checkNetCloseAndSchedulerExitCleanly(netFile),
 		PacketReadFromSnapshotsUnderMuAndFlushesDue: checkPacketReadFromSnapshotsAndFlushes(netFile),
 	}, nil
+}
+
+func matchesNode(node ast.Node, want string) bool {
+	var buf bytes.Buffer
+	return format.Node(&buf, token.NewFileSet(), node) == nil && buf.String() == want
 }
 
 // Match both top-level statements. A deferred close or closing the new
@@ -496,8 +506,7 @@ func checkNotifyChan(file *ast.File) bool {
 	}
 	param := fn.Type.Params.List[0].Names[0].Name
 	for i, want := range []string{"close(*" + param + ")", "*" + param + " = make(chan struct{})"} {
-		var buf bytes.Buffer
-		if err := format.Node(&buf, token.NewFileSet(), fn.Body.List[i]); err != nil || buf.String() != want {
+		if !matchesNode(fn.Body.List[i], want) {
 			return false
 		}
 	}
@@ -822,13 +831,13 @@ func checkUnblockNotifiesWakes(pipeFile, netFile *ast.File) bool {
 			unblockOK = true
 		}
 	}
-	if !unblockOK {
+	if !unblockOK || !checkStreamDirections(netFile) {
 		return false
 	}
 
 	for _, method := range []string{"SetPartition", "Isolate"} {
 		fn := findMethod(netFile, "Net", method)
-		if fn == nil || fn.Body == nil || !blockCallsMethod(fn.Body, "syncActiveStreamsLocked") {
+		if fn == nil || fn.Body == nil || !callsMethodUnderMu(fn.Body, "syncActiveStreamsLocked") {
 			return false
 		}
 		wakesPart := false
@@ -845,12 +854,36 @@ func checkUnblockNotifiesWakes(pipeFile, netFile *ast.File) bool {
 	for _, method := range []string{"Release", "ReleaseAll", "Heal", "HealAll"} {
 		fn := findMethod(netFile, "Net", method)
 		if fn == nil || fn.Body == nil ||
-			!blockCallsMethod(fn.Body, "syncActiveStreamsLocked") ||
+			!callsMethodUnderMu(fn.Body, "syncActiveStreamsLocked") ||
 			!blockNotifiesChanField(fn.Body, "partWake") {
 			return false
 		}
 	}
 	return true
+}
+
+// A wake on only one half leaves the reverse direction blocked after healing.
+// Check the endpoint order as well as the two setBlocked calls.
+func checkStreamDirections(file *ast.File) bool {
+	hold := findMethod(file, "Net", "Hold")
+	sync := findMethod(file, "Net", "syncActiveStreamsLocked")
+	if hold == nil || hold.Body == nil || !callsMethodUnderMu(hold.Body, "syncActiveStreamsLocked") ||
+		sync == nil || sync.Body == nil {
+		return false
+	}
+	for _, stmt := range sync.Body.List {
+		loop, ok := stmt.(*ast.RangeStmt)
+		if !ok || !isRecvFieldExpr(loop.X, "n", "streams") || loop.Value == nil || !matchesNode(loop.Value, "st") {
+			continue
+		}
+		var forward, reverse bool
+		for _, update := range loop.Body.List {
+			forward = forward || matchesNode(update, "st.cliToSrv.setBlocked(n.isBlockedLocked(st.cliAP, st.srvAP))")
+			reverse = reverse || matchesNode(update, "st.srvToCli.setBlocked(n.isBlockedLocked(st.srvAP, st.cliAP))")
+		}
+		return forward && reverse
+	}
+	return false
 }
 
 func checkHalfCloseAndReset(pipeFile *ast.File) bool {
@@ -2694,6 +2727,65 @@ func nodeMentionsSelector(node ast.Node, selName string) bool {
 	return found
 }
 
+// Check the handoff separately from the scheduler. A correct scheduler cannot
+// account for packets the caller discarded before passing it the release batch.
+func checkReleaseForwarding(file *ast.File) bool {
+	for _, method := range []string{"Release", "ReleaseAll"} {
+		fn := findMethod(file, "Net", method)
+		if fn == nil || fn.Body == nil || !callsMethodUnderMu(fn.Body, "scheduleReleasedLocked") {
+			return false
+		}
+		locked, collected, forwarded := false, false, false
+		for _, stmt := range fn.Body.List {
+			if isTopLevelSelectorCall(stmt, "mu", "Lock") {
+				locked = true
+				continue
+			}
+			if !locked {
+				continue
+			}
+			if isTopLevelSelectorCall(stmt, "mu", "Unlock") {
+				break
+			}
+			if stmtCallsMethod(stmt, "scheduleReleasedLocked") {
+				forwarded = collected && matchesNode(stmt, "released := n.scheduleReleasedLocked(time.Now(), releasing)")
+				break
+			}
+			if !stmtAssignsIdent(stmt, "releasing") {
+				continue
+			}
+			if method == "ReleaseAll" {
+				collected = assignsIdentFromReceiverField(stmt, "releasing", "n", "held")
+			} else {
+				collected = collectsMatchingHeldPackets(stmt)
+			}
+		}
+		if !forwarded {
+			return false
+		}
+	}
+	return true
+}
+
+func collectsMatchingHeldPackets(stmt ast.Stmt) bool {
+	guard, ok := stmt.(*ast.IfStmt)
+	if !ok || !isLenFieldGreaterZero(guard.Cond, "held") {
+		return false
+	}
+	for _, inner := range guard.Body.List {
+		loop, ok := inner.(*ast.RangeStmt)
+		if !ok || !isRecvFieldExpr(loop.X, "n", "held") || loop.Value == nil || !matchesNode(loop.Value, "hp") {
+			continue
+		}
+		for _, step := range loop.Body.List {
+			cond, ok := step.(*ast.IfStmt)
+			if ok && nodeCallsMethod(cond.Cond, "isHeldLocked") && len(cond.Body.List) == 1 {
+				return matchesNode(cond.Body.List[0], "releasing = append(releasing, hp)")
+			}
+		}
+	}
+	return false
+}
 
 func checkHoldReleaseAccounting(netFile *ast.File) bool {
 	writeToFn := findMethod(netFile, "PacketEndpoint", "WriteTo")

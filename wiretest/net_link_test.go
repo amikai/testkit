@@ -406,6 +406,27 @@ func TestNetHoldReleaseMicroburstAndStall(t *testing.T) {
 		}
 		_ = s1.SetReadDeadline(time.Time{})
 
+		// Healing a reverse partition must resume only the server-to-client
+		// half. The independently held client writes still need Release.
+		vnet.SetPartition(ln.Addr(), c1.LocalAddr(), true)
+		if _, err := io.WriteString(s1, "reply"); err != nil {
+			t.Fatal(err)
+		}
+		_ = c1.SetReadDeadline(time.Now().Add(15 * time.Millisecond))
+		if _, err := c1.Read(tbuf[:]); !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("reverse partition read = %v, want timeout", err)
+		}
+		vnet.HealAll()
+		_ = c1.SetReadDeadline(time.Now().Add(15 * time.Millisecond))
+		if n, err := c1.Read(tbuf[:]); err != nil || string(tbuf[:n]) != "reply" {
+			t.Fatalf("reverse read after HealAll = (%q, %v)", tbuf[:n], err)
+		}
+		_ = s1.SetReadDeadline(time.Now().Add(15 * time.Millisecond))
+		if _, err := s1.Read(tbuf[:]); !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("forward read after HealAll = %v, want timeout under Hold", err)
+		}
+		_ = s1.SetReadDeadline(time.Time{})
+
 		cliHost9 := &net.IPAddr{IP: net.ParseIP("127.0.0.9")}
 		vnet.Hold(cliHost9, ln.Addr())
 
@@ -682,4 +703,105 @@ func TestNetLinkImpairmentHoldAndPartialHealDeterminism(t *testing.T) {
 			t.Fatalf("seed %d diverged:\ns1=%+v\ns2=%+v", seed, s1, s2)
 		}
 	}
+}
+
+func TestNetQueueCapAtDelivery(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		linkCap       int
+		wantDelivered uint64
+	}{
+		{"global", 0, 1},
+		{"explicit link override", 2, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				n := wiretest.NewNet(1)
+				defer n.Close()
+				src := n.MustListenPacket("udp", "10.0.0.1:8001")
+				dst := n.MustListenPacket("udp", "10.0.0.2:8002")
+				n.SetPacketConfig(wiretest.PacketConfig{MinDelay: time.Second, QueueCap: 2})
+				if tc.linkCap != 0 {
+					n.SetLinkPacketConfig(src.LocalAddr(), dst.LocalAddr(), wiretest.PacketConfig{MinDelay: time.Second, QueueCap: tc.linkCap})
+				}
+				for range 2 {
+					if _, err := src.WriteTo([]byte("x"), dst.LocalAddr()); err != nil {
+						t.Fatal(err)
+					}
+				}
+				n.ClearLinkPacketConfig(src.LocalAddr(), dst.LocalAddr())
+				n.SetPacketConfig(wiretest.PacketConfig{QueueCap: 1})
+				time.Sleep(time.Second)
+				synctest.Wait()
+				if st := n.PacketStats(); st.Delivered != tc.wantDelivered || st.QueueDropped != 2-tc.wantDelivered {
+					t.Fatalf("stats = %+v, want %d delivered", st, tc.wantDelivered)
+				}
+			})
+		})
+	}
+}
+
+func TestNetCanceledDialDoesNotCountAsTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := wiretest.NewNet(1)
+		defer n.Close()
+		ln := n.MustListen("tcp", "10.0.0.2:8080")
+		host := &net.IPAddr{IP: net.ParseIP("10.0.0.1")}
+		n.Hold(host, ln.Addr())
+		for _, partition := range []bool{false, true} {
+			n.SetPartition(host, ln.Addr(), partition)
+			ctx, cancel := context.WithCancel(t.Context())
+			done := make(chan error, 1)
+			go func() {
+				_, err := n.DialFromContext(ctx, "tcp", "10.0.0.1:0", ln.Addr().String())
+				done <- err
+			}()
+			synctest.Wait()
+			cancel()
+			if err := <-done; !errors.Is(err, context.Canceled) {
+				t.Fatalf("dial error = %v, want context.Canceled", err)
+			}
+			if ns, ls := n.StreamStats(), ln.Stats(); ns.Held != 0 || ns.Partitioned != 0 || ls.Held != 0 || ls.Partitioned != 0 {
+				t.Errorf("partition=%t: canceled dial counted as timeout: net=%+v listener=%+v", partition, ns, ls)
+			}
+		}
+	})
+}
+
+func TestNetPendingDialKeepsStreamConfig(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := wiretest.NewNet(1)
+		defer n.Close()
+		ln := n.MustListen("tcp", "10.0.0.2:8080")
+		host := &net.IPAddr{IP: net.ParseIP("10.0.0.1")}
+		n.SetLinkStreamConfig(host, ln.Addr(), wiretest.StreamConfig{ReadBufferSize: 1, MinDelay: time.Second})
+		var client net.Conn
+		var dialErr error
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			client, dialErr = n.DialFromContext(t.Context(), "tcp", "10.0.0.1:0", ln.Addr().String())
+		}()
+		synctest.Wait() // The pipe exists and the dial is waiting for Accept.
+		n.ClearLinkStreamConfig(host, ln.Addr())
+		server, err := ln.Accept()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer server.Close()
+		<-done
+		if dialErr != nil {
+			t.Fatal(dialErr)
+		}
+		defer client.Close()
+		if err := client.SetWriteDeadline(time.Now().Add(time.Millisecond)); err != nil {
+			t.Fatal(err)
+		}
+		if written, err := client.Write([]byte("ab")); written != 1 || !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("write = (%d, %v), want one byte before timeout", written, err)
+		}
+		if got := ln.Faults()[0].Delay; got != time.Second {
+			t.Fatalf("delay = %v, want dial-time delay of 1s", got)
+		}
+	})
 }

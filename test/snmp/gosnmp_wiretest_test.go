@@ -130,14 +130,22 @@ func TestGoSNMPWiretestGrayFailureMicroburstAndPartialHeal(t *testing.T) {
 		// Clear DupRate for future replies, then release the 2 stale duplicate datagrams
 		// in a microburst right before issuing a fresh Get(oidSysName).
 		vnet.ClearLinkPacketConfig(backupAddr, appBackup.Conn.LocalAddr())
+		deliveredBefore := vnet.PacketStats().Delivered
 		released := vnet.Release(backupAddr, appBackup.Conn.LocalAddr())
 		assert.Equal(t, 2, released)
 		assert.Equal(t, 0, vnet.HeldPackets())
 
+		// Both stale replies arrive within 4ms of release. Delay the fresh
+		// request so the client must skip both before it can get a match.
+		vnet.SetLinkPacketConfig(appHost, backupAddr, wiretest.PacketConfig{MinDelay: 5 * time.Millisecond})
 		freshPkt, err := appBackup.Get([]string{oidSysName})
 		require.NoError(t, err)
 		require.Len(t, freshPkt.Variables, 1)
 		assert.Equal(t, []byte("backup-agent"), freshPkt.Variables[0].Value)
+
+		// Two stale responses, the fresh request and its response must all arrive.
+		require.Equal(t, deliveredBefore+4, vnet.PacketStats().Delivered)
+		require.Zero(t, vnet.InFlightPackets())
 
 		// 3. TigerBeetle VOPR Partial Heal:
 		// Clear the per-link drop on primary, partition primary, and isolate witness.

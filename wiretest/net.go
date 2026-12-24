@@ -209,6 +209,7 @@ func (h *packetHeap) Pop() any {
 }
 
 type activeStream struct {
+	cfg        StreamConfig
 	cliAP      netip.AddrPort
 	srvAP      netip.AddrPort
 	cliToSrv   *pipeHalf
@@ -287,7 +288,9 @@ func NewNet(seed uint64) *Net {
 }
 
 // SetPacketConfig updates the UDP packet fault configuration applied to future
-// packet sends. It panics if cfg is invalid.
+// packet sends. The global QueueCap applies at delivery time, including to
+// packets already in flight, unless a link supplied an explicit capacity.
+// It panics if cfg is invalid.
 func (n *Net) SetPacketConfig(cfg PacketConfig) {
 	validatePacketConfig(cfg)
 	n.mu.Lock()
@@ -364,9 +367,10 @@ func (n *Net) ClearLinkPacketConfig(from, to net.Addr) {
 // SetLinkStreamConfig configures the TCP [StreamConfig] drawn for future
 // connections dialed from client and accepted by a listener at server,
 // overriding the listener's [StreamListener.Config] and [Net.SetStreamConfig].
-// Already-accepted connections keep the [StreamFault] drawn at
-// [StreamListener.Accept] time (use [Net.Hold], [Net.SetPartition], or
-// [Net.Isolate] to stall or blackhole active connections mid-stream).
+// Dial snapshots the effective configuration when it creates the pipe.
+// [StreamListener.Accept] draws the [StreamFault] from that same snapshot.
+// Use [Net.Hold], [Net.SetPartition], or [Net.Isolate] to stall or blackhole
+// active connections mid-stream.
 // Pass a [*net.TCPAddr], [*net.UDPAddr], or host:port [net.Addr] to match one
 // ip:port, or port 0 or [*net.IPAddr] to match all ports on that virtual IP.
 // More specific selectors take precedence (ip:port to ip:port, then ip:port to
@@ -389,9 +393,8 @@ func (n *Net) SetLinkStreamConfig(client, server net.Addr, cfg StreamConfig) {
 
 // ClearLinkStreamConfig removes a TCP [StreamConfig] override previously set
 // for (client, server) by [Net.SetLinkStreamConfig] for future connections.
-// Already-accepted connections keep the [StreamFault] drawn at
-// [StreamListener.Accept] time. It panics if client or server is nil or
-// invalid.
+// Pipes already created retain their configuration even while waiting for
+// [StreamListener.Accept]. It panics if client or server is nil or invalid.
 func (n *Net) ClearLinkStreamConfig(client, server net.Addr) {
 	cliSel, ok1 := parsePartitionSelector(client)
 	srvSel, ok2 := parsePartitionSelector(server)
@@ -430,28 +433,25 @@ func (n *Net) packetConfigLocked(from, to netip.AddrPort) PacketConfig {
 	if cfg, ok := lookupLinkValue(n.linkPktCfgs, from, to); ok {
 		return cfg
 	}
-	return n.pktCfg
+	// Only an explicit link capacity travels with a packet. A zero capacity
+	// tells deliverLocked to read the current switch-wide limit.
+	cfg := n.pktCfg
+	cfg.QueueCap = 0
+	return cfg
 }
 
-func (n *Net) linkStreamConfigLocked(client, server netip.AddrPort) (StreamConfig, bool) {
-	return lookupLinkValue(n.linkStreamCfgs, client, server)
-}
-
-func (n *Net) streamConfigForConn(raw net.Conn, srvAP netip.AddrPort) (StreamConfig, bool) {
+func (n *Net) streamConfigForConn(raw net.Conn) (StreamConfig, bool) {
 	pc, ok := raw.(*PipeConn)
 	if !ok {
 		return StreamConfig{}, false
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if n.closed || len(n.linkStreamCfgs) == 0 {
-		return StreamConfig{}, false
-	}
 	st := n.streams[pc]
 	if st == nil {
 		return StreamConfig{}, false
 	}
-	return lookupLinkValue(n.linkStreamCfgs, st.cliAP, srvAP)
+	return st.cfg, true
 }
 
 // SetResolver configures an optional [*net.Resolver] used by [Net.Dial],
@@ -787,7 +787,9 @@ func (n *Net) dialTCP(ctx context.Context, fam addrFamily, localAddr, remoteAddr
 		waitPartitioned := n.isPartitionedLocked(localAP, remoteAP) || n.isPartitionedLocked(remoteAP, localAP)
 		if err := ctx.Err(); err != nil {
 			delete(n.tcpClientPorts, localAP)
-			n.recordTCPBlockedTimeoutLocked(remoteAP, waitPartitioned)
+			if err == context.DeadlineExceeded {
+				n.recordTCPBlockedTimeoutLocked(remoteAP, waitPartitioned)
+			}
 			n.mu.Unlock()
 			return nil, &net.OpError{
 				Op:     "dial",
@@ -815,9 +817,11 @@ func (n *Net) dialTCP(ctx context.Context, fam addrFamily, localAddr, remoteAddr
 		case <-ctx.Done():
 			n.mu.Lock()
 			delete(n.tcpClientPorts, localAP)
-			nowPart := n.isPartitionedLocked(localAP, remoteAP) || n.isPartitionedLocked(remoteAP, localAP)
-			nowHeld := n.isHeldLocked(localAP, remoteAP) || n.isHeldLocked(remoteAP, localAP)
-			n.recordTCPBlockedTimeoutLocked(remoteAP, nowPart || (!nowHeld && waitPartitioned))
+			if ctx.Err() == context.DeadlineExceeded {
+				nowPart := n.isPartitionedLocked(localAP, remoteAP) || n.isPartitionedLocked(remoteAP, localAP)
+				nowHeld := n.isHeldLocked(localAP, remoteAP) || n.isHeldLocked(remoteAP, localAP)
+				n.recordTCPBlockedTimeoutLocked(remoteAP, nowPart || (!nowHeld && waitPartitioned))
+			}
 			n.mu.Unlock()
 			return nil, &net.OpError{
 				Op:     "dial",
@@ -867,19 +871,22 @@ func (n *Net) dialTCP(ctx context.Context, fam addrFamily, localAddr, remoteAddr
 		}
 	}
 
-	bufSize := int(ln.pipe.bufSize.Load())
-	if linkCfg, ok := n.linkStreamConfigLocked(localAP, remoteAP); ok {
-		if linkCfg.ReadBufferSize == 0 {
-			bufSize = DefaultPipeBufferSize
-		} else {
-			bufSize = normalizeBufferSize(linkCfg.ReadBufferSize)
-		}
+	// Accept may run after the listener or link settings change. Keep the
+	// buffer size and the fault drawn at accept on the same configuration.
+	cfg, overridden := lookupLinkValue(n.linkStreamCfgs, localAP, remoteAP)
+	if !overridden {
+		cfg = ln.Config()
+	}
+	bufSize := cfg.ReadBufferSize
+	if bufSize == 0 {
+		bufSize = DefaultPipeBufferSize
 	}
 	var srvConn, cliConn *PipeConn
 	srvConn, cliConn = newAddressedPipePair(bufSize, remoteTCP, localTCP, func() {
 		n.removeStream(srvConn, localAP)
 	})
 	st := &activeStream{
+		cfg:      cfg,
 		cliAP:    localAP,
 		srvAP:    remoteAP,
 		cliToSrv: cliConn.w,
@@ -2012,7 +2019,8 @@ func (l *StreamListener) isClosed() bool {
 	}
 }
 
-// SetConfig updates the [StreamConfig] applied to future accepted connections.
+// SetConfig updates the [StreamConfig] for future connections. On a [Net],
+// pending dials that have already created a pipe retain their configuration.
 // It panics if cfg is invalid.
 func (l *StreamListener) SetConfig(cfg StreamConfig) {
 	validateStreamConfig(cfg)
@@ -2098,17 +2106,17 @@ func (l *StreamListener) Accept() (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	var linkCfg StreamConfig
-	var hasLinkCfg bool
+	var dialCfg StreamConfig
+	var hasDialCfg bool
 	if l.net != nil {
-		linkCfg, hasLinkCfg = l.net.streamConfigForConn(c, l.ap)
+		dialCfg, hasDialCfg = l.net.streamConfigForConn(c)
 	}
 	l.mu.Lock()
 	seq := l.connSeq
 	l.connSeq++
 	cfg := l.cfg
-	if hasLinkCfg {
-		cfg = linkCfg
+	if hasDialCfg {
+		cfg = dialCfg
 	}
 	fault := drawStreamFault(l.seed, seq, cfg)
 	l.faults = append(l.faults, fault)
