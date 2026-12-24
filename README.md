@@ -20,7 +20,7 @@ Go test doubles for network protocols, in the style of `net/http/httptest`, depe
 | [`snmptest`](./snmptest) | SNMP v1/v2c/v3 (UDP) | Agent (`Get`/`GetNext`/`GetBulk`/`Set`, `WaitForRequest`) & trap/inform receiver (`WaitFor`), USM auth (MD5/SHA-1/SHA-2) & priv (DES/AES-128/192/256 Blumenthal & Reeder), fault hooks |
 | [`syslogtest`](./syslogtest) | Syslog (UDP/TCP/TLS) | RFC 5424 & RFC 3164 collector, TLS & mTLS (`NewMTLSServer`, `IssueClientCert`), `CertPool()`, `Message.TLS` recording, auto-framing, `WaitFor`, preserves `ParseErr` on malformed frames |
 | [`tacacstest`](./tacacstest) | TACACS+ (TCP/TLS 1.3) | RFC 8907 & RFC 9887 TLS 1.3 & mTLS (`ClientTLSConfig()`, `NewMTLSServer`, `IssueClientCert`), `TLS` state recording, MD5 obfuscation, single-connect, Authen (ASCII/PAP/CHAP/Enable), Author, Acct, `SetOnRequest`, `Requests` / `WaitForRequest` |
-| [`wiretest`](./wiretest) | Virtual net (UDP/TCP) | `Net` multi-endpoint switch (`DialContext`, `SetResolver`, `SetPartition`, `Isolate`, `HealAll`), `PacketConn` & `PipeListener`, seeded packet and stream faults for `testing/synctest` |
+| [`wiretest`](./wiretest) | Virtual net (UDP/TCP) | `Net` multi-endpoint switch (`DialContext`, `SetResolver`, per-link `SetLinkPacketConfig`/`SetLinkStreamConfig`, `Hold`/`Release`, `SetPartition`, `Isolate`, partial `Heal` & `HealAll`), `PacketConn` & `PipeListener`, seeded faults for `testing/synctest` |
 
 ## Quick start
 
@@ -181,7 +181,7 @@ synctest.Test(t, func(t *testing.T) {
 - **Minimal dependencies**: the root module uses only the Go standard library and `golang.org/x` (`x/crypto/ssh` for `netconftest`).
 - **Automatic cleanup**: `New*(t, ...)` constructors bind loopback ports and register `t.Cleanup` (use zero-arg `NewUnstarted*()` when you need to configure startup fields or run outside a `testing.TB`).
 - **Fault injection**: use `SetOnPacket` / `SetOnQuery` / `SetOnRequest` / `SetOnExchange` / `SetOnRPC` to drop packets, add latency, override replies, or send raw bytes.
-- **`testing/synctest` ready**: attach `NewUnstarted*` servers to `wiretest.NewNet` for multi-endpoint TCP and UDP routing, partitions (`SetPartition`, `Isolate`, `HealAll`), and seeded faults, or use `NewPacketPair`, `NewPipeListener`, `WrapPacketConn`, and `WrapListener` for point-to-point links.
+- **`testing/synctest` ready**: attach `NewUnstarted*` servers to `wiretest.NewNet` for multi-endpoint TCP and UDP routing, per-link gray failures (`SetLinkPacketConfig`, `SetLinkStreamConfig`), link stalls and microbursts (`Hold`, `Release`), and partial or full partitions (`SetPartition`, `Isolate`, `Heal`, `HealAll`), or use `NewPacketPair`, `NewPipeListener`, `WrapPacketConn`, and `WrapListener` for point-to-point links.
 
 ## Bugs found
 

@@ -129,7 +129,7 @@ See [wiretest bounds](../skills/wiretest-synchronization/SKILL.md). Paths are re
 | NoLockOrderCycle | pipe.go PipeConn.lockHalves, pairCloseTracker.fire | LockHalvesOrdersByHalfOrder, CloseTrackerFiresOutsideHalfMu | half-lock-order | TestPipeConnConcurrentBidirectionalDeadlineAndReset |
 | NoSynctestBusySpin | pipe.go pipeHalf.read, acquireWrite, write | BlockedWaitOmitsPeerCloseAndReadable | busy-reader | TestNetPartitionedTCPPeerCloseAndResetNoBusySpin |
 | PartitionBlackholeIsolation | pipe.go pipeHalf.writeErrLocked, read | PartitionGatesPeerObservations | partition-leak | TestNetPartitionedTCPPeerCloseAndResetNoBusySpin |
-| NoStrandedWaiterAfterHealOrClose | pipe.go pipeHalf.setBlocked, packet.go notifyChan, fault.go faultGate.closeLocked | UnblockNotifiesReadAndWriteWake, NotifyChanClosesBeforeReplace, FaultCloseClosesGateChannels | heal-wake | TestNetStdlibHTTPKeepAliveIsolateFailoverAndHeal, TestNetBlockedOperationsCloseNoLeak |
+| NoStrandedWaiterAfterHealOrClose | pipe.go pipeHalf.setBlocked, packet.go notifyChan, fault.go faultGate.closeLocked | UnblockNotifiesReadAndWriteWake, NotifyChanClosesBeforeReplace, FaultCloseClosesGateChannels | heal-wake | TestNetStdlibHTTPKeepAliveIsolateFailoverAndHeal, TestNetBlockedOperationsCloseNoLeak, TestNetHoldReleaseMicroburstAndStall, TestNetPartialHealAndValidationPanics |
 | HalfCloseAndResetSemantics | pipe.go pipeHalf.closeWrite, resetWriteLocked | HalfClosePreservesAndResetDiscards | reset-buffer | TestPipeConnHalfClose, TestPipeConnReset |
 | StreamRegistryCleanOnTeardown | net.go Net.removeStream, Close | StreamTeardownUnregistersFromNet | port-leak | TestNetTCPClientPortReusableAfterClose, TestNetAddressErrorsRebindAndIPv6 |
 
