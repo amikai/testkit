@@ -162,33 +162,48 @@ func TestNetDelayedDeliveryWakesBlockedReader(t *testing.T) {
 }
 
 func TestNetEarlierPacketPreemptsSchedulerTimer(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		vnet := wiretest.NewNet(42)
-		defer vnet.Close()
-		sender := vnet.MustListenPacket("udp", "127.0.0.1:10001")
-		receiver := vnet.MustListenPacket("udp", "127.0.0.1:10002")
-		start := time.Now()
-		if err := receiver.SetReadDeadline(start.Add(200 * time.Millisecond)); err != nil {
-			t.Fatal(err)
-		}
-		for _, ms := range []byte{100, 10} {
-			delay := time.Duration(ms) * time.Millisecond
-			vnet.SetPacketConfig(wiretest.PacketConfig{MinDelay: delay, MaxDelay: delay})
-			if _, err := sender.WriteTo([]byte{ms}, receiver.LocalAddr()); err != nil {
-				t.Fatal(err)
-			}
-			// Let the scheduler arm its timer before inserting the earlier packet.
-			synctest.Wait()
-		}
-		for _, ms := range []byte{10, 100} {
-			var b [1]byte
-			n, _, err := receiver.ReadFrom(b[:])
-			elapsed := time.Since(start)
-			if err != nil || n != 1 || b[0] != ms || elapsed != time.Duration(ms)*time.Millisecond {
-				t.Fatalf("ReadFrom = (%d, %v, %v) at %v, want packet %d at %dms", n, b, err, elapsed, ms, ms)
-			}
-		}
-	})
+	for _, path := range []string{"WriteTo", "Release", "ReleaseAll"} {
+		t.Run(path, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				vnet := wiretest.NewNet(42)
+				defer vnet.Close()
+				sender := vnet.MustListenPacket("udp", "127.0.0.1:10001")
+				receiver := vnet.MustListenPacket("udp", "127.0.0.1:10002")
+				start := time.Now()
+				if err := receiver.SetReadDeadline(start.Add(200 * time.Millisecond)); err != nil {
+					t.Fatal(err)
+				}
+				for _, ms := range []byte{100, 10} {
+					delay := time.Duration(ms) * time.Millisecond
+					vnet.SetPacketConfig(wiretest.PacketConfig{MinDelay: delay, MaxDelay: delay})
+					if ms == 10 && path != "WriteTo" {
+						vnet.Hold(sender.LocalAddr(), receiver.LocalAddr())
+					}
+					if _, err := sender.WriteTo([]byte{ms}, receiver.LocalAddr()); err != nil {
+						t.Fatal(err)
+					}
+					if ms == 10 {
+						switch path {
+						case "Release":
+							vnet.Release(sender.LocalAddr(), receiver.LocalAddr())
+						case "ReleaseAll":
+							vnet.ReleaseAll()
+						}
+					}
+					// Let the scheduler arm its timer before inserting the earlier packet.
+					synctest.Wait()
+				}
+				for _, ms := range []byte{10, 100} {
+					var b [1]byte
+					n, _, err := receiver.ReadFrom(b[:])
+					elapsed := time.Since(start)
+					if err != nil || n != 1 || b[0] != ms || elapsed != time.Duration(ms)*time.Millisecond {
+						t.Fatalf("ReadFrom = (%d, %v, %v) at %v, want packet %d at %dms", n, b, err, elapsed, ms, ms)
+					}
+				}
+			})
+		})
+	}
 }
 
 func TestNetGenuinePacketReordering(t *testing.T) {
@@ -444,6 +459,13 @@ func TestNetZeroVirtualTimeCloseAndLazyScheduler(t *testing.T) {
 		buf := make([]byte, 16)
 		if n, _, err := epB.ReadFrom(buf); err != nil || string(buf[:n]) != "instant" {
 			t.Fatalf("ReadFrom = (%q, %v)", buf[:n], err)
+		}
+		vnet.Hold(epA.LocalAddr(), epB.LocalAddr())
+		if _, err := epA.WriteTo([]byte("held"), epB.LocalAddr()); err != nil {
+			t.Fatal(err)
+		}
+		if released := vnet.ReleaseAll(); released != 1 {
+			t.Fatalf("released = %d, want 1", released)
 		}
 		after := runtime.NumGoroutine()
 		if after != before {

@@ -805,3 +805,60 @@ func TestNetPendingDialKeepsStreamConfig(t *testing.T) {
 		}
 	})
 }
+
+func TestNetReleaseRemovesOnlyCoveredHolds(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := wiretest.NewNet(42)
+		defer n.Close()
+		a := n.MustListenPacket("udp", "10.0.0.1:8001")
+		b := n.MustListenPacket("udp", "10.0.0.1:8002")
+		dst := n.MustListenPacket("udp", "10.0.0.2:8003")
+		host := &net.IPAddr{IP: net.ParseIP("10.0.0.1")}
+		to := dst.LocalAddr()
+		send := func(src *wiretest.PacketEndpoint, msg string) {
+			t.Helper()
+			if _, err := src.WriteTo([]byte(msg), to); err != nil {
+				t.Fatal(err)
+			}
+		}
+		check := func(released, wantReleased, held int, messages ...string) {
+			t.Helper()
+			if released != wantReleased || n.HeldPackets() != held {
+				t.Fatalf("released=%d held=%d, want %d and %d", released, n.HeldPackets(), wantReleased, held)
+			}
+			var buf [16]byte
+			for _, want := range messages {
+				size, _, ok := dst.TryReadFrom(buf[:])
+				if !ok || string(buf[:size]) != want {
+					t.Fatalf("got %q, want %q", buf[:size], want)
+				}
+			}
+			if size, _, ok := dst.TryReadFrom(buf[:]); ok {
+				t.Fatalf("unexpected packet %q", buf[:size])
+			}
+		}
+		n.Hold(a.LocalAddr(), to)
+		n.Hold(b.LocalAddr(), to)
+		send(a, "a1")
+		send(b, "b1")
+		send(a, "a2")
+		send(b, "b2")
+		check(n.Release(a.LocalAddr(), to), 2, 2, "a1", "a2")
+		send(a, "a3")
+		check(n.Release(a.LocalAddr(), to), 0, 2, "a3")
+		check(n.Release(host, to), 2, 0, "b1", "b2")
+		check(n.ReleaseAll(), 0, 0)
+
+		// A narrower release must respect a second, host-wide rule.
+		n.Hold(host, &net.UDPAddr{IP: net.ParseIP("10.0.0.2")})
+		n.Hold(a.LocalAddr(), to)
+		send(a, "a4")
+		check(n.Release(a.LocalAddr(), to), 0, 1)
+		check(n.ReleaseAll(), 1, 0, "a4")
+		send(b, "b3")
+		check(n.ReleaseAll(), 0, 0, "b3")
+		if stats := n.PacketStats(); stats.Held != 5 || stats.Released != 5 || stats.Delivered != 7 {
+			t.Fatalf("unexpected packet accounting: %+v", stats)
+		}
+	})
+}

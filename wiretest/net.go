@@ -157,29 +157,26 @@ type linkKey struct {
 	to   netip.AddrPort
 }
 
-type inFlightPacket struct {
-	deliverAt time.Time
-	seq       uint64
-	link      linkKey
-	linkSeq   uint64
-	isDup     bool
-	fromAP    netip.AddrPort
-	from      *net.UDPAddr
-	to        netip.AddrPort
-	data      []byte
-	queueCap  int
-}
-
-type heldPacket struct {
-	delay    time.Duration
+// routedPacket carries the same routing and fault decisions whether a
+// datagram enters the delivery heap directly or waits for Release first.
+type routedPacket struct {
 	link     linkKey
 	linkSeq  uint64
 	isDup    bool
-	fromAP   netip.AddrPort
 	from     *net.UDPAddr
-	to       netip.AddrPort
 	data     []byte
 	queueCap int
+}
+
+type inFlightPacket struct {
+	routedPacket
+	deliverAt time.Time
+	seq       uint64
+}
+
+type heldPacket struct {
+	routedPacket
+	delay time.Duration
 }
 
 type packetHeap []inFlightPacket
@@ -326,7 +323,7 @@ func (n *Net) StreamConfig() StreamConfig {
 }
 
 // SetLinkPacketConfig configures the UDP [PacketConfig] applied to future
-// datagrams sent from from to to, overriding [Net.SetPacketConfig] without
+// datagrams on the directed link (from, to), overriding [Net.SetPacketConfig] without
 // changing the reverse direction. Pass a [*net.UDPAddr], [*net.TCPAddr], or
 // host:port [net.Addr] to match one ip:port, or port 0 or [*net.IPAddr] to
 // match all ports on that virtual IP. More specific selectors take precedence
@@ -336,12 +333,7 @@ func (n *Net) StreamConfig() StreamConfig {
 // invalid.
 func (n *Net) SetLinkPacketConfig(from, to net.Addr, cfg PacketConfig) {
 	validatePacketConfig(cfg)
-	fromSel, ok1 := parsePartitionSelector(from)
-	toSel, ok2 := parsePartitionSelector(to)
-	if !ok1 || !ok2 {
-		panic(fmt.Sprintf("wiretest: SetLinkPacketConfig requires valid addresses, got (%v, %v)", from, to))
-	}
-	lk := linkKey{from: fromSel, to: toSel}
+	lk := mustLinkKey("SetLinkPacketConfig", from, to)
 	n.mu.Lock()
 	if !n.closed {
 		n.linkPktCfgs[lk] = cfg
@@ -353,12 +345,7 @@ func (n *Net) SetLinkPacketConfig(from, to net.Addr, cfg PacketConfig) {
 // previously set for (from, to) by [Net.SetLinkPacketConfig]. It panics if from
 // or to is nil or invalid.
 func (n *Net) ClearLinkPacketConfig(from, to net.Addr) {
-	fromSel, ok1 := parsePartitionSelector(from)
-	toSel, ok2 := parsePartitionSelector(to)
-	if !ok1 || !ok2 {
-		panic(fmt.Sprintf("wiretest: ClearLinkPacketConfig requires valid addresses, got (%v, %v)", from, to))
-	}
-	lk := linkKey{from: fromSel, to: toSel}
+	lk := mustLinkKey("ClearLinkPacketConfig", from, to)
 	n.mu.Lock()
 	delete(n.linkPktCfgs, lk)
 	n.mu.Unlock()
@@ -378,12 +365,7 @@ func (n *Net) ClearLinkPacketConfig(from, to net.Addr) {
 // client, server, or cfg is invalid.
 func (n *Net) SetLinkStreamConfig(client, server net.Addr, cfg StreamConfig) {
 	validateStreamConfig(cfg)
-	cliSel, ok1 := parsePartitionSelector(client)
-	srvSel, ok2 := parsePartitionSelector(server)
-	if !ok1 || !ok2 {
-		panic(fmt.Sprintf("wiretest: SetLinkStreamConfig requires valid addresses, got (%v, %v)", client, server))
-	}
-	lk := linkKey{from: cliSel, to: srvSel}
+	lk := mustLinkKey("SetLinkStreamConfig", client, server)
 	n.mu.Lock()
 	if !n.closed {
 		n.linkStreamCfgs[lk] = cfg
@@ -396,12 +378,7 @@ func (n *Net) SetLinkStreamConfig(client, server net.Addr, cfg StreamConfig) {
 // Pipes already created retain their configuration even while waiting for
 // [StreamListener.Accept]. It panics if client or server is nil or invalid.
 func (n *Net) ClearLinkStreamConfig(client, server net.Addr) {
-	cliSel, ok1 := parsePartitionSelector(client)
-	srvSel, ok2 := parsePartitionSelector(server)
-	if !ok1 || !ok2 {
-		panic(fmt.Sprintf("wiretest: ClearLinkStreamConfig requires valid addresses, got (%v, %v)", client, server))
-	}
-	lk := linkKey{from: cliSel, to: srvSel}
+	lk := mustLinkKey("ClearLinkStreamConfig", client, server)
 	n.mu.Lock()
 	delete(n.linkStreamCfgs, lk)
 	n.mu.Unlock()
@@ -1081,12 +1058,7 @@ func (n *Net) unregisterListener(ln *StreamListener) {
 // Pass port 0 or a [*net.IPAddr] to match all ports on that virtual IP.
 // SetPartition panics if from or to is nil or invalid.
 func (n *Net) SetPartition(from, to net.Addr, blocked bool) {
-	fromSel, ok1 := parsePartitionSelector(from)
-	toSel, ok2 := parsePartitionSelector(to)
-	if !ok1 || !ok2 {
-		panic(fmt.Sprintf("wiretest: SetPartition requires valid addresses, got (%v, %v)", from, to))
-	}
-	lk := linkKey{from: fromSel, to: toSel}
+	lk := mustLinkKey("SetPartition", from, to)
 	n.mu.Lock()
 	if blocked {
 		n.partitions[lk] = true
@@ -1104,7 +1076,7 @@ func (n *Net) SetPartition(from, to net.Addr, blocked bool) {
 // involving addr. Passing port 0 or [*net.IPAddr] isolates the entire virtual
 // host IP. Isolate panics if addr is nil or invalid.
 func (n *Net) Isolate(addr net.Addr, blocked bool) {
-	sel, ok := parsePartitionSelector(addr)
+	sel, ok := parseAddrSelector(addr)
 	if !ok {
 		panic(fmt.Sprintf("wiretest: Isolate requires valid address, got %v", addr))
 	}
@@ -1121,8 +1093,9 @@ func (n *Net) Isolate(addr net.Addr, blocked bool) {
 	n.mu.Unlock()
 }
 
-// Hold stalls directed UDP and TCP traffic from from to to without dropping
-// traffic or changing the reverse direction. While a link is held and not
+// Hold stalls UDP and TCP traffic on the directed link (from, to). Each
+// address selects one endpoint, or all ports on a host for port 0 or
+// [*net.IPAddr]. The reverse direction is unaffected. While a link is held and not
 // partitioned, outbound UDP datagrams accumulate in FIFO order in the switch's
 // hold buffer (counted in [PacketStats.Held] and [Net.HeldPackets]), pending
 // TCP dials wait (recording [StreamStats.Held] if ctx expires while stalled
@@ -1133,12 +1106,7 @@ func (n *Net) Isolate(addr net.Addr, blocked bool) {
 // [Net.Isolate] rule takes precedence over Hold and drops UDP datagrams. Hold
 // panics if from or to is nil or invalid.
 func (n *Net) Hold(from, to net.Addr) {
-	fromSel, ok1 := parsePartitionSelector(from)
-	toSel, ok2 := parsePartitionSelector(to)
-	if !ok1 || !ok2 {
-		panic(fmt.Sprintf("wiretest: Hold requires valid addresses, got (%v, %v)", from, to))
-	}
-	lk := linkKey{from: fromSel, to: toSel}
+	lk := mustLinkKey("Hold", from, to)
 	n.mu.Lock()
 	if !n.closed {
 		n.holds[lk] = true
@@ -1150,22 +1118,20 @@ func (n *Net) Hold(from, to net.Addr) {
 // Release clears any [Net.Hold] rules covered by (from, to), schedules all
 // buffered UDP datagrams matching (from, to) that are no longer held for burst
 // delivery, unblocks newly unstalled TCP streams, and wakes stalled TCP dials.
-// Any held datagram whose path is partitioned at release time is dropped and
+// Port 0 or [*net.IPAddr] covers every port on that host. A specific port
+// cannot remove a host-wide hold. Each released datagram starts its full
+// flight delay at release time. A datagram on a partitioned path is dropped and
 // counted in [PacketStats.Partitioned]. Release returns the number of UDP
 // datagrams scheduled for delivery. It panics if from or to is nil or invalid.
 func (n *Net) Release(from, to net.Addr) int {
-	fromSel, ok1 := parsePartitionSelector(from)
-	toSel, ok2 := parsePartitionSelector(to)
-	if !ok1 || !ok2 {
-		panic(fmt.Sprintf("wiretest: Release requires valid addresses, got (%v, %v)", from, to))
-	}
+	lk := mustLinkKey("Release", from, to)
 	n.mu.Lock()
 	if n.closed {
 		n.mu.Unlock()
 		return 0
 	}
 	for k := range n.holds {
-		if selectorCovers(fromSel, k.from) && selectorCovers(toSel, k.to) {
+		if lk.covers(k) {
 			delete(n.holds, k)
 		}
 	}
@@ -1173,7 +1139,7 @@ func (n *Net) Release(from, to net.Addr) int {
 	if len(n.held) > 0 {
 		kept := n.held[:0]
 		for _, hp := range n.held {
-			if selectorCovers(fromSel, hp.fromAP) && selectorCovers(toSel, hp.to) && !n.isHeldLocked(hp.fromAP, hp.to) {
+			if lk.covers(hp.link) && !n.isHeldLocked(hp.link.from, hp.link.to) {
 				releasing = append(releasing, hp)
 			} else {
 				kept = append(kept, hp)
@@ -1229,7 +1195,7 @@ func (n *Net) Heal(addrs ...net.Addr) {
 	}
 	sels := make([]netip.AddrPort, len(addrs))
 	for i, addr := range addrs {
-		sel, ok := parsePartitionSelector(addr)
+		sel, ok := parseAddrSelector(addr)
 		if !ok {
 			panic(fmt.Sprintf("wiretest: Heal requires valid address, got %v", addr))
 		}
@@ -1277,6 +1243,10 @@ func (n *Net) HealAll() {
 	n.mu.Unlock()
 }
 
+func (sel linkKey) covers(target linkKey) bool {
+	return selectorCovers(sel.from, target.from) && selectorCovers(sel.to, target.to)
+}
+
 func selectorCovers(sel, target netip.AddrPort) bool {
 	if sel.Addr() != target.Addr() {
 		return false
@@ -1300,7 +1270,7 @@ func (n *Net) scheduleReleasedLocked(now time.Time, pkts []heldPacket) int {
 	}
 	released := 0
 	for _, hp := range pkts {
-		if n.isPartitionedLocked(hp.fromAP, hp.to) {
+		if n.isPartitionedLocked(hp.link.from, hp.link.to) {
 			n.pktStats.Partitioned++
 			continue
 		}
@@ -1308,16 +1278,9 @@ func (n *Net) scheduleReleasedLocked(now time.Time, pkts []heldPacket) int {
 		released++
 		n.enqueueSeq++
 		heap.Push(&n.inflight, inFlightPacket{
-			deliverAt: now.Add(hp.delay),
-			seq:       n.enqueueSeq,
-			link:      hp.link,
-			linkSeq:   hp.linkSeq,
-			isDup:     hp.isDup,
-			fromAP:    hp.fromAP,
-			from:      hp.from,
-			to:        hp.to,
-			data:      hp.data,
-			queueCap:  hp.queueCap,
+			deliverAt:    now.Add(hp.delay),
+			seq:          n.enqueueSeq,
+			routedPacket: hp.routedPacket,
 		})
 	}
 	if released == 0 {
@@ -1351,29 +1314,13 @@ func (n *Net) isPartitionedLocked(from, to netip.AddrPort) bool {
 			return true
 		}
 	}
-	if len(n.partitions) > 0 {
-		fromHost := netip.AddrPortFrom(from.Addr(), 0)
-		toHost := netip.AddrPortFrom(to.Addr(), 0)
-		if n.partitions[linkKey{from: from, to: to}] ||
-			n.partitions[linkKey{from: fromHost, to: to}] ||
-			n.partitions[linkKey{from: from, to: toHost}] ||
-			n.partitions[linkKey{from: fromHost, to: toHost}] {
-			return true
-		}
-	}
-	return false
+	_, blocked := lookupLinkValue(n.partitions, from, to)
+	return blocked
 }
 
 func (n *Net) isHeldLocked(from, to netip.AddrPort) bool {
-	if len(n.holds) == 0 {
-		return false
-	}
-	fromHost := netip.AddrPortFrom(from.Addr(), 0)
-	toHost := netip.AddrPortFrom(to.Addr(), 0)
-	return n.holds[linkKey{from: from, to: to}] ||
-		n.holds[linkKey{from: fromHost, to: to}] ||
-		n.holds[linkKey{from: from, to: toHost}] ||
-		n.holds[linkKey{from: fromHost, to: toHost}]
+	_, held := lookupLinkValue(n.holds, from, to)
+	return held
 }
 
 func (n *Net) isBlockedLocked(from, to netip.AddrPort) bool {
@@ -1416,10 +1363,10 @@ func (n *Net) HeldPackets() int {
 	return len(n.held)
 }
 
-// Close shuts down n, discards in-flight UDP packets, closes all bound UDP
-// endpoints, TCP listeners, and active TCP connections, wakes blocked dials and
-// reads, and waits for the packet scheduler goroutine to exit. Close is
-// idempotent.
+// Close shuts down n, discards held and in-flight UDP packets, and clears
+// hold rules and per-link packet and stream configurations. It closes all
+// bound UDP endpoints, TCP listeners, and active TCP connections, wakes blocked
+// dials and reads, and waits for the scheduler to exit. Close is idempotent.
 func (n *Net) Close() error {
 	var lns []*StreamListener
 	var streams []*activeStream
@@ -1514,11 +1461,11 @@ func (n *Net) flushDueLocked(now time.Time) {
 }
 
 func (n *Net) deliverLocked(pkt inFlightPacket) {
-	dst, ok := n.udpEndpoints[pkt.to]
+	dst, ok := n.udpEndpoints[pkt.link.to]
 	if !ok || dst.closed {
 		return
 	}
-	if dst.connected && dst.remoteAP != pkt.fromAP {
+	if dst.connected && dst.remoteAP != pkt.link.from {
 		return
 	}
 	qCap := pkt.queueCap
@@ -1814,13 +1761,15 @@ func (e *PacketEndpoint) WriteTo(p []byte, addr net.Addr) (int, error) {
 	}
 
 	vn.linkSeq[lk]++
-	lseq := vn.linkSeq[lk]
+	pkt := routedPacket{
+		link: lk, linkSeq: vn.linkSeq[lk], from: cloneUDPAddr(e.localAddr),
+		data: payload, queueCap: cfg.QueueCap,
+	}
 
-	hasDup := false
+	hasDup := cfg.DupRate > 0 && rng.Float64() < cfg.DupRate
+	var dup routedPacket
 	var dupDelay time.Duration
-	var dupCopy []byte
-	if cfg.DupRate > 0 && rng.Float64() < cfg.DupRate {
-		hasDup = true
+	if hasDup {
 		var extra time.Duration
 		if maxD > 0 {
 			extra = time.Duration(rng.Int64N(int64(maxD)) + 1)
@@ -1829,35 +1778,17 @@ func (e *PacketEndpoint) WriteTo(p []byte, addr net.Addr) (int, error) {
 		if extra > 0 && dupDelay <= math.MaxInt64-extra {
 			dupDelay += extra
 		}
-		dupCopy = make([]byte, len(payload))
-		copy(dupCopy, payload)
+		dup = pkt
+		dup.isDup = true
+		dup.from = cloneUDPAddr(e.localAddr)
+		dup.data = append([]byte(nil), payload...)
 		vn.pktStats.Duplicated++
 	}
 
 	if vn.isHeldLocked(e.ap, dstAP) {
-		vn.holdPacketLocked(heldPacket{
-			delay:    delay,
-			link:     lk,
-			linkSeq:  lseq,
-			isDup:    false,
-			fromAP:   e.ap,
-			from:     cloneUDPAddr(e.localAddr),
-			to:       dstAP,
-			data:     payload,
-			queueCap: cfg.QueueCap,
-		})
+		vn.holdPacketLocked(heldPacket{routedPacket: pkt, delay: delay})
 		if hasDup {
-			vn.holdPacketLocked(heldPacket{
-				delay:    dupDelay,
-				link:     lk,
-				linkSeq:  lseq,
-				isDup:    true,
-				fromAP:   e.ap,
-				from:     cloneUDPAddr(e.localAddr),
-				to:       dstAP,
-				data:     dupCopy,
-				queueCap: cfg.QueueCap,
-			})
+			vn.holdPacketLocked(heldPacket{routedPacket: dup, delay: dupDelay})
 		}
 		vn.mu.Unlock()
 		return len(p), nil
@@ -1870,33 +1801,10 @@ func (e *PacketEndpoint) WriteTo(p []byte, addr net.Addr) (int, error) {
 	}
 
 	vn.enqueueSeq++
-	heap.Push(&vn.inflight, inFlightPacket{
-		deliverAt: now.Add(delay),
-		seq:       vn.enqueueSeq,
-		link:      lk,
-		linkSeq:   lseq,
-		isDup:     false,
-		fromAP:    e.ap,
-		from:      cloneUDPAddr(e.localAddr),
-		to:        dstAP,
-		data:      payload,
-		queueCap:  cfg.QueueCap,
-	})
-
+	heap.Push(&vn.inflight, inFlightPacket{routedPacket: pkt, deliverAt: now.Add(delay), seq: vn.enqueueSeq})
 	if hasDup {
 		vn.enqueueSeq++
-		heap.Push(&vn.inflight, inFlightPacket{
-			deliverAt: now.Add(dupDelay),
-			seq:       vn.enqueueSeq,
-			link:      lk,
-			linkSeq:   lseq,
-			isDup:     true,
-			fromAP:    e.ap,
-			from:      cloneUDPAddr(e.localAddr),
-			to:        dstAP,
-			data:      dupCopy,
-			queueCap:  cfg.QueueCap,
-		})
+		heap.Push(&vn.inflight, inFlightPacket{routedPacket: dup, deliverAt: now.Add(dupDelay), seq: vn.enqueueSeq})
 	}
 
 	vn.flushDueLocked(now)
@@ -2394,7 +2302,16 @@ func resolvePacketDestAddrPort(addr net.Addr, senderIs6 bool) (netip.AddrPort, b
 	return netip.AddrPortFrom(ip, uint16(port)), true
 }
 
-func parsePartitionSelector(addr net.Addr) (netip.AddrPort, bool) {
+func mustLinkKey(method string, from, to net.Addr) linkKey {
+	fromSel, ok1 := parseAddrSelector(from)
+	toSel, ok2 := parseAddrSelector(to)
+	if !ok1 || !ok2 {
+		panic(fmt.Sprintf("wiretest: %s requires valid addresses, got (%v, %v)", method, from, to))
+	}
+	return linkKey{from: fromSel, to: toSel}
+}
+
+func parseAddrSelector(addr net.Addr) (netip.AddrPort, bool) {
 	if addr == nil {
 		return netip.AddrPort{}, false
 	}

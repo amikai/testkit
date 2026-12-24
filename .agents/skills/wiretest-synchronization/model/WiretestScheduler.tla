@@ -202,7 +202,7 @@ NetRelease ==
     /\ ~netClosed
     /\ linkHeld
     /\ linkHeld' = FALSE
-    /\ held' = << >>
+    /\ held' = IF ReleaseDrainsHeldPackets THEN << >> ELSE held
     /\ IF Len(held) = 0
        THEN UNCHANGED <<clockVars, closeVars, partVars, holdOps, schedVars, epVars, statVars>>
        ELSE IF partitioned
@@ -216,8 +216,8 @@ NetRelease ==
                         pushed == IF ReleaseForwardsHeldPackets
                                   THEN PushAllHeld(held, inflight, now)
                                   ELSE inflight
-                        due == IF SchedulerFlushesBeforeLazyStart THEN DueCount(pushed, now) ELSE 0
-                        afterFlush == IF SchedulerFlushesBeforeLazyStart THEN DropDue(pushed, now) ELSE pushed
+                        due == IF ReleaseFlushesBeforeLazyStart THEN DueCount(pushed, now) ELSE 0
+                        afterFlush == IF ReleaseFlushesBeforeLazyStart THEN DropDue(pushed, now) ELSE pushed
                         effCap == IF DeliverEnforcesQueueCap THEN QueueCap ELSE (QueueCap + MaxSends + 1)
                         canDeliver == ~epClosed
                         avail == IF canDeliver /\ effCap > Len(epQueue) THEN effCap - Len(epQueue) ELSE 0
@@ -235,7 +235,7 @@ NetRelease ==
                                     /\ wgCount' = wgCount + 1
                                     /\ schedPC' = "runnable"
                                     /\ UNCHANGED <<schedTimerDue, schedWoken, schedWatchesClose>>
-                               ELSE /\ IF NotifyChanClosesBeforeReplace /\ SchedulerWakesOnEmptyOrEarlierHead /\ (~hadHead \/ Head(afterFlush) < prevHead)
+                               ELSE /\ IF NotifyChanClosesBeforeReplace /\ ReleaseWakesOnEmptyOrEarlierHead /\ (~hadHead \/ Head(afterFlush) < prevHead)
                                        THEN schedWoken' = IF schedPC \in {"wait_idle", "wait_timer"} THEN TRUE ELSE schedWoken
                                        ELSE schedWoken' = schedWoken
                                     /\ UNCHANGED <<schedStarted, wgCount, schedPC, schedTimerDue, schedWatchesClose>>

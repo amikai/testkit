@@ -31,8 +31,9 @@ configuration with one TLC worker. Only the mutated copies run without strict di
 - `SURVIVED` means the checker accepted the mutant. Stale edit sites, build errors,
   unexpected traces and tool failures also fail the suite.
 - `AST REJECTED` separately verifies that removing a wake channel from
-  `waitDeadline` or the closed-endpoint guard from `deliverLocked` stops
-  extraction before TLC. It does not count as a detection.
+  `waitDeadline`, the closed-endpoint guard from `deliverLocked`, or hold rule
+  removal from `Release` or `ReleaseAll` stops extraction before TLC. These
+  checks do not count as detections.
 
 The tables name representative Go tests, which run on the original implementation.
 The suite compiles the mutants and checks their extracted facts. It does not run
@@ -140,10 +141,10 @@ See [wiretest bounds](../skills/wiretest-synchronization/SKILL.md). Paths are re
 |---|---|---|---|---|
 | NoSchedulerCloseDeadlock | net.go Net.Close, runScheduler | NetCloseAndSchedulerExitCleanly | close-under-lock | TestNetCloseDuringSchedulerWake, TestNetZeroVirtualTimeCloseAndLazyScheduler |
 | NoSchedulerBusySpin | net.go Net.runScheduler | SchedulerSelectsWithoutDefaultSpin | scheduler-spin | TestNetGenuinePacketReordering |
-| LazySchedulerOnlyForDelayedPackets | net.go PacketEndpoint.WriteTo, Net.flushDueLocked | SchedulerFlushesBeforeLazyStart | lazy-start | TestNetZeroVirtualTimeCloseAndLazyScheduler |
-| NoMissedTimerPreemption | net.go PacketEndpoint.WriteTo, Net.runScheduler, packet.go notifyChan | SchedulerWakesOnEmptyOrEarlierHead, NotifyChanClosesBeforeReplace | timer-wake | TestNetEarlierPacketPreemptsSchedulerTimer |
+| LazySchedulerOnlyForDelayedPackets | net.go PacketEndpoint.WriteTo, Net.scheduleReleasedLocked, Net.flushDueLocked | SchedulerFlushesBeforeLazyStart, ReleaseFlushesBeforeLazyStart | lazy-start, release-lazy-start | TestNetZeroVirtualTimeCloseAndLazyScheduler |
+| NoMissedTimerPreemption | net.go PacketEndpoint.WriteTo, Net.scheduleReleasedLocked, Net.runScheduler, packet.go notifyChan | SchedulerWakesOnEmptyOrEarlierHead, ReleaseWakesOnEmptyOrEarlierHead, NotifyChanClosesBeforeReplace | timer-wake, release-timer-wake | TestNetEarlierPacketPreemptsSchedulerTimer |
 | NoStrandedPacketOrReader | net.go Net.deliverLocked, PacketEndpoint.ReadFrom, packet.go notifyChan | DeliverNotifiesReadable, NotifyChanClosesBeforeReplace, PacketReadFromSnapshotsUnderMuAndFlushesDue | reader-wake, notify-close, notify-order | TestNetPacketQueueOverflowAndShortenedDeadline |
-| QueueBoundAndDeliveryAccounting | net.go Net.deliverLocked, PacketEndpoint.WriteTo, Net.Release, Net.ReleaseAll, Net.scheduleReleasedLocked | DeliverEnforcesQueueCap, HoldReleaseConservesAccounting, ReleaseForwardsHeldPackets | queue-cap, release-partition-drop, release-empty, release-all-empty | TestNetPacketQueueOverflowAndShortenedDeadline, TestNetQueueCapAtDelivery, TestNetHoldReleaseMicroburstAndStall |
+| QueueBoundAndDeliveryAccounting | net.go Net.deliverLocked, PacketEndpoint.WriteTo, Net.Release, Net.ReleaseAll, Net.scheduleReleasedLocked | DeliverEnforcesQueueCap, HoldReleaseConservesAccounting, ReleaseForwardsHeldPackets, ReleaseDrainsHeldPackets | queue-cap, release-partition-drop, release-empty, release-all-empty, release-all-retained, release-retained, release-untrimmed | TestNetReleaseRemovesOnlyCoveredHolds, TestNetPacketQueueOverflowAndShortenedDeadline, TestNetQueueCapAtDelivery, TestNetHoldReleaseMicroburstAndStall |
 
 ## NetconfSessionProtocol
 
