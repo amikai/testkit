@@ -364,3 +364,23 @@ func TestSansIOHookPrecedenceAndCopyIsolation(t *testing.T) {
 func bytesEqual(a, b []byte) bool {
 	return reflect.DeepEqual(a, b)
 }
+
+func TestSendRawFirstReplyDeclinesSingleConnect(t *testing.T) {
+	t.Parallel()
+	cfg := &coreConfig{secret: "test", allowSingleConnect: true}
+	req, _ := (AcctRequest{Flags: AcctFlagStart, User: "alice"}).MarshalBinary()
+	hdr := Header{Version: VersionByte(MajorVersion, MinorVersionDefault), Type: TypeAccounting, SeqNo: 1, Flags: FlagSingleConnect, SessionID: 42}
+	rh, _, closeConn, err := runStep(t, cfg, newConnState(), 1, hdr, req, false, func(ex *Exchange) {
+		reply := ex.ResponseHeader
+		reply.Flags &^= FlagSingleConnect
+		body, _ := (AcctReply{Status: AcctStatusSuccess}).MarshalBinary()
+		raw, err := MarshalPacket(reply, cfg.secret, body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ex.SendRaw(raw)
+	})
+	if err != nil || rh.Flags&FlagSingleConnect != 0 || !closeConn {
+		t.Fatalf("raw reply flags=%x close=%v err=%v", rh.Flags, closeConn, err)
+	}
+}

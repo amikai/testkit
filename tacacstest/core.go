@@ -723,7 +723,8 @@ func (c *coreConfig) commitPlan(conn *connState, plan packetPlan, defaultClose b
 			conn.sessions[ex.Header.SessionID] = sess
 		}
 
-		if ex.action == actionReply && closeConn == defaultClose {
+		// Both structured and raw replies may change the negotiated flag.
+		if closeConn == defaultClose {
 			closeConn = seqExhausted || (sess.phase == phaseDone && !conn.singleConnect)
 		}
 	}
