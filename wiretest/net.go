@@ -226,8 +226,9 @@ type activeStream struct {
 // [StreamFault] values even when clients dial concurrently, provided that they
 // use distinct host IPs or fixed local ports. Concurrent dials with local port 0
 // from one host IP, which include all [Net.Dial] and [Net.DialContext] calls,
-// draw their faults in goroutine order. The order in which traffic from
-// different clients arrives is not part of this guarantee.
+// draw their faults in goroutine order. For TCP, the guarantee also needs a
+// single goroutine that calls [StreamListener.Accept] on each listener. The
+// order in which traffic from different clients arrives is not part of it.
 type Net struct {
 	mu           sync.Mutex
 	seed         uint64
@@ -2024,9 +2025,10 @@ func (l *StreamListener) DialContext(ctx context.Context, network, address strin
 // [StreamFault] from the listener seed. On a [Net], the draw also uses the local
 // address the client dialed from, with port 0 for an allocated port, and how many
 // connections l already accepted from that address. On a standalone listener,
-// the draw uses the number of connections accepted so far. If any fault is
-// active, Accept wraps the server connection with [WrapConn]. Otherwise Accept
-// returns the underlying [*PipeConn] directly.
+// the draw uses the number of connections accepted so far. Concurrent Accept
+// calls can swap the faults of consecutive connections. If any fault is active,
+// Accept wraps the server connection with [WrapConn]. Otherwise Accept returns
+// the underlying [*PipeConn] directly.
 func (l *StreamListener) Accept() (net.Conn, error) {
 	c, err := l.pipe.Accept()
 	if err != nil {

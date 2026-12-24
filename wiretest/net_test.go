@@ -1341,7 +1341,7 @@ func requireSameFaultsPerClient(t *testing.T, forward, reverse []string) {
 }
 
 func TestNetSeedUDPFaultsIgnoreDialOrder(t *testing.T) {
-	run := func(order []int) []string {
+	run := func(t *testing.T, order []int, localFormat string) []string {
 		got := make([]string, len(order))
 		synctest.Test(t, func(t *testing.T) {
 			vnet := wiretest.NewNet(7)
@@ -1356,90 +1356,93 @@ func TestNetSeedUDPFaultsIgnoreDialOrder(t *testing.T) {
 			sink := vnet.MustListenPacket("udp", "10.0.1.1:53")
 			start := time.Now()
 			for _, i := range order {
-				cli, err := vnet.DialFromContext(t.Context(), "udp", fmt.Sprintf("10.0.0.%d:0", i+1), "10.0.1.1:53")
+				cli, err := vnet.DialFromContext(t.Context(), "udp", fmt.Sprintf(localFormat, i+1), "10.0.1.1:53")
 				if err != nil {
 					t.Fatalf("dial client %d: %v", i, err)
 				}
 				for k := range 20 {
-					if _, err := cli.Write([]byte{byte(k)}); err != nil {
+					if _, err := cli.Write([]byte{byte(i), byte(k)}); err != nil {
 						t.Fatalf("client %d write %d: %v", i, k, err)
 					}
 				}
 			}
 
 			_ = sink.SetReadDeadline(start.Add(time.Second))
-			var buf [1]byte
+			var buf [2]byte
 			for {
-				_, from, err := sink.ReadFrom(buf[:])
+				_, _, err := sink.ReadFrom(buf[:])
 				if errors.Is(err, os.ErrDeadlineExceeded) {
 					return
 				}
 				if err != nil {
 					t.Fatalf("sink ReadFrom: %v", err)
 				}
-				client := from.(*net.UDPAddr).IP.To4()[3] - 1
-				got[client] += fmt.Sprintf("%d@%v ", buf[0], time.Since(start))
+				got[buf[0]] += fmt.Sprintf("%d@%v ", buf[1], time.Since(start))
 			}
 		})
 		return got
 	}
-	requireSameFaultsPerClient(t, run(forwardDialOrder), run(reverseDialOrder))
+	for _, tc := range []struct{ name, localFormat string }{
+		{"distinct hosts", "10.0.0.%d:0"},
+		{"fixed ports on one host", "10.0.0.1:2000%d"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			requireSameFaultsPerClient(t, run(t, forwardDialOrder, tc.localFormat), run(t, reverseDialOrder, tc.localFormat))
+		})
+	}
+}
+
+var cutoffStreamConfig = wiretest.StreamConfig{
+	DisconnectRate:    1,
+	MinDisconnectByte: 1,
+	MaxDisconnectByte: 5000,
+	Direction:         wiretest.DirInbound,
 }
 
 func TestNetSeedTCPFaultsIgnoreDialOrder(t *testing.T) {
-	run := func(order []int) []string {
+	type addrs func(client int) (local, server string)
+	run := func(t *testing.T, order []int, addrs addrs) []string {
 		got := make([]string, len(order))
 		synctest.Test(t, func(t *testing.T) {
 			vnet := wiretest.NewNet(7)
 			defer vnet.Close()
-			vnet.SetStreamConfig(wiretest.StreamConfig{
-				DisconnectRate:    1,
-				MinDisconnectByte: 1,
-				MaxDisconnectByte: 5000,
-				Direction:         wiretest.DirInbound,
-			})
-			ln := vnet.MustListen("tcp", "10.0.1.1:80")
+			vnet.SetStreamConfig(cutoffStreamConfig)
+			listeners := make(map[string]*wiretest.StreamListener)
 			for _, i := range order {
-				got[i] = fmt.Sprintf("%d bytes", bytesBeforeCutoff(t, vnet, ln, fmt.Sprintf("10.0.0.%d:0", i+1)))
+				local, server := addrs(i)
+				if listeners[server] == nil {
+					listeners[server] = vnet.MustListen("tcp", server)
+				}
+				got[i] = fmt.Sprintf("%d bytes", bytesBeforeCutoff(t, vnet, listeners[server], local))
 			}
 		})
 		return got
 	}
-	requireSameFaultsPerClient(t, run(forwardDialOrder), run(reverseDialOrder))
-}
-
-func TestNetSeedTCPFaultsPerListenerIgnoreDialOrder(t *testing.T) {
-	run := func(order []int) []string {
-		got := make([]string, len(order))
-		synctest.Test(t, func(t *testing.T) {
-			vnet := wiretest.NewNet(7)
-			defer vnet.Close()
-			vnet.SetStreamConfig(wiretest.StreamConfig{
-				DisconnectRate:    1,
-				MinDisconnectByte: 1,
-				MaxDisconnectByte: 5000,
-				Direction:         wiretest.DirInbound,
-			})
-			for _, i := range order {
-				ln := vnet.MustListen("tcp", fmt.Sprintf("10.0.1.%d:80", i+1))
-				got[i] = fmt.Sprintf("%d bytes", bytesBeforeCutoff(t, vnet, ln, "127.0.0.1:0"))
-			}
+	for _, tc := range []struct {
+		name  string
+		addrs addrs
+	}{
+		{"distinct hosts", func(i int) (string, string) {
+			return fmt.Sprintf("10.0.0.%d:0", i+1), "10.0.1.1:80"
+		}},
+		{"fixed ports on one host", func(i int) (string, string) {
+			return fmt.Sprintf("10.0.0.1:%d", 20001+i), "10.0.1.1:80"
+		}},
+		{"own listener per client", func(i int) (string, string) {
+			return "10.0.0.1:0", fmt.Sprintf("10.0.1.%d:80", i+1)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			requireSameFaultsPerClient(t, run(t, forwardDialOrder, tc.addrs), run(t, reverseDialOrder, tc.addrs))
 		})
-		return got
 	}
-	requireSameFaultsPerClient(t, run(forwardDialOrder), run(reverseDialOrder))
 }
 
 func TestNetSeedTCPReconnectFromFixedPortDrawsNewFault(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		vnet := wiretest.NewNet(7)
 		defer vnet.Close()
-		vnet.SetStreamConfig(wiretest.StreamConfig{
-			DisconnectRate:    1,
-			MinDisconnectByte: 1,
-			MaxDisconnectByte: 5000,
-			Direction:         wiretest.DirInbound,
-		})
+		vnet.SetStreamConfig(cutoffStreamConfig)
 		ln := vnet.MustListen("tcp", "10.0.1.1:80")
 		var cutoffs []int64
 		for range 4 {
