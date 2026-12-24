@@ -241,3 +241,24 @@ func TestHalfClosedClientGetsDelayedReply(t *testing.T) {
 		}
 	})
 }
+
+func TestWiretestNet(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := wiretest.NewNet(1)
+		defer n.Close()
+		srv := sshtest.NewUnstartedServer()
+		srv.Listener = n.MustListen("tcp", "10.0.0.1:22")
+		srv.SetOutput("show a", "A")
+		srv.Start()
+		defer srv.Close()
+
+		raw, err := n.DialContext(t.Context(), "tcp", srv.Addr)
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+		got, err := play(t, handshake(t, srv, raw), "show a\n")
+		if want := "device#show a\r\nA\r\ndevice#"; got != want || err != nil {
+			t.Errorf("transcript = %q, %v; want %q", got, err, want)
+		}
+	})
+}
