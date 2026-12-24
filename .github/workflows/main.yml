@@ -16,7 +16,7 @@ jobs:
       - name: Install golang
         uses: actions/setup-go@v7
         with:
-          go-version-file: go.mod
+          go-version: '1.27.x'
           cache-dependency-path: test/go.sum
 
       - name: Cache pinned TLA+ tools
@@ -63,3 +63,22 @@ jobs:
         working-directory: test
         run: |
           go run gotest.tools/gotestsum@v1.13.0 --format testname -- -v -count=1 -race -vet=all ./...
+
+  min-go:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v7
+
+      - name: Install Go 1.26.x
+        uses: actions/setup-go@v7
+        with:
+          go-version: '1.26.x'
+          cache-dependency-path: go.sum
+
+      - name: Test root module on Go 1.26.x
+        env:
+          GOTOOLCHAIN: local
+        run: |
+          go version
+          go test -count=1 -race -vet=all ./...
