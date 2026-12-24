@@ -249,7 +249,7 @@ type invariantMachine struct {
 
 func newInvariantMachine(rt *rapid.T, useSkip bool) *invariantMachine {
 	ln := wiretest.NewPipeListener()
-	srv := netconftest.NewUnstartedServer()
+	srv := netconftest.NewUnstartedServer(nil)
 	srv.Listener = ln
 	srv.Start()
 	srv.SetConfig(netconftest.Running, `<cfg xmlns="`+propCfgNS+`"><v>0</v></cfg>`)
@@ -738,7 +738,7 @@ func TestRapidBase10UnframableIsolation(t *testing.T) {
 	rapid.Check(t, func(rt *rapid.T) {
 		rapid.SyncTest(rt, func(rt *rapid.T) {
 			ln := wiretest.NewPipeListener()
-			srv := netconftest.NewUnstartedServer()
+			srv := netconftest.NewUnstartedServer(nil)
 			srv.Listener = ln
 			srv.Start()
 			defer srv.Close()
@@ -1011,7 +1011,7 @@ func TestRapidCopyConfigNamespacePreservation(t *testing.T) {
 	rapid.Check(t, func(rt *rapid.T) {
 		rapid.SyncTest(rt, func(rt *rapid.T) {
 			ln := wiretest.NewPipeListener()
-			srv := netconftest.NewUnstartedServer()
+			srv := netconftest.NewUnstartedServer(nil)
 			srv.Listener = ln
 			srv.Start()
 			defer srv.Close()

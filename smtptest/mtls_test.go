@@ -100,10 +100,9 @@ func TestSMTPMTLSCertPoolIssueClientCertAndSTARTTLS(t *testing.T) {
 		t.Fatalf("Exchange.TLS CNs = %v, want all mailer-mtls", gotCNs)
 	}
 
-	stSrv := smtptest.NewUnstartedServer()
+	stSrv := smtptest.NewUnstartedServer(t)
 	stSrv.TLS = &tls.Config{ClientAuth: tls.RequireAndVerifyClientCert}
 	stSrv.Start()
-	t.Cleanup(stSrv.Close)
 
 	var preTLSStates, postTLSStates int
 	var postCN string
@@ -202,7 +201,7 @@ func TestSMTPMTLSFailureTranscriptNilAddrOrderingAndPanicGuards(t *testing.T) {
 		t.Fatalf("expected NewMTLSServer failure transcript containing NOOP, got %v", ft.logged())
 	}
 
-	badLnSrv := smtptest.NewUnstartedServer()
+	badLnSrv := smtptest.NewUnstartedServer(t)
 	badLnSrv.Listener = nilAddrSMTPListener{PipeListener: wiretest.NewPipeListener()}
 	func() {
 		defer func() {
@@ -218,14 +217,13 @@ func TestSMTPMTLSFailureTranscriptNilAddrOrderingAndPanicGuards(t *testing.T) {
 
 	customSrvCert, customSrvLeaf := makeSelfSignedCert(t)
 	customLn := wiretest.NewPipeListener()
-	customMTLS := smtptest.NewUnstartedServer()
+	customMTLS := smtptest.NewUnstartedServer(t)
 	customMTLS.Listener = customLn
 	customMTLS.TLS = &tls.Config{
 		Certificates: []tls.Certificate{customSrvCert},
 		ClientAuth:   tls.RequireAndVerifyClientCert,
 	}
 	customMTLS.StartTLS()
-	t.Cleanup(customMTLS.Close)
 
 	if customMTLS.Certificate() != nil || customMTLS.CertPool() != nil || customMTLS.ClientTLSConfig() != nil {
 		t.Fatal("custom server cert must return nil Certificate, CertPool, and ClientTLSConfig")
@@ -265,7 +263,7 @@ func TestSMTPMTLSFailureTranscriptNilAddrOrderingAndPanicGuards(t *testing.T) {
 		fn()
 	}
 
-	unstarted := smtptest.NewUnstartedServer()
+	unstarted := smtptest.NewUnstartedServer(t)
 	assertPanics("unstarted", func() { _ = unstarted.IssueClientCert("x") })
 
 	plain := smtptest.NewServer(t)
@@ -274,20 +272,18 @@ func TestSMTPMTLSFailureTranscriptNilAddrOrderingAndPanicGuards(t *testing.T) {
 	oneWay := smtptest.NewTLSServer(t)
 	assertPanics("one_way_tls", func() { _ = oneWay.IssueClientCert("x") })
 
-	anyAuth := smtptest.NewUnstartedServer()
+	anyAuth := smtptest.NewUnstartedServer(t)
 	anyAuth.Listener = wiretest.NewPipeListener()
 	anyAuth.TLS = &tls.Config{ClientAuth: tls.RequireAnyClientCert}
 	anyAuth.StartTLS()
-	t.Cleanup(anyAuth.Close)
 	assertPanics("require_any_client_cert", func() { _ = anyAuth.IssueClientCert("x") })
 
-	customCA := smtptest.NewUnstartedServer()
+	customCA := smtptest.NewUnstartedServer(t)
 	customCA.Listener = wiretest.NewPipeListener()
 	customCA.TLS = &tls.Config{
 		ClientAuth: tls.RequireAndVerifyClientCert,
 		ClientCAs:  rootPool,
 	}
 	customCA.StartTLS()
-	t.Cleanup(customCA.Close)
 	assertPanics("custom_client_cas", func() { _ = customCA.IssueClientCert("x") })
 }

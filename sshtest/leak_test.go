@@ -16,7 +16,7 @@ func TestMain(m *testing.M) {
 
 func TestCloseEndsEveryKindOfSession(t *testing.T) {
 	base := leaktest.Snapshot()
-	srv := sshtest.NewUnstartedServer()
+	srv := sshtest.NewUnstartedServer(t)
 	srv.Start()
 	srv.SetOnCommand(func(e *sshtest.Exchange) {
 		switch e.Line {

@@ -136,8 +136,7 @@ func validateNormalReply(t testing.TB, res ntpResult) {
 func startMemServer(t *testing.T) (*Server, *wiretest.PacketConn) {
 	t.Helper()
 	srvConn, cliConn := wiretest.NewPacketPair(12301, 12302)
-	srv := NewUnstartedServer()
-	srv.t = t
+	srv := NewUnstartedServer(t)
 	srv.Conn = srvConn
 	srv.Start()
 	t.Cleanup(func() {
@@ -339,8 +338,7 @@ func TestSynctestWireFaultRetryAndDelay(t *testing.T) {
 			Delay:     50 * time.Millisecond,
 			Direction: wiretest.DirInbound,
 		})
-		srv := NewUnstartedServer()
-		srv.t = t
+		srv := NewUnstartedServer(t)
 		srv.Conn = faulty
 		srv.Start()
 		defer srv.Close()
@@ -670,7 +668,7 @@ func TestLifecycleCloseEdgeCasesAndZeroValue(t *testing.T) {
 	zeroSrv.Close()
 
 	// Unstarted Close is safe and idempotent.
-	unstarted := NewUnstartedServer()
+	unstarted := NewUnstartedServer(t)
 	unstarted.Close()
 	unstarted.Close()
 
@@ -687,7 +685,7 @@ func TestLifecycleCloseEdgeCasesAndZeroValue(t *testing.T) {
 
 	// Start after Close panics.
 	t.Run("start_after_close_panics", func(t *testing.T) {
-		srv := NewUnstartedServer()
+		srv := NewUnstartedServer(t)
 		srv.Close()
 		defer func() {
 			if recover() == nil {
@@ -699,7 +697,7 @@ func TestLifecycleCloseEdgeCasesAndZeroValue(t *testing.T) {
 
 	// Nil LocalAddr panics.
 	t.Run("nil_local_addr_panics", func(t *testing.T) {
-		srv := NewUnstartedServer()
+		srv := NewUnstartedServer(t)
 		srv.Conn = nilAddrConn{}
 		defer func() {
 			if recover() == nil {
@@ -718,7 +716,7 @@ func TestLifecycleCloseEdgeCasesAndZeroValue(t *testing.T) {
 		{&net.UDPAddr{IP: net.IPv6unspecified, Port: 12346}, "[::1]:12346"},
 	} {
 		srvConn, cliConn := wiretest.NewPacketPairWithAddrs(tc.local, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1).To4(), Port: 12302})
-		s := NewUnstartedServer()
+		s := NewUnstartedServer(t)
 		s.Conn = srvConn
 		s.Start()
 		if s.Addr != tc.want {
@@ -760,7 +758,7 @@ func TestLifecycleCloseEdgeCasesAndZeroValue(t *testing.T) {
 func TestUnexpectedReadFromErrorReportedOnceWithoutSpin(t *testing.T) {
 	rec := &recordingTB{TB: t, errCh: make(chan struct{}, 1)}
 	fc := &failingReadConn{err: errors.New("boom read")}
-	srv := NewUnstartedServer()
+	srv := NewUnstartedServer(t)
 	srv.t = rec
 	srv.Conn = fc
 	srv.Start()
@@ -901,7 +899,7 @@ func TestVersion1AddrBoundariesAndTransportErrors(t *testing.T) {
 		{customStringAddr("127.0.0.3:12378"), "127.0.0.3:12378"},
 	} {
 		sc := &scriptedPacketConn{localAddr: tc.addr, closedCh: make(chan struct{})}
-		s := NewUnstartedServer()
+		s := NewUnstartedServer(t)
 		s.Conn = sc
 		s.Start()
 		got := s.Addr
@@ -929,7 +927,7 @@ func TestVersion1AddrBoundariesAndTransportErrors(t *testing.T) {
 		closeUnblk: unblk,
 		closedCh:   make(chan struct{}),
 	}
-	slowSrv := NewUnstartedServer()
+	slowSrv := NewUnstartedServer(t)
 	slowSrv.Conn = slowConn
 	slowSrv.Start()
 
@@ -973,7 +971,7 @@ func TestVersion1AddrBoundariesAndTransportErrors(t *testing.T) {
 		},
 		closedCh: make(chan struct{}),
 	}
-	errSrv := NewUnstartedServer()
+	errSrv := NewUnstartedServer(t)
 	errSrv.t = rec
 	errSrv.Conn = sc
 	errSrv.SetOnPacket(func(ex *Exchange) {
@@ -1029,7 +1027,7 @@ func TestStandaloneOnPacketPanicAndGoexitRecovery(t *testing.T) {
 		srvConn, cliConn := wiretest.NewPacketPair(12360, 12361)
 		defer cliConn.Close()
 
-		srv := NewUnstartedServer()
+		srv := NewUnstartedServer(nil)
 		srv.Conn = srvConn
 		srv.SetOnPacket(func(ex *Exchange) {
 			switch ex.Seq {
@@ -1061,7 +1059,7 @@ func TestStandaloneOnPacketPanicAndGoexitRecovery(t *testing.T) {
 
 func TestRequestsResetAndWaitForRequest(t *testing.T) {
 	t.Run("nil_predicate_panics", func(t *testing.T) {
-		srv := NewUnstartedServer()
+		srv := NewUnstartedServer(t)
 		defer func() {
 			if recover() == nil {
 				t.Fatal("WaitForRequest(ctx, nil) did not panic")
@@ -1346,7 +1344,7 @@ func TestRequestsResetAndWaitForRequest(t *testing.T) {
 
 		readBoom := errors.New("ntp socket read failure")
 		fc := &failingReadConn{err: readBoom}
-		srv := NewUnstartedServer()
+		srv := NewUnstartedServer(nil)
 		srv.Conn = fc
 		srv.Start()
 		defer srv.Close()

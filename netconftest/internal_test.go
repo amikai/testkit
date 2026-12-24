@@ -49,7 +49,7 @@ type connMeta struct{ ssh.ConnMetadata }
 func (connMeta) User() string { return "admin" }
 
 func TestPasswordAcceptedWithoutUsers(t *testing.T) {
-	s := NewUnstartedServer()
+	s := NewUnstartedServer(t)
 	s.Start()
 	defer s.Close()
 	if _, err := s.sshConfig().PasswordCallback(connMeta{}, []byte("anything")); err != nil {
@@ -139,7 +139,7 @@ func TestReadEOMLimit(t *testing.T) {
 // replaces its confirmed commit. It must leave the renewed commit alone. This
 // uses real time because synctest does not advance past a mutex wait.
 func TestConfirmTimerIgnoresSupersededCommit(t *testing.T) {
-	s := NewUnstartedServer()
+	s := NewUnstartedServer(t)
 	s.ctx, s.cancel = context.WithCancel(t.Context())
 	defer s.wg.Wait()
 	defer s.cancel()
@@ -158,5 +158,16 @@ func TestConfirmTimerIgnoresSupersededCommit(t *testing.T) {
 	defer s.mu.Unlock()
 	if s.confirmed != renewed || s.running != "new" {
 		t.Fatalf("superseded timer changed the renewed commit: pending=%v running=%q", s.confirmed == renewed, s.running)
+	}
+}
+
+func TestRPCErrorIsError(t *testing.T) {
+	err := fmt.Errorf("commit: %w", RPCError{Type: "protocol", Tag: "in-use", Message: "locked by session 4"})
+	got, ok := errors.AsType[RPCError](err)
+	if !ok || got.Tag != "in-use" {
+		t.Fatalf("AsType = %+v, %v", got, ok)
+	}
+	if want := "commit: netconftest: rpc-error in-use: locked by session 4"; err.Error() != want {
+		t.Errorf("Error() = %q, want %q", err, want)
 	}
 }

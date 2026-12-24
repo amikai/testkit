@@ -144,18 +144,18 @@ func TestFormalModbusExceptionPrecedenceAndWriteNonInterference(t *testing.T) {
 						core.onRequest = func(ex *Exchange) { ex.SendRaw([]byte("custom-raw")) }
 					}
 
-					wireReq, err := EncodeFrame(Frame{
+					wireReq, err := (Frame{
 						Header:   MBAPHeader{TransactionID: 55, UnitID: 1},
 						Function: tc.fn,
 						Data:     tc.data,
-					})
+					}).MarshalBinary()
 					if err != nil {
 						t.Fatal(err)
 					}
 
 					res := core.step(t0, peer, nil, wireReq)
 					if 1+len(tc.data) > maxPDU {
-						if res.discardReason == "" || !res.closeConn || res.send || len(core.requests) != 0 {
+						if res.discardErr == nil || !res.closeConn || res.send || len(core.requests) != 0 {
 							t.Fatalf("%s maxPDU=%d: expected ErrFrameTooLarge discard, got %+v", tc.name, maxPDU, res)
 						}
 						if !reflect.DeepEqual(core.defaultData.getCoils(0, 32), beforeCoils) ||
@@ -165,7 +165,7 @@ func TestFormalModbusExceptionPrecedenceAndWriteNonInterference(t *testing.T) {
 						}
 						continue
 					}
-					if res.discardReason != "" || res.encodeErr != nil {
+					if res.discardErr != nil || res.encodeErr != nil {
 						t.Fatalf("%s maxPDU=%d allowed=%v hm=%d: unexpected discard/err: %+v", tc.name, maxPDU, unitAllowed, hm, res)
 					}
 

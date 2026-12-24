@@ -30,7 +30,7 @@ func TestGridXModbusInterop(t *testing.T) {
 		})
 		t.Cleanup(func() { _ = segLn.Close() })
 
-		srv := modbustest.NewUnstartedServer()
+		srv := modbustest.NewUnstartedServer(t)
 		srv.Listener = segLn
 		srv.SetCoils(10, true, false, true, true, false, false, false, true, true)
 		srv.SetDiscreteInputs(20, false, true, true, false)
@@ -47,7 +47,6 @@ func TestGridXModbusInterop(t *testing.T) {
 		srv.Unit(2).SetHoldingRegisters(100, 0x2222, 0x3333, 0x4444)
 		srv.SetAllowedUnits(1, 2)
 		srv.Start()
-		t.Cleanup(srv.Close)
 
 		handler := gridx.NewTCPClientHandler(srv.Addr, gridx.WithDialer(func(ctx context.Context, network, addr string) (net.Conn, error) {
 			return pipeLn.DialContext(ctx, network, addr)
@@ -193,7 +192,7 @@ func TestGridXReadDeviceIdentificationTruncatedTLVPanic(t *testing.T) {
 	pipeLn := wiretest.NewPipeListener()
 	t.Cleanup(func() { _ = pipeLn.Close() })
 
-	srv := modbustest.NewUnstartedServer()
+	srv := modbustest.NewUnstartedServer(t)
 	srv.Listener = pipeLn
 	srv.SetOnRequest(func(ex *modbustest.Exchange) {
 		// 6-byte MEI 0x0E header claiming numObjects = 1 with 0 object TLV bytes.
@@ -207,7 +206,6 @@ func TestGridXReadDeviceIdentificationTruncatedTLVPanic(t *testing.T) {
 		})
 	})
 	srv.Start()
-	t.Cleanup(srv.Close)
 
 	handler := gridx.NewTCPClientHandler(srv.Addr, gridx.WithDialer(func(ctx context.Context, network, addr string) (net.Conn, error) {
 		return pipeLn.DialContext(ctx, network, addr)
@@ -235,14 +233,13 @@ func TestGridXReadFIFOQueueOffByOneAndSliceBoundsPanic(t *testing.T) {
 		pipeLn := wiretest.NewPipeListener()
 		t.Cleanup(func() { _ = pipeLn.Close() })
 
-		srv := modbustest.NewUnstartedServer()
+		srv := modbustest.NewUnstartedServer(t)
 		srv.Listener = pipeLn
 		srv.SetOnRequest(func(ex *modbustest.Exchange) {
 			// Modbus V1.1b3 §6.18: 2-byte ByteCount (4) + 2-byte FIFOCount (1) + 1 register (0x1234).
 			ex.ReplyPDU(0x18, []byte{0x00, 0x04, 0x00, 0x01, 0x12, 0x34})
 		})
 		srv.Start()
-		t.Cleanup(srv.Close)
 
 		handler := gridx.NewTCPClientHandler(srv.Addr, gridx.WithDialer(func(ctx context.Context, network, addr string) (net.Conn, error) {
 			return pipeLn.DialContext(ctx, network, addr)
@@ -260,7 +257,7 @@ func TestGridXReadFIFOQueueOffByOneAndSliceBoundsPanic(t *testing.T) {
 		pipeLn := wiretest.NewPipeListener()
 		t.Cleanup(func() { _ = pipeLn.Close() })
 
-		srv := modbustest.NewUnstartedServer()
+		srv := modbustest.NewUnstartedServer(t)
 		srv.Listener = pipeLn
 		srv.SetOnRequest(func(ex *modbustest.Exchange) {
 			// len(Data) == 4, ByteCount == 0 passes len >= 4 and length < count,
@@ -268,7 +265,6 @@ func TestGridXReadFIFOQueueOffByOneAndSliceBoundsPanic(t *testing.T) {
 			ex.ReplyPDU(0x18, []byte{0x00, 0x00, 0x00, 0x00})
 		})
 		srv.Start()
-		t.Cleanup(srv.Close)
 
 		handler := gridx.NewTCPClientHandler(srv.Addr, gridx.WithDialer(func(ctx context.Context, network, addr string) (net.Conn, error) {
 			return pipeLn.DialContext(ctx, network, addr)
@@ -294,7 +290,7 @@ func TestGridXReadDeviceIdentificationCyclicNextObjectIDUnboundedRecursion(t *te
 	t.Cleanup(func() { _ = pipeLn.Close() })
 
 	var calls atomic.Int32
-	srv := modbustest.NewUnstartedServer()
+	srv := modbustest.NewUnstartedServer(t)
 	srv.Listener = pipeLn
 	srv.SetOnRequest(func(ex *modbustest.Exchange) {
 		// There are only 256 possible uint8 Object IDs (0x00..0xFF). Stop feeding
@@ -315,7 +311,6 @@ func TestGridXReadDeviceIdentificationCyclicNextObjectIDUnboundedRecursion(t *te
 		})
 	})
 	srv.Start()
-	t.Cleanup(srv.Close)
 
 	handler := gridx.NewTCPClientHandler(srv.Addr, gridx.WithDialer(func(ctx context.Context, network, addr string) (net.Conn, error) {
 		return pipeLn.DialContext(ctx, network, addr)

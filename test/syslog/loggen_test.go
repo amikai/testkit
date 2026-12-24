@@ -193,10 +193,9 @@ func TestLoggenInterop(t *testing.T) {
 				if err != nil {
 					t.Skipf("IPv6 loopback unavailable: %v", err)
 				}
-				srv := syslogtest.NewUnstartedServer()
+				srv := syslogtest.NewUnstartedServer(t)
 				srv.Listener = ln
 				srv.Start()
-				t.Cleanup(srv.Close)
 				host, port := splitAddr(t, srv)
 				return srv, inetArgs(host, port, "-S", "-P", "-n", "2", "-Q")
 			},

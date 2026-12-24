@@ -2,6 +2,7 @@ package restconf_test
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/base64"
 	"encoding/json"
 	"encoding/xml"
@@ -868,29 +869,29 @@ func (o *refOracle) step(method, path, rawQuery string, hdr http.Header, body []
 		if !exists {
 			return errResp(http.StatusNotImplemented, outMedia, "operation-not-supported", "unknown operation "+opName)
 		}
-		opOut, status, rpcErr := fn(bytes.Clone(body))
-		if rpcErr != nil {
-			if status == 0 {
-				status = http.StatusInternalServerError
+		opOut, err := fn(bytes.Clone(body))
+		if err != nil {
+			rpcErr, ok := errors.AsType[*restconftest.Error](err)
+			if !ok {
+				rpcErr = &restconftest.Error{
+					ErrorType:    "application",
+					ErrorTag:     "operation-failed",
+					ErrorMessage: err.Error(),
+				}
 			}
 			eCopy := *rpcErr
+			eCopy.Status = 0 // not on the wire
 			return refOutcome{
-				status:      status,
+				status:      cmp.Or(rpcErr.Status, http.StatusInternalServerError),
 				contentType: outMedia,
 				wantErr:     &eCopy,
 			}
 		}
 		if len(opOut) == 0 {
-			if status == 0 {
-				status = http.StatusNoContent
-			}
-			return refOutcome{status: status}
-		}
-		if status == 0 {
-			status = http.StatusOK
+			return refOutcome{status: http.StatusNoContent}
 		}
 		return refOutcome{
-			status:      status,
+			status:      http.StatusOK,
 			contentType: outMedia,
 			body:        bytes.Clone(opOut),
 		}
@@ -1156,6 +1157,9 @@ func FuzzRestconfDifferentialOracle(f *testing.F) {
 	pair(2, 7, 7, `<interface xmlns="urn:example:if"><step>9</step></interface>`, `<interface xmlns="urn:example:if"/>`)
 	pair(2, 3, 7, "", `<interface xmlns="urn:example:if"><step>1</step></interface>x`)
 	pair(2, 7, 7, "<a/>trailing", "<a/>")
+	for op := range byte(6) { // POST to each entry of opNames
+		f.Add([]byte{0, 0, 0, 1, 3, 2, op, 0, 1, 0, 0, 0, 0, 0, 0})
+	}
 	f.Add([]byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15})
 	f.Add([]byte("restconf-crud-json-xml-preconditions-seed-alpha"))
 	f.Add([]byte{0xFF, 0x00, 0x7F, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99})
@@ -1214,7 +1218,7 @@ func FuzzRestconfDifferentialOracle(f *testing.F) {
 		ln := wiretest.NewPipeListener()
 		defer ln.Close()
 
-		srv := restconftest.NewUnstartedServer()
+		srv := restconftest.NewUnstartedServer(t)
 		srv.RootPath = rootPath
 		srv.Listener = ln
 
@@ -1230,14 +1234,15 @@ func FuzzRestconfDifferentialOracle(f *testing.F) {
 			oracle.tokens["tok-live"] = true
 		}
 
-		pingOp := func(reqBody []byte) ([]byte, int, *restconftest.Error) {
-			return []byte(`{"example:pong":true}`), http.StatusOK, nil
+		pingOp := func(reqBody []byte) ([]byte, error) {
+			return []byte(`{"example:pong":true}`), nil
 		}
-		noopOp := func(reqBody []byte) ([]byte, int, *restconftest.Error) {
-			return nil, http.StatusNoContent, nil
+		noopOp := func(reqBody []byte) ([]byte, error) {
+			return nil, nil
 		}
-		failOp := func(reqBody []byte) ([]byte, int, *restconftest.Error) {
-			return nil, http.StatusUnprocessableEntity, &restconftest.Error{
+		failOp := func(reqBody []byte) ([]byte, error) {
+			return nil, &restconftest.Error{
+				Status:       http.StatusUnprocessableEntity,
 				ErrorType:    "application",
 				ErrorTag:     "operation-failed",
 				ErrorAppTag:  "hw-busy",
@@ -1251,6 +1256,16 @@ func FuzzRestconfDifferentialOracle(f *testing.F) {
 		oracle.ops["example:noop"] = noopOp
 		srv.SetOperation("example:fail", failOp)
 		oracle.ops["example:fail"] = failOp
+		plainErrOp := func(reqBody []byte) ([]byte, error) {
+			return nil, errors.New("fan tray missing")
+		}
+		srv.SetOperation("example:plain-error", plainErrOp)
+		oracle.ops["example:plain-error"] = plainErrOp
+		noStatusOp := func(reqBody []byte) ([]byte, error) {
+			return nil, &restconftest.Error{ErrorType: "rpc", ErrorTag: "resource-denied", ErrorMessage: "out of memory"}
+		}
+		srv.SetOperation("example:no-status", noStatusOp)
+		oracle.ops["example:no-status"] = noStatusOp
 
 		roJSON := []byte(`{"clock":"utc"}`)
 		roXML := []byte(`<system-state xmlns="urn:example:sys"><clock>utc</clock></system-state>`)
@@ -1289,7 +1304,7 @@ func FuzzRestconfDifferentialOracle(f *testing.F) {
 			case 1:
 				path = joinRestconfRoot(rootPath, "/yang-library-version")
 			case 2:
-				opNames := []string{"example:ping", "example:noop", "example:fail", "example:unknown"}
+				opNames := []string{"example:ping", "example:noop", "example:fail", "example:unknown", "example:plain-error", "example:no-status"}
 				path = joinRestconfRoot(rootPath, "/operations/"+opNames[cur.pick(len(opNames))])
 			case 3:
 				path = joinRestconfRoot(rootPath, "/data")
@@ -1563,11 +1578,12 @@ func FuzzRestconfErrorEnvelopeCrossFormat(f *testing.F) {
 		ln := wiretest.NewPipeListener()
 		defer ln.Close()
 
-		srv := restconftest.NewUnstartedServer()
+		srv := restconftest.NewUnstartedServer(t)
 		srv.Listener = ln
-		srv.SetOperation("fuzz:err", func(body []byte) ([]byte, int, *restconftest.Error) {
+		srv.SetOperation("fuzz:err", func(body []byte) ([]byte, error) {
 			e := wantErr
-			return nil, wantStatus, &e
+			e.Status = wantStatus
+			return nil, &e
 		})
 		srv.Start()
 		defer srv.Close()

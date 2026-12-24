@@ -25,8 +25,7 @@ func TestAbruptDisconnectAndCloseInterruptsDelayedQueriesNoLeak(t *testing.T) {
 
 	// 1. Abrupt TLS handshake failure over PipeListener leaves zero leaked goroutines.
 	tlsLn := wiretest.NewPipeListener()
-	tlsSrv := NewUnstartedServer()
-	tlsSrv.t = t
+	tlsSrv := NewUnstartedServer(t)
 	tlsSrv.Listener = tlsLn
 	tlsSrv.TLS = &tls.Config{}
 	tlsSrv.Start()
@@ -48,8 +47,7 @@ func TestAbruptDisconnectAndCloseInterruptsDelayedQueriesNoLeak(t *testing.T) {
 	srvUDP, cliUDP := wiretest.NewPacketPair(53010, 53011)
 	tcpLn := wiretest.NewPipeListener()
 
-	srv := NewUnstartedServer()
-	srv.t = t
+	srv := NewUnstartedServer(t)
 	srv.PacketConn = srvUDP
 	srv.Listener = tcpLn
 	srv.AddRecord(RecordA("leak.example.com", "192.0.2.50", 60))
@@ -83,10 +81,10 @@ func TestAbruptDisconnectAndCloseInterruptsDelayedQueriesNoLeak(t *testing.T) {
 		_ = c.Close()
 	}
 
-	qWire, err := MarshalMessage(Message{
+	qWire, err := (Message{
 		Header:    Header{ID: 0x77, Opcode: OpcodeQuery},
 		Questions: []Question{{Name: "leak.example.com.", Type: TypeA, Class: ClassIN}},
-	})
+	}).MarshalBinary()
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -144,8 +144,8 @@ func (s *Server) serveSSE(w http.ResponseWriter, r *http.Request, sub string, bo
 			return
 		}
 		s.mu.Lock()
-		s.core.recordRequest(now, !s.closed, ex)
 		if !s.closed {
+			s.core.recordRequest(now, ex)
 			s.broadcastLocked()
 		}
 		s.mu.Unlock()
@@ -289,8 +289,8 @@ func (s *Server) serveSSE(w http.ResponseWriter, r *http.Request, sub string, bo
 		s.sseSubs[streamName][subscriber] = struct{}{}
 	}
 
-	s.core.recordRequest(now, !s.closed, ex)
 	if !s.closed {
+		s.core.recordRequest(now, ex)
 		s.broadcastLocked()
 	}
 	serverCtx := s.ctx

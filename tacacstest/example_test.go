@@ -12,7 +12,7 @@ import (
 
 func Example() {
 	const secret = "testing123"
-	srv := tacacstest.NewUnstartedServer()
+	srv := tacacstest.NewUnstartedServer(nil)
 	srv.Secret = secret
 	srv.Start()
 	defer srv.Close()
@@ -34,7 +34,7 @@ func Example() {
 		Service: tacacstest.AuthenServiceLogin,
 		User:    "alice",
 		Data:    []byte("s3cr3t"),
-	}).Encode()
+	}).MarshalBinary()
 	if err != nil {
 		panic(err)
 	}
@@ -44,7 +44,7 @@ func Example() {
 		SeqNo:     1,
 		SessionID: 1,
 	}
-	wire, err := tacacstest.EncodePacket(hdr, secret, body)
+	wire, err := tacacstest.MarshalPacket(hdr, secret, body)
 	if err != nil {
 		panic(err)
 	}
@@ -52,11 +52,11 @@ func Example() {
 		panic(err)
 	}
 
-	rHdr, _, obfBody, err := tacacstest.ReadPacketFrame(conn, tacacstest.MaxBodyLength)
+	rHdr, frame, err := tacacstest.ReadPacketFrame(conn, tacacstest.MaxBodyLength)
 	if err != nil {
 		panic(err)
 	}
-	rep, err := tacacstest.DecodeAuthenReply(tacacstest.CryptBody(rHdr, secret, obfBody))
+	rep, err := tacacstest.ParseAuthenReply(tacacstest.CryptBody(rHdr, secret, frame[tacacstest.HeaderLength:]))
 	if err != nil {
 		panic(err)
 	}
@@ -67,7 +67,7 @@ func Example() {
 
 func ExampleServer_SetOnRequest() {
 	const secret = "testing123"
-	srv := tacacstest.NewUnstartedServer()
+	srv := tacacstest.NewUnstartedServer(nil)
 	srv.Secret = secret
 	srv.SetUser("alice", "s3cr3t")
 	srv.SetOnRequest(func(ex *tacacstest.Exchange) {
@@ -94,7 +94,7 @@ func ExampleServer_SetOnRequest() {
 			Service: tacacstest.AuthenServiceLogin,
 			User:    "alice",
 			Data:    []byte("s3cr3t"),
-		}).Encode()
+		}).MarshalBinary()
 		if err != nil {
 			panic(err)
 		}
@@ -104,7 +104,7 @@ func ExampleServer_SetOnRequest() {
 			SeqNo:     1,
 			SessionID: sessionID,
 		}
-		wire, err := tacacstest.EncodePacket(hdr, secret, body)
+		wire, err := tacacstest.MarshalPacket(hdr, secret, body)
 		if err != nil {
 			panic(err)
 		}
@@ -125,11 +125,11 @@ func ExampleServer_SetOnRequest() {
 	}
 
 	sendPAP(2)
-	rHdr, _, obfBody, err := tacacstest.ReadPacketFrame(conn, tacacstest.MaxBodyLength)
+	rHdr, frame, err := tacacstest.ReadPacketFrame(conn, tacacstest.MaxBodyLength)
 	if err != nil {
 		panic(err)
 	}
-	rep, err := tacacstest.DecodeAuthenReply(tacacstest.CryptBody(rHdr, secret, obfBody))
+	rep, err := tacacstest.ParseAuthenReply(tacacstest.CryptBody(rHdr, secret, frame[tacacstest.HeaderLength:]))
 	if err != nil {
 		panic(err)
 	}
@@ -145,7 +145,7 @@ func ExampleServer_SetOnRequest() {
 }
 
 func ExampleNewUnstartedServer_tls() {
-	srv := tacacstest.NewUnstartedServer()
+	srv := tacacstest.NewUnstartedServer(nil)
 	srv.TLS = &tls.Config{MinVersion: tls.VersionTLS13}
 	srv.SetUser("alice", "s3cr3t")
 	srv.Start()
@@ -166,7 +166,7 @@ func ExampleNewUnstartedServer_tls() {
 		Service: tacacstest.AuthenServiceLogin,
 		User:    "alice",
 		Data:    []byte("s3cr3t"),
-	}).Encode()
+	}).MarshalBinary()
 	if err != nil {
 		panic(err)
 	}
@@ -177,7 +177,7 @@ func ExampleNewUnstartedServer_tls() {
 		Flags:     tacacstest.FlagUnencrypted,
 		SessionID: 1,
 	}
-	wire, err := tacacstest.EncodePacket(hdr, "", body)
+	wire, err := tacacstest.MarshalPacket(hdr, "", body)
 	if err != nil {
 		panic(err)
 	}
@@ -185,11 +185,11 @@ func ExampleNewUnstartedServer_tls() {
 		panic(err)
 	}
 
-	_, _, plainBody, err := tacacstest.ReadPacketFrame(conn, tacacstest.MaxBodyLength)
+	_, frame, err := tacacstest.ReadPacketFrame(conn, tacacstest.MaxBodyLength)
 	if err != nil {
 		panic(err)
 	}
-	rep, err := tacacstest.DecodeAuthenReply(plainBody)
+	rep, err := tacacstest.ParseAuthenReply(frame[tacacstest.HeaderLength:])
 	if err != nil {
 		panic(err)
 	}

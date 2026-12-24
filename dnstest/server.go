@@ -72,11 +72,6 @@ type Server struct {
 	// "/dns-query").
 	DoHPath string
 
-	// UDPSizeLimit overrides the UDP response truncation threshold in bytes
-	// when [Server.Start] is called (<= 0 uses automatic 512 / EDNS0 sizing;
-	// may also be updated dynamically via [Server.SetUDPSizeLimit]).
-	UDPSizeLimit int
-
 	mode    transportMode
 	dohPath string
 	t       testing.TB
@@ -91,12 +86,11 @@ type Server struct {
 	notify    chan struct{}
 	wg        sync.WaitGroup
 
-	streamLn    net.Listener
-	httpSrv     *http.Server
-	conns       map[net.Conn]struct{}
-	transports  []*http.Transport
-	pki         *tlstest.PKI
-	udpLimitSet bool
+	streamLn   net.Listener
+	httpSrv    *http.Server
+	conns      map[net.Conn]struct{}
+	transports []*http.Transport
+	pki        *tlstest.PKI
 
 	core serverCore
 }
@@ -105,10 +99,8 @@ type Server struct {
 // to t and registers [Server.Close] with t.Cleanup.
 func NewServer(t testing.TB) *Server {
 	t.Helper()
-	s := NewUnstartedServer()
-	s.t = t
+	s := NewUnstartedServer(t)
 	s.Start()
-	t.Cleanup(s.Close)
 	return s
 }
 
@@ -116,11 +108,9 @@ func NewServer(t testing.TB) *Server {
 // [Server.Close] with t.Cleanup.
 func NewUDPServer(t testing.TB) *Server {
 	t.Helper()
-	s := NewUnstartedServer()
+	s := NewUnstartedServer(t)
 	s.mode = modeUDP
-	s.t = t
 	s.Start()
-	t.Cleanup(s.Close)
 	return s
 }
 
@@ -128,11 +118,9 @@ func NewUDPServer(t testing.TB) *Server {
 // [Server.Close] with t.Cleanup.
 func NewTCPServer(t testing.TB) *Server {
 	t.Helper()
-	s := NewUnstartedServer()
+	s := NewUnstartedServer(t)
 	s.mode = modeTCP
-	s.t = t
 	s.Start()
-	t.Cleanup(s.Close)
 	return s
 }
 
@@ -141,12 +129,10 @@ func NewTCPServer(t testing.TB) *Server {
 // t.Cleanup.
 func NewTLSServer(t testing.TB) *Server {
 	t.Helper()
-	s := NewUnstartedServer()
+	s := NewUnstartedServer(t)
 	s.mode = modeTLS
-	s.t = t
 	s.TLS = &tls.Config{}
 	s.Start()
-	t.Cleanup(s.Close)
 	return s
 }
 
@@ -155,12 +141,10 @@ func NewTLSServer(t testing.TB) *Server {
 // client CA, and registers [Server.Close] with t.Cleanup.
 func NewMTLSServer(t testing.TB) *Server {
 	t.Helper()
-	s := NewUnstartedServer()
+	s := NewUnstartedServer(t)
 	s.mode = modeTLS
-	s.t = t
 	s.TLS = &tls.Config{ClientAuth: tls.RequireAndVerifyClientCert}
 	s.Start()
-	t.Cleanup(s.Close)
 	return s
 }
 
@@ -169,27 +153,33 @@ func NewMTLSServer(t testing.TB) *Server {
 // "/dns-query" bound to t and registers [Server.Close] with t.Cleanup.
 func NewDoHServer(t testing.TB) *Server {
 	t.Helper()
-	s := NewUnstartedServer()
+	s := NewUnstartedServer(t)
 	s.mode = modeDoH
 	s.DoH = true
-	s.t = t
 	s.TLS = &tls.Config{}
 	s.Start()
-	t.Cleanup(s.Close)
 	return s
 }
 
 // NewUnstartedServer returns an unstarted [Server]. Configure
 // [Server.PacketConn], [Server.Listener], [Server.TLS], [Server.DoH],
-// [Server.DoHPath], [Server.UDPSizeLimit], records, delays, or hooks before
-// calling [Server.Start].
-func NewUnstartedServer() *Server {
-	return &Server{
+// [Server.DoHPath], records, delays, or hooks before calling [Server.Start].
+//
+// Errors are reported on t, and [Server.Close] is registered with t.Cleanup.
+// Pass nil outside a test: errors then go to the [log] package and the caller
+// must call Close.
+func NewUnstartedServer(t testing.TB) *Server {
+	s := &Server{
 		mode:   modeDual,
 		notify: make(chan struct{}),
 		conns:  make(map[net.Conn]struct{}),
 		core:   newServerCore(),
 	}
+	s.t = t
+	if t != nil {
+		t.Cleanup(s.Close)
+	}
+	return s
 }
 
 // Start binds any unconfigured loopback listener(s) and begins serving DNS
@@ -212,9 +202,6 @@ func (s *Server) Start() {
 	}
 	if s.mode == modeDoH {
 		s.DoH = true
-	}
-	if !s.udpLimitSet {
-		s.core.udpLimit = max(s.UDPSizeLimit, 0)
 	}
 
 	if s.PacketConn == nil && s.Listener == nil {
@@ -587,7 +574,6 @@ func (s *Server) SetDelay(d time.Duration) {
 func (s *Server) SetUDPSizeLimit(n int) {
 	s.mu.Lock()
 	s.core.udpLimit = max(n, 0)
-	s.udpLimitSet = true
 	s.mu.Unlock()
 }
 
@@ -829,11 +815,14 @@ func (s *Server) processQuery(ctx context.Context, req coreQuery) (coreReply, bo
 		}
 	}
 
-	reply := encodeDNSReply(prep)
+	reply, err := encodeDNSReply(prep)
+	if err != nil {
+		s.reportError("dnstest: encode response failed: %v", err)
+	}
 
 	s.mu.Lock()
-	s.core.recordQuery(now, !s.closed, prep, reply)
 	if !s.closed {
+		s.core.recordQuery(now, prep, reply)
 		s.broadcastLocked()
 	}
 	s.mu.Unlock()

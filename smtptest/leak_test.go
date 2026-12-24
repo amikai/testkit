@@ -23,7 +23,7 @@ func TestAbruptDisconnectNoGoroutineLeak(t *testing.T) {
 	base := leaktest.Snapshot()
 
 	ln := wiretest.NewPipeListener()
-	srv := newTestServer(t)
+	srv := NewUnstartedServer(t)
 	srv.Listener = ln
 	srv.TLS = &tls.Config{}
 	srv.SetUser("alice", "secret")

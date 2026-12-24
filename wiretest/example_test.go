@@ -50,7 +50,7 @@ func ExampleWrapPacketConn_syslogClient() {
 	srvConn, cliConn := wiretest.NewPacketPair(5140, 5141)
 	defer cliConn.Close()
 
-	srv := syslogtest.NewUnstartedServer()
+	srv := syslogtest.NewUnstartedServer(nil)
 	srv.PacketConn = srvConn
 	srv.Start()
 	defer srv.Close()
@@ -94,7 +94,7 @@ func ExampleWrapPacketConn_syslogDropRate() {
 	srvConn, cliConn := wiretest.NewPacketPair(5142, 5143)
 	defer cliConn.Close()
 
-	srv := syslogtest.NewUnstartedServer()
+	srv := syslogtest.NewUnstartedServer(nil)
 	srv.PacketConn = srvConn
 	srv.Start()
 	defer srv.Close()
@@ -137,7 +137,7 @@ func ExampleWrapPacketConn_ntpTruncatedReply() {
 	defer cliConn.Close()
 
 	// Truncate outbound NTP server replies to 24 bytes (shorter than the 48-byte header).
-	srv := ntptest.NewUnstartedServer()
+	srv := ntptest.NewUnstartedServer(nil)
 	srv.Conn = wiretest.WrapPacketConn(srvConn, wiretest.PacketFault{
 		TruncateAt: 24,
 		Direction:  wiretest.DirOutbound,
@@ -308,7 +308,7 @@ func ExampleWrapListener_httpTimeout() {
 
 func ExampleWrapConn_syslogTCPDisconnect() {
 	ln := wiretest.NewPipeListener()
-	srv := syslogtest.NewUnstartedServer()
+	srv := syslogtest.NewUnstartedServer(nil)
 	srv.Listener = ln
 	srv.Start()
 	defer srv.Close()
@@ -388,7 +388,7 @@ func ExampleNet() {
 		}
 	}()
 
-	vnet.Isolate(ln.Addr(), true)
+	vnet.Isolate(ln.Addr())
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Millisecond)
 	_, blockedErr := vnet.DialContext(ctx, "tcp", "127.0.0.1:8080")
 	cancel()

@@ -3,7 +3,7 @@
 //
 // Use [NewServer], [NewSTARTTLSServer], [NewTLSServer], or [NewMTLSServer] in
 // tests, or [NewUnstartedServer] to configure [Server.Listener], [Server.TLS],
-// [Server.Hostname], [Server.MaxMessageSize], or [Server.RequireTLS] before
+// [Server.Hostname], or [Server.MaxMessageSize] before
 // [Server.Start] or [Server.StartTLS].
 //
 // # Scope
@@ -76,6 +76,6 @@
 // to [Server.Listener] before calling [Server.Start] or [Server.StartTLS], and
 // dial through wiretest.Net.DialContext or the listener's DialContext method.
 // For implicit TLS, wrap the dialed connection with [crypto/tls.Client] and
-// [Server.ClientTLSConfig]. A server from [NewUnstartedServer] has no test
-// bound to it and records no transcripts.
+// [Server.ClientTLSConfig]. A server from [NewUnstartedServer] with a nil t
+// records no transcripts.
 package smtptest

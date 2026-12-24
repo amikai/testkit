@@ -78,10 +78,8 @@ type Server struct {
 // bubble.
 func NewUDPServer(t testing.TB) *Server {
 	t.Helper()
-	s := NewUnstartedServer()
-	s.t = t
+	s := NewUnstartedServer(t)
 	s.Start()
-	t.Cleanup(s.Close)
 	return s
 }
 
@@ -92,11 +90,9 @@ func NewUDPServer(t testing.TB) *Server {
 // bubble.
 func NewTCPServer(t testing.TB) *Server {
 	t.Helper()
-	s := NewUnstartedServer()
-	s.t = t
+	s := NewUnstartedServer(t)
 	s.Listener = listenLoopbackTCP()
 	s.Start()
-	t.Cleanup(s.Close)
 	return s
 }
 
@@ -107,12 +103,10 @@ func NewTCPServer(t testing.TB) *Server {
 // call inside a [testing/synctest] bubble.
 func NewTLSServer(t testing.TB) *Server {
 	t.Helper()
-	s := NewUnstartedServer()
-	s.t = t
+	s := NewUnstartedServer(t)
 	s.Listener = listenLoopbackTCP()
 	s.TLS = &tls.Config{}
 	s.Start()
-	t.Cleanup(s.Close)
 	return s
 }
 
@@ -124,22 +118,29 @@ func NewTLSServer(t testing.TB) *Server {
 // [testing/synctest] bubble.
 func NewMTLSServer(t testing.TB) *Server {
 	t.Helper()
-	s := NewUnstartedServer()
-	s.t = t
+	s := NewUnstartedServer(t)
 	s.Listener = listenLoopbackTCP()
 	s.TLS = &tls.Config{ClientAuth: tls.RequireAndVerifyClientCert}
 	s.Start()
-	t.Cleanup(s.Close)
 	return s
 }
 
 // NewUnstartedServer returns an unstarted [Server]. Configure
 // [Server.PacketConn], [Server.Listener], [Server.TLS], or
 // [Server.SetOnMessage] before calling [Server.Start].
-func NewUnstartedServer() *Server {
-	return &Server{
+//
+// Errors are reported on t, and [Server.Close] is registered with t.Cleanup.
+// Pass nil outside a test: errors then go to the [log] package and the caller
+// must call Close.
+func NewUnstartedServer(t testing.TB) *Server {
+	s := &Server{
 		notify: make(chan struct{}),
 	}
+	s.t = t
+	if t != nil {
+		t.Cleanup(s.Close)
+	}
+	return s
 }
 
 // Start binds a loopback socket when neither PacketConn nor Listener is set

@@ -204,10 +204,9 @@ func TestNetopeer2CLI(t *testing.T) {
 	caps := append(netconftest.DefaultCapabilities(),
 		"urn:ietf:params:xml:ns:netconf:base:1.0?module=ietf-netconf&revision=2011-06-01&features=writable-running,candidate,validate,startup",
 	)
-	srv := netconftest.NewUnstartedServer()
+	srv := netconftest.NewUnstartedServer(t)
 	srv.Capabilities = caps
 	srv.Start()
-	t.Cleanup(srv.Close)
 	srv.SetUser(user, pass)
 	srv.SetConfig(netconftest.Running, runningCfg)
 

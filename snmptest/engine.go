@@ -56,14 +56,20 @@ func (r authoritativeV3Result) isHandshake() bool {
 	return r.isEngineErr || r.isTimeSync
 }
 
+// usmEngine is the authoritative SNMPv3 engine state used to check a message.
+type usmEngine struct {
+	id    []byte
+	boots int32
+	time  int32
+}
+
+// verifyAuthoritativeV3 checks a message sent to engine. known is the
+// registered user named in the message, or nil if there is none.
 func (p *usmProcessor) verifyAuthoritativeV3(
 	raw []byte,
 	parsed parsedV3Raw,
-	engineID []byte,
-	boots int32,
-	engTime int32,
-	user V3User,
-	hasUser bool,
+	engine usmEngine,
+	known *V3User,
 	stats *usmStats,
 ) authoritativeV3Result {
 	h := parsed.header
@@ -94,13 +100,13 @@ func (p *usmProcessor) verifyAuthoritativeV3(
 		return authoritativeV3Result{
 			ok:         false,
 			packet:     reqForRecord,
-			report:     buildV3Report(h, reqID, engineID, boots, engTime, statOID, count, authUser != nil),
+			report:     buildV3Report(h, reqID, engine, statOID, count, authUser != nil),
 			reportUser: authUser,
 			err:        err,
 		}
 	}
 
-	if len(h.EngineID) == 0 || !bytes.Equal(h.EngineID, engineID) {
+	if len(h.EngineID) == 0 || !bytes.Equal(h.EngineID, engine.id) {
 		count := stats.unknownEngineIDs.Add(1)
 		res := makeReport(oidUsmStatsUnknownEngineIDs, count, errors.New("snmptest: unknown SNMPv3 engine ID"), nil)
 		res.isEngineErr = true
@@ -108,10 +114,11 @@ func (p *usmProcessor) verifyAuthoritativeV3(
 		return res
 	}
 
-	if !hasUser {
+	if known == nil {
 		count := stats.unknownUserNames.Add(1)
 		return makeReport(oidUsmStatsUnknownUserNames, count, ErrUnknownUserName, nil)
 	}
+	user := *known
 
 	if (priv && !auth) ||
 		(auth && user.AuthProtocol == AuthNone) ||
@@ -122,7 +129,7 @@ func (p *usmProcessor) verifyAuthoritativeV3(
 	}
 
 	if auth {
-		authKul, kerr := p.localizedKey(user.AuthProtocol, user.AuthPass, engineID)
+		authKul, kerr := p.localizedKey(user.AuthProtocol, user.AuthPass, engine.id)
 		if kerr != nil {
 			count := stats.wrongDigests.Add(1)
 			return makeReport(oidUsmStatsWrongDigests, count, ErrAuthenticationFailure, nil)
@@ -133,7 +140,7 @@ func (p *usmProcessor) verifyAuthoritativeV3(
 			return makeReport(oidUsmStatsWrongDigests, count, ErrAuthenticationFailure, nil)
 		}
 
-		if boots == math.MaxInt32 || h.EngineBoots != boots || !inTimeWindow(h.EngineTime, engTime) {
+		if engine.boots == math.MaxInt32 || h.EngineBoots != engine.boots || !inTimeWindow(h.EngineTime, engine.time) {
 			count := stats.notInTimeWindows.Add(1)
 			u := user
 			res := makeReport(oidUsmStatsNotInTimeWindows, count, errors.New("snmptest: SNMPv3 message not in time window"), &u)
@@ -154,7 +161,7 @@ func (p *usmProcessor) verifyAuthoritativeV3(
 			count := stats.decryptionErrors.Add(1)
 			return makeReport(oidUsmStatsDecryptionErrors, count, ErrDecryptionFailure, nil)
 		}
-		scopedBytes, allowPadding, derr := p.decryptScopedPDU(user, engineID, h.EngineBoots, h.EngineTime, h.PrivParams, parsed.msgDataContent)
+		scopedBytes, allowPadding, derr := p.decryptScopedPDU(user, engine.id, h.EngineBoots, h.EngineTime, h.PrivParams, parsed.msgDataContent)
 		if derr != nil {
 			count := stats.decryptionErrors.Add(1)
 			return makeReport(oidUsmStatsDecryptionErrors, count, derr, nil)
@@ -186,7 +193,7 @@ func (p *usmProcessor) verifyAuthoritativeV3(
 	return authoritativeV3Result{ok: true, packet: plaintextPkt, user: user}
 }
 
-func buildV3Report(reqHeader *V3Header, reqID int32, engineID []byte, boots, engTime int32, statOID OID, count uint32, authenticated bool) Packet {
+func buildV3Report(reqHeader *V3Header, reqID int32, engine usmEngine, statOID OID, count uint32, authenticated bool) Packet {
 	var flags byte
 	if authenticated {
 		flags = v3FlagAuth
@@ -203,11 +210,11 @@ func buildV3Report(reqHeader *V3Header, reqID int32, engineID []byte, boots, eng
 			MaxSize:         v3DefaultMaxSize,
 			Flags:           flags,
 			SecurityModel:   v3SecurityUSM,
-			EngineID:        bytes.Clone(engineID),
-			EngineBoots:     boots,
-			EngineTime:      engTime,
+			EngineID:        bytes.Clone(engine.id),
+			EngineBoots:     engine.boots,
+			EngineTime:      engine.time,
 			UserName:        reqHeader.UserName,
-			ContextEngineID: bytes.Clone(engineID),
+			ContextEngineID: bytes.Clone(engine.id),
 		},
 	}
 }

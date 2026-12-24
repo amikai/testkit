@@ -587,7 +587,7 @@ func TestWaitResetAndClose(t *testing.T) {
 }
 
 func TestCloseIdempotentAndConcurrent(t *testing.T) {
-	smtptest.NewUnstartedServer().Close()
+	smtptest.NewUnstartedServer(t).Close()
 
 	srv := smtptest.NewServer(t)
 	var wg sync.WaitGroup
@@ -628,8 +628,7 @@ func TestStartPanics(t *testing.T) {
 	}
 	for name, setup := range cases {
 		t.Run(name, func(t *testing.T) {
-			s := smtptest.NewUnstartedServer()
-			t.Cleanup(s.Close)
+			s := smtptest.NewUnstartedServer(t)
 			setup(s)
 			defer func() {
 				if recover() == nil {
@@ -669,7 +668,7 @@ func TestCertificateOnlyForGeneratedTLS(t *testing.T) {
 		}},
 	} {
 		t.Run(name, func(t *testing.T) {
-			s := smtptest.NewUnstartedServer()
+			s := smtptest.NewUnstartedServer(t)
 			s.Listener = wiretest.NewPipeListener()
 			s.TLS = cfg
 			s.StartTLS()
@@ -720,7 +719,7 @@ func TestMTLSMessagePeerCertsSnapshotDetached(t *testing.T) {
 	serverRootPool.AddCert(srvLeaf)
 
 	ln := wiretest.NewPipeListener()
-	srv := smtptest.NewUnstartedServer()
+	srv := smtptest.NewUnstartedServer(t)
 	srv.Listener = ln
 	srv.TLS = &tls.Config{
 		Certificates: []tls.Certificate{srvCert},
@@ -838,12 +837,11 @@ func TestHookReplyBoundariesGenericTextAndExchangeTLS(t *testing.T) {
 		}
 	})
 
-	t.Run("RequireTLSStartupField", func(t *testing.T) {
-		srv := smtptest.NewUnstartedServer()
+	t.Run("RequireTLSBeforeStart", func(t *testing.T) {
+		srv := smtptest.NewUnstartedServer(t)
 		srv.TLS = &tls.Config{}
-		srv.RequireTLS = true
+		srv.SetRequireTLS(true)
 		srv.Start()
-		t.Cleanup(srv.Close)
 
 		w := greet(t, srv)
 		w.cmd("MAIL FROM:<a@example.com>", 530)
@@ -853,12 +851,11 @@ func TestHookReplyBoundariesGenericTextAndExchangeTLS(t *testing.T) {
 		w.cmd("MAIL FROM:<a@example.com>", 250)
 		w.cmd("QUIT", 221)
 
-		// Pre-Start SetRequireTLS(false) must override RequireTLS = true.
-		srv2 := smtptest.NewUnstartedServer()
-		srv2.RequireTLS = true
+		// The last SetRequireTLS call before Start wins.
+		srv2 := smtptest.NewUnstartedServer(t)
+		srv2.SetRequireTLS(true)
 		srv2.SetRequireTLS(false)
 		srv2.Start()
-		t.Cleanup(srv2.Close)
 
 		w2 := greet(t, srv2)
 		w2.cmd("MAIL FROM:<a@example.com>", 250)
@@ -896,7 +893,7 @@ func TestWaitAndWaitForEdgeCases(t *testing.T) {
 		}
 
 		ln2 := wiretest.NewPipeListener()
-		srv2 := smtptest.NewUnstartedServer()
+		srv2 := smtptest.NewUnstartedServer(t)
 		srv2.Listener = ln2
 		waitErrs := make(chan error, 2)
 		ready := make(chan struct{}, 2)
@@ -933,7 +930,7 @@ func TestWaitAndWaitForEdgeCases(t *testing.T) {
 
 	t.Run("WaitForIncrementalBatchesAndConcurrentReset", func(t *testing.T) {
 		ln := wiretest.NewPipeListener()
-		srv := smtptest.NewUnstartedServer()
+		srv := smtptest.NewUnstartedServer(t)
 		srv.Listener = ln
 		srv.Start()
 		defer srv.Close()
@@ -989,7 +986,7 @@ func TestWaitAndWaitForEdgeCases(t *testing.T) {
 
 	t.Run("ConcurrentCloseWaitsForInFlightSession", func(t *testing.T) {
 		ln := wiretest.NewPipeListener()
-		srv := smtptest.NewUnstartedServer()
+		srv := smtptest.NewUnstartedServer(t)
 		srv.Listener = ln
 		inHook := make(chan struct{})
 		releaseHook := make(chan struct{})
@@ -1038,7 +1035,7 @@ func TestWaitAndWaitForEdgeCases(t *testing.T) {
 	t.Run("AcceptFailureAbortsWaitAndWaitFor", func(t *testing.T) {
 		errAccept := errors.New("synthetic accept failure")
 		fl := &failingAcceptListener{err: errAccept, addr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 2525}}
-		s2 := smtptest.NewUnstartedServer()
+		s2 := smtptest.NewUnstartedServer(nil)
 		s2.Listener = fl
 		s2.Start()
 		defer s2.Close()
@@ -1102,7 +1099,7 @@ func TestUnspecifiedListenerAddrRewritingAndNilRemoteAddr(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			pipeLn := wiretest.NewPipeListener()
-			srv := smtptest.NewUnstartedServer()
+			srv := smtptest.NewUnstartedServer(t)
 			srv.Listener = customAddrListener{PipeListener: pipeLn, localAddr: tc.local, remoteAddr: tc.remote}
 			srv.Start()
 			defer srv.Close()
@@ -1142,10 +1139,9 @@ func (l unhashableListener) Accept() (net.Conn, error) {
 
 func TestListenerWithUnhashableConn(t *testing.T) {
 	ln := wiretest.NewPipeListener()
-	srv := smtptest.NewUnstartedServer()
+	srv := smtptest.NewUnstartedServer(t)
 	srv.Listener = unhashableListener{ln}
 	srv.Start()
-	t.Cleanup(srv.Close)
 
 	conn, err := ln.DialContext(t.Context(), "tcp", srv.Addr)
 	if err != nil {
@@ -1196,7 +1192,7 @@ func TestHookGoexitAndStandalonePanicRecovery(t *testing.T) {
 
 	synctest.Test(t, func(t *testing.T) {
 		ln := wiretest.NewPipeListener()
-		srv := smtptest.NewUnstartedServer()
+		srv := smtptest.NewUnstartedServer(nil)
 		srv.Listener = ln
 		srv.SetOnExchange(func(ex *smtptest.Exchange) {
 			switch ex.Verb {

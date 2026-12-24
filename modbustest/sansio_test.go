@@ -91,11 +91,11 @@ func TestSansIOCoreHasNoIOOrClockDependencies(t *testing.T) {
 
 func mustEncodeReq(t *testing.T, txID uint16, unitID uint8, fn FunctionCode, data []byte) []byte {
 	t.Helper()
-	b, err := EncodeFrame(Frame{
+	b, err := (Frame{
 		Header:   MBAPHeader{TransactionID: txID, UnitID: unitID},
 		Function: fn,
 		Data:     data,
-	})
+	}).MarshalBinary()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -124,7 +124,7 @@ func TestServerCoreSansIODeterministicStep(t *testing.T) {
 
 	// 1. Read Holding Registers (0x03).
 	res := core.step(t0, peer, nil, mustEncodeReq(t, 1, 1, FuncReadHoldingRegisters, u16Pair(100, 2)))
-	if !res.send || res.discardReason != "" || res.delay != 15*time.Millisecond {
+	if !res.send || res.discardErr != nil || res.delay != 15*time.Millisecond {
 		t.Fatalf("unexpected step result: %+v", res)
 	}
 	resp, err := ParseFrame(res.wire)
@@ -221,7 +221,7 @@ func TestServerCoreSansIODeterministicStep(t *testing.T) {
 		t.Fatalf("after resetRequests: snap=%v reqGen=%d", core.requestsSnapshot(), core.reqGen)
 	}
 	badRes := core.step(t0, peer, nil, []byte{0x00, 0x01, 0x00})
-	if badRes.discardReason == "" || !badRes.closeConn || core.requestsSnapshot() != nil {
+	if badRes.discardErr == nil || !badRes.closeConn || core.requestsSnapshot() != nil {
 		t.Fatalf("malformed step should discard and closeConn: %+v", badRes)
 	}
 	nextRes := core.step(t0, peer, nil, mustEncodeReq(t, 8, 1, FuncReadInputRegisters, u16Pair(200, 1)))

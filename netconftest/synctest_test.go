@@ -15,7 +15,7 @@ import (
 func TestSynctestPipeListener(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ln := wiretest.NewPipeListener()
-		srv := netconftest.NewUnstartedServer()
+		srv := netconftest.NewUnstartedServer(t)
 		srv.Listener = ln
 		srv.Start()
 		defer srv.Close()
@@ -42,11 +42,21 @@ func TestSynctestPipeListener(t *testing.T) {
 }
 
 func newPipeServer(t *testing.T) (*netconftest.Server, func() *client) {
+	return startPipeServer(t, netconftest.NewUnstartedServer(t))
+}
+
+// newStandalonePipeServer is newPipeServer for tests that make the server
+// report an error, which must not fail t.
+func newStandalonePipeServer(t *testing.T) (*netconftest.Server, func() *client) {
+	srv := netconftest.NewUnstartedServer(nil)
+	t.Cleanup(srv.Close)
+	return startPipeServer(t, srv)
+}
+
+func startPipeServer(t *testing.T, srv *netconftest.Server) (*netconftest.Server, func() *client) {
 	ln := wiretest.NewPipeListener()
-	srv := netconftest.NewUnstartedServer()
 	srv.Listener = ln
 	srv.Start()
-	t.Cleanup(srv.Close)
 	return srv, func() *client {
 		conn, err := ln.DialContext(t.Context(), "tcp", srv.Addr)
 		if err != nil {
@@ -108,7 +118,7 @@ func TestSynctestCloseStopsPendingCommit(t *testing.T) {
 func TestHalfCloseStillReceivesDelayedReply(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ln := wiretest.NewPipeListener()
-		srv := netconftest.NewUnstartedServer()
+		srv := netconftest.NewUnstartedServer(t)
 		srv.Listener = ln
 		srv.Start()
 		defer srv.Close()
@@ -170,7 +180,7 @@ func TestSynctestOutboundFaultDelayWithConcurrentNotify(t *testing.T) {
 			Delay:     5 * time.Millisecond,
 			Direction: wiretest.DirOutbound,
 		})
-		srv := netconftest.NewUnstartedServer()
+		srv := netconftest.NewUnstartedServer(t)
 		srv.Listener = fln
 		srv.Start()
 		defer srv.Close()

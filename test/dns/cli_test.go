@@ -72,10 +72,9 @@ func TestDigInterop(t *testing.T) {
 		if !strings.Contains(helpRes.Output, "+http-plain") {
 			t.Skipf("installed dig does not support +http-plain")
 		}
-		dohSrv := dnstest.NewUnstartedServer()
+		dohSrv := dnstest.NewUnstartedServer(t)
 		dohSrv.DoH = true
 		dohSrv.Start()
-		t.Cleanup(dohSrv.Close)
 		dohSrv.AddRecord(dnstest.RecordA("doh.example.com", "192.0.2.77", 60))
 
 		dHost, dPort, err := net.SplitHostPort(dohSrv.Addr)

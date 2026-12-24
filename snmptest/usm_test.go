@@ -359,10 +359,10 @@ func TestUSMRoundTripAllAuthAndPrivCombinations(t *testing.T) {
 						t.Fatalf("encode error: %v", err)
 					}
 
-					// Verify UnmarshalPacket recognizes encrypted messages as ErrEncryptedPDU.
+					// Verify ParsePacket recognizes encrypted messages as ErrEncryptedPDU.
 					if priv != PrivNone {
-						if _, err := UnmarshalPacket(raw); !errors.Is(err, ErrEncryptedPDU) {
-							t.Fatalf("UnmarshalPacket on encrypted msg = %v, want ErrEncryptedPDU", err)
+						if _, err := ParsePacket(raw); !errors.Is(err, ErrEncryptedPDU) {
+							t.Fatalf("ParsePacket on encrypted msg = %v, want ErrEncryptedPDU", err)
 						}
 					}
 
@@ -718,4 +718,12 @@ func decodeV3Message(raw []byte, lookup v3UserLookup) (Packet, error) {
 
 func encodeV3Message(pkt Packet, user *V3User) ([]byte, error) {
 	return defaultUSM.encodeV3Message(pkt, user)
+}
+
+// userIf returns &u if ok, or nil for an unknown user.
+func userIf(u V3User, ok bool) *V3User {
+	if !ok {
+		return nil
+	}
+	return &u
 }

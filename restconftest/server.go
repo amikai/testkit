@@ -73,10 +73,8 @@ type Server struct {
 // registers [Server.Close] with t.Cleanup.
 func NewServer(t testing.TB) *Server {
 	t.Helper()
-	s := NewUnstartedServer()
-	s.t = t
+	s := NewUnstartedServer(t)
 	s.Start()
-	t.Cleanup(s.Close)
 	return s
 }
 
@@ -84,11 +82,9 @@ func NewServer(t testing.TB) *Server {
 // loopback certificate bound to t and registers [Server.Close] with t.Cleanup.
 func NewTLSServer(t testing.TB) *Server {
 	t.Helper()
-	s := NewUnstartedServer()
-	s.t = t
+	s := NewUnstartedServer(t)
 	s.TLS = &tls.Config{}
 	s.Start()
-	t.Cleanup(s.Close)
 	return s
 }
 
@@ -97,22 +93,29 @@ func NewTLSServer(t testing.TB) *Server {
 // client CA, and registers [Server.Close] with t.Cleanup.
 func NewMTLSServer(t testing.TB) *Server {
 	t.Helper()
-	s := NewUnstartedServer()
-	s.t = t
+	s := NewUnstartedServer(t)
 	s.TLS = &tls.Config{ClientAuth: tls.RequireAndVerifyClientCert}
 	s.Start()
-	t.Cleanup(s.Close)
 	return s
 }
 
 // NewUnstartedServer returns an unstarted [Server].
-func NewUnstartedServer() *Server {
-	return &Server{
+//
+// Errors are reported on t, and [Server.Close] is registered with t.Cleanup.
+// Pass nil outside a test: errors then go to the [log] package and the caller
+// must call Close.
+func NewUnstartedServer(t testing.TB) *Server {
+	s := &Server{
 		RootPath: "/restconf",
 		notify:   make(chan struct{}),
 		conns:    make(map[net.Conn]struct{}),
 		core:     newServerCore("/restconf"),
 	}
+	s.t = t
+	if t != nil {
+		t.Cleanup(s.Close)
+	}
+	return s
 }
 
 // Start binds a loopback TCP listener if Listener is nil and begins serving
@@ -629,8 +632,8 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		if !prep.ex.dropConn {
 			s.core.commitMutation(now, prep.mutation, prep.ex)
 		}
-		s.core.recordRequest(now, !s.closed, prep.ex)
 		if !s.closed {
+			s.core.recordRequest(now, prep.ex)
 			s.broadcastLocked()
 		}
 		s.mu.Unlock()
@@ -638,12 +641,12 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		s.mu.Unlock()
 
 		if prep.opFn != nil {
-			out, status, rpcErr, ok := s.invokeOperation(prep.opFn, prep.opBody)
+			out, ok, err := s.invokeOperation(prep.opFn, prep.opBody)
 			if !ok {
 				abortHTTPConn(w)
 				return
 			}
-			applyOperationResult(prep.ex, out, status, rpcErr)
+			applyOperationResult(prep.ex, out, err)
 		}
 		var hookSnap hookExchangeSnapshot
 		if prep.onRequest != nil {
@@ -665,8 +668,8 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		if !prep.ex.dropConn {
 			s.core.commitMutation(now, prep.mutation, prep.ex)
 		}
-		s.core.recordRequest(now, !s.closed, prep.ex)
 		if !s.closed {
+			s.core.recordRequest(now, prep.ex)
 			s.broadcastLocked()
 		}
 		s.mu.Unlock()
@@ -705,7 +708,7 @@ func abortHTTPConn(w http.ResponseWriter) {
 	panic(http.ErrAbortHandler)
 }
 
-func (s *Server) invokeOperation(fn OperationFunc, body []byte) (output []byte, status int, rpcErr *Error, ok bool) {
+func (s *Server) invokeOperation(fn OperationFunc, body []byte) (output []byte, ok bool, err error) {
 	normalReturn := false
 	defer func() {
 		if rec := recover(); rec != nil {
@@ -716,9 +719,9 @@ func (s *Server) invokeOperation(fn OperationFunc, body []byte) (output []byte, 
 			ok = false
 		}
 	}()
-	output, status, rpcErr = fn(body)
+	output, err = fn(body)
 	normalReturn = true
-	return output, status, rpcErr, true
+	return output, true, err
 }
 
 func (s *Server) invokeOnRequest(fn func(*Exchange), ex *Exchange) (ok bool) {

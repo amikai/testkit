@@ -278,7 +278,7 @@ func FuzzSessionRawStream(f *testing.F) {
 			ft := &fuzzCaptureTB{TB: t}
 			pipeLn := wiretest.NewPipeListener()
 			var dialer func() (io.ReadWriteCloser, error)
-			srv := newTestServer(ft)
+			srv := NewUnstartedServer(ft)
 			srv.MaxMessageSize = 2048
 			srv.SetUser(fuzzUser, fuzzSecret)
 			srv.SetRequireTLS(mode&4 != 0)

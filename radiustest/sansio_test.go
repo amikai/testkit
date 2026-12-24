@@ -202,7 +202,7 @@ func TestServerCoreSansIOStep(t *testing.T) {
 		}, secret, true)
 
 		res := core.step(peer, rawOK)
-		if !res.send || res.encodeErr != nil || res.discardReason != "" {
+		if !res.send || res.encodeErr != nil || res.discardErr != nil {
 			t.Fatalf("unexpected step result: %+v", res)
 		}
 		if res.delay != 15*time.Millisecond || res.seq != 1 || !res.exchange.Authenticated || res.exchange.AuthMethod != AuthPAP {
@@ -254,7 +254,7 @@ func TestServerCoreSansIOStep(t *testing.T) {
 		}, secret, false)
 
 		res := core.step(peer, unsigned)
-		if res.send || res.discardReason == "" || res.seq != 1 {
+		if res.send || res.discardErr == nil || res.seq != 1 {
 			t.Fatalf("expected missing MA discard, got %+v", res)
 		}
 
@@ -346,9 +346,8 @@ func TestSynctestCloseCancelsDelayedUnsignableReply(t *testing.T) {
 		defer cliConn.Close()
 
 		const secret = "testing123"
-		srv := NewUnstartedServer()
+		srv := NewUnstartedServer(t)
 		srv.Secret = secret
-		srv.t = t
 		srv.Conn = srvConn
 		srv.SetUser("alice", "s3cr3t")
 

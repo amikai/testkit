@@ -1093,11 +1093,11 @@ func TestGoSNMPTCPEOFReconnectClosesPreviousConn(t *testing.T) {
 				if err != nil || attempt == 1 {
 					return
 				}
-				req, err := snmptest.UnmarshalPacket(buf[:nr])
+				req, err := snmptest.ParsePacket(buf[:nr])
 				if err != nil {
 					return
 				}
-				resp, err := snmptest.MarshalPacket(snmptest.Packet{
+				resp, err := (snmptest.Packet{
 					Version:   req.Version,
 					Community: req.Community,
 					PDUType:   snmptest.PDUGetResponse,
@@ -1105,7 +1105,7 @@ func TestGoSNMPTCPEOFReconnectClosesPreviousConn(t *testing.T) {
 					VarBinds: []snmptest.VarBind{
 						{OID: snmptest.MustParseOID(oidSysDescr), Value: snmptest.OctetString("reconnected")},
 					},
-				})
+				}).MarshalBinary()
 				if err != nil {
 					return
 				}

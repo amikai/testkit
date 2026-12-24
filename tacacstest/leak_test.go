@@ -26,8 +26,7 @@ func TestAbruptDisconnectAndCloseInterruptsDelayedPacketsNoLeak(t *testing.T) {
 	// 1. Abrupt TLS 1.3 handshake failures (immediate close, plaintext garbage,
 	// and TLS 1.2 ClientHello rejected by RFC 9887 server) leak zero goroutines.
 	tlsLn := wiretest.NewPipeListener()
-	tlsSrv := NewUnstartedServer()
-	tlsSrv.t = t
+	tlsSrv := NewUnstartedServer(t)
 	tlsSrv.Listener = tlsLn
 	tlsSrv.TLS = &tls.Config{}
 	tlsSrv.AllowUnencrypted = true
@@ -60,8 +59,7 @@ func TestAbruptDisconnectAndCloseInterruptsDelayedPacketsNoLeak(t *testing.T) {
 	// mid-ASCII-session, blocked WaitForRequest callers, and 1-hour delayed replies
 	// interrupted by Close().
 	tcpLn := wiretest.NewPipeListener()
-	srv := NewUnstartedServer()
-	srv.t = t
+	srv := NewUnstartedServer(t)
 	srv.Listener = tcpLn
 	srv.Secret = "leak-secret"
 	srv.SetUser("alice", "pw")
@@ -81,8 +79,8 @@ func TestAbruptDisconnectAndCloseInterruptsDelayedPacketsNoLeak(t *testing.T) {
 	for i, payload := range [][]byte{
 		nil,
 		{0xc0, 0x01, 0x01},
-		claimedHdr.Encode()[:11],
-		append(claimedHdr.Encode(), []byte("short-body")...),
+		claimedHdr.Bytes()[:11],
+		append(claimedHdr.Bytes(), []byte("short-body")...),
 	} {
 		c, err := tcpLn.DialContext(t.Context(), "tcp", srv.Addr)
 		if err != nil {
@@ -106,7 +104,7 @@ func TestAbruptDisconnectAndCloseInterruptsDelayedPacketsNoLeak(t *testing.T) {
 		Service: AuthenServiceLogin,
 		User:    "alice",
 		Data:    []byte("pw"),
-	}).Encode()
+	}).MarshalBinary()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -117,7 +115,7 @@ func TestAbruptDisconnectAndCloseInterruptsDelayedPacketsNoLeak(t *testing.T) {
 		if err != nil {
 			t.Fatalf("delayed dial %d: %v", i, err)
 		}
-		w, err := EncodePacket(Header{
+		w, err := MarshalPacket(Header{
 			Version:   VersionByte(MajorVersion, MinorVersionOne),
 			Type:      TypeAuthentication,
 			SeqNo:     1,
@@ -183,8 +181,8 @@ func TestTACACSAllocationBombsBounded(t *testing.T) {
 				SessionID: 0x11223344,
 				Length:    tc.length,
 			}
-			wire := hdr.Encode()
-			if _, _, _, err := ReadPacketFrame(bytes.NewReader(wire), tc.maxBody); !errors.Is(err, ErrTruncatedPacket) {
+			wire := hdr.Bytes()
+			if _, _, err := ReadPacketFrame(bytes.NewReader(wire), tc.maxBody); !errors.Is(err, ErrTruncatedPacket) {
 				t.Fatalf("%s: ReadPacketFrame err = %v, want ErrTruncatedPacket", tc.name, err)
 			}
 
@@ -192,7 +190,7 @@ func TestTACACSAllocationBombsBounded(t *testing.T) {
 			var before, after runtime.MemStats
 			runtime.ReadMemStats(&before)
 			for range runs {
-				if _, _, _, err := ReadPacketFrame(bytes.NewReader(wire), tc.maxBody); err == nil {
+				if _, _, err := ReadPacketFrame(bytes.NewReader(wire), tc.maxBody); err == nil {
 					t.Fatalf("%s: ReadPacketFrame unexpectedly succeeded", tc.name)
 				}
 			}
@@ -225,28 +223,28 @@ func TestTACACSAllocationBombsBounded(t *testing.T) {
 			{
 				name: "author_req_255_args",
 				fn: func() error {
-					_, err := DecodeAuthorRequest(authorReqBomb)
+					_, err := ParseAuthorRequest(authorReqBomb)
 					return err
 				},
 			},
 			{
 				name: "author_resp_65535_fields",
 				fn: func() error {
-					_, err := DecodeAuthorResponse(authorRespBomb)
+					_, err := ParseAuthorResponse(authorRespBomb)
 					return err
 				},
 			},
 			{
 				name: "acct_req_255_args",
 				fn: func() error {
-					_, err := DecodeAcctRequest(acctReqBomb)
+					_, err := ParseAcctRequest(acctReqBomb)
 					return err
 				},
 			},
 			{
 				name: "authen_reply_65535_fields",
 				fn: func() error {
-					_, err := DecodeAuthenReply(authenReplyBomb)
+					_, err := ParseAuthenReply(authenReplyBomb)
 					return err
 				},
 			},

@@ -172,8 +172,8 @@ func (h Header) Major() uint8 { return h.Version >> 4 }
 // Minor returns the 4-bit minor version.
 func (h Header) Minor() uint8 { return h.Version & 0x0f }
 
-// Encode serializes h into a 12-byte slice.
-func (h Header) Encode() []byte {
+// Bytes serializes h into a 12-byte slice.
+func (h Header) Bytes() []byte {
 	out := make([]byte, HeaderLength)
 	out[0] = h.Version
 	out[1] = uint8(h.Type)
@@ -184,10 +184,10 @@ func (h Header) Encode() []byte {
 	return out
 }
 
-// DecodeHeader parses a 12-byte TACACS+ header from b, validating major version
+// ParseHeader parses a 12-byte TACACS+ header from b, validating major version
 // and packet type.
-func DecodeHeader(b []byte) (Header, error) {
-	hdr, err := decodeHeaderRaw(b)
+func ParseHeader(b []byte) (Header, error) {
+	hdr, err := parseHeaderRaw(b)
 	if err != nil {
 		return Header{}, err
 	}
@@ -202,7 +202,7 @@ func DecodeHeader(b []byte) (Header, error) {
 	return hdr, nil
 }
 
-func decodeHeaderRaw(b []byte) (Header, error) {
+func parseHeaderRaw(b []byte) (Header, error) {
 	if len(b) < HeaderLength {
 		return Header{}, ErrTruncatedPacket
 	}
@@ -251,27 +251,27 @@ func CryptBody(hdr Header, secret string, body []byte) []byte {
 	return out
 }
 
-// EncodePacket encodes hdr (setting Length to len(body)) and appends the
+// MarshalPacket encodes hdr (setting Length to len(body)) and appends the
 // optionally obfuscated body.
-func EncodePacket(hdr Header, secret string, body []byte) ([]byte, error) {
+func MarshalPacket(hdr Header, secret string, body []byte) ([]byte, error) {
 	if uint64(len(body)) > uint64(^uint32(0)) {
 		return nil, ErrBodyTooLarge
 	}
 	hdr.Length = uint32(len(body))
 	crypt := CryptBody(hdr, secret, body)
 	out := make([]byte, HeaderLength+len(crypt))
-	copy(out[:HeaderLength], hdr.Encode())
+	copy(out[:HeaderLength], hdr.Bytes())
 	copy(out[HeaderLength:], crypt)
 	return out, nil
 }
 
-// DecodePacket parses a complete TACACS+ wire frame (header + body) and
+// ParsePacket parses a complete TACACS+ wire frame (header + body) and
 // deobfuscates the body using secret.
-func DecodePacket(wire []byte, secret string, maxBody uint32) (Header, []byte, error) {
+func ParsePacket(wire []byte, secret string, maxBody uint32) (Header, []byte, error) {
 	if maxBody == 0 {
 		maxBody = MaxBodyLength
 	}
-	hdr, err := DecodeHeader(wire)
+	hdr, err := ParseHeader(wire)
 	if err != nil {
 		return Header{}, nil, err
 	}
@@ -311,8 +311,8 @@ type AuthenStart struct {
 	Data      []byte
 }
 
-// Encode serializes p into an RFC 8907 §5.1 Authentication START body.
-func (p AuthenStart) Encode() ([]byte, error) {
+// MarshalBinary serializes p into an RFC 8907 §5.1 Authentication START body.
+func (p AuthenStart) MarshalBinary() ([]byte, error) {
 	if len(p.User) > 255 || len(p.Port) > 255 || len(p.RemAddr) > 255 || len(p.Data) > 255 {
 		return nil, ErrInvalidLength
 	}
@@ -334,8 +334,8 @@ func (p AuthenStart) Encode() ([]byte, error) {
 	return out, nil
 }
 
-// DecodeAuthenStart parses an RFC 8907 §5.1 Authentication START body from b.
-func DecodeAuthenStart(b []byte) (AuthenStart, error) {
+// ParseAuthenStart parses an RFC 8907 §5.1 Authentication START body from b.
+func ParseAuthenStart(b []byte) (AuthenStart, error) {
 	if len(b) < 8 {
 		return AuthenStart{}, ErrTruncatedPacket
 	}
@@ -375,8 +375,8 @@ type AuthenReply struct {
 	Data      []byte
 }
 
-// Encode serializes p into an RFC 8907 §5.2 Authentication REPLY body.
-func (p AuthenReply) Encode() ([]byte, error) {
+// MarshalBinary serializes p into an RFC 8907 §5.2 Authentication REPLY body.
+func (p AuthenReply) MarshalBinary() ([]byte, error) {
 	if len(p.ServerMsg) > 65535 || len(p.Data) > 65535 {
 		return nil, ErrInvalidLength
 	}
@@ -391,8 +391,8 @@ func (p AuthenReply) Encode() ([]byte, error) {
 	return out, nil
 }
 
-// DecodeAuthenReply parses an RFC 8907 §5.2 Authentication REPLY body from b.
-func DecodeAuthenReply(b []byte) (AuthenReply, error) {
+// ParseAuthenReply parses an RFC 8907 §5.2 Authentication REPLY body from b.
+func ParseAuthenReply(b []byte) (AuthenReply, error) {
 	if len(b) < 6 {
 		return AuthenReply{}, ErrTruncatedPacket
 	}
@@ -417,8 +417,8 @@ type AuthenContinue struct {
 	Flags   uint8
 }
 
-// Encode serializes p into an RFC 8907 §5.3 Authentication CONTINUE body.
-func (p AuthenContinue) Encode() ([]byte, error) {
+// MarshalBinary serializes p into an RFC 8907 §5.3 Authentication CONTINUE body.
+func (p AuthenContinue) MarshalBinary() ([]byte, error) {
 	if len(p.UserMsg) > 65535 || len(p.Data) > 65535 {
 		return nil, ErrInvalidLength
 	}
@@ -432,8 +432,8 @@ func (p AuthenContinue) Encode() ([]byte, error) {
 	return out, nil
 }
 
-// DecodeAuthenContinue parses an RFC 8907 §5.3 Authentication CONTINUE body from b.
-func DecodeAuthenContinue(b []byte) (AuthenContinue, error) {
+// ParseAuthenContinue parses an RFC 8907 §5.3 Authentication CONTINUE body from b.
+func ParseAuthenContinue(b []byte) (AuthenContinue, error) {
 	if len(b) < 5 {
 		return AuthenContinue{}, ErrTruncatedPacket
 	}
@@ -462,8 +462,8 @@ type AuthorRequest struct {
 	Args          []string
 }
 
-// Encode serializes p into an RFC 8907 §6.1 Authorization REQUEST body.
-func (p AuthorRequest) Encode() ([]byte, error) {
+// MarshalBinary serializes p into an RFC 8907 §6.1 Authorization REQUEST body.
+func (p AuthorRequest) MarshalBinary() ([]byte, error) {
 	if len(p.User) > 255 || len(p.Port) > 255 || len(p.RemAddr) > 255 || len(p.Args) > 255 {
 		return nil, ErrInvalidLength
 	}
@@ -497,8 +497,8 @@ func (p AuthorRequest) Encode() ([]byte, error) {
 	return out, nil
 }
 
-// DecodeAuthorRequest parses an RFC 8907 §6.1 Authorization REQUEST body from b.
-func DecodeAuthorRequest(b []byte) (AuthorRequest, error) {
+// ParseAuthorRequest parses an RFC 8907 §6.1 Authorization REQUEST body from b.
+func ParseAuthorRequest(b []byte) (AuthorRequest, error) {
 	if len(b) < 8 {
 		return AuthorRequest{}, ErrTruncatedPacket
 	}
@@ -553,8 +553,8 @@ type AuthorResponse struct {
 	Args      []string
 }
 
-// Encode serializes p into an RFC 8907 §6.2 Authorization RESPONSE body.
-func (p AuthorResponse) Encode() ([]byte, error) {
+// MarshalBinary serializes p into an RFC 8907 §6.2 Authorization RESPONSE body.
+func (p AuthorResponse) MarshalBinary() ([]byte, error) {
 	if len(p.Args) > 255 || len(p.ServerMsg) > 65535 || len(p.Data) > 65535 {
 		return nil, ErrInvalidLength
 	}
@@ -583,8 +583,8 @@ func (p AuthorResponse) Encode() ([]byte, error) {
 	return out, nil
 }
 
-// DecodeAuthorResponse parses an RFC 8907 §6.2 Authorization RESPONSE body from b.
-func DecodeAuthorResponse(b []byte) (AuthorResponse, error) {
+// ParseAuthorResponse parses an RFC 8907 §6.2 Authorization RESPONSE body from b.
+func ParseAuthorResponse(b []byte) (AuthorResponse, error) {
 	if len(b) < 6 {
 		return AuthorResponse{}, ErrTruncatedPacket
 	}
@@ -637,8 +637,8 @@ type AcctRequest struct {
 	Args          []string
 }
 
-// Encode serializes p into an RFC 8907 §7.1 Accounting REQUEST body.
-func (p AcctRequest) Encode() ([]byte, error) {
+// MarshalBinary serializes p into an RFC 8907 §7.1 Accounting REQUEST body.
+func (p AcctRequest) MarshalBinary() ([]byte, error) {
 	if len(p.User) > 255 || len(p.Port) > 255 || len(p.RemAddr) > 255 || len(p.Args) > 255 {
 		return nil, ErrInvalidLength
 	}
@@ -673,8 +673,8 @@ func (p AcctRequest) Encode() ([]byte, error) {
 	return out, nil
 }
 
-// DecodeAcctRequest parses an RFC 8907 §7.1 Accounting REQUEST body from b.
-func DecodeAcctRequest(b []byte) (AcctRequest, error) {
+// ParseAcctRequest parses an RFC 8907 §7.1 Accounting REQUEST body from b.
+func ParseAcctRequest(b []byte) (AcctRequest, error) {
 	if len(b) < 9 {
 		return AcctRequest{}, ErrTruncatedPacket
 	}
@@ -729,8 +729,8 @@ type AcctReply struct {
 	Status    AcctStatus
 }
 
-// Encode serializes p into an RFC 8907 §7.2 Accounting REPLY body.
-func (p AcctReply) Encode() ([]byte, error) {
+// MarshalBinary serializes p into an RFC 8907 §7.2 Accounting REPLY body.
+func (p AcctReply) MarshalBinary() ([]byte, error) {
 	if len(p.ServerMsg) > 65535 || len(p.Data) > 65535 {
 		return nil, ErrInvalidLength
 	}
@@ -744,8 +744,8 @@ func (p AcctReply) Encode() ([]byte, error) {
 	return out, nil
 }
 
-// DecodeAcctReply parses an RFC 8907 §7.2 Accounting REPLY body from b.
-func DecodeAcctReply(b []byte) (AcctReply, error) {
+// ParseAcctReply parses an RFC 8907 §7.2 Accounting REPLY body from b.
+func ParseAcctReply(b []byte) (AcctReply, error) {
 	if len(b) < 5 {
 		return AcctReply{}, ErrTruncatedPacket
 	}

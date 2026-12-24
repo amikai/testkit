@@ -316,10 +316,10 @@ func (c *serverCore) lookup(q Question) ([]Record, RCode) {
 	return answers, RCodeNoError
 }
 
-func encodeDNSReply(prep preparedDNS) coreReply {
+func encodeDNSReply(prep preparedDNS) (coreReply, error) {
 	ex := prep.ex
 	if ex.dropConn {
-		return coreReply{Drop: true}
+		return coreReply{Drop: true}, nil
 	}
 	delay := responseDelay(prep.serverDelay, ex.Delay)
 	if ex.rawSet {
@@ -334,7 +334,7 @@ func encodeDNSReply(prep preparedDNS) coreReply {
 			Delay:     delay,
 			Truncated: trunc,
 			RCode:     rc,
-		}
+		}, nil
 	}
 
 	maxBytes := 0
@@ -350,20 +350,17 @@ func encodeDNSReply(prep preparedDNS) coreReply {
 
 	wire, truncated, err := marshalWithLimit(ex.Response, maxBytes)
 	if err != nil {
-		return coreReply{Drop: true}
+		return coreReply{Drop: true}, err
 	}
 	return coreReply{
 		Wire:      wire,
 		Delay:     delay,
 		Truncated: truncated,
 		RCode:     ex.Response.Header.RCode,
-	}
+	}, nil
 }
 
-func (c *serverCore) recordQuery(now time.Time, store bool, prep preparedDNS, reply coreReply) {
-	if !store {
-		return
-	}
+func (c *serverCore) recordQuery(now time.Time, prep preparedDNS, reply coreReply) {
 	ex := prep.ex
 	c.queries = append(c.queries, RecordedQuery{
 		Seq:           ex.Seq,
@@ -385,8 +382,8 @@ func (c *serverCore) step(now time.Time, req coreQuery) coreReply {
 	if prep.onQuery != nil && !prep.malformed {
 		prep.onQuery(prep.ex)
 	}
-	reply := encodeDNSReply(prep)
-	c.recordQuery(now, true, prep, reply)
+	reply, _ := encodeDNSReply(prep) // on error reply.Drop is set
+	c.recordQuery(now, prep, reply)
 	return reply
 }
 

@@ -19,10 +19,10 @@ func TestMiekgDNSInteropUDPAndTCP(t *testing.T) {
 	srv.AddRecord(dnstest.RecordA("api.example.com", "192.0.2.10", 60))
 	srv.AddRecord(dnstest.RecordAAAA("api.example.com", "2001:db8::10", 60))
 	srv.AddRecord(dnstest.RecordCNAME("www.example.com", "api.example.com", 60))
-	srv.AddRecord(dnstest.RecordSRV("_https._tcp.example.com", "api.example.com", 10, 20, 443, 60))
+	srv.AddRecord(dnstest.RecordSRV("_https._tcp.example.com", dnstest.SRV{Target: "api.example.com", Priority: 10, Weight: 20, Port: 443}, 60))
 	srv.AddRecord(dnstest.RecordTXT("txt.example.com", 60, "v=test1", "k=v"))
 	srv.AddRecord(dnstest.RecordMX("example.com", "mail.example.com", 10, 60))
-	srv.AddRecord(dnstest.RecordSOA("example.com", "ns1.example.com", "admin.example.com", 1, 3600, 600, 86400, 60, 60))
+	srv.AddRecord(dnstest.RecordSOA("example.com", dnstest.SOA{MName: "ns1.example.com", RName: "admin.example.com", Serial: 1, Refresh: 3600, Retry: 600, Expire: 86400, Minimum: 60}, 60))
 	srv.AddRecord(dnstest.RecordCAA("example.com", dnstest.CAAFlagIssuerCritical, "issue", "letsencrypt.org", 300))
 	srv.AddRecord(dnstest.RecordSVCB("alias.example.com", 0, "svc.example.com", 120))
 	srv.AddRecord(dnstest.RecordHTTPS(

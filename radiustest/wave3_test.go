@@ -52,7 +52,7 @@ func TestCoADisconnectAndStatusServerRFC5176(t *testing.T) {
 	copy(discReqAuth[:], discWire[4:20])
 
 	res := core.step(peer, discWire)
-	if !res.send || res.discardReason != "" {
+	if !res.send || res.discardErr != nil {
 		t.Fatalf("default Disconnect-Request failed: %+v", res)
 	}
 	discResp := verifySignedResponse(t, res.wire, discReqAuth, secret, true)
@@ -158,7 +158,7 @@ func TestCoADisconnectAndStatusServerRFC5176(t *testing.T) {
 	if err := VerifyRequest(unsignedStatusWire, secret); !errors.Is(err, ErrBadMessageAuthenticator) {
 		t.Fatalf("VerifyRequest(unsigned Status-Server) = %v, want ErrBadMessageAuthenticator", err)
 	}
-	if resUnsigned := core.step(peer, unsignedStatusWire); resUnsigned.send || resUnsigned.discardReason == "" {
+	if resUnsigned := core.step(peer, unsignedStatusWire); resUnsigned.send || resUnsigned.discardErr == nil {
 		t.Fatalf("unsigned Status-Server must be discarded per RFC 5997 §4.1, got %+v", resUnsigned)
 	}
 
@@ -338,14 +338,14 @@ func TestRadSecTLSAndTCPTransportsAndDualMode(t *testing.T) {
 				t.Fatal("expected Start() to panic when Conn != nil && TLS != nil && Listener == nil")
 			}
 		}()
-		bad := NewUnstartedServer()
+		bad := NewUnstartedServer(t)
 		bad.Conn = udpOnly
 		bad.TLS = &tls.Config{}
 		bad.Start()
 	}()
 
 	// 4. Empty-Secret TLS fallback to "radsec".
-	emptySecretTLS := NewUnstartedServer()
+	emptySecretTLS := NewUnstartedServer(t)
 	emptySecretTLS.TLS = &tls.Config{}
 	emptySecretTLS.Start()
 	if emptySecretTLS.Secret != DefaultRadSecSecret {
@@ -364,9 +364,8 @@ func TestRadSecTLSAndTCPTransportsAndDualMode(t *testing.T) {
 		_ = udpConn.Close()
 		t.Fatal(err)
 	}
-	dual := NewUnstartedServer()
+	dual := NewUnstartedServer(t)
 	dual.Secret = DefaultRadSecSecret
-	dual.t = t
 	dual.Conn = udpConn
 	dual.Listener = tcpLn
 	dual.TLS = &tls.Config{}
@@ -404,9 +403,8 @@ func TestRadSecTLSAndTCPTransportsAndDualMode(t *testing.T) {
 		_ = udpConn2.Close()
 		t.Fatal(err)
 	}
-	dualTCP := NewUnstartedServer()
+	dualTCP := NewUnstartedServer(t)
 	dualTCP.Secret = "dual-tcp-secret"
-	dualTCP.t = t
 	dualTCP.Conn = udpConn2
 	dualTCP.Listener = tcpLn2
 	dualTCP.Start()
@@ -518,7 +516,7 @@ func TestDialAndDialTLSUnstartedAndClosedLifecycle(t *testing.T) {
 	t.Parallel()
 
 	// 1. Unstarted UDP, TCP, and RadSec TLS servers return "not started" error.
-	uUnstarted := NewUnstartedServer()
+	uUnstarted := NewUnstartedServer(t)
 	uUnstarted.Secret = "sec"
 	if _, err := uUnstarted.Dial(t.Context()); err == nil || err.Error() != "radiustest: Server is not started" {
 		t.Fatalf("unstarted UDP Dial err = %v, want not started", err)
@@ -527,7 +525,7 @@ func TestDialAndDialTLSUnstartedAndClosedLifecycle(t *testing.T) {
 		t.Fatalf("unstarted UDP DialTLS err = %v, want not started", err)
 	}
 
-	tlsUnstarted := NewUnstartedServer()
+	tlsUnstarted := NewUnstartedServer(t)
 	tlsUnstarted.TLS = &tls.Config{}
 	if _, err := tlsUnstarted.Dial(t.Context()); err == nil || err.Error() != "radiustest: Server is not started" {
 		t.Fatalf("unstarted TLS Dial err = %v, want not started", err)

@@ -97,7 +97,7 @@ func TestGoStdlibLogSyslogInterop(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		srv := syslogtest.NewUnstartedServer()
+		srv := syslogtest.NewUnstartedServer(t)
 		srv.PacketConn = pc
 		srv.Start()
 		defer srv.Close()

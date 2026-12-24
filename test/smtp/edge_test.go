@@ -22,11 +22,10 @@ func newSizedServer(t *testing.T, maxBytes int64) *smtptest.Server {
 		ln, err = net.Listen("tcp6", "[::1]:0")
 	}
 	require.NoError(t, err)
-	srv := smtptest.NewUnstartedServer()
+	srv := smtptest.NewUnstartedServer(t)
 	srv.Listener = ln
 	srv.MaxMessageSize = maxBytes
 	srv.Start()
-	t.Cleanup(srv.Close)
 	return srv
 }
 

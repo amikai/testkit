@@ -342,7 +342,7 @@ func TestNemithPoolSynctest(t *testing.T) {
 	t.Run("retry_idle_expiry_and_remote_kill_eviction", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			ln := wiretest.NewPipeListener()
-			srv := netconftest.NewUnstartedServer()
+			srv := netconftest.NewUnstartedServer(t)
 			srv.Listener = ln
 			srv.Start()
 			defer srv.Close()
@@ -423,7 +423,7 @@ func TestNemithPoolSynctest(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			ln := wiretest.NewPipeListener()
 			var stallGet, stallClose atomic.Bool
-			srv := netconftest.NewUnstartedServer()
+			srv := netconftest.NewUnstartedServer(t)
 			srv.Listener = ln
 			srv.Start()
 			defer srv.Close()

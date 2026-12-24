@@ -159,7 +159,7 @@ func TestTACACSCoreStatefulRandomWalk(t *testing.T) {
 				action := rng.IntN(6)
 				switch action {
 				case 0: // Client abort
-					body, _ := (AuthenContinue{UserMsg: "bye", Flags: AuthenContinueFlagAbort}).Encode()
+					body, _ := (AuthenContinue{UserMsg: "bye", Flags: AuthenContinueFlagAbort}).MarshalBinary()
 					plan := cfg.processPacket(step, testRemote(), conn, hdr, nil, body, isTLS)
 					wire, _, closeConn, err := cfg.commitPlan(conn, plan, plan.exchange.CloseConn)
 					if err != nil || len(wire) != 0 || closeConn {
@@ -168,7 +168,7 @@ func TestTACACSCoreStatefulRandomWalk(t *testing.T) {
 					delete(shadow, sid)
 
 				case 1: // Hook Drop preserves session untouched
-					body, _ := (AuthenContinue{UserMsg: "dropped"}).Encode()
+					body, _ := (AuthenContinue{UserMsg: "dropped"}).MarshalBinary()
 					rh, _, closeConn, err := runStep(t, cfg, conn, step, hdr, body, isTLS, func(ex *Exchange) {
 						ex.Drop()
 					})
@@ -177,14 +177,14 @@ func TestTACACSCoreStatefulRandomWalk(t *testing.T) {
 					}
 
 				case 2: // Hook GetData keeps session in phaseAwaitPass and advances seq by 2
-					body, _ := (AuthenContinue{UserMsg: "challenge"}).Encode()
+					body, _ := (AuthenContinue{UserMsg: "challenge"}).MarshalBinary()
 					rh, rb, closeConn, err := runStep(t, cfg, conn, step, hdr, body, isTLS, func(ex *Exchange) {
 						ex.GetData("OTP: ", false)
 					})
 					if err != nil || closeConn || rh.SeqNo != sh.nextSeq+1 {
 						t.Fatalf("seed=%d step=%d GetData: rh=%+v close=%v err=%v", seed, step, rh, closeConn, err)
 					}
-					rep, _ := DecodeAuthenReply(rb)
+					rep, _ := ParseAuthenReply(rb)
 					if rep.Status != AuthenStatusGetData || rep.Flags != 0 {
 						t.Fatalf("GetData reply = %+v", rep)
 					}
@@ -199,12 +199,12 @@ func TestTACACSCoreStatefulRandomWalk(t *testing.T) {
 				default: // Normal continue
 					if sh.phase == phaseAwaitUser {
 						pickedUser := []string{"alice", "bob", "temp", "ghost"}[rng.IntN(4)]
-						body, _ := (AuthenContinue{UserMsg: pickedUser}).Encode()
+						body, _ := (AuthenContinue{UserMsg: pickedUser}).MarshalBinary()
 						rh, rb, closeConn, err := runStep(t, cfg, conn, step, hdr, body, isTLS, nil)
 						if err != nil || closeConn || rh.SeqNo != sh.nextSeq+1 {
 							t.Fatalf("seed=%d step=%d cont user: rh=%+v close=%v err=%v", seed, step, rh, closeConn, err)
 						}
-						if rep, _ := DecodeAuthenReply(rb); rep.Status != AuthenStatusGetPass {
+						if rep, _ := ParseAuthenReply(rb); rep.Status != AuthenStatusGetPass {
 							t.Fatalf("expected GetPass, got %+v", rep)
 						}
 						sh.user = pickedUser
@@ -230,12 +230,12 @@ func TestTACACSCoreStatefulRandomWalk(t *testing.T) {
 								attempt = "wrong-pw"
 							}
 						}
-						body, _ := (AuthenContinue{UserMsg: attempt}).Encode()
+						body, _ := (AuthenContinue{UserMsg: attempt}).MarshalBinary()
 						_, rb, closeConn, err := runStep(t, cfg, conn, step, hdr, body, isTLS, nil)
 						if err != nil || closeConn {
 							t.Fatalf("seed=%d step=%d cont pass: close=%v err=%v", seed, step, closeConn, err)
 						}
-						rep, _ := DecodeAuthenReply(rb)
+						rep, _ := ParseAuthenReply(rb)
 						wantStatus := AuthenStatusFail
 						if wantPass {
 							wantStatus = AuthenStatusPass
@@ -251,13 +251,13 @@ func TestTACACSCoreStatefulRandomWalk(t *testing.T) {
 				user := []string{"alice", "bob", "temp", "ghost"}[rng.IntN(4)]
 				switch rng.IntN(6) {
 				case 0: // ASCII empty user (3-step)
-					body, _ := (AuthenStart{Action: AuthenActionLogin, Type: AuthenTypeASCII, Service: AuthenServiceLogin}).Encode()
+					body, _ := (AuthenStart{Action: AuthenActionLogin, Type: AuthenTypeASCII, Service: AuthenServiceLogin}).MarshalBinary()
 					hdr := Header{Version: VersionByte(MajorVersion, MinorVersionDefault), Type: TypeAuthentication, SeqNo: 1, Flags: baseFlags, SessionID: sid}
 					_, rb, closeConn, err := runStep(t, cfg, conn, step, hdr, body, isTLS, nil)
 					if err != nil || closeConn {
 						t.Fatalf("ASCII empty start: close=%v err=%v", closeConn, err)
 					}
-					if rep, _ := DecodeAuthenReply(rb); rep.Status != AuthenStatusGetUser {
+					if rep, _ := ParseAuthenReply(rb); rep.Status != AuthenStatusGetUser {
 						t.Fatalf("want GetUser, got %+v", rep)
 					}
 					shadow[sid] = shadowSession{nextSeq: 3, phase: phaseAwaitUser, service: AuthenServiceLogin}
@@ -267,13 +267,13 @@ func TestTACACSCoreStatefulRandomWalk(t *testing.T) {
 					if rng.IntN(3) == 0 {
 						svc = AuthenServiceEnable
 					}
-					body, _ := (AuthenStart{Action: AuthenActionLogin, Type: AuthenTypeASCII, Service: svc, User: user}).Encode()
+					body, _ := (AuthenStart{Action: AuthenActionLogin, Type: AuthenTypeASCII, Service: svc, User: user}).MarshalBinary()
 					hdr := Header{Version: VersionByte(MajorVersion, MinorVersionDefault), Type: TypeAuthentication, SeqNo: 1, Flags: baseFlags, SessionID: sid}
 					_, rb, closeConn, err := runStep(t, cfg, conn, step, hdr, body, isTLS, nil)
 					if err != nil || closeConn {
 						t.Fatalf("ASCII prefilled start: close=%v err=%v", closeConn, err)
 					}
-					if rep, _ := DecodeAuthenReply(rb); rep.Status != AuthenStatusGetPass {
+					if rep, _ := ParseAuthenReply(rb); rep.Status != AuthenStatusGetPass {
 						t.Fatalf("want GetPass, got %+v", rep)
 					}
 					shadow[sid] = shadowSession{nextSeq: 3, phase: phaseAwaitPass, service: svc, user: user}
@@ -286,13 +286,13 @@ func TestTACACSCoreStatefulRandomWalk(t *testing.T) {
 						pw = u.Password
 						want = AuthenStatusPass
 					}
-					body, _ := (AuthenStart{Action: AuthenActionLogin, Type: AuthenTypePAP, Service: AuthenServiceLogin, User: user, Data: []byte(pw)}).Encode()
+					body, _ := (AuthenStart{Action: AuthenActionLogin, Type: AuthenTypePAP, Service: AuthenServiceLogin, User: user, Data: []byte(pw)}).MarshalBinary()
 					hdr := Header{Version: VersionByte(MajorVersion, MinorVersionOne), Type: TypeAuthentication, SeqNo: 1, Flags: baseFlags, SessionID: sid}
 					_, rb, _, err := runStep(t, cfg, conn, step, hdr, body, isTLS, nil)
 					if err != nil {
 						t.Fatal(err)
 					}
-					if rep, _ := DecodeAuthenReply(rb); rep.Status != want {
+					if rep, _ := ParseAuthenReply(rb); rep.Status != want {
 						t.Fatalf("PAP user=%q got %d want %d", user, rep.Status, want)
 					}
 
@@ -308,24 +308,24 @@ func TestTACACSCoreStatefulRandomWalk(t *testing.T) {
 					pppID := byte(step)
 					sum := md5.Sum(append(append([]byte{pppID}, pw...), chal...))
 					data := append(append([]byte{pppID}, chal...), sum[:]...)
-					body, _ := (AuthenStart{Action: AuthenActionLogin, Type: AuthenTypeCHAP, Service: AuthenServiceLogin, User: user, Data: data}).Encode()
+					body, _ := (AuthenStart{Action: AuthenActionLogin, Type: AuthenTypeCHAP, Service: AuthenServiceLogin, User: user, Data: data}).MarshalBinary()
 					hdr := Header{Version: VersionByte(MajorVersion, MinorVersionOne), Type: TypeAuthentication, SeqNo: 1, Flags: baseFlags, SessionID: sid}
 					_, rb, _, err := runStep(t, cfg, conn, step, hdr, body, isTLS, nil)
 					if err != nil {
 						t.Fatal(err)
 					}
-					if rep, _ := DecodeAuthenReply(rb); rep.Status != want {
+					if rep, _ := ParseAuthenReply(rb); rep.Status != want {
 						t.Fatalf("CHAP user=%q got %d want %d", user, rep.Status, want)
 					}
 
 				case 4: // Authorization
-					body, _ := (AuthorRequest{User: user, Args: []string{"service=shell"}}).Encode()
+					body, _ := (AuthorRequest{User: user, Args: []string{"service=shell"}}).MarshalBinary()
 					hdr := Header{Version: VersionByte(MajorVersion, MinorVersionDefault), Type: TypeAuthorization, SeqNo: 1, Flags: baseFlags, SessionID: sid}
 					_, rb, _, err := runStep(t, cfg, conn, step, hdr, body, isTLS, nil)
 					if err != nil {
 						t.Fatal(err)
 					}
-					resp, _ := DecodeAuthorResponse(rb)
+					resp, _ := ParseAuthorResponse(rb)
 					if u, ok := cfg.users[user]; ok {
 						wantArgs := slices.Clone(u.AuthorArgs)
 						if resp.Status != AuthorStatusPassAdd || !reflect.DeepEqual(resp.Args, wantArgs) {
@@ -336,13 +336,13 @@ func TestTACACSCoreStatefulRandomWalk(t *testing.T) {
 					}
 
 				default: // Accounting
-					body, _ := (AcctRequest{Flags: AcctFlagStart, User: user, Args: []string{"task_id=1"}}).Encode()
+					body, _ := (AcctRequest{Flags: AcctFlagStart, User: user, Args: []string{"task_id=1"}}).MarshalBinary()
 					hdr := Header{Version: VersionByte(MajorVersion, MinorVersionDefault), Type: TypeAccounting, SeqNo: 1, Flags: baseFlags, SessionID: sid}
 					_, rb, _, err := runStep(t, cfg, conn, step, hdr, body, isTLS, nil)
 					if err != nil {
 						t.Fatal(err)
 					}
-					if resp, _ := DecodeAcctReply(rb); resp.Status != AcctStatusSuccess {
+					if resp, _ := ParseAcctReply(rb); resp.Status != AcctStatusSuccess {
 						t.Fatalf("Acct got %+v", resp)
 					}
 				}
@@ -370,34 +370,34 @@ func TestTACACSCoreDefensiveCloneAndBoundaries(t *testing.T) {
 	s65536 := strings.Repeat("b", 65536)
 	manyArgs := make([]string, 256)
 
-	if _, err := (AuthenStart{User: s256}).Encode(); !errors.Is(err, ErrInvalidLength) {
+	if _, err := (AuthenStart{User: s256}).MarshalBinary(); !errors.Is(err, ErrInvalidLength) {
 		t.Fatalf("AuthenStart >255 user err = %v", err)
 	}
-	if _, err := (AuthenReply{ServerMsg: s65536}).Encode(); !errors.Is(err, ErrInvalidLength) {
+	if _, err := (AuthenReply{ServerMsg: s65536}).MarshalBinary(); !errors.Is(err, ErrInvalidLength) {
 		t.Fatalf("AuthenReply >65535 msg err = %v", err)
 	}
-	if _, err := (AuthenContinue{UserMsg: s65536}).Encode(); !errors.Is(err, ErrInvalidLength) {
+	if _, err := (AuthenContinue{UserMsg: s65536}).MarshalBinary(); !errors.Is(err, ErrInvalidLength) {
 		t.Fatalf("AuthenContinue >65535 msg err = %v", err)
 	}
-	if _, err := (AuthorRequest{Args: manyArgs}).Encode(); !errors.Is(err, ErrInvalidLength) {
+	if _, err := (AuthorRequest{Args: manyArgs}).MarshalBinary(); !errors.Is(err, ErrInvalidLength) {
 		t.Fatalf("AuthorRequest >255 args err = %v", err)
 	}
-	if _, err := (AuthorRequest{Args: []string{s256}}).Encode(); !errors.Is(err, ErrInvalidLength) {
+	if _, err := (AuthorRequest{Args: []string{s256}}).MarshalBinary(); !errors.Is(err, ErrInvalidLength) {
 		t.Fatalf("AuthorRequest >255 single arg err = %v", err)
 	}
-	if _, err := (AuthorResponse{Args: manyArgs}).Encode(); !errors.Is(err, ErrInvalidLength) {
+	if _, err := (AuthorResponse{Args: manyArgs}).MarshalBinary(); !errors.Is(err, ErrInvalidLength) {
 		t.Fatalf("AuthorResponse >255 args err = %v", err)
 	}
-	if _, err := (AuthorResponse{Args: []string{s256}}).Encode(); !errors.Is(err, ErrInvalidLength) {
+	if _, err := (AuthorResponse{Args: []string{s256}}).MarshalBinary(); !errors.Is(err, ErrInvalidLength) {
 		t.Fatalf("AuthorResponse >255 single arg err = %v", err)
 	}
-	if _, err := (AcctRequest{Args: manyArgs}).Encode(); !errors.Is(err, ErrInvalidLength) {
+	if _, err := (AcctRequest{Args: manyArgs}).MarshalBinary(); !errors.Is(err, ErrInvalidLength) {
 		t.Fatalf("AcctRequest >255 args err = %v", err)
 	}
-	if _, err := (AcctRequest{Args: []string{s256}}).Encode(); !errors.Is(err, ErrInvalidLength) {
+	if _, err := (AcctRequest{Args: []string{s256}}).MarshalBinary(); !errors.Is(err, ErrInvalidLength) {
 		t.Fatalf("AcctRequest >255 single arg err = %v", err)
 	}
-	if _, err := (AcctReply{ServerMsg: s65536}).Encode(); !errors.Is(err, ErrInvalidLength) {
+	if _, err := (AcctReply{ServerMsg: s65536}).MarshalBinary(); !errors.Is(err, ErrInvalidLength) {
 		t.Fatalf("AcctReply >65535 msg err = %v", err)
 	}
 
@@ -406,7 +406,7 @@ func TestTACACSCoreDefensiveCloneAndBoundaries(t *testing.T) {
 		secret: "clone-key",
 		users:  map[string]userRecord{"alice": {Password: "pw", AuthorArgs: []string{"a=1"}}},
 	}
-	authBody, _ := (AuthorRequest{User: "alice", Args: []string{"cmd=show"}}).Encode()
+	authBody, _ := (AuthorRequest{User: "alice", Args: []string{"cmd=show"}}).MarshalBinary()
 	hdr := Header{Version: VersionByte(MajorVersion, MinorVersionDefault), Type: TypeAuthorization, SeqNo: 1, SessionID: 77}
 
 	rawBuf := []byte{0xDE, 0xAD, 0xBE, 0xEF}
@@ -436,7 +436,7 @@ func TestTACACSCoreDefensiveCloneAndBoundaries(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if resp, _ := DecodeAuthorResponse(rb); resp.Status != AuthorStatusPassRepl || !reflect.DeepEqual(resp.Args, []string{"priv-lvl=1"}) {
+	if resp, _ := ParseAuthorResponse(rb); resp.Status != AuthorStatusPassRepl || !reflect.DeepEqual(resp.Args, []string{"priv-lvl=1"}) {
 		t.Fatalf("AuthorPassRepl hook precedence/clone failed: %+v", resp)
 	}
 
@@ -469,7 +469,7 @@ func TestTACACSCoreStepAllocBounds(t *testing.T) {
 		Service: AuthenServiceLogin,
 		User:    "alice",
 		Data:    []byte("pw123"),
-	}).Encode()
+	}).MarshalBinary()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -480,7 +480,7 @@ func TestTACACSCoreStepAllocBounds(t *testing.T) {
 		Flags:     FlagSingleConnect,
 		SessionID: 1,
 	}
-	wire, _ := EncodePacket(hdr, cfg.secret, body)
+	wire, _ := MarshalPacket(hdr, cfg.secret, body)
 	conn := newConnState()
 	remote := testRemote()
 

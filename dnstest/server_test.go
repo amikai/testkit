@@ -26,7 +26,7 @@ func TestServerDualUDPAndTCPWithStdlibResolver(t *testing.T) {
 	srv.AddRecord(RecordAAAA("web.example.com", "2001:db8::10", 60))
 	srv.AddRecord(RecordCNAME("www.example.com", "web.example.com", 60))
 	srv.AddRecord(RecordTXT("txt.example.com", 60, "hello-dnstest"))
-	srv.AddRecord(RecordSRV("_api._tcp.example.com", "web.example.com", 10, 5, 8443, 60))
+	srv.AddRecord(RecordSRV("_api._tcp.example.com", SRV{Target: "web.example.com", Priority: 10, Weight: 5, Port: 8443}, 60))
 	srv.AddRecord(RecordMX("example.com", "mail.example.com", 10, 60))
 	srv.AddRecord(RecordPTR("10.2.0.192.in-addr.arpa", "web.example.com", 60))
 
@@ -89,10 +89,10 @@ func TestServerDoTLifecycle(t *testing.T) {
 	}
 	defer conn.Close()
 
-	qWire, err := MarshalMessage(Message{
+	qWire, err := (Message{
 		Header:    Header{ID: 0xABCD, Opcode: OpcodeQuery, RecursionDesired: true},
 		Questions: []Question{{Name: "secure.example.com.", Type: TypeA, Class: ClassIN}},
-	})
+	}).MarshalBinary()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -122,8 +122,7 @@ func TestServerDoTLifecycle(t *testing.T) {
 func TestSynctestVirtualDelayAndCloseCancellation(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ln := wiretest.NewPipeListener()
-		srv := NewUnstartedServer()
-		srv.t = t
+		srv := NewUnstartedServer(t)
 		srv.Listener = ln
 		srv.AddRecord(RecordA("clock.example.com", "192.0.2.7", 60))
 		srv.SetDelay(5 * time.Second)
@@ -135,10 +134,10 @@ func TestSynctestVirtualDelayAndCloseCancellation(t *testing.T) {
 		}
 		defer conn.Close()
 
-		qWire, _ := MarshalMessage(Message{
+		qWire, _ := (Message{
 			Header:    Header{ID: 1, Opcode: OpcodeQuery, RecursionDesired: true},
 			Questions: []Question{{Name: "clock.example.com.", Type: TypeA, Class: ClassIN}},
-		})
+		}).MarshalBinary()
 
 		start := time.Now()
 		if err := writeTCPFrame(conn, qWire); err != nil {
@@ -206,8 +205,7 @@ func TestConstructorsZoneMutationsAndWaitForQuery(t *testing.T) {
 		srvUDP, cliUDP := wiretest.NewPacketPair(53020, 53021)
 		defer cliUDP.Close()
 
-		srv := NewUnstartedServer()
-		srv.t = t
+		srv := NewUnstartedServer(t)
 		srv.PacketConn = srvUDP
 		srv.AddRecord(RecordA("api.example.com", "192.0.2.10", 60))
 		srv.Start()
@@ -223,10 +221,10 @@ func TestConstructorsZoneMutationsAndWaitForQuery(t *testing.T) {
 		}
 
 		// 2. Concurrent ResetQueries wakes blocked WaitForQuery and still catches index 0 of new generation.
-		q1, _ := MarshalMessage(Message{
+		q1, _ := (Message{
 			Header:    Header{ID: 1, Opcode: OpcodeQuery},
 			Questions: []Question{{Name: "www.example.com.", Type: TypeA, Class: ClassIN}},
-		})
+		}).MarshalBinary()
 		if _, err := cliUDP.WriteTo(q1, srvUDP.LocalAddr()); err != nil {
 			t.Fatal(err)
 		}
@@ -246,10 +244,10 @@ func TestConstructorsZoneMutationsAndWaitForQuery(t *testing.T) {
 		srv.ResetQueries()
 		synctest.Wait()
 
-		q2, _ := MarshalMessage(Message{
+		q2, _ := (Message{
 			Header:    Header{ID: 0x2222, Opcode: OpcodeQuery},
 			Questions: []Question{{Name: "api.example.com.", Type: TypeA, Class: ClassIN}},
-		})
+		}).MarshalBinary()
 		if _, err := cliUDP.WriteTo(q2, srvUDP.LocalAddr()); err != nil {
 			t.Fatal(err)
 		}
@@ -302,7 +300,7 @@ func TestOnQueryPanicGoexitAndLifecycleGuards(t *testing.T) {
 		srvUDP, cliUDP := wiretest.NewPacketPair(53030, 53031)
 		defer cliUDP.Close()
 
-		srv := NewUnstartedServer()
+		srv := NewUnstartedServer(t)
 		srv.t = rec
 		srv.PacketConn = srvUDP
 		srv.AddRecord(RecordA("svc.example.com", "192.0.2.55", 60))
@@ -316,10 +314,10 @@ func TestOnQueryPanicGoexitAndLifecycleGuards(t *testing.T) {
 		})
 		srv.Start()
 
-		qWire, _ := MarshalMessage(Message{
+		qWire, _ := (Message{
 			Header:    Header{ID: 0x33, Opcode: OpcodeQuery},
 			Questions: []Question{{Name: "svc.example.com.", Type: TypeA, Class: ClassIN}},
-		})
+		}).MarshalBinary()
 		for range 3 {
 			if _, err := cliUDP.WriteTo(qWire, srvUDP.LocalAddr()); err != nil {
 				t.Fatal(err)
@@ -355,7 +353,7 @@ func TestOnQueryPanicGoexitAndLifecycleGuards(t *testing.T) {
 		{&net.UDPAddr{IP: net.IPv6unspecified, Port: 5354}, "[::1]:5354"},
 	} {
 		sc, cc := wiretest.NewPacketPairWithAddrs(tc.local, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1).To4(), Port: 5355})
-		s := NewUnstartedServer()
+		s := NewUnstartedServer(t)
 		s.PacketConn = sc
 		s.Start()
 		got := s.Addr
@@ -378,24 +376,24 @@ func TestOnQueryPanicGoexitAndLifecycleGuards(t *testing.T) {
 	assertPanics("double_start", func() {
 		sc, cc := wiretest.NewPacketPair(53040, 53041)
 		defer cc.Close()
-		s := NewUnstartedServer()
+		s := NewUnstartedServer(t)
 		s.PacketConn = sc
 		s.Start()
 		defer s.Close()
 		s.Start()
 	})
 	assertPanics("start_after_close", func() {
-		s := NewUnstartedServer()
+		s := NewUnstartedServer(t)
 		s.Close()
 		s.Start()
 	})
 	assertPanics("nil_addr_transport", func() {
-		s := NewUnstartedServer()
+		s := NewUnstartedServer(t)
 		s.PacketConn = nilAddrDNSConn{}
 		s.Start()
 	})
 	assertPanics("wait_nil_predicate", func() {
-		s := NewUnstartedServer()
+		s := NewUnstartedServer(t)
 		_, _ = s.WaitForQuery(t.Context(), nil)
 	})
 }
@@ -435,7 +433,7 @@ func TestServerResolverModesTLSAndStandaloneHookGuards(t *testing.T) {
 
 		synctest.Test(t, func(t *testing.T) {
 			ln := wiretest.NewPipeListener()
-			srv := NewUnstartedServer()
+			srv := NewUnstartedServer(t)
 			srv.Listener = ln
 			srv.TLS = &tls.Config{}
 			srv.AddRecord(RecordA("bubble.dot.test", "192.0.2.66", 60))
@@ -471,7 +469,7 @@ func TestServerResolverModesTLSAndStandaloneHookGuards(t *testing.T) {
 				t.Fatal(err)
 			}
 			customLn := wiretest.NewPipeListener()
-			customSrv := NewUnstartedServer()
+			customSrv := NewUnstartedServer(t)
 			customSrv.Listener = customLn
 			customSrv.TLS = &tls.Config{Certificates: []tls.Certificate{customCert}}
 			customSrv.AddRecord(RecordA("custom.dot.test", "192.0.2.67", 60))
@@ -492,7 +490,7 @@ func TestServerResolverModesTLSAndStandaloneHookGuards(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		osWrappedSrv := NewUnstartedServer()
+		osWrappedSrv := NewUnstartedServer(t)
 		osWrappedSrv.PacketConn = wiretest.WrapPacketConn(realUDP, wiretest.PacketFault{})
 		osWrappedSrv.AddRecord(RecordA("wrapped.os.test", "192.0.2.33", 60))
 		osWrappedSrv.Start()
@@ -507,7 +505,7 @@ func TestServerResolverModesTLSAndStandaloneHookGuards(t *testing.T) {
 			vnet := wiretest.NewNet(99)
 			defer vnet.Close()
 
-			dual := NewUnstartedServer()
+			dual := NewUnstartedServer(t)
 			dual.PacketConn = wiretest.WrapPacketConn(vnet.MustListenPacket("udp", "10.0.0.53:53"), wiretest.PacketFault{
 				Delay: 2 * time.Millisecond,
 			})
@@ -522,7 +520,7 @@ func TestServerResolverModesTLSAndStandaloneHookGuards(t *testing.T) {
 				t.Fatalf("virtual TC=1 LookupTXT = (%v, %v)", txts, err)
 			}
 
-			splitDual := NewUnstartedServer()
+			splitDual := NewUnstartedServer(t)
 			splitDual.PacketConn = vnet.MustListenPacket("udp", "10.0.0.55:5353")
 			splitDual.Listener = vnet.MustListen("tcp", "10.0.0.55:5354")
 			splitDual.AddRecord(RecordA("split.virtual.test", "192.0.2.55", 60))
@@ -541,7 +539,7 @@ func TestServerResolverModesTLSAndStandaloneHookGuards(t *testing.T) {
 				t.Fatalf("split-port TC=1 TCP fallback LookupTXT = (%v, %v)", splitTXTs, err)
 			}
 
-			udpOnly := NewUnstartedServer()
+			udpOnly := NewUnstartedServer(t)
 			udpOnly.PacketConn = vnet.MustListenPacket("udp", "10.0.0.54:53")
 			udpOnly.SetUDPSizeLimit(32)
 			udpOnly.AddRecord(RecordTXT("trunc.virtual.test", 60, "no-tcp-listener-bound-on-this-virtual-ip"))
@@ -566,7 +564,7 @@ func TestServerResolverModesTLSAndStandaloneHookGuards(t *testing.T) {
 			srvUDP, cliUDP := wiretest.NewPacketPair(53060, 53061)
 			defer cliUDP.Close()
 
-			srv := NewUnstartedServer()
+			srv := NewUnstartedServer(nil)
 			srv.PacketConn = srvUDP
 			srv.AddRecord(RecordA("standalone.test", "192.0.2.123", 60))
 			srv.SetOnQuery(func(ex *Exchange) {
@@ -579,10 +577,10 @@ func TestServerResolverModesTLSAndStandaloneHookGuards(t *testing.T) {
 			})
 			srv.Start()
 
-			qWire, _ := MarshalMessage(Message{
+			qWire, _ := (Message{
 				Header:    Header{ID: 0x44, Opcode: OpcodeQuery},
 				Questions: []Question{{Name: "standalone.test.", Type: TypeA, Class: ClassIN}},
-			})
+			}).MarshalBinary()
 			for range 3 {
 				if _, err := cliUDP.WriteTo(qWire, srvUDP.LocalAddr()); err != nil {
 					t.Fatal(err)
@@ -605,6 +603,41 @@ func TestServerResolverModesTLSAndStandaloneHookGuards(t *testing.T) {
 		logged := logBuf.String()
 		if !strings.Contains(logged, "panic in OnQuery: standalone-dns-panic") || !strings.Contains(logged, "OnQuery exited via runtime.Goexit") {
 			t.Fatalf("missing standalone panic/Goexit logs: %q", logged)
+		}
+	})
+}
+
+func TestUnencodableResponseIsReported(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		rec := &recordingDNSTB{TB: t}
+		srvUDP, cliUDP := wiretest.NewPacketPair(53040, 53041)
+		defer cliUDP.Close()
+
+		srv := NewUnstartedServer(t)
+		srv.t = rec
+		srv.PacketConn = srvUDP
+		srv.SetOnQuery(func(ex *Exchange) {
+			ex.Response.Answers = []Record{{Name: strings.Repeat("a", 64) + ".test.", Type: TypeA, Class: ClassIN, Data: []byte{192, 0, 2, 1}}}
+		})
+		srv.Start()
+		defer srv.Close()
+
+		qWire, err := (Message{
+			Header:    Header{ID: 0x44, Opcode: OpcodeQuery},
+			Questions: []Question{{Name: "a.test.", Type: TypeA, Class: ClassIN}},
+		}).MarshalBinary()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := cliUDP.WriteTo(qWire, srvUDP.LocalAddr()); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+
+		rec.mu.Lock()
+		defer rec.mu.Unlock()
+		if len(rec.errors) != 1 || !strings.Contains(rec.errors[0], "encode response") {
+			t.Fatalf("reported errors = %q, want one encode response error", rec.errors)
 		}
 	})
 }

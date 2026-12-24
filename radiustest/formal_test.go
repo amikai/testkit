@@ -335,7 +335,7 @@ func TestFormalRadiusProtocolMatrix(t *testing.T) {
 							(requireMA && rc.code == CodeAccessRequest && mode == maNone)
 
 						if wantDiscard {
-							if res.discardReason == "" || res.send || hookCalled {
+							if res.discardErr == nil || res.send || hookCalled {
 								t.Fatalf("%s requireMA=%v mode=%d hk=%d: expected discard, got res=%+v hook=%v",
 									rc.name, requireMA, mode, hk, res, hookCalled)
 							}
@@ -343,8 +343,8 @@ func TestFormalRadiusProtocolMatrix(t *testing.T) {
 							continue
 						}
 
-						if res.discardReason != "" {
-							t.Fatalf("%s: unexpected discard %q", rc.name, res.discardReason)
+						if res.discardErr != nil {
+							t.Fatalf("%s: unexpected discard %v", rc.name, res.discardErr)
 						}
 						if hk != hookNone && !hookCalled {
 							t.Fatalf("%s hk=%d: expected hook invocation", rc.name, hk)

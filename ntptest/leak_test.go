@@ -18,8 +18,7 @@ func TestCloseInterruptsDelayedPacketNoLeak(t *testing.T) {
 	base := leaktest.Snapshot()
 
 	srvConn, cliConn := wiretest.NewPacketPair(123, 52000)
-	srv := NewUnstartedServer()
-	srv.t = t
+	srv := NewUnstartedServer(t)
 	srv.Conn = srvConn
 	srv.SetNetworkDelay(0, time.Hour)
 

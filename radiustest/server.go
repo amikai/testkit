@@ -213,28 +213,22 @@ type Server struct {
 	// [DefaultRadSecSecret]), and treated as read-only afterward.
 	Secret string
 
-	// RequireMessageAuthenticator discards Access-Request packets lacking a
-	// valid Message-Authenticator attribute when [Server.Start] is called (and
-	// may be toggled dynamically via [Server.SetRequireMessageAuthenticator]).
-	RequireMessageAuthenticator bool
-
 	t      testing.TB
 	useTCP bool
 
-	mu                    sync.Mutex
-	started               bool
-	closed                bool
-	serveErr              error
-	ctx                   context.Context
-	cancel                context.CancelFunc
-	closeDone             chan struct{}
-	notify                chan struct{}
-	wg                    sync.WaitGroup
-	streamLn              net.Listener
-	streamConns           map[net.Conn]struct{}
-	pki                   *tlstest.PKI
-	requireMessageAuthSet bool
-	core                  serverCore
+	mu          sync.Mutex
+	started     bool
+	closed      bool
+	serveErr    error
+	ctx         context.Context
+	cancel      context.CancelFunc
+	closeDone   chan struct{}
+	notify      chan struct{}
+	wg          sync.WaitGroup
+	streamLn    net.Listener
+	streamConns map[net.Conn]struct{}
+	pki         *tlstest.PKI
+	core        serverCore
 
 	reqCount atomic.Int64
 }
@@ -245,11 +239,9 @@ type Server struct {
 // Do not call inside a [testing/synctest] bubble.
 func NewServer(t testing.TB, secret string) *Server {
 	t.Helper()
-	s := NewUnstartedServer()
+	s := NewUnstartedServer(t)
 	s.Secret = secret
-	s.t = t
 	s.Start()
-	t.Cleanup(s.Close)
 	return s
 }
 
@@ -258,12 +250,10 @@ func NewServer(t testing.TB, secret string) *Server {
 // Do not call inside a [testing/synctest] bubble.
 func NewTCPServer(t testing.TB, secret string) *Server {
 	t.Helper()
-	s := NewUnstartedServer()
+	s := NewUnstartedServer(t)
 	s.Secret = secret
-	s.t = t
 	s.useTCP = true
 	s.Start()
-	t.Cleanup(s.Close)
 	return s
 }
 
@@ -273,12 +263,10 @@ func NewTCPServer(t testing.TB, secret string) *Server {
 // t.Cleanup. Do not call inside a [testing/synctest] bubble.
 func NewTLSServer(t testing.TB) *Server {
 	t.Helper()
-	s := NewUnstartedServer()
+	s := NewUnstartedServer(t)
 	s.Secret = DefaultRadSecSecret
-	s.t = t
 	s.TLS = &tls.Config{MinVersion: tls.VersionTLS12}
 	s.Start()
-	t.Cleanup(s.Close)
 	return s
 }
 
@@ -289,26 +277,32 @@ func NewTLSServer(t testing.TB) *Server {
 // bubble.
 func NewMTLSServer(t testing.TB) *Server {
 	t.Helper()
-	s := NewUnstartedServer()
+	s := NewUnstartedServer(t)
 	s.Secret = DefaultRadSecSecret
-	s.t = t
 	s.TLS = &tls.Config{
 		MinVersion: tls.VersionTLS12,
 		ClientAuth: tls.RequireAndVerifyClientCert,
 	}
 	s.Start()
-	t.Cleanup(s.Close)
 	return s
 }
 
 // NewUnstartedServer returns an unstarted [Server]. Configure [Server.Secret],
-// [Server.Conn], [Server.Listener], [Server.TLS],
-// [Server.RequireMessageAuthenticator], users, or runtime controls before
-// calling [Server.Start].
-func NewUnstartedServer() *Server {
-	return &Server{
+// [Server.Conn], [Server.Listener], [Server.TLS], users, or runtime controls
+// before calling [Server.Start].
+//
+// Errors are reported on t, and [Server.Close] is registered with t.Cleanup.
+// Pass nil outside a test: errors then go to the [log] package and the caller
+// must call Close.
+func NewUnstartedServer(t testing.TB) *Server {
+	s := &Server{
 		notify: make(chan struct{}),
 	}
+	s.t = t
+	if t != nil {
+		t.Cleanup(s.Close)
+	}
+	return s
 }
 
 // Start binds a loopback UDP socket or TCP listener when neither Conn nor
@@ -334,9 +328,6 @@ func (s *Server) Start() {
 	}
 	if s.notify == nil {
 		s.notify = make(chan struct{})
-	}
-	if !s.requireMessageAuthSet {
-		s.core.requireMessageAuth = s.RequireMessageAuthenticator
 	}
 
 	if s.Conn == nil && s.Listener == nil {
@@ -528,7 +519,6 @@ func (s *Server) SetDelay(d time.Duration) {
 func (s *Server) SetRequireMessageAuthenticator(require bool) {
 	s.mu.Lock()
 	s.core.requireMessageAuth = require
-	s.requireMessageAuthSet = true
 	s.mu.Unlock()
 }
 
@@ -650,7 +640,7 @@ func (s *Server) failServe(err error) {
 func (s *Server) recordRequest(rec RecordedRequest) {
 	s.mu.Lock()
 	if !s.closed {
-		s.core.recordRequest(true, rec)
+		s.core.recordRequest(rec)
 		s.broadcastLocked()
 	}
 	s.mu.Unlock()
@@ -677,9 +667,9 @@ func (s *Server) serve(ctx context.Context, conn net.PacketConn, secret string) 
 
 func (s *Server) dispatch(ctx context.Context, conn net.PacketConn, secret string, data []byte, addr net.Addr) {
 	seq := int(s.reqCount.Add(1))
-	parsed, discard := parseRadiusDatagram(data, secret)
-	if discard != "" {
-		s.logDiscard("seq=%d from=%v: %s", seq, addr, discard)
+	parsed, err := parseRadiusDatagram(data, secret)
+	if err != nil {
+		s.logDiscard("seq=%d from=%v: %v", seq, addr, err)
 		return
 	}
 
@@ -692,33 +682,28 @@ func (s *Server) dispatch(ctx context.Context, conn net.PacketConn, secret strin
 		return
 	}
 
-	raw := make([]byte, len(data))
-	copy(raw, data)
-
 	remoteAP, _ := addrToAddrPort(addr)
 	in := packetInput{
-		conn:     conn,
-		addr:     addr,
-		remoteAP: remoteAP,
-		seq:      seq,
-		parsed:   parsed,
-		raw:      raw,
-		secret:   secret,
-		snap:     snap,
+		radiusInput: radiusInput{
+			seq:      seq,
+			remoteAP: remoteAP,
+			network:  "udp",
+			parsed:   parsed,
+			raw:      bytes.Clone(data),
+			secret:   secret,
+			snap:     snap,
+		},
+		conn: conn,
+		addr: addr,
 	}
 	s.wg.Add(1)
 	go s.handlePacket(ctx, in)
 }
 
 type packetInput struct {
-	conn     net.PacketConn
-	addr     net.Addr
-	remoteAP netip.AddrPort
-	seq      int
-	parsed   radiusParsedDatagram
-	raw      []byte
-	secret   string
-	snap     radiusSnapshot
+	radiusInput
+	conn net.PacketConn
+	addr net.Addr
 }
 
 func (s *Server) handlePacket(ctx context.Context, in packetInput) {
@@ -731,9 +716,9 @@ func (s *Server) handlePacket(ctx context.Context, in packetInput) {
 		origReq = clonePacket(in.parsed.req)
 		origRaw = bytes.Clone(in.raw)
 	}
-	ex, discard := buildRadiusExchange(in.seq, in.remoteAP, "udp", in.parsed, in.raw, in.secret, in.snap)
-	if discard != "" {
-		s.logDiscard("seq=%d from=%v: %s", in.seq, in.addr, discard)
+	ex, err := buildRadiusExchange(in.radiusInput)
+	if err != nil {
+		s.logDiscard("seq=%d from=%v: %v", in.seq, in.addr, err)
 		return
 	}
 	orig := radiusOrigRequest{

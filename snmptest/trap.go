@@ -140,21 +140,28 @@ type TrapReceiver struct {
 // call inside a [testing/synctest] bubble.
 func NewTrapReceiver(t testing.TB) *TrapReceiver {
 	t.Helper()
-	r := NewUnstartedTrapReceiver()
-	r.t = t
+	r := NewUnstartedTrapReceiver(t)
 	r.Start()
-	t.Cleanup(r.Close)
 	return r
 }
 
 // NewUnstartedTrapReceiver returns an unstarted [TrapReceiver] with a default
 // RFC 3411 EngineID and EngineBoots set to 1. Configure [TrapReceiver.Conn],
 // users, or hooks before calling [TrapReceiver.Start].
-func NewUnstartedTrapReceiver() *TrapReceiver {
-	return &TrapReceiver{
+//
+// Errors are reported on t, and [TrapReceiver.Close] is registered with t.Cleanup.
+// Pass nil outside a test: errors then go to the [log] package and the caller
+// must call Close.
+func NewUnstartedTrapReceiver(t testing.TB) *TrapReceiver {
+	r := &TrapReceiver{
 		core:   newTrapCore(newUSMProcessor()),
 		notify: make(chan struct{}),
 	}
+	r.t = t
+	if t != nil {
+		t.Cleanup(r.Close)
+	}
+	return r
 }
 
 // Start binds a loopback UDP socket if Conn is nil and begins receiving traps

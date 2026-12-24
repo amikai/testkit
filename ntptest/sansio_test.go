@@ -116,7 +116,7 @@ func TestServerCoreSansIOStep(t *testing.T) {
 		}
 
 		res := core.step(t1, peer, reqWire)
-		if !res.send || res.encodeErr != nil || res.discardReason != "" {
+		if !res.send || res.encodeErr != nil || res.discardErr != nil {
 			t.Fatalf("unexpected step result: %+v", res)
 		}
 		if res.toServerDelay != 30*time.Millisecond || res.processingDelay != 25*time.Millisecond || res.toClientDelay != 10*time.Millisecond {
@@ -139,7 +139,7 @@ func TestServerCoreSansIOStep(t *testing.T) {
 	t.Run("kiss_drop_sendraw_and_discard", func(t *testing.T) {
 		core := &serverCore{}
 		bad := core.step(t1, peer, []byte{0x01, 0x02})
-		if bad.send || bad.discardReason == "" || bad.seq != 1 {
+		if bad.send || bad.discardErr == nil || bad.seq != 1 {
 			t.Fatalf("expected short packet discard, got %+v", bad)
 		}
 
@@ -184,8 +184,7 @@ func TestSynctestCloseCancelsDelayedUnmarshalableReply(t *testing.T) {
 		srvConn, cliConn := wiretest.NewPacketPair(12311, 12312)
 		defer cliConn.Close()
 
-		srv := NewUnstartedServer()
-		srv.t = t
+		srv := NewUnstartedServer(t)
 		srv.Conn = srvConn
 		hookRan := make(chan struct{})
 		srv.SetOnPacket(func(ex *Exchange) {

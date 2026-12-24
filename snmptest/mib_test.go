@@ -112,23 +112,25 @@ func TestMIBGetBulkTruncationAndUnequalRepeaters(t *testing.T) {
 	for i := 1; i <= 5; i++ {
 		bigStore.set(OID{1, 3, 6, 1, 4, 1, 9, uint32(i)}, OctetString(payload), false)
 	}
-	truncated := evalGetBulk(bigStore.snapshot(), 0, 5, minBulkMaxBytes, []VarBind{
+	truncated := evalGetBulk(bigStore.snapshot(), 0, 5, 256, []VarBind{
 		{OID: MustParseOID("1.3.6.1.4.1.9"), Value: Null()},
 	})
 	if len(truncated) != 2 {
 		t.Fatalf("maxBytes=256 len = %d, want 2 (~126B each fits 2 rows <= 256B)", len(truncated))
 	}
-	clamped := evalGetBulk(bigStore.snapshot(), 0, 5, minBulkMaxBytes-1, []VarBind{
-		{OID: MustParseOID("1.3.6.1.4.1.9"), Value: Null()},
-	})
-	if len(clamped) != 5 {
-		t.Fatalf("maxBytes=255 should clamp to 8192 and return all 5 rows, got %d", len(clamped))
+	for _, tooSmall := range []int{100, 0, -1} {
+		oneRow := evalGetBulk(bigStore.snapshot(), 0, 5, tooSmall, []VarBind{
+			{OID: MustParseOID("1.3.6.1.4.1.9"), Value: Null()},
+		})
+		if len(oneRow) != 1 {
+			t.Fatalf("maxBytes=%d len = %d, want 1", tooSmall, len(oneRow))
+		}
 	}
 
 	var hugeStore mibStore
 	hugeStore.set(OID{1, 3, 6, 1, 4, 1, 9, 1}, OctetString(string(bytes.Repeat([]byte("H"), 300))), false)
 	hugeStore.set(OID{1, 3, 6, 1, 4, 1, 9, 2}, OctetString("second"), false)
-	atLeastOne := evalGetBulk(hugeStore.snapshot(), 0, 5, minBulkMaxBytes, []VarBind{
+	atLeastOne := evalGetBulk(hugeStore.snapshot(), 0, 5, 256, []VarBind{
 		{OID: MustParseOID("1.3.6.1.4.1.9"), Value: Null()},
 	})
 	if len(atLeastOne) != 1 {
@@ -148,9 +150,6 @@ func TestMIBGetBulkTruncationAndUnequalRepeaters(t *testing.T) {
 	ebLen := encodedVarBindLen(VarBind{OID: OID{1, 3, 6, 1, 4, 1, 9, 1}, Value: OctetString(payload)})
 	endLen := encodedVarBindLen(VarBind{OID: OID{1, 3, 6, 1, 4, 1, 9, 5}, Value: EndOfMibView()})
 	exactTwoRowBudget := (endLen + ebLen) * 2
-	if exactTwoRowBudget < minBulkMaxBytes {
-		t.Fatalf("unexpectedly small exactTwoRowBudget = %d", exactTwoRowBudget)
-	}
 	exactFit := evalGetBulk(bigStore.snapshot(), 0, 5, exactTwoRowBudget, []VarBind{
 		{OID: OID{1, 3, 6, 1, 4, 1, 9, 5}, Value: Null()},
 		{OID: OID{1, 3, 6, 1, 4, 1, 9}, Value: Null()},

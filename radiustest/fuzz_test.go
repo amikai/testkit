@@ -99,11 +99,11 @@ func FuzzParsePacket(f *testing.F) {
 		}
 
 		for _, a := range pkt.Attributes {
-			vid, subs, ok := ParseVSA(a)
-			if a.Type != AttrVendorSpecific && ok {
+			vid, subs, err := ParseVSA(a)
+			if a.Type != AttrVendorSpecific && err == nil {
 				t.Fatalf("ParseVSA succeeded on non-VSA type %d", a.Type)
 			}
-			if ok && len(subs) > 0 {
+			if err == nil && len(subs) > 0 {
 				rebuilt := VSA(vid, subs...)
 				if !bytes.Equal(rebuilt.Value, a.Value) {
 					t.Fatalf("VSA round-trip mismatch:\n got: %x\nwant: %x", rebuilt.Value, a.Value)
@@ -224,8 +224,8 @@ func FuzzVSARoundTrip(f *testing.F) {
 			t.Fatalf("VSA Value len = %d exceeds %d", len(attr.Value), maxAttrValueLen)
 		}
 
-		gotVID, gotSubs, ok := ParseVSA(attr)
-		if !ok {
+		gotVID, gotSubs, err := ParseVSA(attr)
+		if err != nil {
 			t.Fatalf("ParseVSA failed on VSA(%d, %d subs)", vendorID, len(subs))
 		}
 		if gotVID != vendorID {

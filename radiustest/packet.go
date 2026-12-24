@@ -212,28 +212,32 @@ func VSA(vendorID uint32, subAttrs ...VendorAttribute) Attribute {
 }
 
 // ParseVSA decodes a Vendor-Specific (type 26) Attribute into its vendor ID
-// and RFC 2865 §5.26 sub-attributes.
-func ParseVSA(a Attribute) (vendorID uint32, subAttrs []VendorAttribute, ok bool) {
-	if a.Type != AttrVendorSpecific || len(a.Value) < 4 {
-		return 0, nil, false
+// and RFC 2865 §5.26 sub-attributes. The error wraps [ErrInvalidAttribute] if a
+// is not a well-formed Vendor-Specific Attribute.
+func ParseVSA(a Attribute) (vendorID uint32, subAttrs []VendorAttribute, err error) {
+	if a.Type != AttrVendorSpecific {
+		return 0, nil, fmt.Errorf("%w: type %d is not Vendor-Specific", ErrInvalidAttribute, a.Type)
+	}
+	if len(a.Value) < 4 {
+		return 0, nil, fmt.Errorf("%w: Vendor-Specific value has %d bytes, want at least 4", ErrInvalidAttribute, len(a.Value))
 	}
 	vendorID = binary.BigEndian.Uint32(a.Value[:4])
 	rest := a.Value[4:]
 	for off := 0; off < len(rest); {
 		if off+2 > len(rest) {
-			return 0, nil, false
+			return 0, nil, fmt.Errorf("%w: truncated vendor sub-attribute header", ErrInvalidAttribute)
 		}
 		subType := rest[off]
 		subLen := int(rest[off+1])
 		if subLen < 2 || off+subLen > len(rest) {
-			return 0, nil, false
+			return 0, nil, fmt.Errorf("%w: vendor sub-attribute %d has length %d", ErrInvalidAttribute, subType, subLen)
 		}
 		v := make([]byte, subLen-2)
 		copy(v, rest[off+2:off+subLen])
 		subAttrs = append(subAttrs, VendorAttribute{Type: subType, Value: v})
 		off += subLen
 	}
-	return vendorID, subAttrs, true
+	return vendorID, subAttrs, nil
 }
 
 // Packet represents a RADIUS packet header and its attributes.
@@ -289,8 +293,8 @@ func (p Packet) GetVSA(vendorID uint32, vendorType uint8) ([]byte, bool) {
 		if a.Type != AttrVendorSpecific {
 			continue
 		}
-		vid, subs, ok := ParseVSA(a)
-		if !ok || vid != vendorID {
+		vid, subs, err := ParseVSA(a)
+		if err != nil || vid != vendorID {
 			continue
 		}
 		for _, sa := range subs {

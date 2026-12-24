@@ -25,8 +25,7 @@ func TestAbruptDisconnectAndCloseInterruptsDelayedRequestsNoLeak(t *testing.T) {
 	// 1. Abrupt TLS handshake failures (immediate close, plaintext bytes, and
 	// missing client cert against mTLS server) leak zero goroutines.
 	tlsLn := wiretest.NewPipeListener()
-	tlsSrv := NewUnstartedServer()
-	tlsSrv.t = t
+	tlsSrv := NewUnstartedServer(t)
 	tlsSrv.Listener = tlsLn
 	tlsSrv.TLS = &tls.Config{
 		MinVersion: tls.VersionTLS12,
@@ -58,8 +57,7 @@ func TestAbruptDisconnectAndCloseInterruptsDelayedRequestsNoLeak(t *testing.T) {
 	// 2. Plain TCP server with partial MBAP headers, mid-PDU TCP RST, blocked
 	// WaitForRequest callers, and 30-minute delayed responses interrupted by Close().
 	tcpLn := wiretest.NewPipeListener()
-	srv := NewUnstartedServer()
-	srv.t = t
+	srv := NewUnstartedServer(t)
 	srv.Listener = tcpLn
 	srv.SetHoldingRegisters(0, 42)
 	srv.SetDelay(30 * time.Minute)
@@ -73,7 +71,7 @@ func TestAbruptDisconnectAndCloseInterruptsDelayedRequestsNoLeak(t *testing.T) {
 	})
 	srv.Start()
 
-	claimed := MBAPHeader{TransactionID: 1, ProtocolID: 0, Length: 40, UnitID: 1}.Encode()
+	claimed := MBAPHeader{TransactionID: 1, ProtocolID: 0, Length: 40, UnitID: 1}.Bytes()
 	for i, payload := range [][]byte{
 		nil,
 		{0x00, 0x01, 0x00},
@@ -102,11 +100,11 @@ func TestAbruptDisconnectAndCloseInterruptsDelayedRequestsNoLeak(t *testing.T) {
 		if err != nil {
 			t.Fatalf("delayed dial %d: %v", i, err)
 		}
-		reqWire, err := EncodeFrame(Frame{
+		reqWire, err := (Frame{
 			Header:   MBAPHeader{TransactionID: uint16(500 + i), UnitID: 1},
 			Function: FuncReadHoldingRegisters,
 			Data:     []byte{0x00, 0x00, 0x00, 0x01},
-		})
+		}).MarshalBinary()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -165,16 +163,16 @@ func TestModbusAllocationBombsBounded(t *testing.T) {
 			Length:        tc.length,
 			UnitID:        1,
 		}
-		wire := hdr.Encode()
-		if _, _, err := ReadFrame(bytes.NewReader(wire[:]), tc.maxPDU); err == nil {
+		wire := hdr.Bytes()
+		if _, _, err := ReadFrame(bytes.NewReader(wire), tc.maxPDU); err == nil {
 			t.Fatalf("%s: ReadFrame unexpectedly succeeded", tc.name)
 		}
 		if tc.maxPDU == MaxPDULength {
-			if _, _, err := ReadFrame(bytes.NewReader(wire[:]), tc.maxPDU); !errors.Is(err, ErrFrameTooLarge) {
+			if _, _, err := ReadFrame(bytes.NewReader(wire), tc.maxPDU); !errors.Is(err, ErrFrameTooLarge) {
 				t.Fatalf("%s: err = %v, want ErrFrameTooLarge", tc.name, err)
 			}
 		} else {
-			if _, _, err := ReadFrame(bytes.NewReader(wire[:]), tc.maxPDU); !errors.Is(err, ErrTruncatedFrame) {
+			if _, _, err := ReadFrame(bytes.NewReader(wire), tc.maxPDU); !errors.Is(err, ErrTruncatedFrame) {
 				t.Fatalf("%s: err = %v, want ErrTruncatedFrame", tc.name, err)
 			}
 		}
@@ -183,7 +181,7 @@ func TestModbusAllocationBombsBounded(t *testing.T) {
 		var before, after runtime.MemStats
 		runtime.ReadMemStats(&before)
 		for range runs {
-			_, _, _ = ReadFrame(bytes.NewReader(wire[:]), tc.maxPDU)
+			_, _, _ = ReadFrame(bytes.NewReader(wire), tc.maxPDU)
 		}
 		runtime.ReadMemStats(&after)
 

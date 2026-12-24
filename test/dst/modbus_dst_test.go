@@ -253,13 +253,13 @@ func runModbusDST(t *testing.T, seed uint64, steps int) modbusSimResult {
 		})
 
 		tcpLn := vnet.MustListen("tcp", "127.0.0.1:5020")
-		tcpSrv := modbustest.NewUnstartedServer()
+		tcpSrv := modbustest.NewUnstartedServer(t)
 		tcpSrv.Listener = tcpLn
 		tcpSrv.SetAllowedUnits(1, 2)
 
 		mtlsLn := vnet.MustListen("tcp", "127.0.0.1:8802")
 		mtlsSrvRng := rand.New(rand.NewPCG(seed, 0x8802))
-		mtlsSrv := modbustest.NewUnstartedServer()
+		mtlsSrv := modbustest.NewUnstartedServer(t)
 		mtlsSrv.Listener = mtlsLn
 		mtlsSrv.SetAllowedUnits(1, 2)
 		mtlsSrv.TLS = &tls.Config{
@@ -390,11 +390,11 @@ func runModbusDST(t *testing.T, seed uint64, steps int) modbusSimResult {
 		exchangeRaw := func(c *modbusDSTClient, conn net.Conn, unitID uint8, fn modbustest.FunctionCode, data []byte) (modbustest.Frame, bool) {
 			c.nextTxID++
 			txID := c.nextTxID
-			wire, err := modbustest.EncodeFrame(modbustest.Frame{
+			wire, err := (modbustest.Frame{
 				Header:   modbustest.MBAPHeader{TransactionID: txID, UnitID: unitID},
 				Function: fn,
 				Data:     data,
-			})
+			}).MarshalBinary()
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -789,7 +789,7 @@ func TestDSTModbusChaos(t *testing.T) {
 			})
 			defer ln.Close()
 
-			srv := modbustest.NewUnstartedServer()
+			srv := modbustest.NewUnstartedServer(t)
 			srv.Listener = ln
 			srv.SetOnRequest(func(ex *modbustest.Exchange) {
 				// Sleep inside OnRequest in inverse arrival modulus so concurrent
@@ -825,11 +825,11 @@ func TestDSTModbusChaos(t *testing.T) {
 							_ = c.SetDeadline(time.Now().Add(150 * time.Millisecond))
 							txBase := uint16(cid*1000 + iter*10 + attempt)
 
-							wWire, _ := modbustest.EncodeFrame(modbustest.Frame{
+							wWire, _ := (modbustest.Frame{
 								Header:   modbustest.MBAPHeader{TransactionID: txBase, UnitID: 1},
 								Function: modbustest.FuncWriteSingleRegister,
 								Data:     dstModbusU16Pair(regAddr, wantVal),
-							})
+							}).MarshalBinary()
 							if _, err := c.Write(wWire); err != nil {
 								_ = c.Close()
 								continue
@@ -839,11 +839,11 @@ func TestDSTModbusChaos(t *testing.T) {
 								continue
 							}
 
-							rWire, _ := modbustest.EncodeFrame(modbustest.Frame{
+							rWire, _ := (modbustest.Frame{
 								Header:   modbustest.MBAPHeader{TransactionID: txBase + 1, UnitID: 1},
 								Function: modbustest.FuncReadHoldingRegisters,
 								Data:     dstModbusU16Pair(regAddr, 1),
-							})
+							}).MarshalBinary()
 							if _, err := c.Write(rWire); err != nil {
 								_ = c.Close()
 								continue

@@ -11,7 +11,7 @@ import (
 )
 
 func Example() {
-	agent := snmptest.NewUnstartedAgent()
+	agent := snmptest.NewUnstartedAgent(nil)
 	agent.Start()
 	defer agent.Close()
 
@@ -26,7 +26,7 @@ func Example() {
 		panic(err)
 	}
 
-	reqWire, err := snmptest.MarshalPacket(snmptest.Packet{
+	reqWire, err := (snmptest.Packet{
 		Version:   snmptest.Version2c,
 		Community: "public",
 		PDUType:   snmptest.PDUGetRequest,
@@ -34,7 +34,7 @@ func Example() {
 		VarBinds: []snmptest.VarBind{
 			{OID: snmptest.MustParseOID("1.3.6.1.2.1.1.1.0"), Value: snmptest.Null()},
 		},
-	})
+	}).MarshalBinary()
 	if err != nil {
 		panic(err)
 	}
@@ -47,7 +47,7 @@ func Example() {
 	if err != nil {
 		panic(err)
 	}
-	resp, err := snmptest.UnmarshalPacket(buf[:n])
+	resp, err := snmptest.ParsePacket(buf[:n])
 	if err != nil {
 		panic(err)
 	}
@@ -57,7 +57,7 @@ func Example() {
 }
 
 func ExampleAgent_SetUser() {
-	agent := snmptest.NewUnstartedAgent()
+	agent := snmptest.NewUnstartedAgent(nil)
 	agent.Start()
 	defer agent.Close()
 
@@ -81,7 +81,7 @@ func ExampleAgent_SetUser() {
 	}
 
 	// Send an SNMPv3 noAuthNoPriv GetRequest for user "ops".
-	reqWire, err := snmptest.MarshalPacket(snmptest.Packet{
+	reqWire, err := (snmptest.Packet{
 		Version:   snmptest.Version3,
 		PDUType:   snmptest.PDUGetRequest,
 		RequestID: 7,
@@ -97,7 +97,7 @@ func ExampleAgent_SetUser() {
 		VarBinds: []snmptest.VarBind{
 			{OID: snmptest.MustParseOID("1.3.6.1.2.1.1.5.0"), Value: snmptest.Null()},
 		},
-	})
+	}).MarshalBinary()
 	if err != nil {
 		panic(err)
 	}
@@ -110,7 +110,7 @@ func ExampleAgent_SetUser() {
 	if err != nil {
 		panic(err)
 	}
-	resp, err := snmptest.UnmarshalPacket(buf[:n])
+	resp, err := snmptest.ParsePacket(buf[:n])
 	if err != nil {
 		panic(err)
 	}
@@ -120,7 +120,7 @@ func ExampleAgent_SetUser() {
 }
 
 func ExampleNewUnstartedTrapReceiver() {
-	recv := snmptest.NewUnstartedTrapReceiver()
+	recv := snmptest.NewUnstartedTrapReceiver(nil)
 	recv.Start()
 	defer recv.Close()
 
@@ -130,7 +130,7 @@ func ExampleNewUnstartedTrapReceiver() {
 	}
 	defer conn.Close()
 
-	wire, err := snmptest.MarshalPacket(snmptest.Packet{
+	wire, err := (snmptest.Packet{
 		Version:   snmptest.Version1,
 		Community: "public",
 		PDUType:   snmptest.PDUTrapV1,
@@ -144,7 +144,7 @@ func ExampleNewUnstartedTrapReceiver() {
 		VarBinds: []snmptest.VarBind{
 			{OID: snmptest.MustParseOID("1.3.6.1.4.1.8072.1.0"), Value: snmptest.OctetString("disk full")},
 		},
-	})
+	}).MarshalBinary()
 	if err != nil {
 		panic(err)
 	}

@@ -16,13 +16,13 @@ import (
 
 func exchangeModbusFrame(t *testing.T, conn net.Conn, txID uint16, unitID uint8, fn FunctionCode, data []byte) Frame {
 	t.Helper()
-	wire, err := EncodeFrame(Frame{
+	wire, err := (Frame{
 		Header:   MBAPHeader{TransactionID: txID, UnitID: unitID},
 		Function: fn,
 		Data:     data,
-	})
+	}).MarshalBinary()
 	if err != nil {
-		t.Fatalf("EncodeFrame: %v", err)
+		t.Fatalf("MarshalBinary: %v", err)
 	}
 	if _, err := conn.Write(wire); err != nil {
 		t.Fatalf("conn.Write: %v", err)
@@ -192,7 +192,7 @@ func TestModbusIssueClientCertCustomServerCertAndPanicGuards(t *testing.T) {
 		t.Fatal(err)
 	}
 	ln := wiretest.NewPipeListener()
-	customMTLS := NewUnstartedServer()
+	customMTLS := NewUnstartedServer(t)
 	customMTLS.Listener = ln
 	customMTLS.SetHoldingRegisters(0, 777)
 	customMTLS.TLS = &tls.Config{
@@ -201,7 +201,6 @@ func TestModbusIssueClientCertCustomServerCertAndPanicGuards(t *testing.T) {
 		ClientAuth:   tls.RequireAndVerifyClientCert,
 	}
 	customMTLS.Start()
-	t.Cleanup(customMTLS.Close)
 
 	if customMTLS.Certificate() != nil || customMTLS.CertPool() != nil || customMTLS.ClientTLSConfig() != nil {
 		t.Fatal("custom server cert must return nil Certificate, CertPool, and ClientTLSConfig")
@@ -239,7 +238,7 @@ func TestModbusIssueClientCertCustomServerCertAndPanicGuards(t *testing.T) {
 		fn()
 	}
 
-	unstarted := NewUnstartedServer()
+	unstarted := NewUnstartedServer(t)
 	assertPanics("unstarted", func() { _ = unstarted.IssueClientCert("x") })
 	assertPanics("unstarted_role", func() { _ = unstarted.IssueClientCertWithRole("x", "Viewer") })
 
@@ -249,17 +248,16 @@ func TestModbusIssueClientCertCustomServerCertAndPanicGuards(t *testing.T) {
 	oneWay := NewTLSServer(t)
 	assertPanics("one_way_tls", func() { _ = oneWay.IssueClientCert("x") })
 
-	anyAuth := NewUnstartedServer()
+	anyAuth := NewUnstartedServer(t)
 	anyAuth.Listener = wiretest.NewPipeListener()
 	anyAuth.TLS = &tls.Config{
 		MinVersion: tls.VersionTLS12,
 		ClientAuth: tls.RequireAnyClientCert,
 	}
 	anyAuth.Start()
-	t.Cleanup(anyAuth.Close)
 	assertPanics("require_any_client_cert", func() { _ = anyAuth.IssueClientCert("x") })
 
-	customCA := NewUnstartedServer()
+	customCA := NewUnstartedServer(t)
 	customCA.Listener = wiretest.NewPipeListener()
 	customCA.TLS = &tls.Config{
 		MinVersion: tls.VersionTLS12,
@@ -267,7 +265,6 @@ func TestModbusIssueClientCertCustomServerCertAndPanicGuards(t *testing.T) {
 		ClientCAs:  rootPool,
 	}
 	customCA.Start()
-	t.Cleanup(customCA.Close)
 	assertPanics("custom_client_cas", func() { _ = customCA.IssueClientCert("x") })
 }
 
@@ -279,7 +276,7 @@ func TestClientRoleRequiresVerifiedChains(t *testing.T) {
 
 	for _, mode := range []tls.ClientAuthType{tls.RequestClientCert, tls.RequireAnyClientCert} {
 		pipeLn := wiretest.NewPipeListener()
-		srv := NewUnstartedServer()
+		srv := NewUnstartedServer(t)
 		srv.Listener = pipeLn
 		srv.TLS = &tls.Config{
 			MinVersion: tls.VersionTLS12,
@@ -296,7 +293,6 @@ func TestClientRoleRequiresVerifiedChains(t *testing.T) {
 			}
 		})
 		srv.Start()
-		t.Cleanup(srv.Close)
 
 		cliCfg := srv.ClientTLSConfig()
 		cliCfg.Certificates = []tls.Certificate{rogueCert}

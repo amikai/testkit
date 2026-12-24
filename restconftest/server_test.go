@@ -28,8 +28,8 @@ func TestServerHTTPAndHTTPSLifecycle(t *testing.T) {
 	t.Run("https_crud_auth_and_wait", func(t *testing.T) {
 		srv := NewTLSServer(t)
 		srv.SetToken("secret-token")
-		srv.SetOperation("example:ping", func(body []byte) ([]byte, int, *Error) {
-			return []byte(`{"example:pong":true}`), 200, nil
+		srv.SetOperation("example:ping", func(body []byte) ([]byte, error) {
+			return []byte(`{"example:pong":true}`), nil
 		})
 
 		client := srv.Client()
@@ -88,8 +88,7 @@ func TestServerHTTPAndHTTPSLifecycle(t *testing.T) {
 func TestSynctestVirtualDelayAndCloseCancellation(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ln := wiretest.NewPipeListener()
-		srv := NewUnstartedServer()
-		srv.t = t
+		srv := NewUnstartedServer(t)
 		srv.Listener = ln
 		srv.SetResource("example:clock", []byte(`{"ok":true}`))
 		srv.SetDelay(5 * time.Second)
@@ -137,12 +136,12 @@ func TestSynctestVirtualDelayAndCloseCancellation(t *testing.T) {
 }
 
 func TestConstructorsTLSCloningAndIdleTransportCleanup(t *testing.T) {
-	unstartedNilLn := NewUnstartedServer()
+	unstartedNilLn := NewUnstartedServer(t)
 	unstartedNilLn.Close()
 	unstartedNilLn.Close()
 
 	pipeLn := wiretest.NewPipeListener()
-	unstartedPipe := NewUnstartedServer()
+	unstartedPipe := NewUnstartedServer(t)
 	unstartedPipe.Listener = pipeLn
 	unstartedPipe.Close()
 	unstartedPipe.Close()
@@ -245,8 +244,7 @@ func TestRootPathAndUnspecifiedAddrNormalization(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ln := wiretest.NewPipeListener()
-			srv := NewUnstartedServer()
-			srv.t = t
+			srv := NewUnstartedServer(t)
 			srv.Listener = ln
 			srv.RootPath = tc.inRoot
 			srv.Start()
@@ -322,7 +320,7 @@ func TestRootPathAndUnspecifiedAddrNormalization(t *testing.T) {
 			wantURL:  "https://[::1]:8443",
 		},
 	} {
-		srv := NewUnstartedServer()
+		srv := NewUnstartedServer(t)
 		srv.Listener = &customAddrPipeListener{PipeListener: wiretest.NewPipeListener(), addr: tc.addr}
 		if tc.useTLS {
 			srv.TLS = &tls.Config{}
@@ -385,14 +383,14 @@ func TestCallbackPanicAndGoexitInterception(t *testing.T) {
 	srv := NewServer(ft)
 	client := srv.Client()
 
-	srv.SetOperation("example:act", func(body []byte) ([]byte, int, *Error) {
+	srv.SetOperation("example:act", func(body []byte) ([]byte, error) {
 		switch string(body) {
 		case "panic":
 			panic("op-exploded")
 		case "goexit":
 			runtime.Goexit()
 		}
-		return []byte(`{"example:ok":true}`), 200, nil
+		return []byte(`{"example:ok":true}`), nil
 	})
 
 	for _, mode := range []string{"panic", "goexit"} {
@@ -472,7 +470,7 @@ func TestCallbackPanicAndGoexitInterception(t *testing.T) {
 		log.SetOutput(origLogOut)
 	})
 
-	standalone := NewUnstartedServer()
+	standalone := NewUnstartedServer(nil)
 	standalone.Start()
 	defer standalone.Close()
 	standalone.SetOnRequest(func(ex *Exchange) {
@@ -480,7 +478,7 @@ func TestCallbackPanicAndGoexitInterception(t *testing.T) {
 			panic("standalone-hook-panic")
 		}
 	})
-	standalone.SetOperation("example:boom", func([]byte) ([]byte, int, *Error) {
+	standalone.SetOperation("example:boom", func([]byte) ([]byte, error) {
 		panic("standalone-op-panic")
 	})
 
@@ -759,7 +757,7 @@ func TestServerLifecyclePanicGuards(t *testing.T) {
 	}
 
 	assertPanics("double_start", func() {
-		s := NewUnstartedServer()
+		s := NewUnstartedServer(t)
 		s.Listener = wiretest.NewPipeListener()
 		s.Start()
 		defer s.Close()
@@ -767,23 +765,23 @@ func TestServerLifecyclePanicGuards(t *testing.T) {
 	})
 
 	assertPanics("start_after_close", func() {
-		s := NewUnstartedServer()
+		s := NewUnstartedServer(t)
 		s.Close()
 		s.Start()
 	})
 
 	assertPanics("set_operation_nil", func() {
-		s := NewUnstartedServer()
+		s := NewUnstartedServer(t)
 		s.SetOperation("example:op", nil)
 	})
 
 	assertPanics("set_datastore_invalid", func() {
-		s := NewUnstartedServer()
+		s := NewUnstartedServer(t)
 		s.SetDatastoreResource(Datastore("invalid"), "example:x", []byte(`{}`))
 	})
 
 	assertPanics("wait_for_request_nil", func() {
-		s := NewUnstartedServer()
+		s := NewUnstartedServer(t)
 		_, _ = s.WaitForRequest(context.Background(), nil)
 	})
 }
@@ -791,7 +789,7 @@ func TestServerLifecyclePanicGuards(t *testing.T) {
 func TestClientVirtualDialingAndStandaloneGoexit(t *testing.T) {
 	t.Run("synctest_pipe_and_wiretest_net_with_dnstest", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			pipeSrv := NewUnstartedServer()
+			pipeSrv := NewUnstartedServer(t)
 			pipeSrv.Listener = wiretest.NewPipeListener()
 			pipeSrv.TLS = &tls.Config{}
 			pipeSrv.SetResource("example:pipe", []byte(`{"ok":true}`))
@@ -811,7 +809,7 @@ func TestClientVirtualDialingAndStandaloneGoexit(t *testing.T) {
 			vnet := wiretest.NewNet(42)
 			defer vnet.Close()
 
-			dns := dnstest.NewUnstartedServer()
+			dns := dnstest.NewUnstartedServer(t)
 			dns.PacketConn = vnet.MustListenPacket("udp", "10.0.0.53:53")
 			dns.Listener = vnet.MustListen("tcp", "10.0.0.53:53")
 			dns.AddRecord(dnstest.RecordA("router.internal.test", "10.0.0.10", 60))
@@ -819,7 +817,7 @@ func TestClientVirtualDialingAndStandaloneGoexit(t *testing.T) {
 			defer dns.Close()
 			vnet.SetResolver(dns.Resolver())
 
-			rc := NewUnstartedServer()
+			rc := NewUnstartedServer(t)
 			rc.Listener = vnet.MustListen("tcp", "10.0.0.10:8443")
 			rc.TLS = &tls.Config{}
 			rc.SetResource("ietf-system:system", []byte(`{"hostname":"edge-01"}`))
@@ -843,7 +841,7 @@ func TestClientVirtualDialingAndStandaloneGoexit(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		wrappedSrv := NewUnstartedServer()
+		wrappedSrv := NewUnstartedServer(t)
 		wrappedSrv.Listener = wiretest.WrapListener(realLn, wiretest.StreamFault{})
 		wrappedSrv.Start()
 		defer wrappedSrv.Close()
@@ -864,16 +862,16 @@ func TestClientVirtualDialingAndStandaloneGoexit(t *testing.T) {
 		defer log.SetOutput(origLogOut)
 
 		synctest.Test(t, func(t *testing.T) {
-			srv := NewUnstartedServer()
+			srv := NewUnstartedServer(nil)
 			srv.Listener = wiretest.NewPipeListener()
 			srv.SetOnRequest(func(ex *Exchange) {
 				if firstHeader(ex.Headers, "X-Goexit") == "1" {
 					runtime.Goexit()
 				}
 			})
-			srv.SetOperation("example:exit", func([]byte) ([]byte, int, *Error) {
+			srv.SetOperation("example:exit", func([]byte) ([]byte, error) {
 				runtime.Goexit()
-				return nil, 200, nil
+				return nil, nil
 			})
 			srv.Start()
 			defer srv.Close()
@@ -907,8 +905,7 @@ func TestClientVirtualDialingAndStandaloneGoexit(t *testing.T) {
 func TestSynctestSSEReplayAndStopTimeAutoClose(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ln := wiretest.NewPipeListener()
-		srv := NewUnstartedServer()
-		srv.t = t
+		srv := NewUnstartedServer(t)
 		srv.Listener = ln
 		srv.Start()
 		defer srv.Close()

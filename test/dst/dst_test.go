@@ -122,7 +122,7 @@ func runSNMPDST(t *testing.T, seed uint64, steps int) snmpSimResult {
 		oidReadOnly := "1.3.6.1.2.1.1.2.0"
 
 		agentConn := vnet.MustListenPacket("udp", "127.0.0.1:16100")
-		agent := snmptest.NewUnstartedAgent()
+		agent := snmptest.NewUnstartedAgent(t)
 		agent.Conn = agentConn
 		agent.Set(oidSysDescr, snmptest.OctetString("dst-router"))
 		agent.SetReadOnly(oidReadOnly, snmptest.ObjectID("1.3.6.1.4.1.8072.3.2.10"))
@@ -130,7 +130,7 @@ func runSNMPDST(t *testing.T, seed uint64, steps int) snmpSimResult {
 		agent.SetUser(privUser)
 
 		trapConn := vnet.MustListenPacket("udp", "127.0.0.1:16200")
-		trapRecv := snmptest.NewUnstartedTrapReceiver()
+		trapRecv := snmptest.NewUnstartedTrapReceiver(t)
 		trapRecv.Conn = trapConn
 		trapRecv.SetUser(authUser)
 		trapRecv.SetUser(privUser)
@@ -195,7 +195,7 @@ func runSNMPDST(t *testing.T, seed uint64, steps int) snmpSimResult {
 				if pduType == snmptest.PDUGetBulkRequest {
 					pkt.MaxRepetitions = 3
 				}
-				wire, err := snmptest.MarshalPacket(pkt)
+				wire, err := pkt.MarshalBinary()
 				if err != nil {
 					t.Fatalf("MarshalPacket v2c: %v", err)
 				}
@@ -314,7 +314,7 @@ func runSNMPDST(t *testing.T, seed uint64, steps int) snmpSimResult {
 				var resp snmptest.Packet
 				var err error
 				if !c.v3 {
-					resp, err = snmptest.UnmarshalPacket(buf[:n])
+					resp, err = snmptest.ParsePacket(buf[:n])
 				} else {
 					var u *snmptest.V3User
 					if len(c.engineID) > 0 {
@@ -421,7 +421,7 @@ func runSNMPDST(t *testing.T, seed uint64, steps int) snmpSimResult {
 						{OID: oidTrap, Value: snmptest.ObjectID("1.3.6.1.6.3.1.1.5.4")},
 					},
 				}
-				if rawTrap, err := snmptest.MarshalPacket(trapPkt); err == nil {
+				if rawTrap, err := trapPkt.MarshalBinary(); err == nil {
 					_, _ = clients[0].ep.WriteTo(rawTrap, trapAddr)
 				}
 			}
@@ -524,7 +524,7 @@ func runSNMPDST(t *testing.T, seed uint64, steps int) snmpSimResult {
 				{OID: oidTrap, Value: snmptest.ObjectID("1.3.6.1.6.3.1.1.5.1")},
 			},
 		}
-		informWire, err := snmptest.MarshalPacket(informPkt)
+		informWire, err := informPkt.MarshalBinary()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -540,7 +540,7 @@ func runSNMPDST(t *testing.T, seed uint64, steps int) snmpSimResult {
 			if !ok {
 				break
 			}
-			if ack, uerr := snmptest.UnmarshalPacket(buf[:n]); uerr == nil && ack.PDUType == snmptest.PDUGetResponse && ack.RequestID == 777777 {
+			if ack, uerr := snmptest.ParsePacket(buf[:n]); uerr == nil && ack.PDUType == snmptest.PDUGetResponse && ack.RequestID == 777777 {
 				gotInformACK = true
 			}
 		}
@@ -608,7 +608,7 @@ func TestDSTSNMPChaos(t *testing.T) {
 				CorruptRate:  0.10,
 			})
 
-			agent := snmptest.NewUnstartedAgent()
+			agent := snmptest.NewUnstartedAgent(t)
 			agent.Conn = vnet.MustListenPacket("udp", "127.0.0.1:16100")
 			agent.Set("1.3.6.1.2.1.1.1.0", snmptest.OctetString("concurrent-snmp"))
 			agent.Start()
@@ -630,13 +630,13 @@ func TestDSTSNMPChaos(t *testing.T) {
 					buf := make([]byte, 2048)
 					for iter := 1; iter <= 5; iter++ {
 						reqID := int32(cid*100 + iter)
-						wire, _ := snmptest.MarshalPacket(snmptest.Packet{
+						wire, _ := (snmptest.Packet{
 							Version:   snmptest.Version2c,
 							Community: "private",
 							PDUType:   snmptest.PDUSetRequest,
 							RequestID: reqID,
 							VarBinds:  []snmptest.VarBind{{OID: parsedOID, Value: snmptest.Integer(int32(iter))}},
-						})
+						}).MarshalBinary()
 						for attempt := range 8 {
 							_, _ = ep.Write(wire)
 							_ = ep.SetReadDeadline(time.Now().Add(40 * time.Millisecond))
@@ -647,7 +647,7 @@ func TestDSTSNMPChaos(t *testing.T) {
 								}
 								continue
 							}
-							if resp, uerr := snmptest.UnmarshalPacket(buf[:n]); uerr == nil && resp.RequestID == reqID {
+							if resp, uerr := snmptest.ParsePacket(buf[:n]); uerr == nil && resp.RequestID == reqID {
 								break
 							}
 						}
@@ -729,7 +729,7 @@ func runRADIUSDST(t *testing.T, seed uint64, steps int) radiusSimResult {
 		})
 
 		srvConn := vnet.MustListenPacket("udp", "127.0.0.1:18120")
-		srv := radiustest.NewUnstartedServer()
+		srv := radiustest.NewUnstartedServer(t)
 		srv.Secret = secret
 		srv.Conn = srvConn
 		srv.SetUser("pap-alice", "pap-s3cret", radiustest.StringAttr(radiustest.AttrFilterID, "pap-ok"))
@@ -1078,7 +1078,7 @@ func runNTPAndSyslogUDPDST(t *testing.T, seed uint64, steps int) ntpSyslogSimRes
 		})
 
 		ntpConn := vnet.MustListenPacket("udp", "127.0.0.1:12300")
-		ntpSrv := ntptest.NewUnstartedServer()
+		ntpSrv := ntptest.NewUnstartedServer(t)
 		ntpSrv.Conn = ntpConn
 		activeOffset := 3 * time.Second
 		ntpSrv.SetOffset(activeOffset)
@@ -1091,7 +1091,7 @@ func runNTPAndSyslogUDPDST(t *testing.T, seed uint64, steps int) ntpSyslogSimRes
 		ntpAddr := ntpConn.LocalAddr()
 
 		sysConn := vnet.MustListenPacket("udp", "127.0.0.1:51400")
-		sysSrv := syslogtest.NewUnstartedServer()
+		sysSrv := syslogtest.NewUnstartedServer(t)
 		sysSrv.PacketConn = sysConn
 		sysSrv.Start()
 		sysAddr := sysConn.LocalAddr()
@@ -1549,14 +1549,14 @@ func runStreamProtocolsDST(t *testing.T, seed uint64, rounds int) streamSimResul
 		}
 		lnSMTPPlain := vnet.MustListen("tcp", "127.0.0.1:2525")
 		lnSMTPPlain.SetConfig(smtpChaosCfg)
-		smtpPlain := smtptest.NewUnstartedServer()
+		smtpPlain := smtptest.NewUnstartedServer(t)
 		smtpPlain.Listener = lnSMTPPlain
 		smtpPlain.Start()
 		defer smtpPlain.Close()
 
 		lnSMTPTLS := vnet.MustListen("tcp", "127.0.0.1:2587")
 		lnSMTPTLS.SetConfig(smtpChaosCfg)
-		smtpTLS := smtptest.NewUnstartedServer()
+		smtpTLS := smtptest.NewUnstartedServer(t)
 		smtpTLS.Listener = lnSMTPTLS
 		smtpTLS.TLS = &tls.Config{
 			Certificates:           []tls.Certificate{cert},
@@ -1570,7 +1570,7 @@ func runStreamProtocolsDST(t *testing.T, seed uint64, rounds int) streamSimResul
 		defer smtpTLS.Close()
 
 		lnSysTCP := vnet.MustListen("tcp", "127.0.0.1:6514")
-		sysTCP := syslogtest.NewUnstartedServer()
+		sysTCP := syslogtest.NewUnstartedServer(t)
 		sysTCP.Listener = lnSysTCP
 		sysTCP.Start()
 		defer sysTCP.Close()
@@ -1588,7 +1588,7 @@ func runStreamProtocolsDST(t *testing.T, seed uint64, rounds int) streamSimResul
 			ResetRate:         0.50,
 			Direction:         wiretest.DirInbound,
 		})
-		ncSrv := netconftest.NewUnstartedServer()
+		ncSrv := netconftest.NewUnstartedServer(t)
 		ncSrv.Listener = lnNC
 		ncSrv.SetConfig(netconftest.Running, `<cfg xmlns="urn:dst"><ver>0</ver></cfg>`)
 		ncSrv.Start()
@@ -1908,7 +1908,7 @@ func TestDSTSMTPOutboundDisconnectAtLeastOnce(t *testing.T) {
 		ln := wiretest.NewPipeListener()
 		defer ln.Close()
 
-		srv := smtptest.NewUnstartedServer()
+		srv := smtptest.NewUnstartedServer(t)
 		srv.Listener = ln
 		srv.Start()
 		defer srv.Close()
@@ -1956,7 +1956,7 @@ func TestDSTSMTPOutboundDisconnectAtLeastOnce(t *testing.T) {
 			ln := wiretest.NewStreamListener(seed, cfg)
 			defer ln.Close()
 
-			srv := smtptest.NewUnstartedServer()
+			srv := smtptest.NewUnstartedServer(t)
 			srv.Listener = ln
 			srv.Start()
 			defer srv.Close()

@@ -263,10 +263,9 @@ func TestBeevikNTPInterop(t *testing.T) {
 		if err != nil {
 			t.Skipf("IPv6 loopback unavailable: %v", err)
 		}
-		srv := ntptest.NewUnstartedServer()
+		srv := ntptest.NewUnstartedServer(t)
 		srv.Conn = conn
 		srv.Start()
-		t.Cleanup(srv.Close)
 		srv.SetOffset(5 * time.Second)
 
 		host, _, err := net.SplitHostPort(srv.Addr)

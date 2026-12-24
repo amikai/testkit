@@ -79,7 +79,7 @@ func TestTACACSMTLSAndTLSConnectionStateRecording(t *testing.T) {
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
 
-	body, _ := (tacacstest.AuthorRequest{User: "alice", Args: []string{"service=shell"}}).Encode()
+	body, _ := (tacacstest.AuthorRequest{User: "alice", Args: []string{"service=shell"}}).MarshalBinary()
 	_, rb := exchangeFrame(t, conn, "", tacacstest.Header{
 		Version:   tacacstest.VersionByte(tacacstest.MajorVersion, tacacstest.MinorVersionDefault),
 		Type:      tacacstest.TypeAuthorization,
@@ -87,7 +87,7 @@ func TestTACACSMTLSAndTLSConnectionStateRecording(t *testing.T) {
 		Flags:     tacacstest.FlagSingleConnect | tacacstest.FlagUnencrypted,
 		SessionID: 801,
 	}, body)
-	if resp, err := tacacstest.DecodeAuthorResponse(rb); err != nil || resp.Status != tacacstest.AuthorStatusPassAdd {
+	if resp, err := tacacstest.ParseAuthorResponse(rb); err != nil || resp.Status != tacacstest.AuthorStatusPassAdd {
 		t.Fatalf("AuthorResponse = (%+v, %v)", resp, err)
 	}
 
@@ -110,10 +110,9 @@ func TestTACACSMTLSAndTLSConnectionStateRecording(t *testing.T) {
 		t.Fatal("mutating Requests()[0].TLS mutated stored RecordedRequest")
 	}
 
-	plainSrv := tacacstest.NewUnstartedServer()
+	plainSrv := tacacstest.NewUnstartedServer(t)
 	plainSrv.AllowUnencrypted = true
 	plainSrv.Start()
-	t.Cleanup(plainSrv.Close)
 	plainConn, err := net.DialTimeout("tcp", plainSrv.Addr, time.Second)
 	if err != nil {
 		t.Fatal(err)
@@ -140,7 +139,7 @@ func TestTACACSIssueClientCertCustomServerCertAndPanicGuards(t *testing.T) {
 		t.Fatal(err)
 	}
 	ln := wiretest.NewPipeListener()
-	customMTLS := tacacstest.NewUnstartedServer()
+	customMTLS := tacacstest.NewUnstartedServer(t)
 	customMTLS.Listener = ln
 	customMTLS.AllowUnencrypted = true
 	customMTLS.SetUser("alice", "pw", "priv-lvl=15")
@@ -150,7 +149,6 @@ func TestTACACSIssueClientCertCustomServerCertAndPanicGuards(t *testing.T) {
 		ClientAuth:   tls.RequireAndVerifyClientCert,
 	}
 	customMTLS.Start()
-	t.Cleanup(customMTLS.Close)
 
 	if customMTLS.Certificate() != nil || customMTLS.CertPool() != nil || customMTLS.ClientTLSConfig() != nil {
 		t.Fatal("custom server cert must return nil Certificate, CertPool, and ClientTLSConfig")
@@ -170,7 +168,7 @@ func TestTACACSIssueClientCertCustomServerCertAndPanicGuards(t *testing.T) {
 	})
 	defer tc.Close()
 
-	body, _ := (tacacstest.AuthorRequest{User: "alice", Args: []string{"service=shell"}}).Encode()
+	body, _ := (tacacstest.AuthorRequest{User: "alice", Args: []string{"service=shell"}}).MarshalBinary()
 	_, rb := exchangeFrame(t, tc, "", tacacstest.Header{
 		Version:   tacacstest.VersionByte(tacacstest.MajorVersion, tacacstest.MinorVersionDefault),
 		Type:      tacacstest.TypeAuthorization,
@@ -178,7 +176,7 @@ func TestTACACSIssueClientCertCustomServerCertAndPanicGuards(t *testing.T) {
 		Flags:     tacacstest.FlagUnencrypted,
 		SessionID: 901,
 	}, body)
-	if resp, err := tacacstest.DecodeAuthorResponse(rb); err != nil || resp.Status != tacacstest.AuthorStatusPassAdd {
+	if resp, err := tacacstest.ParseAuthorResponse(rb); err != nil || resp.Status != tacacstest.AuthorStatusPassAdd {
 		t.Fatalf("custom-cert TACACS+ AuthorResponse = (%+v, %v)", resp, err)
 	}
 	if recs := customMTLS.Requests(); len(recs) != 1 || recs[0].TLS == nil || recs[0].TLS.PeerCertificates[0].Subject.CommonName != "custom-tacacs-nas" {
@@ -195,19 +193,18 @@ func TestTACACSIssueClientCertCustomServerCertAndPanicGuards(t *testing.T) {
 		fn()
 	}
 
-	unstarted := tacacstest.NewUnstartedServer()
+	unstarted := tacacstest.NewUnstartedServer(t)
 	assertPanics("unstarted", func() { _ = unstarted.IssueClientCert("x") })
 
-	plain := tacacstest.NewUnstartedServer()
+	plain := tacacstest.NewUnstartedServer(t)
 	plain.AllowUnencrypted = true
 	plain.Start()
-	t.Cleanup(plain.Close)
 	assertPanics("plaintext", func() { _ = plain.IssueClientCert("x") })
 
 	oneWay := tacacstest.NewTLSServer(t)
 	assertPanics("one_way_tls", func() { _ = oneWay.IssueClientCert("x") })
 
-	anyAuth := tacacstest.NewUnstartedServer()
+	anyAuth := tacacstest.NewUnstartedServer(t)
 	anyAuth.Listener = wiretest.NewPipeListener()
 	anyAuth.AllowUnencrypted = true
 	anyAuth.TLS = &tls.Config{
@@ -215,10 +212,9 @@ func TestTACACSIssueClientCertCustomServerCertAndPanicGuards(t *testing.T) {
 		ClientAuth: tls.RequireAnyClientCert,
 	}
 	anyAuth.Start()
-	t.Cleanup(anyAuth.Close)
 	assertPanics("require_any_client_cert", func() { _ = anyAuth.IssueClientCert("x") })
 
-	customCA := tacacstest.NewUnstartedServer()
+	customCA := tacacstest.NewUnstartedServer(t)
 	customCA.Listener = wiretest.NewPipeListener()
 	customCA.AllowUnencrypted = true
 	customCA.TLS = &tls.Config{
@@ -227,6 +223,5 @@ func TestTACACSIssueClientCertCustomServerCertAndPanicGuards(t *testing.T) {
 		ClientCAs:  rootPool,
 	}
 	customCA.Start()
-	t.Cleanup(customCA.Close)
 	assertPanics("custom_client_cas", func() { _ = customCA.IssueClientCert("x") })
 }

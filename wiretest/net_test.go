@@ -1013,7 +1013,7 @@ func TestNetStdlibHTTPKeepAliveIsolateFailoverAndHeal(t *testing.T) {
 		}
 		synctest.Wait()
 
-		vnet.Isolate(primaryLn.Addr(), true)
+		vnet.Isolate(primaryLn.Addr())
 		startFailover := time.Now()
 		got2, err := fetchWithFailover()
 		if err != nil || got2 != "backup" {
@@ -1148,7 +1148,7 @@ func TestNetPartitionedTCPPeerCloseAndResetNoBusySpin(t *testing.T) {
 			defer cli.Close()
 			srv := <-srvCh
 
-			vnet.Isolate(ln.Addr(), true)
+			vnet.Isolate(ln.Addr())
 
 			readErrCh := make(chan error, 1)
 			go func() {
@@ -1218,7 +1218,7 @@ func TestNetPartitionedTCPPeerCloseAndResetNoBusySpin(t *testing.T) {
 				t.Fatalf("srv.Write: %v", err)
 			}
 
-			vnet.Isolate(ln.Addr(), true)
+			vnet.Isolate(ln.Addr())
 
 			readErrCh := make(chan error, 1)
 			go func() {
@@ -1274,7 +1274,7 @@ func TestNetPartitionedTCPPeerCloseAndResetNoBusySpin(t *testing.T) {
 				defer cli.Close()
 				srv := <-srvCh
 
-				vnet.Isolate(ln.Addr(), true)
+				vnet.Isolate(ln.Addr())
 				want := io.ErrClosedPipe
 				if reset {
 					want = syscall.ECONNRESET
@@ -1449,7 +1449,7 @@ func TestNetAddressErrorsRebindAndIPv6(t *testing.T) {
 			vnet.SetPartition(nil, ep6Srv.LocalAddr(), true)
 		})
 		expectWiretestPanic(t, func() {
-			vnet.Isolate((*net.IPAddr)(nil), true)
+			vnet.Isolate((*net.IPAddr)(nil))
 		})
 	})
 }
@@ -1633,7 +1633,11 @@ func runNetDeterminismWorkload(t *testing.T, seed uint64, prog []byte) netReplay
 					vnet.SetPartition(host, target, nextByte()&1 == 0)
 				case 3:
 					target := lns[int(nextByte())%len(lns)].Addr()
-					vnet.Isolate(target, nextByte()&1 == 0)
+					if nextByte()&1 == 0 {
+						vnet.Isolate(target)
+					} else {
+						vnet.Rejoin(target)
+					}
 				}
 
 			case 5:

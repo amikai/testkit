@@ -12,7 +12,7 @@ import (
 )
 
 func Example() {
-	srv := ntptest.NewUnstartedServer()
+	srv := ntptest.NewUnstartedServer(nil)
 	srv.Start()
 	defer srv.Close()
 
@@ -61,7 +61,7 @@ func Example() {
 }
 
 func ExampleServer_SetOnPacket() {
-	srv := ntptest.NewUnstartedServer()
+	srv := ntptest.NewUnstartedServer(nil)
 	srv.Start()
 	defer srv.Close()
 
@@ -139,7 +139,7 @@ func ExampleServer_SetOnPacket() {
 }
 
 func ExampleServer_WaitForRequest() {
-	srv := ntptest.NewUnstartedServer()
+	srv := ntptest.NewUnstartedServer(nil)
 	srv.Start()
 	defer srv.Close()
 
