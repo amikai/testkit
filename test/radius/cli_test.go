@@ -39,7 +39,9 @@ type radClient struct {
 func (c radClient) run(t *testing.T, addr, mode, attrs string, extraFlags ...string) clitest.ExecResult {
 	t.Helper()
 	secretFile := clitest.WriteFile(t, "secret", []byte(testSecret))
-	args := []string{"-x", "-r", "1", "-t", "1", "-S", secretFile}
+	// radclient counts its timeout in whole clock seconds, so -t 1 can expire
+	// right after sending. -t 2 waits for at least one second.
+	args := []string{"-x", "-r", "1", "-t", "2", "-S", secretFile}
 	if isIPv6Addr(addr) {
 		args = append(args, "-6")
 	}
