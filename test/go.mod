@@ -18,16 +18,20 @@ require (
 	github.com/emersion/go-smtp v0.26.0
 	github.com/facebook/time v0.0.0-20261223104048-fc3696acc7e5
 	github.com/facebookincubator/tacquito v0.0.0-20261222151048-580a1b9e9b48
+	github.com/go-zookeeper/zk v1.0.4
 	github.com/goburrow/modbus v0.1.0
 	github.com/gomodule/redigo v1.9.3
 	github.com/gosnmp/gosnmp v1.47.0
 	github.com/grid-x/modbus v1.5.1
 	github.com/hashicorp/yamux v0.1.2
+	github.com/jlaffaye/ftp v0.2.4
 	github.com/jordan-wright/email v4.0.1-0.20210109023952-943e75fe5223+incompatible
 	github.com/leodido/go-syslog/v4 v4.6.0
 	github.com/melbahja/goph/v2 v2.0.3
 	github.com/miekg/dns v1.1.74
+	github.com/nsqio/go-nsq v1.1.0
 	github.com/nwaples/tacplus v0.0.3
+	github.com/pin/tftp/v3 v3.2.0
 	github.com/pkg/sftp v1.13.11
 	github.com/prometheus/blackbox_exporter v0.30.0
 	github.com/prometheus/client_golang v1.25.0
@@ -40,6 +44,7 @@ require (
 	github.com/simonvetter/modbus v1.6.4
 	github.com/sirupsen/logrus v1.10.2
 	github.com/stretchr/testify v1.12.1
+	github.com/things-go/go-socks5 v0.1.4
 	github.com/wneessen/go-mail v0.8.3-0.20261224121044-d81a168d63ab
 	github.com/xhit/go-simple-mail/v2 v2.17.0
 	golang.org/x/crypto v0.62.0
@@ -67,6 +72,7 @@ require (
 	github.com/go-test/deep v1.1.2 // indirect
 	github.com/goburrow/serial v0.1.0 // indirect
 	github.com/golang-jwt/jwt/v5 v5.3.1 // indirect
+	github.com/golang/snappy v0.0.1 // indirect
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/gorilla/websocket v1.5.4-0.20240701034025-d67f41855da4 // indirect
 	github.com/grid-x/serial v0.0.0-20211107191517-583c7356b3aa // indirect
