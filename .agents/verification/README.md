@@ -3,7 +3,7 @@
 The two checkers extract facts from Go syntax and run TLC on bounded models.
 A digest tracks source changes. An AST fact describes a specific code pattern.
 A counterexample shows how the model can fail when that fact changes.
-The checks cover 20 state invariants, four conditional liveness properties, one action property and
+The checks cover 21 state invariants, four conditional liveness properties, one action property and
 a bounded comparison of NETCONF executions. They do not cover every Go execution.
 
 ## Running the checks
@@ -156,6 +156,7 @@ See [NETCONF bounds](../skills/netconftest-session-protocol/SKILL.md). Paths are
 | NoDeadSessionHoldsLock | session.go session.teardownLocked, Server.releaseLocksLocked, unlockLocked | TeardownReleasesLocks | stale-lock, release-helper | TestKillSessionReleasesLocks, TestTLAReplay |
 | CandidateLockAndRollbackSafety | ops.go session.builtinLocked, session.go Server.unlockLocked | LockRejectsDirtyCandidate, UnlockCandidateClearsDirty | dirty-lock | TestCandidateLockRules, TestReleasingCandidateLockDiscardsChanges, TestTLAReplay |
 | ForeignLockProtectsDatastore | ops.go session.builtinLocked, notLockedByOtherLocked | CommitChecksRunningAndCandidateLocks, CancelCommitChecksLocks | foreign-lock | TestCommitRespectsRunningLock, TestTLAReplay |
+| RunningLockExcludesForeignConfirmedCommit | ops.go session.builtinLocked | LockRejectsForeignConfirmedCommit | foreign-confirm-lock | TestLockRunningDuringConfirmedCommit, TestTLAReplay |
 | RPCEffectAtomicity | session.go session.respond, handleParseError, abortWith, Server.recordLocked | RespondChecksCtxUnderSrvMu, RespondRecordsUnderSrvMu, ParseErrLocksWmuAndChecksCtx | cancelled-rpc, missing-record | TestKillSessionAbortsPendingWork, TestWaitForRPCReturnsAfterStateApplied |
 | NotificationFramingOrder | session.go session.respond, deliverNotifications | RespondLockOrder | notification-order | TestNotificationNeverPrecedesSubscriptionReply |
 | SynctestWmuDurableBlocking | session.go Server.runSession, chanMutex.Lock, Unlock | WmuIsChannelMutex | sync-mutex | TestSynctestOutboundFaultDelayWithConcurrentNotify |
