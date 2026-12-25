@@ -24,7 +24,7 @@ import (
 // derived from it, so each call is repeated on fresh connections.
 func TestRedigoContextDeadlineError(t *testing.T) {
 	if os.Getenv("TESTKIT_UPSTREAM_BUGS") == "" {
-		t.Skip("upstream bug in gomodule/redigo v1.9.3, not reported yet: DoContext and ReceiveContext return an i/o timeout when the context expires")
+		t.Skip("upstream bug: https://github.com/gomodule/redigo/issues/705")
 	}
 	for _, tt := range []struct {
 		name string

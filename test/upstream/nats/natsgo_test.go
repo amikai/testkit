@@ -80,7 +80,7 @@ func TestNatsGoFlusherTimeoutDesyncsPongs(t *testing.T) {
 // from its select and blocks until the context expires instead.
 func TestNatsGoNextMsgWithContextPermissionErr(t *testing.T) {
 	if os.Getenv("TESTKIT_UPSTREAM_BUGS") == "" {
-		t.Skip("upstream bug in nats-io/nats.go v1.56.0, not reported yet: Subscription.NextMsgWithContext ignores PermissionErrOnSubscribe errors")
+		t.Skip("upstream bug: https://github.com/nats-io/nats.go/issues/2350")
 	}
 	ln := wiretest.NewPipeListener()
 	defer ln.Close()

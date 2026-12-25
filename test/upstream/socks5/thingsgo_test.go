@@ -20,7 +20,7 @@ import (
 // that talks to two IPv6 hosts must be able to tell their replies apart.
 func TestThingsGoUDPReplySource(t *testing.T) {
 	if os.Getenv("TESTKIT_UPSTREAM_BUGS") == "" {
-		t.Skip("upstream bug in things-go/go-socks5 v0.1.4, not reported yet: a UDP reply from one IPv6 host carries the address of another")
+		t.Skip("upstream bug: https://github.com/things-go/go-socks5/issues/154")
 	}
 	first := netip.MustParseAddrPort("[2001:db8::1]:53")
 	second := netip.MustParseAddrPort("[2001:db8::2]:53")
@@ -48,7 +48,7 @@ func TestThingsGoUDPReplySource(t *testing.T) {
 // datagram whose FRAG field is other than X'00'" (RFC 1928 section 7).
 func TestThingsGoUDPFragment(t *testing.T) {
 	if os.Getenv("TESTKIT_UPSTREAM_BUGS") == "" {
-		t.Skip("upstream bug in things-go/go-socks5 v0.1.4, not reported yet: a UDP fragment is forwarded as a complete datagram")
+		t.Skip("upstream bug: https://github.com/things-go/go-socks5/issues/155")
 	}
 	target := netip.MustParseAddrPort("192.0.2.1:53")
 	n := wiretest.NewNet(1)

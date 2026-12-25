@@ -21,7 +21,7 @@ import (
 // context.Background() forever.
 func TestPkgSFTPRequestServerContextCanceled(t *testing.T) {
 	if os.Getenv("TESTKIT_UPSTREAM_BUGS") == "" {
-		t.Skip("upstream bug in pkg/sftp v1.13.13, not reported yet: RequestServer leaves Request.Context uncancelable for PosixRename/Fstat/Fsetstat/StatVFS")
+		t.Skip("upstream bug: https://github.com/pkg/sftp/issues/729")
 	}
 	serverConn, clientConn := wiretest.NewPipePair()
 	defer serverConn.Close()
@@ -57,7 +57,7 @@ func TestPkgSFTPRequestServerContextCanceled(t *testing.T) {
 // stalled server hangs ReadDirContext forever even after ctx expires.
 func TestPkgSFTPReadDirContextRespectsCancellation(t *testing.T) {
 	if os.Getenv("TESTKIT_UPSTREAM_BUGS") == "" {
-		t.Skip("upstream bug in pkg/sftp v1.13.13, not reported yet: ReadDirContext hangs after ctx expires because defer c.close(handle) uses context.Background")
+		t.Skip("upstream bug: https://github.com/pkg/sftp/issues/728")
 	}
 	serverConn, clientConn := wiretest.NewPipePair()
 	defer serverConn.Close()

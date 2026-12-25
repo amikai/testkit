@@ -20,7 +20,7 @@ import (
 // starts with "(" and fails every non-NIL ID response.
 func TestGoIMAPIDResponseList(t *testing.T) {
 	if os.Getenv("TESTKIT_UPSTREAM_BUGS") == "" {
-		t.Skip("upstream bug in emersion/go-imap v2.0.0-beta.10, not reported yet: imapclient.ID fails on every non-NIL RFC 2971 ID response")
+		t.Skip("upstream bug: https://github.com/emersion/go-imap/issues/818")
 	}
 	client := dialIMAP(t, "* OK [CAPABILITY IMAP4rev1 ID] Ready\r\n", func(w io.Writer, tag, line string) {
 		if strings.Contains(line, " ID ") {
@@ -66,7 +66,7 @@ func TestGoIMAPESearchWithoutCorrelator(t *testing.T) {
 // passes "inbox".
 func TestGoIMAPStatusInboxCaseInsensitive(t *testing.T) {
 	if os.Getenv("TESTKIT_UPSTREAM_BUGS") == "" {
-		t.Skip("upstream bug in emersion/go-imap v2.0.0-beta.10, not reported yet: imapclient.Status drops STATUS INBOX responses when called with lowercase \"inbox\"")
+		t.Skip("upstream bug: https://github.com/emersion/go-imap/issues/819")
 	}
 	client := dialIMAP(t, "* OK [CAPABILITY IMAP4rev1] Ready\r\n", func(w io.Writer, tag, line string) {
 		if strings.Contains(line, " STATUS ") {
