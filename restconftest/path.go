@@ -10,11 +10,10 @@ import (
 // module carries the effective YANG module (explicit or inherited from an
 // ancestor) so downstream lookups never confuse same-named nodes across modules.
 type pathSegment struct {
-	module   string
-	explicit bool
-	name     string
-	keys     []string
-	keyed    bool
+	module string
+	name   string
+	keys   []string
+	keyed  bool
 }
 
 type resourcePath []pathSegment
@@ -152,7 +151,6 @@ func parseSegment(part, curMod string, strict bool) (pathSegment, bool) {
 	seg := pathSegment{name: name, keyed: keyed}
 	if mod, local, hasMod := strings.Cut(name, ":"); hasMod {
 		seg.module = mod
-		seg.explicit = true
 		seg.name = local
 	} else {
 		seg.module = curMod

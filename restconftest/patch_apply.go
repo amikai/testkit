@@ -433,12 +433,22 @@ func encodeEditWholeValueWithShape(key string, ed yangPatchEdit, preserveWrapper
 		return bytes.Clone(ed.RawXML), formatXML, true
 	}
 	leaf, _ := parseResourcePath(key).leaf()
-	val := unwrapYANGPatchValue(ed.Value, leaf.qualifiedName(), leaf.keyed)
-	if preserveWrapper != "" {
-		if preserveList {
-			val = map[string]any{preserveWrapper: []any{val}}
-		} else {
-			val = map[string]any{preserveWrapper: val}
+	var val any
+	if preserveWrapper == "" {
+		if m, ok := ed.Value.(map[string]any); ok {
+			if res := classifyJSONResource(m, key); res.kind == jsonResourceContainer || res.kind == jsonResourceListEntry {
+				val = m
+			}
+		}
+	}
+	if val == nil {
+		val = unwrapYANGPatchValue(ed.Value, leaf.qualifiedName(), leaf.keyed)
+		if preserveWrapper != "" {
+			if preserveList {
+				val = map[string]any{preserveWrapper: []any{val}}
+			} else {
+				val = map[string]any{preserveWrapper: val}
+			}
 		}
 	}
 	b, err := json.Marshal(val)
@@ -676,7 +686,7 @@ func (c *serverCore) applyIntraJSONEdit(
 					ErrorMessage: st.name + " is not a list",
 				}
 			}
-			idx := c.findListEntryIndex(arr, st.qualifiedName(), st.keys)
+			idx := c.matchListEntry(arr, st.qualifiedName(), st.keys, true)
 			if idx < 0 {
 				return &Error{
 					ErrorType:    "application",
@@ -831,7 +841,7 @@ func (c *serverCore) applyListEntryEdit(
 		}
 	}
 	listName := last.qualifiedName()
-	idx := c.findListEntryIndex(arr, listName, last.keys)
+	idx := c.matchListEntry(arr, listName, last.keys, true)
 	val := unwrapYANGPatchValue(ed.Value, listName, true)
 
 	switch ed.Operation {
@@ -993,7 +1003,7 @@ func (c *serverCore) resolveListPosition(
 				ErrorMessage: "invalid point path " + point,
 			}
 		}
-		ptIdx := c.findListEntryIndex(arr, listSeg.qualifiedName(), ptKeys)
+		ptIdx := c.matchListEntry(arr, listSeg.qualifiedName(), ptKeys, true)
 		if ptIdx < 0 {
 			return 0, &Error{
 				ErrorType:    "application",
@@ -1051,10 +1061,6 @@ func lookupObjectKey(obj map[string]any, want string) (string, any, bool) {
 }
 
 var preferredYANGListKeys = []string{"name", "id", "index", "key", "ip", "prefix"}
-
-func (c *serverCore) findListEntryIndex(arr []any, name string, wantKeys []string) int {
-	return c.matchListEntry(arr, name, wantKeys, true)
-}
 
 func unwrapYANGPatchValue(v any, targetName string, isListEntry bool) any {
 	m, ok := v.(map[string]any)

@@ -501,40 +501,6 @@ func TestRestconfCoreStatefulNMDARandomWalk(t *testing.T) {
 						rawQuery = ""
 					}
 				}
-				existing, exists := shadow.get(targetDS, targetKey)
-				preExists, preExisting = exists, existing
-
-				curTag := `"1"`
-				if exists {
-					curTag = existing.etag
-				}
-				switch rng.IntN(10) {
-				case 0, 1, 2:
-					switch rng.IntN(5) {
-					case 0:
-						headers["If-Match"] = []string{curTag}
-					case 1:
-						headers["If-Match"] = []string{"W/" + curTag}
-					case 2:
-						headers["If-Match"] = []string{`"999999"`}
-					case 3:
-						headers["If-Match"] = []string{"*"}
-					case 4:
-						headers["If-Match"] = []string{fmt.Sprintf(`"0", W/%s, %s, "999998"`, curTag, curTag)}
-					}
-				case 3, 4:
-					switch rng.IntN(4) {
-					case 0:
-						headers["If-None-Match"] = []string{curTag}
-					case 1:
-						headers["If-None-Match"] = []string{"W/" + curTag}
-					case 2:
-						headers["If-None-Match"] = []string{"*"}
-					case 3:
-						headers["If-None-Match"] = []string{`"888888"`}
-					}
-				}
-
 				var body []byte
 				switch method {
 				case "POST", "PUT":
@@ -590,7 +556,40 @@ func TestRestconfCoreStatefulNMDARandomWalk(t *testing.T) {
 						payloadValid = false
 					}
 					reqPath += "/" + targetKey
-					preExisting, preExists = shadow.get(targetDS, targetKey)
+				}
+
+				existing, exists := shadow.get(targetDS, targetKey)
+				preExists, preExisting = exists, existing
+
+				curTag := `"1"`
+				if exists {
+					curTag = existing.etag
+				}
+				switch rng.IntN(10) {
+				case 0, 1, 2:
+					switch rng.IntN(5) {
+					case 0:
+						headers["If-Match"] = []string{curTag}
+					case 1:
+						headers["If-Match"] = []string{"W/" + curTag}
+					case 2:
+						headers["If-Match"] = []string{`"999999"`}
+					case 3:
+						headers["If-Match"] = []string{"*"}
+					case 4:
+						headers["If-Match"] = []string{fmt.Sprintf(`"0", W/%s, %s, "999998"`, curTag, curTag)}
+					}
+				case 3, 4:
+					switch rng.IntN(4) {
+					case 0:
+						headers["If-None-Match"] = []string{curTag}
+					case 1:
+						headers["If-None-Match"] = []string{"W/" + curTag}
+					case 2:
+						headers["If-None-Match"] = []string{"*"}
+					case 3:
+						headers["If-None-Match"] = []string{`"888888"`}
+					}
 				}
 				req = coreRequest{
 					Method:     method,

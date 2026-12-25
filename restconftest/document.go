@@ -7,13 +7,20 @@ import (
 	"strings"
 )
 
+type keyedAncestor struct {
+	listName string
+	entry    any
+	wantKeys []string
+}
+
 // A document owns one stored resource. Descendants share its validators
 // and are read and edited in a private parse tree until the write commits.
 type resourceDocument struct {
 	path string
 	storedResource
-	root any
-	node any
+	root      any
+	node      any
+	ancestors []keyedAncestor
 }
 
 // Keep numeric spellings intact when adding a sibling or matching a list key.
@@ -28,50 +35,135 @@ func decodeDocument(data []byte) (map[string]any, bool) {
 	return doc, err == nil && doc != nil
 }
 
+// findCollectionOwner resolves a top-level keyed path (e.g. "example:item=1"
+// or "example:item=1/cost") against a stored unkeyed top-level collection
+// ("example:item").
+func (c *serverCore) findCollectionOwner(ds Datastore, target resourcePath) (string, resourcePath, bool) {
+	if len(target) == 0 || !target[0].keyed {
+		return "", nil, false
+	}
+	collKey := target[0].unkeyed().canonical("")
+	r, ok := c.datastores[ds][collKey]
+	if !ok {
+		return "", nil, false
+	}
+	if r.format == formatJSON {
+		doc, valid := decodeDocument(r.data)
+		if !valid || classifyJSONResource(doc, collKey).kind != jsonResourceCollection {
+			return "", nil, false
+		}
+	}
+	return collKey, target, true
+}
+
 func (c *serverCore) document(ds Datastore, path string) (resourceDocument, bool) {
 	store := c.datastores[ds]
-	owner, tail, ok := findLongestContainingResource(store, path)
+	target := parseResourcePath(path)
+
+	var (
+		owner   string
+		tail    resourcePath
+		wrapped = true
+		ok      bool
+	)
+	if ownerKey, tailStr, found := findLongestContainingResource(store, path); found && ownerKey != "" {
+		owner = ownerKey
+		tail = target[len(parseResourcePath(ownerKey)):]
+		if tailStr == "" {
+			tail = nil
+		}
+		ok = true
+	} else if collKey, collTail, collOK := c.findCollectionOwner(ds, target); collOK {
+		owner = collKey
+		tail = collTail
+		wrapped = false // walk starts at the wrapper map so tail[0] indexes its array
+		ok = true
+	} else if found {
+		owner = ownerKey
+		tail = target
+		ok = true
+	}
 	if !ok {
 		return resourceDocument{}, false
 	}
+
 	d := resourceDocument{path: owner, storedResource: store[owner]}
+	ownerPath := parseResourcePath(owner)
 	if d.format == formatXML {
 		d.root, ok = parseXMLTree(d.data)
-		d.node = d.root
-	} else {
-		var doc map[string]any
-		doc, ok = decodeDocument(d.data)
 		if !ok {
 			return resourceDocument{}, false
 		}
-		d.root = doc
-		res := classifyJSONResource(doc, owner)
-		switch res.kind {
-		case jsonResourceUnwrapped, jsonResourceContainer:
-			d.node = res.value
-		case jsonResourceListEntry:
-			if _, isMap := res.value.(map[string]any); !isMap {
-				return resourceDocument{}, false
-			}
-			d.node = res.value
-		default:
+		d.node = d.root
+		if leaf, hasLeaf := ownerPath.leaf(); hasLeaf && leaf.keyed {
+			d.ancestors = append(d.ancestors, keyedAncestor{
+				listName: leaf.qualifiedName(),
+				entry:    d.node,
+				wantKeys: leaf.keys,
+			})
+		}
+	} else {
+		doc, valid := decodeDocument(d.data)
+		if !valid {
 			return resourceDocument{}, false
 		}
-	}
-	if !ok {
-		return resourceDocument{}, false
-	}
-	prefix := owner
-	if tail != "" {
-		for segment := range strings.SplitSeq(tail, "/") {
-			d.node, ok = c.accessChild(d.node, prefix, segment, "get", nil)
-			if !ok {
+		d.root = doc
+		if !wrapped {
+			d.node = doc
+		} else {
+			res := classifyJSONResource(doc, owner)
+			switch res.kind {
+			case jsonResourceUnwrapped, jsonResourceContainer:
+				d.node = res.value
+			case jsonResourceListEntry:
+				if _, isMap := res.value.(map[string]any); !isMap {
+					return resourceDocument{}, false
+				}
+				d.node = res.value
+				if leaf, hasLeaf := ownerPath.leaf(); hasLeaf && leaf.keyed {
+					d.ancestors = append(d.ancestors, keyedAncestor{
+						listName: leaf.qualifiedName(),
+						entry:    d.node,
+						wantKeys: leaf.keys,
+					})
+				}
+			default:
 				return resourceDocument{}, false
 			}
-			prefix = strings.TrimPrefix(prefix+"/"+segment, "/")
 		}
 	}
+
+	prefixPath := ownerPath
+	if !wrapped {
+		prefixPath = nil
+	}
+	for _, seg := range tail {
+		parentMod := prefixPath.effectiveModule()
+		segStr := seg.canonical(parentMod)
+		d.node, ok = c.accessChild(d.node, prefixPath.canonical(), segStr, "get", nil)
+		if !ok {
+			return resourceDocument{}, false
+		}
+		if seg.keyed {
+			d.ancestors = append(d.ancestors, keyedAncestor{
+				listName: seg.qualifiedName(),
+				entry:    d.node,
+				wantKeys: seg.keys,
+			})
+		}
+		prefixPath = prefixPath.child(seg)
+	}
 	return d, true
+}
+
+func (c *serverCore) verifyAncestors(d resourceDocument) bool {
+	for _, anc := range d.ancestors {
+		got, ok := c.extractListKeys(anc.listName, anc.entry)
+		if !ok || !slices.Equal(got, anc.wantKeys) {
+			return false
+		}
+	}
+	return true
 }
 
 func encodeNode(node any) []byte {
@@ -209,32 +301,87 @@ const (
 	nestedMerged // The payload is the result of a plain PATCH.
 )
 
-// Redirect writes to the containing document. A new PUT without an
-// enclosing parent still creates a standalone resource for flat fixtures.
+// Redirect writes to the containing document. A new PUT without an enclosing
+// document still creates a standalone resource for flat fixtures.
 func (c *serverCore) editNested(m *pendingMutation, mode nestedEditMode) (*pendingMutation, bool) {
-	parent, segment := splitParent(m.path)
+	target := parseResourcePath(m.path)
+	parentPath, lastSeg := target.parent()
+	parent := parentPath.canonical()
+	segment := lastSeg.canonical(parentPath.effectiveModule())
 	op := m.kind
 	if mode == nestedCreate {
 		op = "create"
 	}
+
+	// Top-level keyed resource backed by an existing top-level collection.
+	if len(parentPath) == 0 && lastSeg.keyed {
+		if collKey, _, collOK := c.findCollectionOwner(m.ds, target); collOK {
+			d, ok := c.openCollectionDoc(m.ds, collKey)
+			if !ok {
+				return nil, false
+			}
+			var value any
+			if op != "delete" {
+				if d.format != m.format {
+					return nil, false
+				}
+				name, v, valid := c.decodeChild("", m.data, m.format, false)
+				if !valid || name != segment {
+					return nil, false
+				}
+				value = v
+			}
+			if _, ok := c.accessChild(d.node, "", segment, op, value); !ok {
+				return nil, false
+			}
+			updated := d.mutation(m.ds)
+			return updated, updated != nil
+		}
+	}
+
 	if op == "create" && parent == "" {
+		// When an explicit root document exists and the PUT payload is a valid
+		// wrapped child matching its encoding, insert into the root document.
+		// Unwrapped flat fixtures remain standalone resources.
+		if d, hasRoot := c.document(m.ds, ""); hasRoot && d.format == m.format {
+			if name, v, valid := c.decodeChild("", m.data, m.format, false); valid && name == segment {
+				if _, ok := c.accessChild(d.node, "", segment, "create", v); !ok {
+					return nil, false
+				}
+				updated := d.mutation(m.ds)
+				return updated, updated != nil
+			}
+		}
 		return m, true
 	}
+
 	d, ok := c.document(m.ds, parent)
 	if !ok {
-		if _, stored := c.datastores[m.ds][parent]; op == "create" && !stored {
-			return m, true
+		if op == "create" {
+			ownerKey, _, hasOwner := findLongestContainingResource(c.datastores[m.ds], parent)
+			if !hasOwner || ownerKey == "" {
+				return m, true
+			}
 		}
 		return nil, false
 	}
+
 	var value any
 	if op != "delete" {
 		if d.format != m.format {
 			return nil, false
 		}
-		// A merged collection must keep its array, even with one entry.
-		seg, _ := parseSegment(segment, parseResourcePath(parent).effectiveModule(), false)
-		name, v, valid := c.decodeChild(parent, m.data, m.format, mode == nestedMerged && !seg.keyed)
+		preserveArray := false
+		if !lastSeg.keyed {
+			if mode == nestedMerged {
+				preserveArray = true
+			} else if op == "put" {
+				if existingChild, hasExisting := c.accessChild(d.node, parent, segment, "get", nil); hasExisting {
+					_, preserveArray = existingChild.([]any)
+				}
+			}
+		}
+		name, v, valid := c.decodeChild(parent, m.data, m.format, preserveArray)
 		if !valid || name != segment {
 			return nil, false
 		}
@@ -243,15 +390,35 @@ func (c *serverCore) editNested(m *pendingMutation, mode nestedEditMode) (*pendi
 	if _, ok := c.accessChild(d.node, parent, segment, op, value); !ok {
 		return nil, false
 	}
+	if !c.verifyAncestors(d) {
+		return nil, false
+	}
 	updated := d.mutation(m.ds)
 	return updated, updated != nil
 }
 
-func splitParent(path string) (string, string) {
-	if i := strings.LastIndexByte(path, '/'); i >= 0 {
-		return path[:i], path[i+1:]
+func (c *serverCore) openCollectionDoc(ds Datastore, collKey string) (resourceDocument, bool) {
+	r, ok := c.datastores[ds][collKey]
+	if !ok {
+		return resourceDocument{}, false
 	}
-	return "", path
+	d := resourceDocument{path: collKey, storedResource: r}
+	if d.format == formatXML {
+		root, valid := parseXMLTree(d.data)
+		if !valid {
+			return resourceDocument{}, false
+		}
+		d.root = root
+		d.node = root
+		return d, true
+	}
+	doc, valid := decodeDocument(d.data)
+	if !valid {
+		return resourceDocument{}, false
+	}
+	d.root = doc
+	d.node = doc
+	return d, true
 }
 
 // Without an explicit root blob, assemble the datastore from top-level

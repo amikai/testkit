@@ -492,6 +492,148 @@ func TestPlainPatchUnkeyedArray(t *testing.T) {
 				do("PATCH", root+tc.path, MediaTypeJSON, body, 204, "")
 				do("GET", root+tc.path, MediaTypeJSON, "", 200, body)
 			}
+			// PUT replaces unkeyed arrays symmetrically on direct and nested targets.
+			for _, items := range []string{`["x","y"]`, `["z"]`, `[]`} {
+				body := `{"example:tags":` + items + `}`
+				do("PUT", root+tc.path, MediaTypeJSON, body, 204, "")
+				do("GET", root+tc.path, MediaTypeJSON, "", 200, body)
+			}
 		})
 	}
+}
+
+func TestYANGPatchPreservesModuleIdentity(t *testing.T) {
+	t.Parallel()
+	srv := NewServer(t)
+	srv.SetResource("", []byte(`{"m:box":{"other:state":1}}`))
+	do := datastoreRequest(t, srv)
+
+	do("PATCH", "/restconf/data", MediaTypeYANGPatchJSON, `{"ietf-yang-patch:yang-patch":{"patch-id":"mod","edit":[
+ {"edit-id":"1","operation":"delete","target":"/m:box/m:state"}
+ ]}}`, 404, "data-missing")
+	do("GET", "/restconf/data/m:box/other:state", MediaTypeJSON, "", 200, `"other:state":1`)
+
+	do("PATCH", "/restconf/data", MediaTypeYANGPatchJSON, `{"ietf-yang-patch:yang-patch":{"patch-id":"mod-ok","edit":[
+ {"edit-id":"1","operation":"delete","target":"/m:box/other:state"}
+ ]}}`, 200, "")
+	do("GET", "/restconf/data/m:box/other:state", MediaTypeJSON, "", 404, "data-missing")
+}
+
+func TestInferredListKeyParityBetweenRESTCONFAndYANGPatch(t *testing.T) {
+	t.Parallel()
+	srv := NewServer(t)
+	srv.SetResource("example:box", []byte(`{"example:box":{"item":[{"name":"a","id":"b"},{"name":"b","id":"c"}]}}`))
+	do := datastoreRequest(t, srv)
+
+	do("GET", "/restconf/data/example:box/item=b", MediaTypeJSON, "", 200, `"id":"c"`)
+	do("PATCH", "/restconf/data/example:box/item=b", MediaTypeYANGPatchJSON, `{"ietf-yang-patch:yang-patch":{"patch-id":"k","edit":[
+ {"edit-id":"1","operation":"delete","target":"/"}
+ ]}}`, 200, "")
+	do("GET", "/restconf/data/example:box/item=a", MediaTypeJSON, "", 200, `"id":"b"`)
+	do("GET", "/restconf/data/example:box/item=b", MediaTypeJSON, "", 404, "data-missing")
+}
+
+func TestEscapedDelimitersInNodeNamesRejected(t *testing.T) {
+	t.Parallel()
+	srv := NewServer(t)
+	do := datastoreRequest(t, srv)
+	do("POST", "/restconf/data", MediaTypeJSON, `{"example:box":{"library":{"artist":[{"name":"Foo Fighters"},{"name":"a=b"}]}}}`, 201, "/restconf/data/example:box")
+
+	for _, bad := range []string{
+		"/restconf/data/example:box%2Flibrary",
+		"/restconf/data/example:box/library/artist%3DFoo",
+		"/restconf/data/example:box/library/artist%3DFoo%20Fighters",
+	} {
+		do("GET", bad, MediaTypeJSON, "", 404, "invalid-value")
+		do("DELETE", bad, MediaTypeJSON, "", 404, "invalid-value")
+	}
+	do("GET", "/restconf/data/example:box/library/artist=Foo%20Fighters", MediaTypeJSON, "", 200, "Foo Fighters")
+	do("GET", "/restconf/data/example:box/library/artist=a%3Db", MediaTypeJSON, "", 200, `"name":"a=b"`)
+}
+
+func TestKeyInferenceSkipsEmptyAndNonScalarPreferredKeys(t *testing.T) {
+	t.Parallel()
+	srv := NewServer(t)
+	do := datastoreRequest(t, srv)
+
+	// Empty preferred-key leaf in XML container falls back to unkeyed container.
+	do("POST", "/restconf/data", MediaTypeXML, `<config xmlns="urn:example"><name/></config>`, 201, "/restconf/data/example:config")
+	do("GET", "/restconf/data/example:config", MediaTypeXML, "", 200, "<config")
+
+	// Non-scalar preferred key ("name" object) falls through to scalar "id".
+	do("POST", "/restconf/data", MediaTypeJSON, `{"example:user":[{"name":{"first":"Alice"},"id":"u1"}]}`, 201, "/restconf/data/example:user=u1")
+	do("GET", "/restconf/data/example:user=u1", MediaTypeJSON, "", 200, `"id":"u1"`)
+}
+
+func TestExplicitRootAndAncestorPUTInvariants(t *testing.T) {
+	t.Parallel()
+
+	t.Run("top-level PUT inserts into explicit root", func(t *testing.T) {
+		srv := NewServer(t)
+		etag0 := srv.SetResource("", []byte(`{"example:a":{}}`))
+		do := datastoreRequest(t, srv)
+		do("PUT", "/restconf/data/example:box", MediaTypeJSON, `{"example:box":{"v":1}}`, 201, "")
+		etag1 := do("GET", "/restconf/data", MediaTypeJSON, "", 200, `"example:box":{"v":1}`)
+		if etag1 == etag0 {
+			t.Fatalf("root ETag unchanged %q after top-level PUT", etag0)
+		}
+	})
+
+	t.Run("PUT under missing intermediate node does not orphan", func(t *testing.T) {
+		srv := NewServer(t)
+		srv.SetResource("example:box", []byte(`{"example:box":{}}`))
+		do := datastoreRequest(t, srv)
+		do("PUT", "/restconf/data/example:box/player/song=1", MediaTypeJSON, `{"song":[{"id":1}]}`, 400, "invalid-value")
+		do("GET", "/restconf/data/example:box/player/song=1", MediaTypeJSON, "", 404, "data-missing")
+	})
+}
+
+func TestListKeyMutationInvariants(t *testing.T) {
+	t.Parallel()
+
+	t.Run("nested DELETE and PUT cannot invalidate enclosing key", func(t *testing.T) {
+		srv := NewServer(t)
+		srv.SetListKeys("example:item", "id")
+		srv.SetResource("example:box", []byte(`{"example:box":{"item":[{"id":1,"v":"ok"}]}}`))
+		do := datastoreRequest(t, srv)
+
+		do("DELETE", "/restconf/data/example:box/item=1/id", MediaTypeJSON, "", 400, "invalid-value")
+		do("PUT", "/restconf/data/example:box/item=1/id", MediaTypeJSON, `{"example:id":2}`, 400, "invalid-value")
+		do("PUT", "/restconf/data/example:box/item=1/v", MediaTypeJSON, `{"example:v":"updated"}`, 204, "")
+		do("GET", "/restconf/data/example:box/item=1", MediaTypeJSON, "", 200, `"v":"updated"`)
+	})
+
+	t.Run("plain PATCH cannot mutate key of standalone list entry", func(t *testing.T) {
+		srv := NewServer(t)
+		do := datastoreRequest(t, srv)
+		do("POST", "/restconf/data", MediaTypeJSON, `{"example:item":[{"id":1,"v":"a"}]}`, 201, "/restconf/data/example:item=1")
+		do("PATCH", "/restconf/data/example:item=1", MediaTypeJSON, `{"id":2}`, 400, "malformed-message")
+		do("PATCH", "/restconf/data/example:item=1", MediaTypeJSON, `{"v":"b"}`, 204, "")
+		do("GET", "/restconf/data/example:item=1", MediaTypeJSON, "", 200, `"v":"b"`)
+	})
+}
+
+func TestTopLevelCollectionAndYANGPatchRootVisibility(t *testing.T) {
+	t.Parallel()
+
+	t.Run("POST detects duplicates in stored top-level collection", func(t *testing.T) {
+		srv := NewServer(t)
+		srv.SetResource("example:item", []byte(`{"example:item":[{"id":1}]}`))
+		do := datastoreRequest(t, srv)
+
+		do("POST", "/restconf/data", MediaTypeJSON, `{"example:item":[{"id":1}]}`, 409, "data-exists")
+		do("POST", "/restconf/data", MediaTypeJSON, `{"example:item":[{"id":2}]}`, 201, "/restconf/data/example:item=2")
+		do("GET", "/restconf/data/example:item=2", MediaTypeJSON, "", 200, `"id":2`)
+		do("GET", "/restconf/data", MediaTypeJSON, "", 200, `{"example:item":[{"id":1},{"id":2}]}`)
+	})
+
+	t.Run("YANG Patch wrapped top-level create appears in datastore GET", func(t *testing.T) {
+		srv := NewServer(t)
+		do := datastoreRequest(t, srv)
+		do("PATCH", "/restconf/data", MediaTypeYANGPatchJSON, `{"ietf-yang-patch:yang-patch":{"patch-id":"c","edit":[
+ {"edit-id":"1","operation":"create","target":"/example:box","value":{"example:box":{"a":1}}}
+ ]}}`, 200, "")
+		do("GET", "/restconf/data/example:box", MediaTypeJSON, "", 200, `{"example:box":{"a":1}}`)
+		do("GET", "/restconf/data", MediaTypeJSON, "", 200, `{"example:box":{"a":1}}`)
+	})
 }

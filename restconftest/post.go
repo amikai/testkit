@@ -182,7 +182,6 @@ func (c *serverCore) decodeChild(parent string, data []byte, format wireFormat, 
 	seg := pathSegment{name: name, keys: keys, keyed: len(keys) > 0}
 	if mod, local, hasMod := strings.Cut(name, ":"); hasMod {
 		seg.module = mod
-		seg.explicit = true
 		seg.name = local
 	} else {
 		seg.module = parentMod

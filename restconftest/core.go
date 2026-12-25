@@ -782,7 +782,25 @@ func (c *serverCore) prepareDatastoreOp(
 			return
 		}
 		if resPath == "" && !exists {
-			prep.mutation = &pendingMutation{kind: "put", ds: ds, path: child, data: bytes.Clone(req.Body), format: bodyFmt}
+			childPath := parseResourcePath(child)
+			if collKey, _, collOK := c.findCollectionOwner(ds, childPath); collOK {
+				doc, valid := c.openCollectionDoc(ds, collKey)
+				if !valid || doc.format != bodyFmt {
+					setErrorResp(ex, 400, format, protocolError("invalid-value", "POST requires a parent with matching encoding"))
+					return
+				}
+				if _, ok := c.accessChild(doc.node, "", segment, "create", value); !ok {
+					setErrorResp(ex, 400, format, protocolError("invalid-value", "cannot add child to this parent"))
+					return
+				}
+				prep.mutation = doc.mutation(ds)
+				if prep.mutation == nil {
+					setErrorResp(ex, 400, format, protocolError("invalid-value", "resulting document exceeds nesting limit"))
+					return
+				}
+			} else {
+				prep.mutation = &pendingMutation{kind: "put", ds: ds, path: child, data: bytes.Clone(req.Body), format: bodyFmt}
+			}
 		} else {
 			doc, valid := c.document(ds, resPath)
 			if !valid || doc.format != bodyFmt {
@@ -1114,6 +1132,12 @@ func (c *serverCore) mergePlainPatch(existing storedResource, path, ct string, p
 		}
 		merged := plainPatchMode.deepMergeJSONValues(res.value, patchMap)
 		if res.kind == jsonResourceListEntry {
+			leaf, _ := parseResourcePath(path).leaf()
+			if origKeys, origOK := c.extractListKeys(leaf.qualifiedName(), res.value); origOK && slices.Equal(origKeys, leaf.keys) {
+				if newKeys, newOK := c.extractListKeys(leaf.qualifiedName(), merged); !newOK || !slices.Equal(newKeys, leaf.keys) {
+					return nil, false
+				}
+			}
 			merged = []any{merged}
 		}
 		baseMap[res.key] = merged
@@ -1124,7 +1148,9 @@ func (c *serverCore) mergePlainPatch(existing storedResource, path, ct string, p
 }
 
 func (c *serverCore) patchScalarLeaf(path string, patch []byte) ([]byte, bool) {
-	parent, segment := splitParent(path)
+	parentPath, leaf := parseResourcePath(path).parent()
+	parent := parentPath.canonical()
+	segment := leaf.canonical(parentPath.effectiveModule())
 	child, value, valid := c.postChild(parent, patch, formatJSON)
 	if !valid || child != segment {
 		return nil, false
