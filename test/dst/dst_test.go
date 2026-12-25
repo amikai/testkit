@@ -1452,14 +1452,14 @@ func (s *dstNCSession) callRPC(opXML string) (ok bool, data string, rpcErr bool,
 	}
 }
 
-func openDSTNetconf(vnet *wiretest.Net, srv *netconftest.Server, capURI string, rng *rand.Rand) (*dstNCSession, error) {
+func openDSTNetconf(vnet *wiretest.Net, srv *netconftest.Server, capURI string, handshakeRand io.Reader) (*dstNCSession, error) {
 	const ncNS = "urn:ietf:params:xml:ns:netconf:base:1.0"
 	rawConn, err := vnet.DialContext(context.Background(), "tcp", srv.Addr)
 	if err != nil {
 		return nil, err
 	}
 	cfg := srv.ClientConfig("admin", "admin")
-	cfg.Rand = &pcgReader{rng: rng}
+	cfg.Rand = handshakeRand
 	sc, chans, reqs, err := ssh.NewClientConn(rawConn, srv.Addr, cfg)
 	if err != nil {
 		_ = rawConn.Close()
@@ -1512,13 +1512,19 @@ type streamSimResult struct {
 	finalNCXML string
 }
 
-func runStreamProtocolsDST(t *testing.T, seed uint64, rounds int) streamSimResult {
+func runStreamProtocolsDST(t *testing.T, seed uint64, rounds int, extraHandshakeRead bool) streamSimResult {
 	t.Helper()
 	var res streamSimResult
 	cert, pool := deterministicLoopbackTLS()
 
 	synctest.Test(t, func(t *testing.T) {
+		// TLS and SSH can consume different amounts of randomness on replay.
+		// Their reads must never advance the commit/abort or kill-session draws.
 		ctrl := rand.New(rand.NewPCG(seed, 0x7C9))
+		handshake := &pcgReader{rng: rand.New(rand.NewPCG(seed, 0x7CA))}
+		if extraHandshakeRead {
+			_, _ = handshake.Read(make([]byte, 1))
+		}
 
 		vnet := wiretest.NewNet(seed)
 		defer vnet.Close()
@@ -1619,7 +1625,7 @@ func runStreamProtocolsDST(t *testing.T, seed uint64, rounds int) streamSimResul
 					MinVersion:       tls.VersionTLS13,
 					MaxVersion:       tls.VersionTLS13,
 					CurvePreferences: []tls.CurveID{tls.X25519},
-					Rand:             &pcgReader{rng: ctrl},
+					Rand:             handshake,
 				}
 				if err := cli.StartTLS(tlsCfg); err != nil {
 					return false
@@ -1701,7 +1707,7 @@ func runStreamProtocolsDST(t *testing.T, seed uint64, rounds int) streamSimResul
 				capURI = netconftest.CapBase10
 			}
 			ncStatus := "dial-fail"
-			if sess, err := openDSTNetconf(vnet, ncSrv, capURI, ctrl); err == nil {
+			if sess, err := openDSTNetconf(vnet, ncSrv, capURI, handshake); err == nil {
 				openNCSessions = append(openNCSessions, sess)
 				ncStatus = "opened"
 				_, _, _, _ = sess.callRPC(`<create-subscription xmlns="urn:ietf:params:xml:ns:netconf:notification:1.0"/>`)
@@ -1783,7 +1789,7 @@ func runStreamProtocolsDST(t *testing.T, seed uint64, rounds int) streamSimResul
 			t.Fatalf("dirty candidate leaked after chaotic session disconnects: cand=%q run=%q",
 				ncSrv.Config(netconftest.Candidate), ncSrv.Config(netconftest.Running))
 		}
-		healthyNC, err := openDSTNetconf(vnet, ncSrv, netconftest.CapBase11, ctrl)
+		healthyNC, err := openDSTNetconf(vnet, ncSrv, netconftest.CapBase11, handshake)
 		if err != nil {
 			t.Fatalf("open healthy NETCONF session: %v", err)
 		}
@@ -1858,14 +1864,28 @@ func runStreamProtocolsDST(t *testing.T, seed uint64, rounds int) streamSimResul
 
 func checkStreamChaosSeed(t *testing.T, seed uint64, rounds int) {
 	t.Helper()
-	r1 := runStreamProtocolsDST(t, seed, rounds)
-	r2 := runStreamProtocolsDST(t, seed, rounds)
+	r1 := runStreamProtocolsDST(t, seed, rounds, false)
+	r2 := runStreamProtocolsDST(t, seed, rounds, false)
+	compareStreamReplays(t, seed, r1, r2)
+}
+
+func compareStreamReplays(t *testing.T, seed uint64, r1, r2 streamSimResult) {
+	t.Helper()
 	if r1.netStats != r2.netStats || r1.smtpStats != r2.smtpStats || r1.sysStats != r2.sysStats || r1.ncStats != r2.ncStats {
 		t.Fatalf("seed %d StreamStats diverged:\nrun1=%+v\nrun2=%+v", seed, r1, r2)
 	}
 	if r1.finalNCXML != r2.finalNCXML || !slices.Equal(r1.trace, r2.trace) {
 		t.Fatalf("seed %d Stream trace diverged:\nrun1=%v\nrun2=%v", seed, r1.trace, r2.trace)
 	}
+}
+
+func TestDSTStreamProtocolsReplay(t *testing.T) {
+	silenceStdLog(t)
+	// Reproduce the CI seed with one additional byte consumed by a handshake.
+	const seed, rounds = 481, 3
+	baseline := runStreamProtocolsDST(t, seed, rounds, false)
+	extraRead := runStreamProtocolsDST(t, seed, rounds, true)
+	compareStreamReplays(t, seed, baseline, extraRead)
 }
 
 func TestDSTStreamProtocolsChaos(t *testing.T) {

@@ -68,6 +68,7 @@ func TestSansIOASCIILoginEmptyAndPrefilledUser(t *testing.T) {
 		}
 
 		hdr.SeqNo = 3
+		hdr.Flags = FlagSingleConnect // Too late to negotiate (RFC 8907 §4.3).
 		c1, _ := (AuthenContinue{UserMsg: "alice"}).MarshalBinary()
 		rh, rb, closeConn, err = runStep(t, cfg, conn, 2, hdr, c1, false, nil)
 		if err != nil || closeConn || rh.SeqNo != 4 {
@@ -79,6 +80,7 @@ func TestSansIOASCIILoginEmptyAndPrefilledUser(t *testing.T) {
 		}
 
 		hdr.SeqNo = 5
+		hdr.Flags = 0
 		c2, _ := (AuthenContinue{UserMsg: "wonderland"}).MarshalBinary()
 		rh, rb, closeConn, err = runStep(t, cfg, conn, 3, hdr, c2, false, nil)
 		if err != nil || !closeConn || rh.SeqNo != 6 {
@@ -111,7 +113,7 @@ func TestSansIOASCIILoginEmptyAndPrefilledUser(t *testing.T) {
 			t.Fatalf("step1 status=%d, want GetPass", rep.Status)
 		}
 
-		// Omit FlagSingleConnect on CONTINUE — session still remembers singleConnect.
+		// Omit FlagSingleConnect on CONTINUE — connection mode is already fixed.
 		hdr.SeqNo = 3
 		hdr.Flags = 0
 		c1, _ := (AuthenContinue{UserMsg: "wrong"}).MarshalBinary()
@@ -361,4 +363,24 @@ func TestSansIOHookPrecedenceAndCopyIsolation(t *testing.T) {
 
 func bytesEqual(a, b []byte) bool {
 	return reflect.DeepEqual(a, b)
+}
+
+func TestSendRawFirstReplyDeclinesSingleConnect(t *testing.T) {
+	t.Parallel()
+	cfg := &coreConfig{secret: "test", allowSingleConnect: true}
+	req, _ := (AcctRequest{Flags: AcctFlagStart, User: "alice"}).MarshalBinary()
+	hdr := Header{Version: VersionByte(MajorVersion, MinorVersionDefault), Type: TypeAccounting, SeqNo: 1, Flags: FlagSingleConnect, SessionID: 42}
+	rh, _, closeConn, err := runStep(t, cfg, newConnState(), 1, hdr, req, false, func(ex *Exchange) {
+		reply := ex.ResponseHeader
+		reply.Flags &^= FlagSingleConnect
+		body, _ := (AcctReply{Status: AcctStatusSuccess}).MarshalBinary()
+		raw, err := MarshalPacket(reply, cfg.secret, body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ex.SendRaw(raw)
+	})
+	if err != nil || rh.Flags&FlagSingleConnect != 0 || !closeConn {
+		t.Fatalf("raw reply flags=%x close=%v err=%v", rh.Flags, closeConn, err)
+	}
 }

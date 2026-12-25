@@ -76,6 +76,7 @@ func TestServerTCPASCIIAuthorAcctAndSingleConnect(t *testing.T) {
 		t.Fatalf("want GetUser, got %+v", rep)
 	}
 
+	h.Flags = 0
 	h.SeqNo = 3
 	c1, _ := (tacacstest.AuthenContinue{UserMsg: "alice"}).MarshalBinary()
 	_, rb = exchangeFrame(t, conn, secret, h, c1)
@@ -83,20 +84,12 @@ func TestServerTCPASCIIAuthorAcctAndSingleConnect(t *testing.T) {
 		t.Fatalf("want GetPass, got %+v", rep)
 	}
 
-	h.SeqNo = 5
-	c2, _ := (tacacstest.AuthenContinue{UserMsg: "s3cr3t"}).MarshalBinary()
-	_, rb = exchangeFrame(t, conn, secret, h, c2)
-	if rep, _ := tacacstest.ParseAuthenReply(rb); rep.Status != tacacstest.AuthenStatusPass {
-		t.Fatalf("want Pass, got %+v", rep)
-	}
-
-	// Session 2 on the SAME connection: Authorization.
+	// Session 2 while Session 1 waits for the password: Authorization.
 	authReq, _ := (tacacstest.AuthorRequest{User: "alice", Args: []string{"service=shell"}}).MarshalBinary()
 	ah := tacacstest.Header{
 		Version:   tacacstest.VersionByte(tacacstest.MajorVersion, tacacstest.MinorVersionDefault),
 		Type:      tacacstest.TypeAuthorization,
 		SeqNo:     1,
-		Flags:     tacacstest.FlagSingleConnect,
 		SessionID: 101,
 	}
 	_, rb = exchangeFrame(t, conn, secret, ah, authReq)
@@ -106,13 +99,19 @@ func TestServerTCPASCIIAuthorAcctAndSingleConnect(t *testing.T) {
 		t.Fatalf("author resp = %+v, want args %v", authResp, wantArgs)
 	}
 
+	h.SeqNo = 5
+	c2, _ := (tacacstest.AuthenContinue{UserMsg: "s3cr3t"}).MarshalBinary()
+	_, rb = exchangeFrame(t, conn, secret, h, c2)
+	if rep, _ := tacacstest.ParseAuthenReply(rb); rep.Status != tacacstest.AuthenStatusPass {
+		t.Fatalf("want Pass, got %+v", rep)
+	}
+
 	// Session 3 on the SAME connection: Accounting Start.
 	acctReq, _ := (tacacstest.AcctRequest{Flags: tacacstest.AcctFlagStart, User: "alice", Args: []string{"task_id=7"}}).MarshalBinary()
 	ach := tacacstest.Header{
 		Version:   tacacstest.VersionByte(tacacstest.MajorVersion, tacacstest.MinorVersionDefault),
 		Type:      tacacstest.TypeAccounting,
 		SeqNo:     1,
-		Flags:     tacacstest.FlagSingleConnect,
 		SessionID: 102,
 	}
 	_, rb = exchangeFrame(t, conn, secret, ach, acctReq)
