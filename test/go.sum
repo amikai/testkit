@@ -55,8 +55,8 @@ github.com/emersion/go-sasl v0.0.0-20241020182733-b788ff22d5a6 h1:oP4q0fw+fOSWn3
 github.com/emersion/go-sasl v0.0.0-20241020182733-b788ff22d5a6/go.mod h1:iL2twTeMvZnrg54ZoPDNfJaJaqy0xIQFuBdrLsmspwQ=
 github.com/emersion/go-smtp v0.26.0 h1:+f4S1F/F9uQkkODeJQFaWvF8fDeVKE+SsJtAj0XxKp0=
 github.com/emersion/go-smtp v0.26.0/go.mod h1:ZtRRkbTyp2XTHCA+BmyTFTrj8xY4I+b4McvHxCU2gsQ=
-github.com/facebook/time v0.0.0-20261221171452-67b6fa86f303 h1:JujwQ5RdU62jnfF/ekbklJAUz/zZR6+yNKsUSpfNzjQ=
-github.com/facebook/time v0.0.0-20261221171452-67b6fa86f303/go.mod h1:Hf5DAnwwvPkHzDrqSyc8o50PC1z2NNMShwnmlkpxfDw=
+github.com/facebook/time v0.0.0-20261223104048-fc3696acc7e5 h1:CXCk+7NN7VxfbMloQwhQMP/sayuBFnIKeaBCFYA+Jm8=
+github.com/facebook/time v0.0.0-20261223104048-fc3696acc7e5/go.mod h1:Hf5DAnwwvPkHzDrqSyc8o50PC1z2NNMShwnmlkpxfDw=
 github.com/facebookincubator/tacquito v0.0.0-20261222151048-580a1b9e9b48 h1:pED6CQp/8C6UALQAZ2XwgLaNOvttUGpjhcKH68Ntp5g=
 github.com/facebookincubator/tacquito v0.0.0-20261222151048-580a1b9e9b48/go.mod h1:+MMsoH4xbyTsLVFCmHYkS8Iy7aLzzKxN/h+SCvTOKbc=
 github.com/go-test/deep v1.1.2 h1:JUuyv17rKrqYfLFnP9A4Yh6hw0635ugB93bMg2bwuDQ=
@@ -173,8 +173,8 @@ github.com/stretchr/testify v1.12.1 h1:EuwCh5fleGS7H32xRwO3wRGT7DxrDhLAT6FF8MpWD
 github.com/stretchr/testify v1.12.1/go.mod h1:MDEgiDPPsNp5cuIrHPPCyornHKgEVbtFUmoNlxoYthg=
 github.com/toorop/go-dkim v0.0.0-20201103131630-e1cd1a0a5208 h1:PM5hJF7HVfNWmCjMdEfbuOBNXSVF2cMFGgQTPdKCbwM=
 github.com/toorop/go-dkim v0.0.0-20201103131630-e1cd1a0a5208/go.mod h1:BzWtXXrXzZUvMacR0oF/fbDDgUPO8L36tDMmRAf14ns=
-github.com/wneessen/go-mail v0.8.2 h1:JVeSmRX9oPjYFH77irWIFy8t1vJRDU/+ri4H38FMAK8=
-github.com/wneessen/go-mail v0.8.2/go.mod h1:rJb+LDvSMcOzSeNZ4rFyS7PLMy0DEFz/uU3A0T5JY50=
+github.com/wneessen/go-mail v0.8.3-0.20261224121044-d81a168d63ab h1:bzc+0hQWr0MBAA67rdkipHz4HC35AYejCHRadDMhrL4=
+github.com/wneessen/go-mail v0.8.3-0.20261224121044-d81a168d63ab/go.mod h1:b/ZYYkNZSG7T/JZXTV1l+xH7MUmVaVXGsru9M/2ecsM=
 github.com/xhit/go-simple-mail/v2 v2.17.0 h1:GwLZdu1zgJHYO8nZRiJIkkVU75sg1SZcXuLgMtZxpHU=
 github.com/xhit/go-simple-mail/v2 v2.17.0/go.mod h1:b7P5ygho6SYE+VIqpxA6QkYfv4teeyG4MKqB3utRu98=
 github.com/xhit/go-str2duration/v2 v2.1.0 h1:lxklc02Drh6ynqX+DdPyp5pCKLUQpRT8bp8Ydu2Bstc=

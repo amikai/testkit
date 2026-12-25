@@ -16,7 +16,7 @@ require (
 	github.com/domodwyer/mailyak/v3 v3.6.2
 	github.com/emersion/go-sasl v0.0.0-20241020182733-b788ff22d5a6
 	github.com/emersion/go-smtp v0.26.0
-	github.com/facebook/time v0.0.0-20261221171452-67b6fa86f303
+	github.com/facebook/time v0.0.0-20261223104048-fc3696acc7e5
 	github.com/facebookincubator/tacquito v0.0.0-20261222151048-580a1b9e9b48
 	github.com/goburrow/modbus v0.1.0
 	github.com/gosnmp/gosnmp v1.47.0
@@ -36,7 +36,7 @@ require (
 	github.com/simonvetter/modbus v1.6.4
 	github.com/sirupsen/logrus v1.10.2
 	github.com/stretchr/testify v1.12.1
-	github.com/wneessen/go-mail v0.8.2
+	github.com/wneessen/go-mail v0.8.3-0.20261224121044-d81a168d63ab
 	github.com/xhit/go-simple-mail/v2 v2.17.0
 	golang.org/x/crypto v0.62.0
 	gopkg.in/gomail.v2 v2.0.0-20160411212932-81ebce5c23df

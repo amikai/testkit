@@ -3,7 +3,6 @@ package ntp_test
 import (
 	"encoding/binary"
 	"net"
-	"os"
 	"testing"
 	"time"
 
@@ -129,9 +128,6 @@ func TestFacebookTimeNTPInterop(t *testing.T) {
 }
 
 func TestFacebookTimeMode6MultiPacketGetAssociations(t *testing.T) {
-	if os.Getenv("TESTKIT_UPSTREAM_BUGS") == "" {
-		t.Skip("upstream bug: https://github.com/meta/time/issues/619")
-	}
 	pconn, err := net.ListenPacket("udp", "127.0.0.1:0")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = pconn.Close() })
