@@ -14,17 +14,15 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// RFC 4511 section 4.14.2: "If the server is unable to establish a TLS
-// connection, it MUST return a StartTLS response with a resultCode other than
-// success. ... In this case, the LDAP connection remains established as it was
-// prior to the StartTLS request."
+// RFC 4511 section 4.14.2: "In cases where a non-success result code is
+// returned, the LDAP session is left without a TLS layer."
 //
 // go-ldap stops its reader goroutine when the StartTLS response arrives and
 // returns without restarting it when resultCode is non-zero, so every later
 // operation on the connection hangs forever.
 func TestGoLDAPStartTLSRejectKillsReader(t *testing.T) {
 	if os.Getenv("TESTKIT_UPSTREAM_BUGS") == "" {
-		t.Skip("upstream bug in go-ldap/ldap v3.4.15, not reported yet: rejected StartTLS stops the reader goroutine, hanging all subsequent operations")
+		t.Skip("upstream bug: https://github.com/go-ldap/ldap/pull/645")
 	}
 	synctest.Test(t, func(t *testing.T) {
 		serverConn, clientConn := wiretest.NewPipePair()
@@ -134,13 +132,8 @@ func bindResponseWithControl(msgID int64, resultCode uint16, serverSaslCreds []b
 	env.AppendChild(ber.NewInteger(ber.ClassUniversal, ber.TypePrimitive, ber.TagInteger, msgID, "MessageID"))
 	op := ber.Encode(ber.ClassApplication, ber.TypeConstructed, ldap.ApplicationBindResponse, nil, "BindResponse")
 	op.AppendChild(ber.NewInteger(ber.ClassUniversal, ber.TypePrimitive, ber.TagEnumerated, int64(resultCode), "ResultCode"))
-	op.AppendChild(ber.NewString(ber.ClassUniversal, ber.TypePrimitive, ber.TagOctetString, "", "MatchedDN"))
+	op.AppendChild(ber.NewString(ber.ClassUniversal, ber.TypePrimitive, ber.TagOctetString, string(serverSaslCreds), "MatchedDN"))
 	op.AppendChild(ber.NewString(ber.ClassUniversal, ber.TypePrimitive, ber.TagOctetString, "", "DiagnosticMessage"))
-	if len(serverSaslCreds) > 0 {
-		creds := ber.Encode(ber.ClassContext, ber.TypePrimitive, 7, nil, "ServerSaslCreds")
-		creds.Data.Write(serverSaslCreds)
-		op.AppendChild(creds)
-	}
 	env.AppendChild(op)
 	controls := ber.Encode(ber.ClassContext, ber.TypeConstructed, 0, nil, "Controls")
 	controls.AppendChild(ldap.NewControlManageDsaIT(false).Encode())

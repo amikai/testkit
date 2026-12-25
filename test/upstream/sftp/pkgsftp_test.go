@@ -53,11 +53,11 @@ func TestPkgSFTPRequestServerContextCanceled(t *testing.T) {
 
 // ReadDirContext documents: "The passed context can be used to cancel the
 // listing returning all entries listed up to the cancellation." Because
-// ReadDirContext runs defer d.Close() with context.Background(), a stalled
-// server hangs ReadDirContext forever even after ctx expires.
+// ReadDirContext runs defer c.close(handle) with context.Background(), a
+// stalled server hangs ReadDirContext forever even after ctx expires.
 func TestPkgSFTPReadDirContextRespectsCancellation(t *testing.T) {
 	if os.Getenv("TESTKIT_UPSTREAM_BUGS") == "" {
-		t.Skip("upstream bug in pkg/sftp v1.13.13, not reported yet: ReadDirContext hangs after ctx expires because defer d.Close uses context.Background")
+		t.Skip("upstream bug in pkg/sftp v1.13.13, not reported yet: ReadDirContext hangs after ctx expires because defer c.close(handle) uses context.Background")
 	}
 	serverConn, clientConn := wiretest.NewPipePair()
 	defer serverConn.Close()

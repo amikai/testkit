@@ -22,66 +22,69 @@ import (
 //
 // In fact, when the read deadline expires in reader(), reader() calls
 // shutdown(&Error{Code: FrameError, ...}), which sends that error to NotifyClose
-// listeners. Worse, if the server keeps sending heartbeats without
+// listeners.
+func TestAMQP091CloseDeadlineTimeoutDoesNotNotifyClose(t *testing.T) {
+	if os.Getenv("TESTKIT_UPSTREAM_BUGS") == "" {
+		t.Skip("upstream bug in rabbitmq/amqp091-go v1.17.0, not reported yet: CloseDeadline notifies NotifyClose on I/O timeout")
+	}
+	conn, serverConn := dialAMQP(t, 0)
+	defer serverConn.Close()
+	closeCh := conn.NotifyClose(make(chan *amqp.Error, 1))
+
+	// Server reads connection.close but never sends connection.close-ok.
+	go io.Copy(io.Discard, serverConn)
+
+	_ = conn.CloseDeadline(time.Now().Add(50 * time.Millisecond))
+
+	select {
+	case err, ok := <-closeCh:
+		if ok && err != nil {
+			t.Errorf("NotifyClose received error %v on CloseDeadline timeout, want no error", err)
+		}
+	case <-time.After(200 * time.Millisecond):
+	}
+}
+
+// Connection.CloseDeadline documents: "Accepts a deadline for waiting the
+// server response." If the server keeps sending heartbeats without
 // connection.close-ok, heartbeater() resets the socket read deadline on every
 // frame and CloseDeadline hangs indefinitely.
-func TestAMQP091CloseDeadlineContract(t *testing.T) {
+func TestAMQP091CloseDeadlineNotExtendedByHeartbeats(t *testing.T) {
 	if os.Getenv("TESTKIT_UPSTREAM_BUGS") == "" {
-		t.Skip("upstream bug in rabbitmq/amqp091-go v1.17.0, not reported yet: CloseDeadline notifies NotifyClose on I/O timeout and hangs when heartbeats keep arriving")
+		t.Skip("upstream bug: https://github.com/rabbitmq/amqp091-go/pull/457")
 	}
-	t.Run("timeout_must_not_notify_close", func(t *testing.T) {
-		conn, serverConn := dialAMQP(t, 0)
-		defer serverConn.Close()
-		closeCh := conn.NotifyClose(make(chan *amqp.Error, 1))
+	conn, serverConn := dialAMQP(t, 10)
+	defer serverConn.Close()
 
-		// Server reads connection.close but never sends connection.close-ok.
+	stopHB := make(chan struct{})
+	defer close(stopHB)
+	go func() {
 		go io.Copy(io.Discard, serverConn)
-
-		_ = conn.CloseDeadline(time.Now().Add(50 * time.Millisecond))
-
-		select {
-		case err, ok := <-closeCh:
-			if ok && err != nil {
-				t.Errorf("NotifyClose received error %v on CloseDeadline timeout, want no error", err)
-			}
-		case <-time.After(200 * time.Millisecond):
-		}
-	})
-
-	t.Run("heartbeats_must_not_erase_close_deadline", func(t *testing.T) {
-		conn, serverConn := dialAMQP(t, 10)
-		defer serverConn.Close()
-
-		stopHB := make(chan struct{})
-		defer close(stopHB)
-		go func() {
-			go io.Copy(io.Discard, serverConn)
-			hb := []byte{8, 0, 0, 0, 0, 0, 0, 0xCE}
-			tk := time.NewTicker(25 * time.Millisecond)
-			defer tk.Stop()
-			for {
-				select {
-				case <-stopHB:
+		hb := []byte{8, 0, 0, 0, 0, 0, 0, 0xCE}
+		tk := time.NewTicker(25 * time.Millisecond)
+		defer tk.Stop()
+		for {
+			select {
+			case <-stopHB:
+				return
+			case <-tk.C:
+				if _, err := serverConn.Write(hb); err != nil {
 					return
-				case <-tk.C:
-					if _, err := serverConn.Write(hb); err != nil {
-						return
-					}
 				}
 			}
-		}()
-
-		done := make(chan error, 1)
-		go func() { done <- conn.CloseDeadline(time.Now().Add(80 * time.Millisecond)) }()
-
-		select {
-		case <-done:
-		case <-time.After(500 * time.Millisecond):
-			t.Error("CloseDeadline remained blocked past its 80ms deadline because server heartbeats reset the read deadline")
-			_ = serverConn.Close()
-			<-done
 		}
-	})
+	}()
+
+	done := make(chan error, 1)
+	go func() { done <- conn.CloseDeadline(time.Now().Add(80 * time.Millisecond)) }()
+
+	select {
+	case <-done:
+	case <-time.After(500 * time.Millisecond):
+		t.Error("CloseDeadline remained blocked past its 80ms deadline because server heartbeats reset the read deadline")
+		_ = serverConn.Close()
+		<-done
+	}
 }
 
 // Channel.NotifyPublish documents: "There will be one and only one Confirmation
@@ -118,11 +121,10 @@ func TestAMQP091ConfirmsMultipleBeyondPublished(t *testing.T) {
 	}
 }
 
-// Connection.sendUnflushed documents: "It is otherwise equivalent to send(),
-// and we provide a separate flush() function to explicitly flush the buffer
-// after all Frames are written." Unlike send(), flush() does not shut down the
-// connection on a transport write error, leaving IsClosed()==false and
-// NotifyClose silent while bufio.Writer permanently sticks the error.
+// Unlike unexported Connection.send(), Connection.flush() (paired with
+// sendUnflushed() in Publish) does not shut down the connection on a transport
+// write error, leaving IsClosed()==false and NotifyClose silent while
+// bufio.Writer permanently sticks the error.
 func TestAMQP091FlushWriteErrorClosesConnection(t *testing.T) {
 	if os.Getenv("TESTKIT_UPSTREAM_BUGS") == "" {
 		t.Skip("upstream bug in rabbitmq/amqp091-go v1.17.0, not reported yet: flush write failure during Publish leaves Connection open and silent on NotifyClose")

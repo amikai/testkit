@@ -2,9 +2,7 @@ package memcache_test
 
 import (
 	"bufio"
-	"context"
 	"io"
-	"net"
 	"os"
 	"testing"
 
@@ -57,6 +55,3 @@ func TestGoMemcacheIncrDecrShortReplyPanic(t *testing.T) {
 		})
 	}
 }
-
-// Keep unused context import out of trouble if signatures ever change.
-var _ func(context.Context, string, string) (net.Conn, error) = (*wiretest.PipeListener)(nil).DialContext

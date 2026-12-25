@@ -84,10 +84,11 @@ func TestGoIMAPStatusInboxCaseInsensitive(t *testing.T) {
 // RFC 3501 section 4.3 / RFC 9051 section 4.3: a literal {N}\r\n has exact
 // length N octets. imapwire.LiteralReader wraps io.LimitReader and returns
 // io.EOF instead of io.ErrUnexpectedEOF when the connection closes after fewer
-// than N bytes, so FETCH returns a truncated body with a nil error.
+// than N bytes, so msg.Collect returns a truncated body with a nil error (and
+// races with handleFetch on the shared bufio.Reader during discard).
 func TestGoIMAPTruncatedFetchLiteralErrors(t *testing.T) {
 	if os.Getenv("TESTKIT_UPSTREAM_BUGS") == "" {
-		t.Skip("upstream bug in emersion/go-imap v2.0.0-beta.10, not reported yet: imapwire.LiteralReader returns io.EOF instead of io.ErrUnexpectedEOF on truncated literals")
+		t.Skip("upstream bug: https://github.com/emersion/go-imap/pull/780")
 	}
 	serverConn, clientConn := wiretest.NewPipePair()
 	defer serverConn.Close()
@@ -113,6 +114,7 @@ func TestGoIMAPTruncatedFetchLiteralErrors(t *testing.T) {
 	cmd := client.Fetch(seq, &imap.FetchOptions{
 		BodySection: []*imap.FetchItemBodySection{{}},
 	})
+	defer cmd.Close()
 	msg := cmd.Next()
 	require.NotNil(t, msg)
 	buf, err := msg.Collect()

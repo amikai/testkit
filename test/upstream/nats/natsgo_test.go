@@ -74,10 +74,10 @@ func TestNatsGoFlusherTimeoutDesyncsPongs(t *testing.T) {
 	assert.NoError(t, nc.FlushTimeout(300*time.Millisecond), "Flush timed out on a healthy connection after an earlier FlusherTimeout")
 }
 
-// Options.PermissionErrOnSubscribe documents that the client returns
-// ErrPermissionViolation when the server sends a subscription permission error.
-// Subscription.NextMsg handles s.errCh, but Subscription.NextMsgWithContext
-// omits s.errCh from its select and hangs until the context expires.
+// With PermissionErrOnSubscribe enabled, Subscription.NextMsg selects on
+// s.errCh and returns ErrPermissionViolation when the server sends a
+// subscription permission error. Subscription.NextMsgWithContext omits s.errCh
+// from its select and blocks until the context expires instead.
 func TestNatsGoNextMsgWithContextPermissionErr(t *testing.T) {
 	if os.Getenv("TESTKIT_UPSTREAM_BUGS") == "" {
 		t.Skip("upstream bug in nats-io/nats.go v1.56.0, not reported yet: Subscription.NextMsgWithContext ignores PermissionErrOnSubscribe errors")
@@ -151,4 +151,3 @@ func (c *timeoutWriteConn) Write(p []byte) (int, error) {
 	}
 	return c.Conn.Write(p)
 }
-
