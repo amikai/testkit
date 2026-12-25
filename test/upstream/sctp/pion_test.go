@@ -23,7 +23,7 @@ import (
 // here the link works: only one packet was lost.
 func TestPionShutdownCompleteLost(t *testing.T) {
 	if os.Getenv("TESTKIT_UPSTREAM_BUGS") == "" {
-		t.Skip("upstream bug in pion/sctp v1.12.3, not reported yet: when SHUTDOWN COMPLETE is lost, the peer retransmits SHUTDOWN ACK forever and AcceptStream never returns")
+		t.Skip("upstream bug in pion/sctp v1.12.3, https://github.com/pion/sctp/issues/548: when SHUTDOWN COMPLETE is lost, the peer retransmits SHUTDOWN ACK forever and AcceptStream never returns")
 	}
 	synctest.Test(t, func(t *testing.T) {
 		const delay = 10 * time.Millisecond

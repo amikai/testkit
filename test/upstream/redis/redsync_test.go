@@ -31,7 +31,7 @@ import (
 // is down: two of three nodes are enough.
 func TestRedsyncFailFastReleasesSlowNode(t *testing.T) {
 	if os.Getenv("TESTKIT_UPSTREAM_BUGS") == "" {
-		t.Skip("upstream bug in go-redsync/redsync v4.18.2, not reported yet: with WithFailFast, a failed TryLock leaves its key on a slow node, which blocks everybody until it expires")
+		t.Skip("upstream bug in go-redsync/redsync v4.18.2, https://github.com/go-redsync/redsync/issues/278: with WithFailFast, a failed TryLock leaves its key on a slow node, which blocks everybody until it expires")
 	}
 	synctest.Test(t, func(t *testing.T) {
 		vnet := wiretest.NewNet(1)

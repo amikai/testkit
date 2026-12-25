@@ -25,7 +25,7 @@ import (
 // it expires".
 func TestPionRelaySurvivesShortOutage(t *testing.T) {
 	if os.Getenv("TESTKIT_UPSTREAM_BUGS") == "" {
-		t.Skip("upstream problem in pion/turn v5.1.5, not reported yet: a refresh that fails is not retried before the allocation expires, so a 12-second outage kills the relay minutes later")
+		t.Skip("upstream problem in pion/turn v5.1.5, https://github.com/pion/turn/issues/641: a refresh that fails is not retried before the allocation expires, so a 12-second outage kills the relay minutes later")
 	}
 	synctest.Test(t, func(t *testing.T) {
 		vnet := wiretest.NewNet(1)

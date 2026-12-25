@@ -21,7 +21,7 @@ import (
 // and the README example uses NonTLSDialer, which sets none.
 func TestGosmppRebindToSilentServer(t *testing.T) {
 	if os.Getenv("TESTKIT_UPSTREAM_BUGS") == "" {
-		t.Skip("upstream bug in linxGnu/gosmpp v0.3.1, not reported yet: a bind without an answer has no timeout, so the session never rebinds")
+		t.Skip("upstream bug in linxGnu/gosmpp v0.3.1, https://github.com/linxGnu/gosmpp/issues/202: a bind without an answer has no timeout, so the session never rebinds")
 	}
 	synctest.Test(t, func(t *testing.T) {
 		vnet := wiretest.NewNet(1)
@@ -55,7 +55,7 @@ func TestGosmppRebindToSilentServer(t *testing.T) {
 // providers limit the number of binds, so a leaked one locks the user out.
 func TestGosmppCloseDuringRebind(t *testing.T) {
 	if os.Getenv("TESTKIT_UPSTREAM_BUGS") == "" {
-		t.Skip("upstream bug in linxGnu/gosmpp v0.3.1, not reported yet: Close during a rebind leaves the new connection bound forever")
+		t.Skip("upstream bug in linxGnu/gosmpp v0.3.1, https://github.com/linxGnu/gosmpp/issues/203: Close during a rebind leaves the new connection bound forever")
 	}
 	synctest.Test(t, func(t *testing.T) {
 		vnet := wiretest.NewNet(1)

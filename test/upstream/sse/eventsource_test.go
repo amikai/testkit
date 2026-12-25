@@ -23,7 +23,7 @@ import (
 // caller to set one.
 func TestEventsourceReadTimeoutDuringReconnect(t *testing.T) {
 	if os.Getenv("TESTKIT_UPSTREAM_BUGS") == "" {
-		t.Skip("upstream problem in launchdarkly/eventsource v1.14.3, not reported yet: the read timeout does not cover a reconnect, so one silent connection stops the stream forever")
+		t.Skip("upstream problem in launchdarkly/eventsource v1.14.3, https://github.com/launchdarkly/eventsource/issues/87: the read timeout does not cover a reconnect, so one silent connection stops the stream forever")
 	}
 	synctest.Test(t, func(t *testing.T) {
 		vnet := wiretest.NewNet(1)
@@ -61,7 +61,7 @@ func TestEventsourceReadTimeoutDuringReconnect(t *testing.T) {
 // until the specified timeout expires."
 func TestEventsourceFirstConnectionTimeout(t *testing.T) {
 	if os.Getenv("TESTKIT_UPSTREAM_BUGS") == "" {
-		t.Skip("upstream bug in launchdarkly/eventsource v1.14.3, not reported yet: StreamOptionCanRetryFirstConnection does not end an attempt that hangs, so subscribing blocks forever")
+		t.Skip("upstream bug in launchdarkly/eventsource v1.14.3, https://github.com/launchdarkly/eventsource/issues/88: StreamOptionCanRetryFirstConnection does not end an attempt that hangs, so subscribing blocks forever")
 	}
 	synctest.Test(t, func(t *testing.T) {
 		vnet := wiretest.NewNet(1)
