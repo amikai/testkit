@@ -127,7 +127,7 @@ func TestGoRedisPubSubReconnectAfterReset(t *testing.T) {
 // replaced.
 func TestGoRedisPubSubReconnectWithoutPong(t *testing.T) {
 	if os.Getenv("TESTKIT_UPSTREAM_BUGS") == "" {
-		t.Skip("upstream bug in redis/go-redis v9.24.1, not reported yet: the PubSub health check ignores missing PONGs")
+		t.Skip("upstream bug: https://github.com/redis/go-redis/issues/4620")
 	}
 	testPubSubReconnect(t, func(*wiretest.PipeConn) {})
 }

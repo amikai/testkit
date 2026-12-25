@@ -26,7 +26,7 @@
 2026-12-25  found@f09ed48                melbahja/goph                 https://github.com/melbahja/goph/issues/82               Upload ignores remote file Close error and returns nil on flush/quota failures
 2026-12-25  found@a3aaa4e                appleboy/easyssh-proxy        https://github.com/appleboy/easyssh-proxy/issues/105     Run/Stream ignores timeout while waiting for exec reply or session.Wait()
 2026-12-25  found@943e75f                jordan-wright/email           https://github.com/jordan-wright/email/issues/171        Pool.Send ignores Email.Sender and uses Email.From as the SMTP envelope sender
-2026-12-25  found@c05142b                redis/go-redis                to be reported                                           PubSub health check ignores missing PONGs, so a silently dead subscription never reconnects
+2026-12-25  found@c05142b                redis/go-redis                https://github.com/redis/go-redis/issues/4620            PubSub health check ignores missing PONGs, so a silently dead subscription never reconnects
 2026-12-25  found@2e0b396                segmentio/kafka-go            to be reported                                           Dialer ignores its context and Timeout during SASL and blocks when the broker stops answering
 2026-12-25  found@7364aae                gomodule/redigo               to be reported                                           DoContext and ReceiveContext return an i/o timeout instead of context.DeadlineExceeded
 2026-12-25  found@17017e9                hashicorp/yamux               to be reported                                           Write blocked on the connection ignores SetWriteDeadline until ConnectionWriteTimeout
