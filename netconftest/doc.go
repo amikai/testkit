@@ -30,7 +30,9 @@
 // discard-changes, validate, close-session, kill-session, and
 // create-subscription (RFC 5277), gated by [Server.Capabilities]. Unknown
 // operations return operation-not-supported. Locks follow RFC 6241 §7.5 and
-// release when the holding session ends or is killed. Unconfirmed commits roll
+// release when the holding session ends or is killed. Locking running fails with
+// lock-denied while another session has an ongoing confirmed commit; the session
+// that issued the commit may still lock it. Unconfirmed commits roll
 // back automatically when confirm-timeout (default 600s) expires or when the
 // owning session ends without a persist token.
 //

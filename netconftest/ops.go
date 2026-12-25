@@ -142,6 +142,14 @@ func (se *session) builtinLocked(p *parsedRPC) (reply, builtinEffect) {
 			// 0 means no session holds a lock.
 			return errorReply(lockDenied(0)), effectNone
 		}
+		if cc := s.confirmed; ds == Running && cc != nil && cc.sessionID != se.id {
+			// RFC 6241 §7.5: running cannot be locked while another session has
+			// an ongoing confirmed commit. session-id is 0 once the session that
+			// issued a persistent commit has ended.
+			rerr := lockDenied(cc.sessionID)
+			rerr.Message = "running has an ongoing confirmed commit"
+			return errorReply(rerr), effectNone
+		}
 		s.locks[ds] = se.id
 		return okReply(), effectNone
 

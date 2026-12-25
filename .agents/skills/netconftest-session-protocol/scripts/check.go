@@ -37,7 +37,7 @@ type coveredFile struct {
 var coveredFiles = []coveredFile{
 	{path: "netconftest/server.go", sha256: "804cb5b1267b40656b6fea4255e394828568388de2ae176d12192131ee810732"},
 	{path: "netconftest/session.go", sha256: "b536d8e70fa4c74d4895190fe4963eb86be62d3de619a1d65fb0499f568bd1ba"},
-	{path: "netconftest/ops.go", sha256: "71ec6a7218bf82835fb2fb0bd1c616c9bca3d3c45de43f4d8a3a0d4d6873a7a0"},
+	{path: "netconftest/ops.go", sha256: "fa2b77fcb2edbb8a556a50f11816a8f9c56e053cdc79af5613231fab791653d3"},
 }
 
 type extractedFacts struct {
@@ -47,6 +47,7 @@ type extractedFacts struct {
 	ParseErrLocksWmuAndChecksCtx         bool
 	UnlockCandidateClearsDirty           bool
 	LockRejectsDirtyCandidate            bool
+	LockRejectsForeignConfirmedCommit    bool
 	CommitChecksRunningAndCandidateLocks bool
 	CancelCommitChecksLocks              bool
 	TeardownRollsBackConfirmed           bool
@@ -70,6 +71,7 @@ RespondChecksCtxUnderSrvMu == %s
 ParseErrLocksWmuAndChecksCtx == %s
 UnlockCandidateClearsDirty == %s
 LockRejectsDirtyCandidate == %s
+LockRejectsForeignConfirmedCommit == %s
 CommitChecksRunningAndCandidateLocks == %s
 CancelCommitChecksLocks == %s
 TeardownRollsBackConfirmed == %s
@@ -85,6 +87,7 @@ ConfirmTimerChecksIdentity == %s
 		b(f.ParseErrLocksWmuAndChecksCtx),
 		b(f.UnlockCandidateClearsDirty),
 		b(f.LockRejectsDirtyCandidate),
+		b(f.LockRejectsForeignConfirmedCommit),
 		b(f.CommitChecksRunningAndCandidateLocks),
 		b(f.CancelCommitChecksLocks),
 		b(f.TeardownRollsBackConfirmed),
@@ -100,7 +103,7 @@ func main() {
 }
 
 func run() int {
-	thorough := flag.Bool("thorough", false, "run MaxRPCs=3 6.95M-state sweep instead of fast MaxRPCs=2 check")
+	thorough := flag.Bool("thorough", false, "run MaxRPCs=3 6.98M-state sweep instead of fast MaxRPCs=2 check")
 	replay := flag.Bool("replay", false, "emit sequential RPC expectations instead of the concurrent safety sweep")
 	strictDrift := flag.Bool("strict-drift", false, "exit non-zero if covered Go files or SKILL.md drift from pinned SHA-256 digests")
 	exportDir := flag.String("export-dir", "", "optional scratch directory outside the repo to stage TLA+ files")
@@ -131,6 +134,7 @@ func run() int {
 	fmt.Printf("  ParseErrLocksWmuAndChecksCtx         = %v\n", facts.ParseErrLocksWmuAndChecksCtx)
 	fmt.Printf("  UnlockCandidateClearsDirty           = %v\n", facts.UnlockCandidateClearsDirty)
 	fmt.Printf("  LockRejectsDirtyCandidate            = %v\n", facts.LockRejectsDirtyCandidate)
+	fmt.Printf("  LockRejectsForeignConfirmedCommit    = %v\n", facts.LockRejectsForeignConfirmedCommit)
 	fmt.Printf("  CommitChecksRunningAndCandidateLocks = %v\n", facts.CommitChecksRunningAndCandidateLocks)
 	fmt.Printf("  CancelCommitChecksLocks              = %v\n", facts.CancelCommitChecksLocks)
 	fmt.Printf("  TeardownRollsBackConfirmed           = %v\n", facts.TeardownRollsBackConfirmed)
@@ -459,7 +463,7 @@ func extractCodeFacts(repoRoot string) (extractedFacts, error) {
 	facts.ConfirmTimerCallsRollback = rollback && callsRollback
 	facts.ConfirmTimerChecksIdentity = checksIdentity
 	facts.TeardownReleasesLocks = checkTeardownLocks(sessFile)
-	facts.LockRejectsDirtyCandidate, facts.CommitChecksRunningAndCandidateLocks, facts.CancelCommitChecksLocks = checkBuiltinOps(opsFile)
+	facts.LockRejectsDirtyCandidate, facts.LockRejectsForeignConfirmedCommit, facts.CommitChecksRunningAndCandidateLocks, facts.CancelCommitChecksLocks = checkBuiltinOps(opsFile)
 	if !checkForeignLockGuard(opsFile) {
 		facts.CommitChecksRunningAndCandidateLocks = false
 		facts.CancelCommitChecksLocks = false
@@ -784,10 +788,10 @@ func checkForeignLockGuard(file *ast.File) bool {
 		len(guard.Body.List) == 1 && strings.HasPrefix(syntax(guard.Body.List[0]), "return &RPCError{")
 }
 
-func checkBuiltinOps(file *ast.File) (lockRejectsDirty, commitChecksBoth, cancelChecksBoth bool) {
+func checkBuiltinOps(file *ast.File) (lockRejectsDirty, lockRejectsForeignConfirm, commitChecksBoth, cancelChecksBoth bool) {
 	fn := findMethod(file, "session", "builtinLocked")
 	if fn == nil || fn.Body == nil {
-		return false, false, false
+		return false, false, false, false
 	}
 
 	ast.Inspect(fn.Body, func(n ast.Node) bool {
@@ -802,7 +806,7 @@ func checkBuiltinOps(file *ast.File) (lockRejectsDirty, commitChecksBoth, cancel
 			}
 			switch lit.Value {
 			case `"lock"`:
-				lockRejectsDirty = checkLockCase(cc.Body)
+				lockRejectsDirty, lockRejectsForeignConfirm = checkLockCase(cc.Body)
 			case `"commit"`:
 				commitChecksBoth = checkCommitCase(cc.Body)
 			case `"cancel-commit"`:
@@ -811,23 +815,41 @@ func checkBuiltinOps(file *ast.File) (lockRejectsDirty, commitChecksBoth, cancel
 		}
 		return true
 	})
-	return lockRejectsDirty, commitChecksBoth, cancelChecksBoth
+	return lockRejectsDirty, lockRejectsForeignConfirm, commitChecksBoth, cancelChecksBoth
 }
 
-func checkLockCase(stmts []ast.Stmt) bool {
+// checkLockCase reports which guards return before the lock is granted.
+func checkLockCase(stmts []ast.Stmt) (rejectsDirty, rejectsForeignConfirm bool) {
 	for _, stmt := range stmts {
 		if stmtAssignsMapField(stmt, "locks") {
-			return false
+			return rejectsDirty, rejectsForeignConfirm
 		}
 		ifs, ok := stmt.(*ast.IfStmt)
-		if !ok {
+		if !ok || !blockHasReturn(ifs.Body) {
 			continue
 		}
-		if exprMentionsIdent(ifs.Cond, "Candidate") && exprMentionsSelector(ifs.Cond, "candidate") && blockHasReturn(ifs.Body) {
-			return true
+		if exprMentionsIdent(ifs.Cond, "Candidate") && exprMentionsSelector(ifs.Cond, "candidate") {
+			rejectsDirty = true
+		}
+		if ifs.Init != nil && exprMentionsSelector(ifs.Init, "confirmed") &&
+			exprMentionsIdent(ifs.Cond, "Running") && exprComparesOwnerNotSelf(ifs.Cond) {
+			rejectsForeignConfirm = true
 		}
 	}
-	return false
+	return false, false
+}
+
+// exprComparesOwnerNotSelf reports whether e contains cc.sessionID != se.id.
+func exprComparesOwnerNotSelf(e ast.Expr) bool {
+	found := false
+	ast.Inspect(e, func(n ast.Node) bool {
+		if b, ok := n.(*ast.BinaryExpr); ok && b.Op == token.NEQ &&
+			exprMentionsSelector(b.X, "sessionID") && exprMentionsSelector(b.Y, "id") {
+			found = true
+		}
+		return !found
+	})
+	return found
 }
 
 func checkCommitCase(stmts []ast.Stmt) bool {
@@ -987,7 +1009,7 @@ func exprMentionsIdent(e ast.Expr, name string) bool {
 	return found
 }
 
-func exprMentionsSelector(e ast.Expr, selName string) bool {
+func exprMentionsSelector(e ast.Node, selName string) bool {
 	found := false
 	ast.Inspect(e, func(n ast.Node) bool {
 		if sel, ok := n.(*ast.SelectorExpr); ok && sel.Sel.Name == selName {

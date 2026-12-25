@@ -12,7 +12,7 @@ Checks the concurrent session and datastore protocol of `netconftest` with TLA+ 
 - **Pinned covered-file SHA-256 digests (LF-normalized, enforced in CI via `--strict-drift`):**
   - `netconftest/server.go`: `804cb5b1267b40656b6fea4255e394828568388de2ae176d12192131ee810732` (`(*Server).Close`, `(*Server).SetConfig`, `(*Server).Config`, `(*Server).stopConfirmedLocked`, `(*Server).rollbackConfirmedLocked`, `(*Server).startConfirmTimerLocked`, `(*Server).Notify`, `(*Server).RPCs`, `(*Server).ResetRPCs`, `(*Server).WaitForRPC`)
   - `netconftest/session.go`: `b536d8e70fa4c74d4895190fe4963eb86be62d3de619a1d65fb0499f568bd1ba` (`type session`, `type chanMutex`, `(*Server).runSession`, `(*Server).endSession`, `(*session).teardownLocked`, `(*Server).releaseLocksLocked`, `(*Server).unlockLocked`, `(*session).handleMessage`, `(*session).handleParseError`, `(*session).respond`, `(*Server).recordLocked`, `(*session).abortWith`, `(*session).queueNotificationLocked`, `(*session).deliverNotifications`, `(*session).sleep`)
-  - `netconftest/ops.go`: `71ec6a7218bf82835fb2fb0bd1c616c9bca3d3c45de43f4d8a3a0d4d6873a7a0` (`(*session).builtinLocked`, `(*Server).parseCommitParamsLocked`, `(*session).commitLocked`, `(*session).cancelCommitLocked`, `(*session).killSessionLocked`, `(*session).writableLocked`, `(*session).notLockedByOtherLocked`)
+  - `netconftest/ops.go`: `fa2b77fcb2edbb8a556a50f11816a8f9c56e053cdc79af5613231fab791653d3` (`(*session).builtinLocked`, `(*Server).parseCommitParamsLocked`, `(*session).commitLocked`, `(*session).cancelCommitLocked`, `(*session).killSessionLocked`, `(*session).writableLocked`, `(*session).notLockedByOtherLocked`)
 
 Check whether covered files drifted from the pinned model digests (CI runs `--thorough --strict-drift`):
 
@@ -28,7 +28,7 @@ From the repository root (`/Users/amikai/Workspace/testkit`), run:
 go run ./.agents/skills/netconftest-session-protocol/scripts/check.go
 ```
 
-For the full 3-RPC, 6.95M-state multi-session sweep, pass `--thorough`:
+For the full 3-RPC, 6.98M-state multi-session sweep, pass `--thorough`:
 
 ```sh
 go run ./.agents/skills/netconftest-session-protocol/scripts/check.go --thorough
@@ -89,10 +89,11 @@ timeouts.
 6. **`NotificationFramingOrder`:** Holding `session.wmu` from before the `Server.mu` state transition through the end of `writeLocked` guarantees no `<notification>` frame precedes `<create-subscription>`'s `<ok/>`, and no frame follows `<close-session>`'s `<ok/>` or `Request.SendRaw` bytes. Releasing `Server.mu` before acquiring `session.wmu` lets `Server.Notify` and `deliverNotifications` race ahead of `<ok/>` on the SSH stream and break RFC 5277 clients.
 7. **`SynctestWmuDurableBlocking`:** `session.wmu` uses the 1-buffered channel mutex `chanMutex` rather than `sync.Mutex`. Under Go `testing/synctest`, blocking on `sync.Mutex` while a peer write sleeps on a `wiretest.FaultConn` virtual timer freezes the bubble clock permanently.
 8. **`ConfirmedCommitSafety`:** Ephemeral confirmed commits (RFC 6241 section 8.4.1) are rolled back immediately whenever their owning session terminates (`close-session`, `kill-session`, `SendRaw`, or disconnect) or `confirm-timeout` expires, whereas persistent confirmed commits (`<persist>`) survive owning session termination without retaining a dangling session owner and can be confirmed or canceled via `<persist-id>` from any session.
+9. **`RunningLockExcludesForeignConfirmedCommit`:** `<running/>` cannot be locked while another session has an ongoing confirmed commit (RFC 6241 section 7.5). Granting that lock makes the issuing session's own confirming `<commit>` fail with `in-use`, so its commit rolls back at `confirm-timeout`.
 
 ## Bounds and What Is Left Out
 
-- **Verified scope:** 2 concurrent sessions (`Sessions = {s1, s2}` under permutation symmetry), `running` and `candidate` datastores, 17 operations (`lock`, `unlock`, `copy-config` with inline XML targeting candidate, `commit`, `commit_confirmed`, `commit_persist`, `confirm_persist`, `cancel_commit`, `cancel_persist`, `discard-changes`, `create-subscription`, `close-session`, `kill-session`, `parse_err`, `SendRaw`), asynchronous `confirm-timeout` expiration, concurrent `Server.Notify`, outbound virtual write delays, abrupt client disconnects, and `Server.Close`, up to `MaxRPCs = 2` (default, `172,183` distinct states) or `MaxRPCs = 3` (`--thorough`, `6,947,618` distinct states).
+- **Verified scope:** 2 concurrent sessions (`Sessions = {s1, s2}` under permutation symmetry), `running` and `candidate` datastores, 17 operations (`lock`, `unlock`, `copy-config` with inline XML targeting candidate, `commit`, `commit_confirmed`, `commit_persist`, `confirm_persist`, `cancel_commit`, `cancel_persist`, `discard-changes`, `create-subscription`, `close-session`, `kill-session`, `parse_err`, `SendRaw`), asynchronous `confirm-timeout` expiration, concurrent `Server.Notify`, outbound virtual write delays, abrupt client disconnects, and `Server.Close`, up to `MaxRPCs = 2` (default, `172,439` distinct states) or `MaxRPCs = 3` (`--thorough`, `6,982,043` distinct states).
 - **Left out:** XML tokenization and namespace rewriting (`netconftest/message.go`), RFC 6242 chunked byte framing (`netconftest/framing.go`), SSH handshake cryptography (`golang.org/x/crypto/ssh`), and unbounded notification queues (`> MaxNotifs`). Those layers are covered by unit, `rapid` property, DST, and `Fuzz*` suites.
 
 ## Telling a Real Bug from Modeling Drift

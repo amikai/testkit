@@ -119,7 +119,7 @@ func TestVerificationMatrix(t *testing.T) {
 			}
 		case "NetconfTimeout":
 			// These two invariants share the session model's documented rows.
-			want = append(want, "SPECIFICATION TimeoutSpec", "INVARIANT ConfirmedCommitSafety", "INVARIANT CandidateLockAndRollbackSafety")
+			want = append(want, "SPECIFICATION TimeoutSpec", "INVARIANT ConfirmedCommitSafety", "INVARIANT RunningLockExcludesForeignConfirmedCommit", "INVARIANT CandidateLockAndRollbackSafety")
 			kind = "PROPERTY "
 		}
 		for name := range rows {

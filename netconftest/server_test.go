@@ -1063,6 +1063,48 @@ func TestConfirmedCommitCancelAndLocks(t *testing.T) {
 	}
 }
 
+// RFC 6241 §7.5: running cannot be locked while another session has an ongoing
+// confirmed commit. The issuing session may lock it.
+func TestLockRunningDuringConfirmedCommit(t *testing.T) {
+	const (
+		lockRunning = `<lock><target><running/></target></lock>`
+		unlock      = `<unlock><target><running/></target></unlock>`
+	)
+	denied := func(t *testing.T, c *client, owner string) {
+		t.Helper()
+		e := c.rpc(lockRunning).err(t, "lock-denied")
+		if want := "<session-id>" + owner + "</session-id>"; e.Info.Inner != want {
+			t.Errorf("lock-denied info = %q, want %q", e.Info.Inner, want)
+		}
+	}
+
+	t.Run("ephemeral", func(t *testing.T) {
+		srv := netconftest.NewServer(t)
+		a, b := open(t, srv), open(t, srv)
+		a.rpc(`<commit><confirmed/></commit>`).ok(t)
+		denied(t, b, a.serverHello.SessionID)
+		b.rpc(`<lock><target><candidate/></target></lock>`).ok(t)
+		b.rpc(`<unlock><target><candidate/></target></unlock>`).ok(t)
+		a.rpc(lockRunning).ok(t)
+		a.rpc(unlock).ok(t)
+		// The rejected lock must not block the confirming commit.
+		a.rpc(`<commit/>`).ok(t)
+		b.rpc(lockRunning).ok(t)
+	})
+
+	t.Run("persistent", func(t *testing.T) {
+		srv := netconftest.NewServer(t)
+		a, b := open(t, srv), open(t, srv)
+		a.rpc(`<commit><confirmed/><persist>p</persist></commit>`).ok(t)
+		denied(t, b, a.serverHello.SessionID)
+		a.rpc(`<close-session/>`).ok(t)
+		a.expectClosed()
+		denied(t, b, "0")
+		b.rpc(`<commit><persist-id>p</persist-id></commit>`).ok(t)
+		b.rpc(lockRunning).ok(t)
+	})
+}
+
 func TestConfirmedCommitFollowUpPersistTransitions(t *testing.T) {
 	const thirdCfg = `<system xmlns="urn:example:sys"><hostname>r2</hostname></system>`
 

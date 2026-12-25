@@ -120,7 +120,7 @@ CCModeAfterTeardown(sid) ==
     IF EphemeralRollbackFires(sid) THEN "none" ELSE ccMode
 
 CCOwnerAfterTeardown(sid) ==
-    IF EphemeralRollbackFires(sid) THEN "none" ELSE ccOwner
+    IF EphemeralRollbackFires(sid) \/ (ccMode = "persist" /\ ccOwner = sid) THEN "none" ELSE ccOwner
 
 CCRollbackAfterTeardown(sid) ==
     IF EphemeralRollbackFires(sid) THEN "init" ELSE ccRollback
@@ -321,7 +321,7 @@ ApplyBuiltin(s, op) ==
         nextRollback == IF ccMode = "none" THEN running ELSE ccRollback
     IN
     CASE op = "lock_run" ->
-            IF locks["running"] # "none"
+            IF locks["running"] # "none" \/ (LockRejectsForeignConfirmedCommit /\ ccMode # "none" /\ ccOwner # s)
             THEN /\ locks' = locks
                  /\ pendingReply' = [pendingReply EXCEPT ![s] = "err"]
                  /\ UNCHANGED <<running, candDirty, candVal, candDirtyUnowned, ccMode, ccOwner, ccRollback, subscribed, ctxDone, notifQ, live, lockViolation, pendingClose>>
@@ -408,7 +408,7 @@ ApplyBuiltin(s, op) ==
                  /\ candVal' = newRun
                  /\ candDirtyUnowned' = FALSE
                  /\ ccMode' = "persist"
-                 /\ ccOwner' = "none"
+                 /\ ccOwner' = s
                  /\ ccRollback' = nextRollback
                  /\ pendingReply' = [pendingReply EXCEPT ![s] = "ok"]
                  /\ UNCHANGED <<locks, subscribed, ctxDone, notifQ, live, pendingClose>>
@@ -869,8 +869,14 @@ SynctestWmuDurableBlocking ==
 
 \* 8. Confirmed-commit ownership and rollback safety (RFC 6241 §8.4):
 \*    - An ephemeral confirmed commit is never retained by a dead or disconnected session.
-\*    - Persistent or inactive confirmed-commit states retain no dangling session owner.
+\*    - A persistent confirmed commit outlives its owner but never names a dead one.
 ConfirmedCommitSafety ==
     /\ (ccMode = "ephemeral" => (ccOwner \in live /\ ~ctxDone[ccOwner] /\ ~srvClosed))
-    /\ (ccMode \in {"none", "persist"} => ccOwner = "none")
+    /\ (ccMode = "persist" => (ccOwner = "none" \/ ccOwner \in live))
+    /\ (ccMode = "none" => ccOwner = "none")
+
+\* 9. A session never holds the running lock while another session has an ongoing
+\*    confirmed commit (RFC 6241 §7.5).
+RunningLockExcludesForeignConfirmedCommit ==
+    (ccMode # "none" /\ locks["running"] # "none") => locks["running"] = ccOwner
 ====
