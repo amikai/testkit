@@ -710,6 +710,71 @@ func TestUSMConcurrentKeyCache(t *testing.T) {
 	wg.Wait()
 }
 
+func TestUSMAESTrailingPadding(t *testing.T) {
+	proc := newUSMProcessor()
+	engineID := []byte{0x80, 0x00, 0x1f, 0x88, 0x01, 0x02, 0x03, 0x04}
+	user := V3User{
+		Name:         "aes-padded",
+		AuthProtocol: AuthSHA1,
+		AuthPass:     "authpass1234",
+		PrivProtocol: PrivAES128,
+		PrivPass:     "privpass1234",
+	}
+	pkt := Packet{
+		Version:   Version3,
+		PDUType:   PDUGetRequest,
+		RequestID: 42,
+		VarBinds:  []VarBind{{OID: MustParseOID("1.3.6.1.2.1.1.1.0"), Value: Null()}},
+	}
+	scoped, err := marshalScopedPDU(engineID, "", pkt)
+	if err != nil {
+		t.Fatalf("marshalScopedPDU: %v", err)
+	}
+	padLen := 16 - (len(scoped) % 16)
+	paddedScoped := append(bytes.Clone(scoped), make([]byte, padLen)...)
+
+	salt := []byte{1, 2, 3, 4, 5, 6, 7, 8}
+	cipherBytes, err := proc.encryptScopedPDU(user, engineID, 1, 100, salt, paddedScoped)
+	if err != nil {
+		t.Fatalf("encryptScopedPDU: %v", err)
+	}
+	h := &V3Header{
+		MsgID:         99,
+		MaxSize:       65507,
+		Flags:         v3FlagAuth | v3FlagPriv | v3FlagReportable,
+		SecurityModel: 3,
+		EngineID:      engineID,
+		EngineBoots:   1,
+		EngineTime:    100,
+		UserName:      user.Name,
+		AuthParams:    make([]byte, 12),
+		PrivParams:    salt,
+	}
+	raw, authOffset, authLen, err := marshalV3Envelope(h, appendBEROctetString(nil, berTagOctetString, cipherBytes))
+	if err != nil {
+		t.Fatalf("marshalV3Envelope: %v", err)
+	}
+	authKul, err := proc.localizedKey(user.AuthProtocol, user.AuthPass, engineID)
+	if err != nil {
+		t.Fatalf("localizedKey: %v", err)
+	}
+	mac, err := computeUSMMAC(user.AuthProtocol, authKul, raw, authOffset, authLen)
+	if err != nil {
+		t.Fatalf("computeUSMMAC: %v", err)
+	}
+	copy(raw[authOffset:authOffset+authLen], mac)
+
+	got, err := proc.decodeV3Message(raw, func(name string, _ []byte) (V3User, bool) {
+		return user, name == user.Name
+	})
+	if err != nil {
+		t.Fatalf("decodeV3Message with AES trailing padding: %v", err)
+	}
+	if got.RequestID != 42 {
+		t.Fatalf("RequestID = %d, want 42", got.RequestID)
+	}
+}
+
 var defaultUSM = newUSMProcessor()
 
 func decodeV3Message(raw []byte, lookup v3UserLookup) (Packet, error) {

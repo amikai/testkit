@@ -161,12 +161,12 @@ func (p *usmProcessor) verifyAuthoritativeV3(
 			count := stats.decryptionErrors.Add(1)
 			return makeReport(oidUsmStatsDecryptionErrors, count, ErrDecryptionFailure, nil)
 		}
-		scopedBytes, allowPadding, derr := p.decryptScopedPDU(user, engine.id, h.EngineBoots, h.EngineTime, h.PrivParams, parsed.msgDataContent)
+		scopedBytes, derr := p.decryptScopedPDU(user, engine.id, h.EngineBoots, h.EngineTime, h.PrivParams, parsed.msgDataContent)
 		if derr != nil {
 			count := stats.decryptionErrors.Add(1)
 			return makeReport(oidUsmStatsDecryptionErrors, count, derr, nil)
 		}
-		ctxEngineID, ctxName, pkt, perr := unmarshalScopedPDU(scopedBytes, allowPadding)
+		ctxEngineID, ctxName, pkt, perr := unmarshalScopedPDU(scopedBytes, true)
 		if perr != nil {
 			count := stats.decryptionErrors.Add(1)
 			return makeReport(oidUsmStatsDecryptionErrors, count, fmt.Errorf("%w: %v", ErrDecryptionFailure, perr), nil)
