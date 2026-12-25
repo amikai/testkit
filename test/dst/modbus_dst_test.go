@@ -893,6 +893,7 @@ func FuzzDSTModbusChaos(f *testing.F) {
 	f.Add(uint64(1), uint8(12))
 	f.Add(uint64(20261223), uint8(15))
 	f.Add(uint64(0x05028802), uint8(16))
+	f.Add(uint64(20261066), uint8(7))
 	f.Fuzz(func(t *testing.T, seed uint64, rawSteps uint8) {
 		silenceStdLog(t)
 		steps := 10 + int(rawSteps%10)
