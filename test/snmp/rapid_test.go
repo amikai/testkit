@@ -452,7 +452,7 @@ func (m *mibModelMachine) GetNextV1(rt *rapid.T) {
 	wantVars := make([]snmptest.VarBind, count)
 	for i, vb := range reqVars {
 		next, ok := m.nextAfter(vb.OID)
-		if !ok {
+		if !ok || isExceptionType(next.val.Type()) {
 			if resp.ErrorStatus != snmptest.ErrNoSuchName || resp.ErrorIndex != int32(i+1) {
 				rt.Fatalf("GetNextV1 end at %d: got (%v, %d), want (noSuchName, %d)",
 					i+1, resp.ErrorStatus, resp.ErrorIndex, i+1)

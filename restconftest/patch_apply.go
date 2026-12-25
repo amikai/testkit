@@ -381,21 +381,34 @@ func applyWholeResourceEdit(
 		}
 
 		// Existing resource is XML.
-		if len(ed.RawXML) > 0 {
-			mergedXML, ok := yangPatchMode.mergeXMLResourceBytes(cur.data, ed.RawXML)
-			if !ok {
-				mergedXML = bytes.Clone(ed.RawXML)
+		if !ed.FromXML {
+			return &Error{
+				ErrorType:    "protocol",
+				ErrorTag:     "operation-not-supported",
+				ErrorPath:    errPath,
+				ErrorMessage: "cannot merge JSON patch value into an XML stored resource",
 			}
-			working[key] = storedResource{data: mergedXML, format: formatXML, class: cur.class}
-			changes[key] = yangPatchResourceChange{data: mergedXML, format: formatXML, class: cur.class}
-			return nil
 		}
-		return &Error{
-			ErrorType:    "protocol",
-			ErrorTag:     "operation-not-supported",
-			ErrorPath:    errPath,
-			ErrorMessage: "cannot merge JSON patch value into an XML stored resource",
+		if len(ed.RawXML) == 0 {
+			return &Error{
+				ErrorType:    "protocol",
+				ErrorTag:     "malformed-message",
+				ErrorPath:    errPath,
+				ErrorMessage: "XML resource merge requires a single root element",
+			}
 		}
+		mergedXML, ok := yangPatchMode.mergeXMLResourceBytes(cur.data, ed.RawXML)
+		if !ok {
+			return &Error{
+				ErrorType:    "protocol",
+				ErrorTag:     "malformed-message",
+				ErrorPath:    errPath,
+				ErrorMessage: "XML patch root does not match target resource",
+			}
+		}
+		working[key] = storedResource{data: mergedXML, format: formatXML, class: cur.class}
+		changes[key] = yangPatchResourceChange{data: mergedXML, format: formatXML, class: cur.class}
+		return nil
 
 	case "delete":
 		if !exists {
@@ -513,8 +526,8 @@ func xmlNamespaceCompatible(a, b string) bool {
 
 func (mode patchMode) mergeXMLTreeNodes(dst, src *xmlTreeNode) {
 	if len(src.children) == 0 {
-		// An empty container in a plain patch has no children to update.
-		if mode == plainPatchMode && len(dst.children) > 0 && strings.TrimSpace(src.text) == "" {
+		// An empty container in a patch has no children to update.
+		if len(dst.children) > 0 && strings.TrimSpace(src.text) == "" {
 			return
 		}
 		dst.children = nil

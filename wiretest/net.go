@@ -461,10 +461,11 @@ func (n *Net) Resolver() *net.Resolver {
 
 // Listen binds a TCP [StreamListener] at address on n. Supported network values
 // are "tcp", "tcp4", and "tcp6". Passing port 0 or an empty port allocates the
-// next free TCP port of that host IP, counting up from 40000. An empty or
-// unspecified host normalizes to 127.0.0.1, or ::1 for "tcp6". If address is
-// already in use by an open TCP listener or active TCP client, Listen returns a
-// [*net.OpError] that wraps [syscall.EADDRINUSE].
+// next free TCP port of that host IP, counting up from 40000. An empty host or
+// "localhost" normalizes to 127.0.0.1, or ::1 for "tcp6"; unspecified IP
+// literals preserve their address family (0.0.0.0 to 127.0.0.1, :: to ::1). If
+// address is already in use by an open TCP listener or active TCP client,
+// Listen returns a [*net.OpError] that wraps [syscall.EADDRINUSE].
 func (n *Net) Listen(network, address string) (*StreamListener, error) {
 	fam, ok := parseNetFamily(network, "tcp")
 	if !ok {
@@ -511,9 +512,10 @@ func (n *Net) MustListen(network, address string) *StreamListener {
 // ListenPacket binds an unconnected UDP [PacketEndpoint] at address on n.
 // Supported network values are "udp", "udp4", and "udp6". Passing port 0 or an
 // empty port allocates the next free UDP port of that host IP, counting up from
-// 40000. An empty or unspecified host normalizes to 127.0.0.1, or ::1 for
-// "udp6". If address is already in use by an open UDP endpoint, ListenPacket
-// returns a [*net.OpError] that wraps [syscall.EADDRINUSE].
+// 40000. An empty host or "localhost" normalizes to 127.0.0.1, or ::1 for
+// "udp6"; unspecified IP literals preserve their address family (0.0.0.0 to
+// 127.0.0.1, :: to ::1). If address is already in use by an open UDP endpoint,
+// ListenPacket returns a [*net.OpError] that wraps [syscall.EADDRINUSE].
 func (n *Net) ListenPacket(network, address string) (*PacketEndpoint, error) {
 	fam, ok := parseNetFamily(network, "udp")
 	if !ok {
@@ -1772,7 +1774,7 @@ func (e *PacketEndpoint) WriteTo(p []byte, addr net.Addr) (int, error) {
 	maxD := max(cfg.MaxDelay, minD)
 	delay := minD
 	if span := maxD - minD; span > 0 {
-		delay += time.Duration(rng.Int64N(int64(span) + 1))
+		delay += drawDurationInclusive(rng, span)
 	}
 
 	vn.linkSeq[lk]++
@@ -2101,6 +2103,16 @@ func (l *StreamListener) Addr() net.Addr {
 	return l.pipe.Addr()
 }
 
+func drawDurationInclusive(rng *rand.Rand, maxVal time.Duration) time.Duration {
+	if maxVal <= 0 {
+		return 0
+	}
+	if maxVal == math.MaxInt64 {
+		return time.Duration(rng.Uint64() & math.MaxInt64)
+	}
+	return time.Duration(rng.Int64N(int64(maxVal) + 1))
+}
+
 func drawStreamFault(seed, connSeq uint64, cfg StreamConfig) StreamFault {
 	rng := rand.New(rand.NewPCG(seed, connSeq))
 
@@ -2108,12 +2120,12 @@ func drawStreamFault(seed, connSeq uint64, cfg StreamConfig) StreamFault {
 	maxD := max(cfg.MaxDelay, minD)
 	delay := minD
 	if span := maxD - minD; span > 0 {
-		delay += time.Duration(rng.Int64N(int64(span) + 1))
+		delay += drawDurationInclusive(rng, span)
 	}
 
 	var jitter time.Duration
 	if cfg.MaxJitter > 0 {
-		jitter = time.Duration(rng.Int64N(int64(cfg.MaxJitter) + 1))
+		jitter = drawDurationInclusive(rng, cfg.MaxJitter)
 		if jitter > 0 && delay > math.MaxInt64-(jitter-1) {
 			jitter = 0
 		}
@@ -2229,10 +2241,7 @@ func parseVirtualHostPort(address string, fam addrFamily, allowZeroPort, preferV
 		return netip.Addr{}, 0, net.InvalidAddrError("non-IPv6 address")
 	}
 	if ip.IsUnspecified() {
-		if useV6Default {
-			return ipv6Loopback, port, nil
-		}
-		return ipv4Loopback, port, nil
+		return defaultLoopbackFor(ip), port, nil
 	}
 	return ip, port, nil
 }
@@ -2381,7 +2390,7 @@ func parseAddrSelector(addr net.Addr) (netip.AddrPort, bool) {
 				if port == 0 {
 					return netip.AddrPort{}, false
 				}
-				return netip.AddrPortFrom(ipv4Loopback, uint16(port)), true
+				return netip.AddrPortFrom(defaultLoopbackFor(ip), uint16(port)), true
 			}
 			return netip.AddrPortFrom(ip, uint16(port)), true
 		}
@@ -2419,7 +2428,7 @@ func selectorFromIPPort(rawIP net.IP, port int) (netip.AddrPort, bool) {
 		if port == 0 {
 			return netip.AddrPort{}, false
 		}
-		return netip.AddrPortFrom(ipv4Loopback, uint16(port)), true
+		return netip.AddrPortFrom(defaultLoopbackFor(ip), uint16(port)), true
 	}
 	return netip.AddrPortFrom(ip, uint16(port)), true
 }

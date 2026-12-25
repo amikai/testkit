@@ -500,6 +500,7 @@ func buildSVCBRData(priority uint16, target string, params []SvcParam) []byte {
 	total := 2 + len(encTarget)
 	present := make(map[SvcParamKey]bool, len(sorted))
 	var mandatoryVal []byte
+	hasMandatory := false
 	for i, p := range sorted {
 		if i > 0 && p.Key == sorted[i-1].Key {
 			panic(fmt.Sprintf("dnstest: duplicate SvcParamKey %d", p.Key))
@@ -510,13 +511,27 @@ func buildSVCBRData(priority uint16, target string, params []SvcParam) []byte {
 		present[p.Key] = true
 		if p.Key == SvcParamMandatory {
 			mandatoryVal = p.Value
+			hasMandatory = true
 		}
 		total += 4 + len(p.Value)
 	}
-	for off := 0; off+2 <= len(mandatoryVal); off += 2 {
-		mk := SvcParamKey(binary.BigEndian.Uint16(mandatoryVal[off : off+2]))
-		if !present[mk] {
-			panic(fmt.Sprintf("dnstest: mandatory SvcParamKey %d is missing from params", mk))
+	if hasMandatory {
+		if len(mandatoryVal) == 0 || len(mandatoryVal)%2 != 0 {
+			panic(fmt.Sprintf("dnstest: invalid SvcParamMandatory length %d", len(mandatoryVal)))
+		}
+		var prev SvcParamKey
+		for off := 0; off < len(mandatoryVal); off += 2 {
+			mk := SvcParamKey(binary.BigEndian.Uint16(mandatoryVal[off : off+2]))
+			if mk == SvcParamMandatory {
+				panic("dnstest: SvcParamMandatory cannot include key 0")
+			}
+			if off > 0 && mk <= prev {
+				panic(fmt.Sprintf("dnstest: SvcParamMandatory keys not strictly ascending (%d after %d)", mk, prev))
+			}
+			if !present[mk] {
+				panic(fmt.Sprintf("dnstest: mandatory SvcParamKey %d is missing from params", mk))
+			}
+			prev = mk
 		}
 	}
 	buf := make([]byte, 0, total)

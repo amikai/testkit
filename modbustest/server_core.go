@@ -787,12 +787,12 @@ func (c *serverCore) evaluateEncapsulatedInterface(hdr MBAPHeader, d []byte) Fra
 		respData[3] = 0x00
 		respData[4] = 0x00
 
-		count := uint8(0)
+		count := 0
 		for i := startIdx; i < len(keys); i++ {
 			k := keys[i]
 			val := devMap[k]
 			entryLen := 2 + len(val)
-			if len(respData)+entryLen > maxDataBytes && count > 0 {
+			if count == 255 || (len(respData)+entryLen > maxDataBytes && count > 0) {
 				respData[3] = 0xFF // MoreFollows
 				respData[4] = k    // NextObjectID
 				break
@@ -801,7 +801,7 @@ func (c *serverCore) evaluateEncapsulatedInterface(hdr MBAPHeader, d []byte) Fra
 			respData = append(respData, val...)
 			count++
 		}
-		respData[5] = count
+		respData[5] = uint8(count)
 		return makeNormalFrame(hdr, FuncEncapsulatedInterface, respData)
 
 	default:

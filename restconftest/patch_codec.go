@@ -24,6 +24,7 @@ type yangPatchEdit struct {
 	Point     string
 	Where     string
 	HasValue  bool
+	FromXML   bool
 	Value     any
 	RawXML    []byte
 }
@@ -236,7 +237,7 @@ func parseYANGPatchXML(body []byte) (yangPatch, *Error) {
 		case "comment":
 			p.Comment = ch.text
 		case "edit":
-			var ed yangPatchEdit
+			ed := yangPatchEdit{FromXML: true}
 			hasTarget := false
 			for _, ech := range ch.children {
 				switch ech.start.Name.Local {

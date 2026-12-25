@@ -67,6 +67,22 @@ func TestMIBNoSuchInstanceAndExceptionBoundaries(t *testing.T) {
 		if gotErr != ErrNoSuchName || gotIdx != 2 || gotVBs[0].Value.Type() != TypeNull {
 			t.Fatalf("exc[%d] (%v) v1 evalGet = (%+v, %v, %d), want (Null, noSuchName, 2)", i, exc.Type(), gotVBs, gotErr, gotIdx)
 		}
+		nextReq := []VarBind{
+			{OID: MustParseOID("1.3.6.1.2.1.1.1"), Value: Null()},
+			{OID: MustParseOID("1.3.6.1.2.1.1.1.0"), Value: Null()},
+		}
+		nextVBs, nextErr, nextIdx := evalGetNext(s.entries, Version1, nextReq)
+		if nextErr != ErrNoSuchName || nextIdx != 2 || nextVBs[0].Value.Type() != TypeNull || nextVBs[1].Value.Type() != TypeNull {
+			t.Fatalf("exc[%d] (%v) v1 evalGetNext = (%+v, %v, %d), want (Null, noSuchName, 2)", i, exc.Type(), nextVBs, nextErr, nextIdx)
+		}
+	}
+	// Guard 32-bit int multiplication overflow in evalGetBulk preallocation when maxRepetitions is MaxInt32.
+	bulkOut := evalGetBulk(nil, 0, 1<<31-1, defaultBulkMaxBytes, []VarBind{
+		{OID: OID{1, 3}, Value: Null()},
+		{OID: OID{1, 4}, Value: Null()},
+	})
+	if len(bulkOut) != 2 || bulkOut[0].Value.Type() != TypeEndOfMibView || bulkOut[1].Value.Type() != TypeEndOfMibView {
+		t.Fatalf("evalGetBulk MaxInt32 empty store = %+v", bulkOut)
 	}
 }
 
