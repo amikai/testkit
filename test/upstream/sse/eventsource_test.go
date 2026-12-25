@@ -16,8 +16,9 @@ import (
 )
 
 // "If the stream does not receive new data within this length of time, it will
-// restart the connection." That must also hold when the server accepts the
-// reconnect and then says nothing, as an overloaded server or a proxy does.
+// restart the connection." The docs do not say whether that covers a reconnect
+// that is not answered yet. The harm is that one server that accepts and then
+// says nothing, as an overloaded one does, stops the stream for good.
 func TestEventsourceReadTimeoutDuringReconnect(t *testing.T) {
 	if os.Getenv("TESTKIT_UPSTREAM_BUGS") == "" {
 		t.Skip("upstream bug in launchdarkly/eventsource v1.14.3, not reported yet: the read timeout does not cover a reconnect, so one silent connection stops the stream forever")
