@@ -2,7 +2,6 @@ package smtp_test
 
 import (
 	"bytes"
-	"os"
 	"sync"
 	"testing"
 
@@ -78,9 +77,6 @@ func TestWneessenGoMailRejected(t *testing.T) {
 }
 
 func TestWneessenGoMailOpportunisticAuthConcurrent(t *testing.T) {
-	if os.Getenv("TESTKIT_UPSTREAM_BUGS") == "" {
-		t.Skip("upstream bug: https://github.com/wneessen/go-mail/issues/691")
-	}
 	srv := newServer(t, smtptest.NewSTARTTLSServer)
 	c := newGoMailClient(t, srv,
 		gomail.WithTLSPolicy(gomail.TLSMandatory),
