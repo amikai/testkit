@@ -11,6 +11,7 @@ require (
 	github.com/RackSec/srslog v0.0.0-20180709174129-a4725f04ec91
 	github.com/amikai/testkit v0.0.0-00010101000000-000000000000
 	github.com/appleboy/easyssh-proxy v1.5.4
+	github.com/at-wat/mqtt-go v0.19.6
 	github.com/beevik/ntp v1.6.0
 	github.com/bradfitz/gomemcache v0.0.0-20260422231931-4d751bb6e37c
 	github.com/crewjam/rfc5424 v0.1.0
@@ -18,10 +19,12 @@ require (
 	github.com/eclipse/paho.golang v0.24.0
 	github.com/eclipse/paho.mqtt.golang v1.5.2
 	github.com/emersion/go-imap/v2 v2.0.0-beta.10
+	github.com/emersion/go-milter v0.5.0
 	github.com/emersion/go-sasl v0.0.0-20241020182733-b788ff22d5a6
 	github.com/emersion/go-smtp v0.26.0
 	github.com/facebook/time v0.0.0-20261223104048-fc3696acc7e5
 	github.com/facebookincubator/tacquito v0.0.0-20261222151048-580a1b9e9b48
+	github.com/fluent/fluent-logger-golang v1.10.2
 	github.com/freeconf/restconf v0.0.0-20251026233019-dec59713048e
 	github.com/freeconf/yang v0.0.0-20240722123345-493940563c44
 	github.com/go-asn1-ber/asn1-ber v1.5.8
@@ -32,6 +35,7 @@ require (
 	github.com/goburrow/modbus v0.1.0
 	github.com/gomodule/redigo v1.9.3
 	github.com/google/goexpect v0.0.0-20210430020637-ab937bf7fd6f
+	github.com/gorcon/rcon v1.4.0
 	github.com/gosnmp/gosnmp v1.47.0
 	github.com/grid-x/modbus v1.5.1
 	github.com/hashicorp/yamux v0.1.2
@@ -47,6 +51,7 @@ require (
 	github.com/netascode/go-restconf v0.1.18
 	github.com/nsqio/go-nsq v1.1.0
 	github.com/nwaples/tacplus v0.0.3
+	github.com/percipia/eslgo v1.5.4
 	github.com/pin/tftp/v3 v3.2.0
 	github.com/pion/dtls/v3 v3.1.14
 	github.com/pion/logging v0.2.4
@@ -60,13 +65,17 @@ require (
 	github.com/rabbitmq/amqp091-go v1.17.0
 	github.com/redis/go-redis/v9 v9.24.1
 	github.com/rs/zerolog v1.35.1
+	github.com/rumblefrog/go-a2s v1.0.3
 	github.com/scrapli/scrapligo v1.4.6-0.20261224164902-f410d6a4bcc4
 	github.com/segmentio/kafka-go v0.4.51
 	github.com/simonvetter/modbus v1.6.4
 	github.com/sirupsen/logrus v1.10.2
+	github.com/sourcegraph/jsonrpc2 v0.2.5
 	github.com/stretchr/testify v1.12.1
 	github.com/things-go/go-socks5 v0.1.4
+	github.com/thoj/go-ircevent v0.0.0-20261108162044-6fe0dcc50272
 	github.com/tmaxmax/go-sse v0.12.0
+	github.com/txthinking/socks5 v0.0.0-20260601051520-339b044ab0eb
 	github.com/wneessen/go-mail v0.8.3-0.20261224121044-d81a168d63ab
 	github.com/wxccs/radius v1.1.0
 	github.com/xhit/go-simple-mail/v2 v2.17.0
@@ -118,6 +127,8 @@ require (
 	github.com/nats-io/nuid v1.0.1 // indirect
 	github.com/orcaman/concurrent-map/v2 v2.0.1 // indirect
 	github.com/pandatix/go-abnf v0.5.5 // indirect
+	github.com/patrickmn/go-cache v2.1.0+incompatible // indirect
+	github.com/philhofer/fwd v1.2.0 // indirect
 	github.com/pierrec/lz4/v4 v4.1.15 // indirect
 	github.com/pion/randutil v0.1.0 // indirect
 	github.com/pion/stun/v4 v4.0.1 // indirect
@@ -133,7 +144,9 @@ require (
 	github.com/tidwall/match v1.2.0 // indirect
 	github.com/tidwall/pretty v1.3.0 // indirect
 	github.com/tidwall/sjson v1.2.9 // indirect
+	github.com/tinylib/msgp v1.3.0 // indirect
 	github.com/toorop/go-dkim v0.0.0-20201103131630-e1cd1a0a5208 // indirect
+	github.com/txthinking/runnergroup v0.0.0-20210608031112-152c7c4432bf // indirect
 	github.com/wlynxg/anet v0.0.5 // indirect
 	github.com/xhit/go-str2duration/v2 v2.1.0 // indirect
 	github.com/xtaci/xlib-go v1.0.0 // indirect
