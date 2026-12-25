@@ -127,3 +127,18 @@ func TestJordanWrightEmailPoolSender(t *testing.T) {
 	require.Len(t, from, 1)
 	assert.Equal(t, sender, from[0].Address)
 }
+
+// GoDoc of SendWithStartTLS: "sends an email over TLS using STARTTLS". A server
+// without STARTTLS is also what a client sees when someone on the path strips
+// the extension.
+func TestJordanWrightEmailStartTLSNotOffered(t *testing.T) {
+	if os.Getenv("TESTKIT_UPSTREAM_BUGS") == "" {
+		t.Skip("upstream bug in jordan-wright/email 943e75f, not reported yet: SendWithStartTLS sends in plaintext when the server does not offer STARTTLS")
+	}
+	srv := smtptest.NewServer(t)
+
+	err := newJordanWrightMsg(rcpt).SendWithStartTLS(srv.Addr, nil, localhostTLSConfig(srv))
+
+	require.Error(t, err)
+	assert.Zero(t, srv.Count(), "message sent in plaintext")
+}

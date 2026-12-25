@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -180,10 +181,10 @@ func TestEasySSHFingerprintMismatch(t *testing.T) {
 	assert.Empty(t, srv.Commands())
 }
 
-// newRawServer serves one SSH connection that needs no authentication and
-// passes each session to handle. sshtest always answers exec requests and has
-// no SFTP, so the tests below need their own server.
-func newRawServer(t *testing.T, handle func(ssh.Channel, <-chan *ssh.Request)) (addr string, key ssh.PublicKey) {
+// serveRawSSH serves one SSH connection that needs no authentication. sshtest
+// always accepts sessions, answers exec requests and has no SFTP, so the tests
+// below need their own server.
+func serveRawSSH(t *testing.T, serve func(ssh.Conn, <-chan ssh.NewChannel)) (addr string, key ssh.PublicKey) {
 	t.Helper()
 	_, priv, err := ed25519.GenerateKey(nil)
 	require.NoError(t, err)
@@ -206,13 +207,22 @@ func newRawServer(t *testing.T, handle func(ssh.Channel, <-chan *ssh.Request)) (
 			return
 		}
 		defer c.Close()
-		// The test context ends before cleanups run, which unblocks handle.
+		// The test context ends before cleanups run, which unblocks serve.
 		defer context.AfterFunc(t.Context(), func() { _ = c.Close() })()
-		_, chans, reqs, err := ssh.NewServerConn(c, cfg)
+		conn, chans, reqs, err := ssh.NewServerConn(c, cfg)
 		if err != nil {
 			return
 		}
 		go ssh.DiscardRequests(reqs)
+		serve(conn, chans)
+	}()
+	return l.Addr().String(), signer.PublicKey()
+}
+
+// newRawServer accepts every session and passes it to handle.
+func newRawServer(t *testing.T, handle func(ssh.Channel, <-chan *ssh.Request)) (addr string, key ssh.PublicKey) {
+	t.Helper()
+	return serveRawSSH(t, func(_ ssh.Conn, chans <-chan ssh.NewChannel) {
 		for nc := range chans {
 			ch, chReqs, err := nc.Accept()
 			if err != nil {
@@ -220,8 +230,146 @@ func newRawServer(t *testing.T, handle func(ssh.Channel, <-chan *ssh.Request)) (
 			}
 			handle(ch, chReqs)
 		}
-	}()
-	return l.Addr().String(), signer.PublicKey()
+	})
+}
+
+func rawEasySSH(t *testing.T, addr string, key ssh.PublicKey) *easyssh.MakeConfig {
+	t.Helper()
+	host, port, err := net.SplitHostPort(addr)
+	require.NoError(t, err)
+	return &easyssh.MakeConfig{
+		User:        user,
+		Password:    pass,
+		Server:      host,
+		Port:        port,
+		Timeout:     5 * time.Second,
+		Fingerprint: ssh.FingerprintSHA256(key),
+	}
+}
+
+func openRawGoph(t *testing.T, addr string, key ssh.PublicKey) *goph.Client {
+	t.Helper()
+	host, p, err := net.SplitHostPort(addr)
+	require.NoError(t, err)
+	port, err := strconv.ParseUint(p, 10, 16)
+	require.NoError(t, err)
+	c, err := goph.New(user, host,
+		goph.WithPort(uint(port)),
+		goph.WithPassword(pass),
+		goph.WithHostKeyCallback(ssh.FixedHostKey(key)),
+		goph.WithTimeout(5*time.Second),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = c.Close() })
+	return c
+}
+
+// Connect returns no client on failure, so only easyssh can close the
+// connection.
+func TestEasySSHClosesConnectionWhenSessionFails(t *testing.T) {
+	if os.Getenv("TESTKIT_UPSTREAM_BUGS") == "" {
+		t.Skip("upstream bug in appleboy/easyssh-proxy v1.5.4, not reported yet: Connect leaves the connection open when the session cannot be set up")
+	}
+	for _, tc := range []struct {
+		name string
+		pty  bool
+		open func(ssh.NewChannel)
+	}{
+		{"session rejected", false, func(nc ssh.NewChannel) {
+			_ = nc.Reject(ssh.ResourceShortage, "too many sessions")
+		}},
+		{"pty rejected", true, func(nc ssh.NewChannel) {
+			_, reqs, err := nc.Accept()
+			if err == nil {
+				go ssh.DiscardRequests(reqs)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			closed := make(chan struct{})
+			addr, key := serveRawSSH(t, func(_ ssh.Conn, chans <-chan ssh.NewChannel) {
+				defer close(closed)
+				for nc := range chans {
+					tc.open(nc)
+				}
+			})
+			cfg := rawEasySSH(t, addr, key)
+			cfg.RequestPty = tc.pty
+
+			_, client, err := cfg.Connect()
+
+			require.Error(t, err)
+			require.Nil(t, client)
+			select {
+			case <-closed:
+			case <-time.After(3 * time.Second):
+				t.Fatal("connection still open 3s after Connect failed")
+			}
+		})
+	}
+}
+
+// hangingExec accepts the command and never finishes it. closed is closed once
+// the client closes the session.
+func hangingExec(closed chan<- struct{}) func(ssh.Channel, <-chan *ssh.Request) {
+	return func(_ ssh.Channel, reqs <-chan *ssh.Request) {
+		defer close(closed)
+		for req := range reqs {
+			if req.WantReply {
+				_ = req.Reply(req.Type == "exec", nil)
+			}
+		}
+	}
+}
+
+// RunContext does not return its session, so only goph can close it.
+func TestGophRunContextClosesSession(t *testing.T) {
+	if os.Getenv("TESTKIT_UPSTREAM_BUGS") == "" {
+		t.Skip("upstream bug in melbahja/goph v2.0.3, not reported yet: RunContext leaves the session open when its context ends")
+	}
+	closed := make(chan struct{})
+	addr, key := newRawServer(t, hangingExec(closed))
+	c := openRawGoph(t, addr, key)
+	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+	defer cancel()
+
+	_, err := c.RunContext(ctx, "show version")
+
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	select {
+	case <-closed:
+	case <-time.After(3 * time.Second):
+		t.Fatal("session still open 3s after RunContext returned")
+	}
+}
+
+// GoDoc of Cmd.Cancel: "Cancel is called when Context is done."
+func TestGophStartContext(t *testing.T) {
+	if os.Getenv("TESTKIT_UPSTREAM_BUGS") == "" {
+		t.Skip("upstream bug in melbahja/goph v2.0.3, not reported yet: the context of a Cmd has no effect once Start returns")
+	}
+	closed := make(chan struct{})
+	addr, key := newRawServer(t, hangingExec(closed))
+	c := openRawGoph(t, addr, key)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	cmd, err := c.CommandContext(ctx, "show version")
+	require.NoError(t, err)
+	canceled := make(chan struct{})
+	cmd.Cancel = sync.OnceValue(func() error {
+		close(canceled)
+		return cmd.Close()
+	})
+	require.NoError(t, cmd.Start())
+
+	cancel()
+
+	select {
+	case <-canceled:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Cancel not called 3s after the context ended")
+	}
+	require.Error(t, cmd.Wait())
 }
 
 func TestEasySSHTimeoutWithoutExitStatus(t *testing.T) {
@@ -247,16 +395,7 @@ func TestEasySSHTimeoutWithoutExitStatus(t *testing.T) {
 					}
 				}
 			})
-			host, port, err := net.SplitHostPort(addr)
-			require.NoError(t, err)
-			cfg := &easyssh.MakeConfig{
-				User:        user,
-				Password:    pass,
-				Server:      host,
-				Port:        port,
-				Timeout:     5 * time.Second,
-				Fingerprint: ssh.FingerprintSHA256(key),
-			}
+			cfg := rawEasySSH(t, addr, key)
 
 			errc := make(chan error, 1)
 			go func() {
@@ -324,22 +463,11 @@ func TestGophUploadCloseError(t *testing.T) {
 		_ = srv.Serve()
 		_ = srv.Close()
 	})
-	host, p, err := net.SplitHostPort(addr)
-	require.NoError(t, err)
-	port, err := strconv.ParseUint(p, 10, 16)
-	require.NoError(t, err)
-	c, err := goph.New(user, host,
-		goph.WithPort(uint(port)),
-		goph.WithPassword(pass),
-		goph.WithHostKeyCallback(ssh.FixedHostKey(key)),
-		goph.WithTimeout(5*time.Second),
-	)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = c.Close() })
+	c := openRawGoph(t, addr, key)
 	local := filepath.Join(t.TempDir(), "startup-config")
 	require.NoError(t, os.WriteFile(local, []byte("hostname sw1\n"), 0o600))
 
-	err = c.Upload(local, "/startup-config")
+	err := c.Upload(local, "/startup-config")
 
 	require.True(t, files.closed.Load(), "client did not close the remote file")
 	assert.ErrorContains(t, err, "quota exceeded")
