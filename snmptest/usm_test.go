@@ -773,6 +773,63 @@ func TestUSMAESTrailingPadding(t *testing.T) {
 	if got.RequestID != 42 {
 		t.Fatalf("RequestID = %d, want 42", got.RequestID)
 	}
+
+	parsed, err := parseV3Raw(raw)
+	if err != nil {
+		t.Fatalf("parseV3Raw: %v", err)
+	}
+	var stats usmStats
+	res := proc.verifyAuthoritativeV3(raw, parsed, usmEngine{id: engineID, boots: 1, time: 100}, &user, &stats)
+	if !res.ok {
+		t.Fatalf("verifyAuthoritativeV3 with AES trailing padding failed: malformed=%v err=%v", res.malformed, res.err)
+	}
+	if res.packet.RequestID != 42 {
+		t.Fatalf("verifyAuthoritativeV3 RequestID = %d, want 42", res.packet.RequestID)
+	}
+
+	authOnlyUser := V3User{
+		Name:         "auth-nopriv",
+		AuthProtocol: AuthSHA1,
+		AuthPass:     "authpass1234",
+	}
+	authHeader := &V3Header{
+		MsgID:         100,
+		MaxSize:       65507,
+		Flags:         v3FlagAuth | v3FlagReportable,
+		SecurityModel: 3,
+		EngineID:      engineID,
+		EngineBoots:   1,
+		EngineTime:    100,
+		UserName:      authOnlyUser.Name,
+		AuthParams:    make([]byte, 12),
+	}
+	plainWithJunk := append(bytes.Clone(scoped), 0xde, 0xad, 0xbe, 0xef)
+	rawPlain, plainAuthOff, plainAuthLen, err := marshalV3Envelope(authHeader, plainWithJunk)
+	if err != nil {
+		t.Fatalf("marshalV3Envelope(authNoPriv): %v", err)
+	}
+	plainKul, err := proc.localizedKey(authOnlyUser.AuthProtocol, authOnlyUser.AuthPass, engineID)
+	if err != nil {
+		t.Fatalf("localizedKey(authNoPriv): %v", err)
+	}
+	plainMAC, err := computeUSMMAC(authOnlyUser.AuthProtocol, plainKul, rawPlain, plainAuthOff, plainAuthLen)
+	if err != nil {
+		t.Fatalf("computeUSMMAC(authNoPriv): %v", err)
+	}
+	copy(rawPlain[plainAuthOff:plainAuthOff+plainAuthLen], plainMAC)
+
+	if _, err := proc.decodeV3Message(rawPlain, func(name string, _ []byte) (V3User, bool) {
+		return authOnlyUser, name == authOnlyUser.Name
+	}); err == nil {
+		t.Fatal("decodeV3Message accepted authNoPriv packet with trailing bytes after ScopedPDU")
+	}
+	if parsedPlain, err := parseV3Raw(rawPlain); err == nil {
+		var plainStats usmStats
+		plainRes := proc.verifyAuthoritativeV3(rawPlain, parsedPlain, usmEngine{id: engineID, boots: 1, time: 100}, &authOnlyUser, &plainStats)
+		if plainRes.ok {
+			t.Fatal("verifyAuthoritativeV3 accepted authNoPriv packet with trailing bytes after ScopedPDU")
+		}
+	}
 }
 
 var defaultUSM = newUSMProcessor()
