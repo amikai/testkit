@@ -983,6 +983,9 @@ func TestVersion1AddrBoundariesAndTransportErrors(t *testing.T) {
 	<-rec.errCh
 	close(seq1Reported)
 	<-doneWrite
+	// Close suppresses errors, so wait for both the short write and the ReadFrom
+	// error, which can arrive in either order.
+	<-rec.errCh
 	<-rec.errCh
 	errSrv.Close()
 
