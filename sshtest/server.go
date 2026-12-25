@@ -32,13 +32,6 @@ type Server struct {
 	// [::1]:0.
 	Listener net.Listener
 
-	// Modes lists the CLI modes from least to most privileged. The order decides
-	// when a [Mode.Password] is asked for. Shells start in Modes[0], so its
-	// Password is never asked for. Empty means one mode named "exec" with the
-	// prompt "device#". Set it before [Server.Start], which copies it. Later
-	// changes to this field have no effect; use [Server.SetModes] instead.
-	Modes []Mode
-
 	// Banner is printed when a shell starts, before the first prompt. Set it
 	// before [Server.Start].
 	Banner string
@@ -85,10 +78,10 @@ type Mode struct {
 	Prompt string
 
 	// Password, if set, is asked for when a session moves here from a mode that
-	// comes earlier in [Server.Modes]. Going back from a later mode does not
-	// ask, as on real devices. The client gets one attempt. A wrong password
-	// prints "% Bad secrets" and leaves the session in its mode. Passwords are
-	// not echoed, recorded, or passed to the hook.
+	// comes earlier in the slice passed to [Server.SetModes]. Going back from a
+	// later mode does not ask, as on real devices. The client gets one attempt.
+	// A wrong password prints "% Bad secrets" and leaves the session in its
+	// mode. Passwords are not echoed, recorded, or passed to the hook.
 	Password string
 
 	// Next maps a command line to the name of the mode it starts.
@@ -100,7 +93,6 @@ type mode struct {
 	rank int
 }
 
-// modeSet is a validated copy of [Server.Modes]. It never changes.
 type modeSet struct {
 	byName  map[string]*mode
 	initial *mode
@@ -143,9 +135,7 @@ func NewUnstartedServer(t testing.TB) *Server {
 }
 
 // Start generates an ephemeral Ed25519 host key and begins accepting SSH
-// connections. Start panics if the server is already started or closed, or if
-// [Server.Modes] has an empty or duplicate name, an empty prompt, or a
-// [Mode.Next] that names an unknown mode.
+// connections. Start panics if the server is already started or closed.
 func (s *Server) Start() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -155,7 +145,9 @@ func (s *Server) Start() {
 	if s.closed {
 		panic("sshtest: Server already closed")
 	}
-	s.modes = newModeSet(s.Modes)
+	if s.modes.initial == nil {
+		s.modes = newModeSet(nil)
+	}
 	s.banner = s.Banner
 	s.unknownOutput = cmp.Or(s.UnknownOutput, "% Unknown command")
 
@@ -278,22 +270,17 @@ func (s *Server) SetUser(user, password string) {
 	s.mu.Unlock()
 }
 
-// SetModes sets the modes for shells started later. Open shells keep the modes
-// they started with. Before [Server.Start] it stores a copy of modes in
-// [Server.Modes]; after Start it leaves that field unchanged. It panics on modes
-// that Start would reject.
+// SetModes sets the CLI modes from least to most privileged for shells started
+// later. The order decides when a [Mode.Password] is asked for; shells start in
+// modes[0], so its Password is never asked for. Empty resets to one mode named
+// "exec" with the prompt "device#". Open shells keep the modes they started
+// with. SetModes copies modes and panics if any mode has an empty or duplicate
+// name, an empty prompt, or a [Mode.Next] that names an unknown mode.
 func (s *Server) SetModes(modes []Mode) {
 	set := newModeSet(modes)
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.started {
-		s.modes = set
-		return
-	}
-	s.Modes = slices.Clone(modes)
-	for i := range s.Modes {
-		s.Modes[i].Next = maps.Clone(s.Modes[i].Next)
-	}
+	s.modes = set
+	s.mu.Unlock()
 }
 
 // SetOutput sets what line prints, in every mode and for exec requests. The

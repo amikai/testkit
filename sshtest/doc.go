@@ -8,15 +8,17 @@
 //
 // # Shell sessions
 //
-// A shell starts in the first of [Server.Modes] and prints [Server.Banner] and
-// the mode's prompt. CR, LF, and CRLF each end a line. There is no line
-// editing: every other byte, backspace included, is part of the line. Typed
-// bytes, except passwords, are echoed unless [Server.SetEcho] turns that off. An
-// empty line only prints the prompt again.
+// A shell starts in the first mode passed to [Server.SetModes] (by default a
+// single "exec" mode with prompt "device#") and prints [Server.Banner] and the
+// mode's prompt. CR, LF, and CRLF each end a line. There is no line editing:
+// every other byte, backspace included, is part of the line. Typed bytes,
+// except passwords, are echoed unless [Server.SetEcho] turns that off. An empty
+// line only prints the prompt again.
 //
 // A line prints the text set with [Server.SetOutput], moves to the mode named by
 // [Mode.Next], or both. A line in neither prints [Server.UnknownOutput]. Moving
-// to a mode later in [Server.Modes] asks for its [Mode.Password].
+// to a mode later in the list passed to [Server.SetModes] asks for its
+// [Mode.Password].
 //
 // # Exec requests
 //
