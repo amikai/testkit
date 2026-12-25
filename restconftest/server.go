@@ -413,7 +413,14 @@ func (s *Server) DatastoreResource(ds Datastore, path string) ([]byte, bool) {
 func (s *Server) DeleteResource(path string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.core.deleteResource(DatastoreRunning, path)
+	if s.core.deleteResource(DatastoreRunning, path) {
+		return true
+	}
+	m, ok := s.core.editNested(&pendingMutation{ds: DatastoreRunning, path: normalizeResourcePath(path), kind: "delete"}, nestedExisting)
+	if ok {
+		s.core.setResourceWithClass(m.ds, m.path, m.data, m.format, m.class, time.Now())
+	}
+	return ok
 }
 
 // SetOperation registers an RPC handler for POST {root}/operations/{name}.
@@ -615,14 +622,15 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	req := coreRequest{
-		Method:     r.Method,
-		Path:       r.URL.Path,
-		RawQuery:   r.URL.RawQuery,
-		RemoteAddr: r.RemoteAddr,
-		TLS:        r.TLS,
-		BaseURL:    s.URL,
-		Headers:    r.Header,
-		Body:       body,
+		Method:      r.Method,
+		Path:        r.URL.Path,
+		EscapedPath: escapedPath,
+		RawQuery:    r.URL.RawQuery,
+		RemoteAddr:  r.RemoteAddr,
+		TLS:         r.TLS,
+		BaseURL:     s.URL,
+		Headers:     r.Header,
+		Body:        body,
 	}
 
 	now := time.Now()

@@ -280,17 +280,22 @@ func TestRestconfCoreStatefulNMDARandomWalk(t *testing.T) {
 		var shadow shadowNMDA
 		now := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
 
-		seedRO := func(ds Datastore, key string, payload string, format wireFormat) {
+		seedResource := func(ds Datastore, key string, payload string, format wireFormat) {
 			coreETag := core.setResource(ds, key, []byte(payload), format, now)
 			shadowETag := shadow.put(ds, key, []byte(payload), format, now)
 			if coreETag != shadowETag {
 				t.Fatalf("seed=%d initial ETag mismatch: %s vs %s", seed, coreETag, shadowETag)
 			}
 		}
-		seedRO(DatastoreIntended, "ietf-interfaces:interfaces/interface=eth0", `{"name":"eth0","enabled":true}`, formatJSON)
-		seedRO(DatastoreIntended, "ietf-system:system", `<system xmlns="urn:ietf:params:xml:ns:yang:ietf-system"><hostname>ro-intended</hostname></system>`, formatXML)
-		seedRO(DatastoreOperational, "ietf-interfaces:interfaces/interface=eth0", `{"name":"eth0","oper-status":"up"}`, formatJSON)
-		seedRO(DatastoreOperational, "example:router/bgp", `<bgp xmlns="urn:example"><as>65001</as></bgp>`, formatXML)
+		seedResource(DatastoreIntended, "ietf-interfaces:interfaces/interface=eth0", `{"name":"eth0","enabled":true}`, formatJSON)
+		seedResource(DatastoreIntended, "ietf-system:system", `<system xmlns="urn:ietf:params:xml:ns:yang:ietf-system"><hostname>ro-intended</hostname></system>`, formatXML)
+		seedResource(DatastoreOperational, "ietf-interfaces:interfaces/interface=eth0", `{"name":"eth0","oper-status":"up"}`, formatJSON)
+		seedResource(DatastoreOperational, "example:router/bgp", `<bgp xmlns="urn:example"><as>65001</as></bgp>`, formatXML)
+
+		for _, ds := range []Datastore{DatastoreRunning, DatastoreStartup, DatastoreCandidate} {
+			seedResource(ds, "example:store/json", `{}`, formatJSON)
+			seedResource(ds, "example:store/xml", `<xml/>`, formatXML)
+		}
 
 		frozenRO := map[Datastore]map[string]shadowResource{
 			DatastoreIntended:    shadow.snapshotDatastore(DatastoreIntended),
@@ -572,6 +577,21 @@ func TestRestconfCoreStatefulNMDARandomWalk(t *testing.T) {
 					}
 				}
 
+				if method == "POST" {
+					reqPath = strings.TrimSuffix(reqPath, "/"+targetKey)
+					targetKey = "example:store/json"
+					switch payloadKind {
+					case "json-obj":
+						body = []byte(`{"item":{"enabled":true}}`)
+					case "xml":
+						targetKey = "example:store/xml"
+						body = []byte(`<item><enabled>true</enabled></item>`)
+					default:
+						payloadValid = false
+					}
+					reqPath += "/" + targetKey
+					preExisting, preExists = shadow.get(targetDS, targetKey)
+				}
 				req = coreRequest{
 					Method:     method,
 					Path:       reqPath,
@@ -818,6 +838,9 @@ func predictRestconfStep(
 			if resKey == "" {
 				wantHeaders["Content-Type"] = format.mediaType()
 				if format == formatXML {
+					if ds == DatastoreIntended {
+						return 200, wantHeaders, []byte(`<data xmlns="urn:ietf:params:xml:ns:yang:ietf-restconf"><system xmlns="urn:ietf:params:xml:ns:yang:ietf-system"><hostname>ro-intended</hostname></system></data>`), nil
+					}
 					return 200, wantHeaders, []byte(`<data xmlns="urn:ietf:params:xml:ns:yang:ietf-restconf"/>`), nil
 				}
 				return 200, wantHeaders, []byte(`{}`), nil
@@ -864,19 +887,20 @@ func predictRestconfStep(
 		}
 
 	case "POST":
-		if exists {
-			wantHeaders["Content-Type"] = format.mediaType()
-			return 409, wantHeaders, nil, nil
-		}
 		if !payloadValid {
 			wantHeaders["Content-Type"] = format.mediaType()
 			return 400, wantHeaders, nil, nil
 		}
-		wantHeaders["Location"] = req.Path
-		bodyCopy := bytes.Clone(req.Body)
-		return 201, wantHeaders, []byte{}, func() string {
-			return shadow.put(ds, resKey, bodyCopy, payloadFormat, now)
+		if bytes.Contains(existing.data, []byte("enabled")) {
+			wantHeaders["Content-Type"] = format.mediaType()
+			return 409, wantHeaders, nil, nil
 		}
+		wantHeaders["Location"] = req.Path + "/item"
+		updated := req.Body
+		if payloadFormat == formatXML {
+			updated = []byte("<xml>" + string(req.Body) + "</xml>")
+		}
+		return 201, wantHeaders, []byte{}, func() string { return shadow.put(ds, resKey, updated, payloadFormat, now) }
 
 	case "PUT":
 		if !payloadValid {

@@ -241,10 +241,11 @@ func TestServerCoreSansIOEndpoints(t *testing.T) {
 		}
 
 		// POST creates resource -> 201 + ETag.
+		core.setResource(DatastoreRunning, "ietf-interfaces:interfaces", []byte(`{"ietf-interfaces:interfaces":{}}`), formatJSON, now)
 		created := core.step(now, coreRequest{
 			Method: "POST",
-			Path:   "/restconf/data/ietf-interfaces:interfaces/interface=eth0",
-			Body:   []byte(`{"name":"eth0","enabled":false}`),
+			Path:   "/restconf/data/ietf-interfaces:interfaces",
+			Body:   []byte(`{"ietf-interfaces:interface":[{"name":"eth0","enabled":false}]}`),
 		})
 		if created.StatusCode != 201 {
 			t.Fatalf("POST status = %d, want 201", created.StatusCode)
@@ -269,8 +270,8 @@ func TestServerCoreSansIOEndpoints(t *testing.T) {
 			Method: "GET",
 			Path:   "/restconf/data/ietf-interfaces:interfaces/interface=eth0",
 		})
-		var obj map[string]any
-		if err := json.Unmarshal(got.Body, &obj); err != nil || obj["name"] != "eth0" || obj["enabled"] != true {
+		var obj map[string][]map[string]any
+		if err := json.Unmarshal(got.Body, &obj); err != nil || len(obj["ietf-interfaces:interface"]) != 1 || obj["ietf-interfaces:interface"][0]["name"] != "eth0" || obj["ietf-interfaces:interface"][0]["enabled"] != true {
 			t.Fatalf("GET after PATCH = (%s, %v)", got.Body, err)
 		}
 

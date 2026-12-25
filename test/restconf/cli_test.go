@@ -44,12 +44,14 @@ func TestCurlRestconfInterop(t *testing.T) {
 	assert.True(t, strings.HasSuffix(strings.TrimSpace(unauth), "401"))
 
 	// 3. POST create with Basic auth -> 201.
+	srv.SetResource("ietf-interfaces:interfaces", []byte(`{"ietf-interfaces:interfaces":{}}`))
 	post := runCurl("-u", "admin:s3cret",
-		"-X", "POST",
+		"-i", "-X", "POST",
 		"-H", "Content-Type: "+restconftest.MediaTypeJSON,
-		"-d", `{"name":"eth0","enabled":false}`,
-		srv.URL+"/restconf/data/ietf-interfaces:interfaces/interface=eth0",
+		"-d", `{"ietf-interfaces:interface":[{"name":"eth0","enabled":false}]}`,
+		srv.URL+"/restconf/data/ietf-interfaces:interfaces",
 	)
+	assert.Contains(t, strings.ToLower(post), "location: /restconf/data/ietf-interfaces:interfaces/interface=eth0")
 	assert.True(t, strings.HasSuffix(strings.TrimSpace(post), "201"), "POST out:\n%s", post)
 
 	// 4. PATCH merge with Bearer auth -> 204, then GET -> 200.
@@ -68,10 +70,11 @@ func TestCurlRestconfInterop(t *testing.T) {
 	lines := strings.Split(strings.TrimSpace(get), "\n")
 	require.GreaterOrEqual(t, len(lines), 2)
 	assert.Equal(t, "200", lines[len(lines)-1])
-	var obj map[string]any
+	var obj map[string][]map[string]any
 	require.NoError(t, json.Unmarshal([]byte(lines[0]), &obj))
-	assert.Equal(t, "eth0", obj["name"])
-	assert.Equal(t, true, obj["enabled"])
+	require.Len(t, obj["ietf-interfaces:interface"], 1)
+	assert.Equal(t, "eth0", obj["ietf-interfaces:interface"][0]["name"])
+	assert.Equal(t, true, obj["ietf-interfaces:interface"][0]["enabled"])
 
 	// 5. Operational NMDA datastore is read-only -> 405.
 	ro := runCurl("-H", "Authorization: Bearer tok-xyz",

@@ -55,7 +55,7 @@ func (c *serverCore) executeYANGPatch(
 	changes = make(map[string]yangPatchResourceChange)
 
 	if resPath != "" {
-		if _, directOK := working[resPath]; !directOK && !hasPrefixResource(working, resPath) {
+		if _, exists := c.getResource(ds, resPath); !exists && !hasPrefixResource(working, resPath) {
 			return nil, 404, &Error{
 				ErrorType:    "application",
 				ErrorTag:     "data-missing",
@@ -66,7 +66,7 @@ func (c *serverCore) executeYANGPatch(
 	}
 
 	for _, ed := range patch.Edits {
-		if err := applySingleYANGPatchEdit(working, changes, resPath, ed); err != nil {
+		if err := c.applySingleYANGPatchEdit(working, changes, resPath, ed); err != nil {
 			st := statusForYANGPatchErrorTag(err.ErrorTag)
 			return nil, st, nil, &yangPatchEditError{
 				EditID: ed.EditID,
@@ -145,10 +145,10 @@ func validateYANGTargetPath(p string, allowRoot bool) (string, bool) {
 			}
 		}
 	}
-	return rel, true
+	return normalizeResourcePath(rel), true
 }
 
-func applySingleYANGPatchEdit(
+func (c *serverCore) applySingleYANGPatchEdit(
 	working map[string]storedResource,
 	changes map[string]yangPatchResourceChange,
 	basePath string,
@@ -210,7 +210,7 @@ func applySingleYANGPatchEdit(
 		if basePath == "" {
 			fullTarget = relTarget
 		} else {
-			fullTarget = basePath + "/" + relTarget
+			fullTarget = normalizeResourcePath(basePath + "/" + relTarget)
 		}
 	}
 
@@ -220,7 +220,7 @@ func applySingleYANGPatchEdit(
 			if relTarget == "" {
 				return applyWholeResourceEdit(working, changes, basePath, ed, true, baseRes)
 			}
-			return applyIntraJSONEdit(working, changes, basePath, baseRes, relTarget, basePath, ed)
+			return c.applyIntraJSONEdit(working, changes, basePath, baseRes, relTarget, basePath, ed)
 		}
 	}
 
@@ -230,7 +230,7 @@ func applySingleYANGPatchEdit(
 			if relTarget == "" {
 				return applyWholeResourceEdit(working, changes, "", ed, true, rootRes)
 			}
-			return applyIntraJSONEdit(working, changes, "", rootRes, relTarget, "", ed)
+			return c.applyIntraJSONEdit(working, changes, "", rootRes, relTarget, "", ed)
 		}
 	}
 
@@ -248,7 +248,21 @@ func applySingleYANGPatchEdit(
 		return applyWholeResourceEdit(working, changes, resKey, ed, true, working[resKey])
 	}
 	if found && subPath != "" {
-		return applyIntraJSONEdit(working, changes, resKey, working[resKey], subPath, resKey, ed)
+		// A relative point has the same depth as the edit target. When
+		// the request addresses a descendant of the stored document,
+		// include that offset for both paths. Leave full points intact.
+		if relTarget != "" && strings.HasPrefix(ed.Point, "/") && strings.Count(ed.Point, "/") == strings.Count(ed.Target, "/") {
+			var offset string
+			if resKey == "" {
+				offset = basePath
+			} else if rest, ok := strings.CutPrefix(basePath, resKey+"/"); ok {
+				offset = rest
+			}
+			if offset != "" {
+				ed.Point = "/" + offset + ed.Point
+			}
+		}
+		return c.applyIntraJSONEdit(working, changes, resKey, working[resKey], subPath, resKey, ed)
 	}
 	// Target does not match any existing stored resource or prefix container.
 	return applyWholeResourceEdit(working, changes, fullTarget, ed, false, storedResource{})
@@ -266,27 +280,56 @@ func splitResourceLeafNode(key string) (nodeName string, hasKey bool) {
 	return nodeName, hasKey
 }
 
+type jsonResourceKind uint8
+
+const (
+	jsonResourceUnwrapped jsonResourceKind = iota
+	jsonResourceContainer
+	jsonResourceListEntry
+	jsonResourceCollection
+	jsonResourceLeaf
+)
+
+type jsonResource struct {
+	kind  jsonResourceKind
+	key   string
+	value any
+}
+
+func classifyJSONResource(top map[string]any, path string) jsonResource {
+	nodeName, keyed := splitResourceLeafNode(path)
+	if nodeName == "" || len(top) != 1 {
+		return jsonResource{kind: jsonResourceUnwrapped, value: top}
+	}
+	name, val, found := lookupObjectKey(top, qualifiedName(path, nodeName))
+	if !found {
+		return jsonResource{kind: jsonResourceUnwrapped, value: top}
+	}
+	switch v := val.(type) {
+	case map[string]any:
+		return jsonResource{kind: jsonResourceContainer, key: name, value: v}
+	case []any:
+		if keyed && len(v) == 1 {
+			return jsonResource{kind: jsonResourceListEntry, key: name, value: v[0]}
+		}
+		if !keyed && len(v) == 1 && v[0] == nil {
+			return jsonResource{kind: jsonResourceLeaf, key: name, value: v}
+		}
+		return jsonResource{kind: jsonResourceCollection, key: name, value: v}
+	default:
+		return jsonResource{kind: jsonResourceLeaf, key: name, value: v}
+	}
+}
+
 func detectJSONResourceWrapper(raw []byte, key string) (wrapperKey string, inner any, isListArray bool, wrapped bool) {
-	nodeName, _ := splitResourceLeafNode(key)
-	if nodeName == "" {
-		return "", nil, false, false
-	}
 	top, ok := unmarshalJSONObjectPreserveNumbers(raw)
-	if !ok || len(top) != 1 {
+	if !ok {
 		return "", nil, false, false
 	}
-	for k, v := range top {
-		if fieldKeyMatches(k, nodeName) {
-			switch innerVal := v.(type) {
-			case map[string]any:
-				return k, innerVal, false, true
-			case []any:
-				if len(innerVal) == 1 {
-					if elemMap, ok := innerVal[0].(map[string]any); ok {
-						return k, elemMap, true, true
-					}
-				}
-			}
+	res := classifyJSONResource(top, key)
+	if res.kind == jsonResourceContainer || res.kind == jsonResourceListEntry {
+		if _, isMap := res.value.(map[string]any); isMap {
+			return res.key, res.value, res.kind == jsonResourceListEntry, true
 		}
 	}
 	return "", nil, false, false
@@ -615,7 +658,7 @@ func (mode patchMode) deepMergeJSONValues(dst, src any) any {
 type pathStep struct {
 	raw    string
 	name   string
-	keyVal string
+	keyVal string // Canonically escaped, with literal commas separating key components.
 	hasKey bool
 }
 
@@ -636,12 +679,8 @@ func parseTargetSteps(subPath string) ([]pathStep, bool) {
 			return nil, false
 		}
 		name = unescName
-		if hasKey {
-			unescKey, err := url.PathUnescape(keyVal)
-			if err != nil || unescKey == "" {
-				return nil, false
-			}
-			keyVal = unescKey
+		if hasKey && keyVal == "" {
+			return nil, false
 		}
 		steps = append(steps, pathStep{
 			raw:    p,
@@ -669,7 +708,7 @@ func pathStepsSliceMatches(a, b []pathStep) bool {
 	return true
 }
 
-func applyIntraJSONEdit(
+func (c *serverCore) applyIntraJSONEdit(
 	working map[string]storedResource,
 	changes map[string]yangPatchResourceChange,
 	resKey string,
@@ -728,6 +767,7 @@ func applyIntraJSONEdit(
 		}
 	}
 
+	parentPath := resPrefix
 	for i := 0; i < len(steps)-1; i++ {
 		st := steps[i]
 		_, child, exists := lookupObjectKey(parentObj, st.name)
@@ -749,7 +789,7 @@ func applyIntraJSONEdit(
 					ErrorMessage: st.name + " is not a list",
 				}
 			}
-			idx := findListEntryIndex(arr, st.keyVal)
+			idx := c.findListEntryIndex(arr, qualifiedName(parentPath, st.name), st.keyVal)
 			if idx < 0 {
 				return &Error{
 					ErrorType:    "application",
@@ -780,11 +820,12 @@ func applyIntraJSONEdit(
 			}
 			parentObj = childMap
 		}
+		parentPath += "/" + st.raw
 	}
 
 	last := steps[len(steps)-1]
 	if last.hasKey {
-		if err := applyListEntryEdit(parentObj, last, resPrefix, subPath, ed); err != nil {
+		if err := c.applyListEntryEdit(parentObj, last, resPrefix, subPath, ed); err != nil {
 			return err
 		}
 	} else {
@@ -875,7 +916,7 @@ func applyObjectMemberEdit(parent map[string]any, memberName string, ed yangPatc
 	}
 }
 
-func applyListEntryEdit(
+func (c *serverCore) applyListEntryEdit(
 	parent map[string]any,
 	last pathStep,
 	resPrefix string,
@@ -899,7 +940,8 @@ func applyListEntryEdit(
 			}
 		}
 	}
-	idx := findListEntryIndex(arr, last.keyVal)
+	listName := qualifiedName(resPrefix+"/"+subPath, last.name)
+	idx := c.findListEntryIndex(arr, listName, last.keyVal)
 	val := unwrapYANGPatchValue(ed.Value, last.name, true)
 
 	switch ed.Operation {
@@ -964,7 +1006,7 @@ func applyListEntryEdit(
 		if where == "" {
 			where = "last"
 		}
-		insIdx, err := resolveListPosition(arr, last.name, resPrefix, subPath, where, ed.Point, ed.Target)
+		insIdx, err := c.resolveListPosition(arr, listName, resPrefix, subPath, where, ed.Point, ed.Target)
 		if err != nil {
 			return err
 		}
@@ -988,7 +1030,7 @@ func applyListEntryEdit(
 		entry := arr[idx]
 		without := slices.Delete(slices.Clone(arr), idx, idx+1)
 		if where == "before" || where == "after" {
-			if ptKey, ok := extractPointKey(last.name, resPrefix, subPath, ed.Point); ok && ptKey == last.keyVal {
+			if ptKey, ok := extractPointKey(listName, resPrefix, subPath, ed.Point); ok && ptKey == last.keyVal {
 				return &Error{
 					ErrorType:    "protocol",
 					ErrorTag:     "invalid-value",
@@ -997,7 +1039,7 @@ func applyListEntryEdit(
 				}
 			}
 		}
-		insIdx, err := resolveListPosition(without, last.name, resPrefix, subPath, where, ed.Point, ed.Target)
+		insIdx, err := c.resolveListPosition(without, listName, resPrefix, subPath, where, ed.Point, ed.Target)
 		if err != nil {
 			return err
 		}
@@ -1013,7 +1055,7 @@ func applyListEntryEdit(
 	}
 }
 
-func resolveListPosition(
+func (c *serverCore) resolveListPosition(
 	arr []any,
 	listName string,
 	resPrefix string,
@@ -1061,7 +1103,7 @@ func resolveListPosition(
 				ErrorMessage: "invalid point path " + point,
 			}
 		}
-		ptIdx := findListEntryIndex(arr, ptKey)
+		ptIdx := c.findListEntryIndex(arr, listName, ptKey)
 		if ptIdx < 0 {
 			return 0, &Error{
 				ErrorType:    "application",
@@ -1138,10 +1180,23 @@ func hasAnyPreferredListKey(item map[string]any) bool {
 	return false
 }
 
-// findListEntryIndex locates keyVal in arr using a two-pass search so non-key
+// Compare configured keys before unescaping so an encoded comma in a
+// key leaf cannot collide with the separator between two key leaves.
+func (c *serverCore) findListEntryIndex(arr []any, name, encodedKey string) int {
+	if _, configured := c.configuredListKeys(name); configured {
+		return slices.IndexFunc(arr, func(item any) bool {
+			suffix, ok := c.keySuffix(name, item)
+			return ok && suffix == "="+encodedKey
+		})
+	}
+	keyVal, _ := url.PathUnescape(encodedKey)
+	return inferListEntryIndex(arr, keyVal)
+}
+
+// inferListEntryIndex locates keyVal in arr using a two-pass search so non-key
 // scalar attributes on earlier objects (such as "mtu" or "backup": "eth1" on
 // an object keyed by "name": "eth0") never shadow later list entries.
-func findListEntryIndex(arr []any, keyVal string) int {
+func inferListEntryIndex(arr []any, keyVal string) int {
 	// Pass 1: check preferred YANG key names across all object entries and
 	// exact values on scalar leaf-list entries.
 	for i, elem := range arr {

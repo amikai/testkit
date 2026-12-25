@@ -945,7 +945,7 @@ func TestWave3Round2EdgeCases(t *testing.T) {
 			ex.ResponseHeaders["ETag"] = []string{`"hook-etag"`}
 			ex.ResponseHeaders["X-Hook"] = []string{"preserved"}
 		}
-		if ex.Method == "POST" && ex.Path == "/restconf/data/example:conflict" {
+		if ex.Method == "POST" && ex.Path == "/restconf/data" {
 			// Turn a pending 201 POST into a 409 Conflict during OnRequest.
 			srv.SetResource("example:conflict", []byte(`{"winner":"hook"}`))
 			ex.StatusCode = http.StatusAccepted
@@ -979,7 +979,7 @@ func TestWave3Round2EdgeCases(t *testing.T) {
 		t.Fatalf("hooked PUT resource = (%v, %s)", ok, data)
 	}
 
-	postReq, _ := http.NewRequest("POST", srv.URL+"/restconf/data/example:conflict", strings.NewReader(`{"winner":"client"}`))
+	postReq, _ := http.NewRequest("POST", srv.URL+"/restconf/data", strings.NewReader(`{"example:conflict":{"winner":"client"}}`))
 	postReq.Header.Set("Content-Type", MediaTypeJSON)
 	postResp, err := cli.Do(postReq)
 	if err != nil {

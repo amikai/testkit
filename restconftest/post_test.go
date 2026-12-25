@@ -1,0 +1,497 @@
+package restconftest
+
+import (
+	"io"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestPostCreatesChild(t *testing.T) {
+	srv := NewServer(t)
+	client := srv.Client()
+	const parent = "/restconf/data"
+	const body = `{"example-jukebox:jukebox":{}}`
+	const child = parent + "/example-jukebox:jukebox"
+	resp, err := client.Post(srv.URL+parent, MediaTypeJSON, strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated || resp.Header.Get("Location") != child {
+		t.Errorf("POST returned %d Location %q, want 201 %q", resp.StatusCode, resp.Header.Get("Location"), child)
+	}
+	resp, err = client.Get(srv.URL + child)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	data, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != 200 || string(data) != body {
+		t.Errorf("GET child = %d %s", resp.StatusCode, data)
+	}
+}
+
+func datastoreRequest(t *testing.T, srv *Server) func(method, path, media, body string, status int, want string) string {
+	return func(method, path, media, body string, status int, want string) string {
+		t.Helper()
+		req, err := http.NewRequest(method, srv.URL+path, strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", media)
+		if media == MediaTypeYANGPatchJSON {
+			req.Header.Set("Accept", MediaTypeJSON)
+		} else {
+			req.Header.Set("Accept", media)
+		}
+		resp, err := srv.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		data, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := string(data)
+		if method == "POST" && status == 201 {
+			got = resp.Header.Get("Location")
+		}
+		if resp.StatusCode != status || !strings.Contains(got, want) || (method == "POST" && status == 201 && got != want) {
+			t.Fatalf("%s %s = %d %q, want %d containing %q", method, path, resp.StatusCode, got, status, want)
+		}
+		return resp.Header.Get("ETag")
+	}
+}
+
+func TestPostDatastore(t *testing.T) {
+	t.Parallel()
+	srv := NewServer(t)
+	srv.SetListKeys("example:route", "prefix", "metric")
+	const root = "/restconf/data"
+	const box = root + "/example-jukebox:jukebox"
+	const library = box + "/library"
+	const artist = library + "/artist=Foo%20Fighters"
+	do := datastoreRequest(t, srv)
+	do("POST", root, MediaTypeJSON, `{"example-jukebox:jukebox":{"library":{}}}`, 201, box)
+	do("POST", root, MediaTypeJSON, `{"example:other":{}}`, 201, root+"/example:other")
+	do("POST", root, MediaTypeJSON, `{"example:other":{}}`, 409, "data-exists")
+	before := do("GET", box, MediaTypeJSON, "", 200, `"library":{}`)
+	entry := `{"example-jukebox:artist":[{"name":"Foo Fighters"}]}`
+	created := do("POST", library, MediaTypeJSON, entry, 201, artist)
+	if got := do("GET", artist, MediaTypeJSON, "", 200, "Foo Fighters"); got != created || got == "" {
+		t.Fatalf("created ETag %q, GET %q", created, got)
+	}
+	do("POST", library, MediaTypeJSON, entry, 409, "data-exists")
+	do("POST", library, MediaTypeJSON, `{"artist":[{"name":"B"}]}`, 201, library+"/artist=B")
+	if after := do("GET", box, MediaTypeJSON, "", 200, `"artist":[{"name":"Foo Fighters"},{"name":"B"}]`); after == before {
+		t.Fatal("parent ETag did not change")
+	}
+	do("GET", root, MediaTypeJSON, "", 200, "Foo Fighters")
+	do("PUT", artist, MediaTypeJSON, `{"example-jukebox:artist":[{"name":"Foo Fighters","active":false}]}`, 204, "")
+	do("GET", box, MediaTypeJSON, "", 200, `"active":false`)
+	do("PATCH", artist, MediaTypeJSON, `{"active":true}`, 204, "")
+	do("GET", library, MediaTypeJSON, "", 200, `"active":true`)
+	do("DELETE", artist, MediaTypeJSON, "", 204, "")
+	do("GET", artist, MediaTypeJSON, "", 404, "data-missing")
+	do("GET", library, MediaTypeJSON, "", 200, `"artist":[{"name":"B"}]`)
+	do("POST", library, MediaTypeJSON, `{"example:route":[{"metric":12,"prefix":"a/b,+%"}]}`, 201, library+"/example:route=a%2Fb%2C%2B%25,12")
+	do("GET", library+"/example:route=a%2Fb%2C%2B%25,12", MediaTypeJSON, "", 200, "a/b,+%")
+	do("GET", library+"/example%3Aroute=a%2fb%2c%2b%25,12", MediaTypeJSON, "", 200, "a/b,+%")
+	if !srv.DeleteResource("example-jukebox:jukebox/library/artist=B") {
+		t.Fatal("DeleteResource missed nested list entry")
+	}
+	do("GET", library+"/artist=B", MediaTypeJSON, "", 404, "data-missing")
+	do("POST", root+"/missing", MediaTypeJSON, `{"child":{}}`, 404, "data-missing")
+	for _, bad := range []string{`{}`, `{"a":{},"b":{}}`, `{"a":1,"a":2}`, `{"a/b":{}}`, `{"list":[]}`, `{"list":[{},{}]}`, `{"list":[{"unknown":1}]}`, `{"example:route":[{"prefix":"a"}]}`} {
+		do("POST", root, MediaTypeJSON, bad, 400, "malformed-message")
+	}
+	const ds = "/restconf/ds/ietf-datastores:candidate"
+	const xmlBox = ds + "/example-jukebox:jukebox"
+	do("POST", ds, MediaTypeXML, `<jukebox xmlns="http://example.com/ns/example-jukebox"><library/></jukebox>`, 201, xmlBox)
+	do("POST", xmlBox+"/library", MediaTypeXML, `<album xmlns="http://example.com/ns/example-jukebox"><name>Wasting Light</name><year>2011</year></album>`, 201, xmlBox+"/library/album=Wasting%20Light")
+	do("GET", xmlBox+"/library/album=Wasting%20Light", MediaTypeXML, "", 200, "2011")
+	do("GET", xmlBox, MediaTypeXML, "", 200, "Wasting Light")
+	do("DELETE", xmlBox+"/library/album=Wasting%20Light", MediaTypeXML, "", 204, "")
+	do("GET", xmlBox+"/library/album=Wasting%20Light", MediaTypeXML, "", 404, "data-missing")
+}
+
+func TestPostRechecksParent(t *testing.T) {
+	t.Parallel()
+	srv := NewServer(t)
+	const parent = "example:store"
+	const body = `{"child":{"v":1}}`
+	original := srv.SetResource(parent, []byte(`{"example:store":{}}`))
+	post := func(match string, want int) {
+		t.Helper()
+		req, err := http.NewRequest("POST", srv.URL+"/restconf/data/"+parent, strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", MediaTypeJSON)
+		if match != "" {
+			req.Header.Set("If-Match", match)
+		}
+		resp, err := srv.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != want {
+			t.Fatalf("POST status %d, want %d", resp.StatusCode, want)
+		}
+		if want != 201 && resp.Header.Get("Location") != "" {
+			t.Fatal("stale Location on rejected POST")
+		}
+	}
+	srv.SetOnRequest(func(ex *Exchange) {
+		srv.SetResource(parent, []byte(`{"example:store":{"sibling":0.00000}}`))
+	})
+	post(original, 412)
+	if _, ok := srv.Resource(parent + "/child"); ok {
+		t.Fatal("stale POST stored a child")
+	}
+	post("", 201)
+	if got, _ := srv.Resource(parent); string(got) != `{"example:store":{"child":{"v":1},"sibling":0.00000}}` {
+		t.Fatalf("rebased POST stored %s", got)
+	}
+	srv.SetOnRequest(nil)
+	srv.SetResource(parent, []byte(`{"example:store":{}}`))
+	if _, ok := srv.Resource(parent + "/child"); ok {
+		t.Fatal("child survived parent replacement")
+	}
+}
+
+func TestDocumentEdits(t *testing.T) {
+	t.Parallel()
+	const root = "/restconf/data"
+	const box = root + "/example:box"
+
+	t.Run("PUT creates inside the parent", func(t *testing.T) {
+		do := datastoreRequest(t, NewServer(t))
+		before := do("POST", root, MediaTypeJSON, `{"example:box":{}}`, 201, box)
+		created := do("PUT", box+"/player", MediaTypeJSON, `{"example:player":{"gap":"0.5"}}`, 201, "")
+		if after := do("GET", box, MediaTypeJSON, "", 200, `"player":{"gap":"0.5"}`); after == before || after != created {
+			t.Fatalf("ETags before=%q created=%q after=%q", before, created, after)
+		}
+		do("PUT", box+"/player/song=1", MediaTypeJSON, `{"song":[{"id":1}]}`, 201, "")
+		do("GET", box, MediaTypeJSON, "", 200, `"song":[{"id":1}]`)
+		do("DELETE", box, MediaTypeJSON, "", 204, "")
+		do("GET", box+"/player", MediaTypeJSON, "", 404, "data-missing")
+		do("GET", box+"/player/song=1", MediaTypeJSON, "", 404, "data-missing")
+	})
+	t.Run("XML PUT creates inside the parent", func(t *testing.T) {
+		do := datastoreRequest(t, NewServer(t))
+		do("POST", root, MediaTypeXML, `<box xmlns="urn:example"/>`, 201, box)
+		do("PUT", box+"/player", MediaTypeXML, `<player xmlns="urn:example"><gap>1</gap></player>`, 201, "")
+		do("GET", box, MediaTypeXML, "", 200, "<gap>1</gap>")
+		do("DELETE", box, MediaTypeXML, "", 204, "")
+		do("GET", box+"/player", MediaTypeXML, "", 404, "data-missing")
+	})
+	t.Run("PATCH preserves the container wrapper", func(t *testing.T) {
+		do := datastoreRequest(t, NewServer(t))
+		do("POST", root, MediaTypeJSON, `{"example:box":{"library":{}}}`, 201, box)
+		do("PATCH", box, MediaTypeJSON, `{"player":{"gap":"0.5"}}`, 204, "")
+		do("GET", box+"/library", MediaTypeJSON, "", 200, `{"example:library":{}}`)
+		do("GET", root, MediaTypeJSON, "", 200, `{"example:box":{"library":{},"player":{"gap":"0.5"}}}`)
+	})
+	t.Run("PATCH merges a list entry", func(t *testing.T) {
+		do := datastoreRequest(t, NewServer(t))
+		const path = root + "/example:ephem=e1"
+		do("POST", root, MediaTypeJSON, `{"example:ephem":[{"id":"e1","client":1,"gen":5}]}`, 201, path)
+		do("PATCH", path, MediaTypeJSON, `{"example:ephem":[{"id":"e1","client":2}]}`, 204, "")
+		do("GET", path, MediaTypeJSON, "", 200, `{"example:ephem":[{"client":2,"gen":5,"id":"e1"}]}`)
+	})
+	t.Run("PATCH updates a scalar leaf", func(t *testing.T) {
+		do := datastoreRequest(t, NewServer(t))
+		const leaf = box + "/player/gap"
+		do("POST", root, MediaTypeJSON, `{"example:box":{"player":{"gap":"0.5"}}}`, 201, box)
+		do("PATCH", leaf, MediaTypeJSON, `{"example:gap":"1.0"}`, 204, "")
+		do("GET", box, MediaTypeJSON, "", 200, `"gap":"1.0"`)
+		for _, bad := range []string{`{"wrong":2}`, `{"gap":"2","other":1}`, `{"gap":{"inner":1}}`, `{"gap":[null]}`} {
+			do("PATCH", leaf, MediaTypeJSON, bad, 400, "")
+		}
+		do("GET", leaf, MediaTypeJSON, "", 200, `{"example:gap":"1.0"}`)
+	})
+	t.Run("qualified leaf cannot contain children", func(t *testing.T) {
+		do := datastoreRequest(t, NewServer(t))
+		do("PUT", box+"/leaf", MediaTypeJSON, `{"example:leaf":"r1"}`, 201, "")
+		do("POST", box+"/leaf", MediaTypeJSON, `{"child":{}}`, 400, "invalid-value")
+		do("GET", box+"/leaf", MediaTypeJSON, "", 200, `{"example:leaf":"r1"}`)
+	})
+}
+
+func TestYANGPatchConfiguredKeys(t *testing.T) {
+	t.Parallel()
+	srv := NewServer(t)
+	srv.SetListKeys("example:route", "prefix", "metric")
+	do := datastoreRequest(t, srv)
+	const root = "/restconf/data"
+	const parent = root + "/example:routing"
+	do("POST", root, MediaTypeJSON, `{"example:routing":{}}`, 201, parent)
+	do("POST", parent, MediaTypeJSON, `{"route":[{"prefix":"10.0.0.0/24","metric":20,"cost":1}]}`, 201, parent+"/route=10.0.0.0%2F24,20")
+	do("PATCH", parent, MediaTypeYANGPatchJSON, `{"ietf-yang-patch:yang-patch":{"patch-id":"p","edit":[
+ {"edit-id":"1","operation":"merge","target":"/route=10.0.0.0%2F24,20","value":{"cost":2}}
+ ]}}`, 200, "")
+	do("GET", parent, MediaTypeJSON, "", 200, `"route":[{"cost":2,"metric":20,"prefix":"10.0.0.0/24"}]`)
+	do("PATCH", parent, MediaTypeYANGPatchJSON, `{"ietf-yang-patch:yang-patch":{"patch-id":"q","edit":[
+ {"edit-id":"1","operation":"insert","target":"/route=a%2Cb,30","where":"before","point":"/route=10.0.0.0%2f24,20","value":{"prefix":"a,b","metric":30,"cost":3}},
+ {"edit-id":"2","operation":"replace","target":"/route=a%2Cb,30/cost","value":4}
+ ]}}`, 200, "")
+	do("GET", parent, MediaTypeJSON, "", 200, `"route":[{"cost":4,"metric":30,"prefix":"a,b"},{"cost":2,"metric":20,"prefix":"10.0.0.0/24"}]`)
+}
+
+func TestYANGPatchEscapedModule(t *testing.T) {
+	t.Parallel()
+	srv := NewServer(t)
+	srv.SetListKeys("example:route", "prefix", "metric")
+	srv.SetResource("", []byte(`{"example:routing":{"route":[{"prefix":"a,b","metric":20,"cost":1}]}}`))
+	do := datastoreRequest(t, srv)
+	do("PATCH", "/restconf/data", MediaTypeYANGPatchJSON, `{"ietf-yang-patch:yang-patch":{"patch-id":"p","edit":[
+ {"edit-id":"1","operation":"replace","target":"/example%3Arouting/route=a%2Cb,20","value":{"prefix":"a,b","metric":20,"cost":4}}
+ ]}}`, 200, "")
+	do("GET", "/restconf/data", MediaTypeJSON, "", 200, `"route":[{"cost":4,"metric":20,"prefix":"a,b"}]`)
+}
+
+func TestYANGPatchNestedPoint(t *testing.T) {
+	t.Parallel()
+	const rib = "/restconf/data/example:routing/rib"
+	const seed = `{"example:routing":{"rib":{"route":[{"prefix":"10.0.0.0/24","metric":20}]}}}`
+	for _, owner := range []string{"example:routing", ""} {
+		t.Run("owner="+owner, func(t *testing.T) {
+			srv := NewServer(t)
+			srv.SetListKeys("example:route", "prefix", "metric")
+			srv.SetResource(owner, []byte(seed))
+			do := datastoreRequest(t, srv)
+			do("PATCH", rib, MediaTypeYANGPatchJSON, `{"ietf-yang-patch:yang-patch":{"patch-id":"i","edit":[
+ {"edit-id":"1","operation":"insert","target":"/route=a%2Cb,30","where":"before","point":"/route=10.0.0.0%2F24,20","value":{"prefix":"a,b","metric":30}}
+ ]}}`, 200, "")
+			const before = `"route":[{"metric":30,"prefix":"a,b"},{"metric":20,"prefix":"10.0.0.0/24"}]`
+			do("GET", rib, MediaTypeJSON, "", 200, before)
+			do("PATCH", rib, MediaTypeYANGPatchJSON, `{"ietf-yang-patch:yang-patch":{"patch-id":"m","edit":[
+ {"edit-id":"1","operation":"move","target":"/route=a%2Cb,30","where":"after","point":"/route=10.0.0.0%2F24,20"}
+ ]}}`, 200, "")
+			do("GET", rib, MediaTypeJSON, "", 200, `"route":[{"metric":20,"prefix":"10.0.0.0/24"},{"metric":30,"prefix":"a,b"}]`)
+			do("PATCH", rib, MediaTypeYANGPatchJSON, `{"ietf-yang-patch:yang-patch":{"patch-id":"f","edit":[
+ {"edit-id":"1","operation":"move","target":"/route=a%2Cb,30","where":"before","point":"/example:routing/rib/route=10.0.0.0%2F24,20"}
+ ]}}`, 200, "")
+			do("PATCH", rib, MediaTypeYANGPatchJSON, `{"ietf-yang-patch:yang-patch":{"patch-id":"bad","edit":[
+ {"edit-id":"1","operation":"move","target":"/route=a%2Cb,30","where":"after","point":"/other/route=10.0.0.0%2F24,20"}
+ ]}}`, 400, "invalid point path")
+			do("PATCH", rib, MediaTypeYANGPatchJSON, `{"ietf-yang-patch:yang-patch":{"patch-id":"module","edit":[
+ {"edit-id":"1","operation":"move","target":"/route=a%2Cb,30","where":"after","point":"/other:route=a%2Cb,30"}
+ ]}}`, 400, "invalid point path")
+			do("GET", rib, MediaTypeJSON, "", 200, before)
+		})
+	}
+}
+
+func TestPathCanonicalizationParity(t *testing.T) {
+	t.Parallel()
+	const root = "/restconf/data/"
+	keys := []struct {
+		name, key, escaped string
+	}{
+		{"ipv6", "2001:db8::1", "2001%3Adb8%3A%3A1"},
+		{"subif", "eth0:1", "eth0%3A1"},
+		{"email", "ops@example.com", "ops%40example.com"},
+		{"plus", "a+b", "a%2Bb"},
+		{"tilde", "v~1", "v~1"},
+	}
+	for _, tc := range keys {
+		t.Run("flat/"+tc.name, func(t *testing.T) {
+			srv := NewServer(t)
+			rawPath := "example:bgp/neighbor=" + tc.key
+			body := `{"example:neighbor":[{"ip":"` + tc.key + `","up":true}]}`
+			srv.SetResource(rawPath, []byte(body))
+			do := datastoreRequest(t, srv)
+
+			do("GET", root+rawPath, MediaTypeJSON, "", 200, tc.key)
+			do("GET", root+"example:bgp/neighbor="+tc.escaped, MediaTypeJSON, "", 200, tc.key)
+			if got, ok := srv.Resource(rawPath); !ok || !strings.Contains(string(got), tc.key) {
+				t.Fatalf("Resource(%q) = (%s, %v)", rawPath, got, ok)
+			}
+			if got, ok := srv.Resource("example:bgp/neighbor=" + tc.escaped); !ok || !strings.Contains(string(got), tc.key) {
+				t.Fatalf("Resource escaped = (%s, %v)", got, ok)
+			}
+
+			do("PATCH", "/restconf/data", MediaTypeYANGPatchJSON, `{"ietf-yang-patch:yang-patch":{"patch-id":"p","edit":[
+ {"edit-id":"1","operation":"merge","target":"/example:bgp/neighbor=`+tc.key+`","value":{"up":false}}
+ ]}}`, 200, "")
+			do("GET", root+rawPath, MediaTypeJSON, "", 200, `"up":false`)
+			if !srv.DeleteResource(rawPath) {
+				t.Fatalf("DeleteResource(%q) = false", rawPath)
+			}
+			do("GET", root+rawPath, MediaTypeJSON, "", 404, "data-missing")
+		})
+		t.Run("nested/"+tc.name, func(t *testing.T) {
+			srv := NewServer(t)
+			do := datastoreRequest(t, srv)
+			do("POST", "/restconf/data", MediaTypeJSON, `{"example:bgp":{}}`, 201, "/restconf/data/example:bgp")
+			rawPath := "example:bgp/neighbor=" + tc.key
+			do("POST", "/restconf/data/example:bgp", MediaTypeJSON, `{"neighbor":[{"ip":"`+tc.key+`"}]}`, 201, "/restconf/data/example:bgp/neighbor="+escapeKey(tc.key))
+			do("GET", root+rawPath, MediaTypeJSON, "", 200, tc.key)
+			if got, ok := srv.Resource(rawPath); !ok || !strings.Contains(string(got), tc.key) {
+				t.Fatalf("nested Resource(%q) = (%s, %v)", rawPath, got, ok)
+			}
+			do("PATCH", root+rawPath, MediaTypeJSON, `{"up":true}`, 204, "")
+			do("GET", root+rawPath, MediaTypeJSON, "", 200, `"up":true`)
+			if !srv.DeleteResource(rawPath) {
+				t.Fatalf("nested DeleteResource(%q) = false", rawPath)
+			}
+			do("GET", root+rawPath, MediaTypeJSON, "", 404, "data-missing")
+		})
+	}
+
+	t.Run("sansio matches http", func(t *testing.T) {
+		var core serverCore
+		now := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+		core.setResource(DatastoreRunning, "example:bgp/neighbor=2001:db8::1", []byte(`{"up":true}`), formatJSON, now)
+		res := core.step(now, coreRequest{
+			Method: "GET",
+			Path:   "/restconf/data/example:bgp/neighbor=2001:db8::1",
+		})
+		if res.StatusCode != 200 {
+			t.Fatalf("sansio GET = %d, want 200", res.StatusCode)
+		}
+		resEsc := core.step(now, coreRequest{
+			Method:      "GET",
+			Path:        "/restconf/data/example:bgp/neighbor=2001:db8::1",
+			EscapedPath: "/restconf/data/example:bgp/neighbor=2001:db8::1",
+		})
+		if resEsc.StatusCode != 200 {
+			t.Fatalf("http-like GET = %d, want 200", resEsc.StatusCode)
+		}
+	})
+}
+
+func TestSameModuleQualifiedChildURI(t *testing.T) {
+	t.Parallel()
+	const root = "/restconf/data"
+
+	t.Run("JSON", func(t *testing.T) {
+		srv := NewServer(t)
+		do := datastoreRequest(t, srv)
+		do("POST", root, MediaTypeJSON, `{"example-jukebox:jukebox":{"library":{}}}`, 201, root+"/example-jukebox:jukebox")
+		const qualLib = root + "/example-jukebox:jukebox/example-jukebox:library"
+		const qualArtist = qualLib + "/artist=Foo%20Fighters"
+		do("GET", qualLib, MediaTypeJSON, "", 200, `"example-jukebox:library":{}`)
+		do("POST", qualLib, MediaTypeJSON, `{"example-jukebox:artist":[{"name":"Foo Fighters"}]}`, 201, qualArtist)
+		do("GET", qualLib+"/example-jukebox:artist=Foo%20Fighters", MediaTypeJSON, "", 200, "Foo Fighters")
+		do("GET", root+"/example-jukebox:jukebox/library/artist=Foo%20Fighters", MediaTypeJSON, "", 200, "Foo Fighters")
+		do("PUT", root+"/example-jukebox:jukebox/example-jukebox:player", MediaTypeJSON, `{"example-jukebox:player":{"gap":"0.5"}}`, 201, "")
+		do("PATCH", root+"/example-jukebox:jukebox/example-jukebox:player", MediaTypeJSON, `{"gap":"1.0"}`, 204, "")
+		do("GET", root+"/example-jukebox:jukebox/player/example-jukebox:gap", MediaTypeJSON, "", 200, `"1.0"`)
+		do("GET", root+"/example-jukebox:jukebox/other:library", MediaTypeJSON, "", 404, "data-missing")
+		do("DELETE", qualArtist, MediaTypeJSON, "", 204, "")
+		do("GET", qualArtist, MediaTypeJSON, "", 404, "data-missing")
+	})
+
+	t.Run("XML", func(t *testing.T) {
+		srv := NewServer(t)
+		do := datastoreRequest(t, srv)
+		const box = root + "/example-jukebox:jukebox"
+		do("POST", root, MediaTypeXML, `<jukebox xmlns="http://example.com/ns/example-jukebox"><library/></jukebox>`, 201, box)
+		const qualLib = box + "/example-jukebox:library"
+		do("GET", qualLib, MediaTypeXML, "", 200, "<library")
+		do("POST", qualLib, MediaTypeXML, `<album xmlns="http://example.com/ns/example-jukebox"><name>One</name></album>`, 201, qualLib+"/album=One")
+		do("GET", qualLib+"/example-jukebox:album=One", MediaTypeXML, "", 200, "<name>One</name>")
+		do("DELETE", qualLib+"/example-jukebox:album=One", MediaTypeXML, "", 204, "")
+		do("GET", box+"/library/album=One", MediaTypeXML, "", 404, "data-missing")
+	})
+}
+
+func TestXMLUnkeyedDoesNotMatchKeyedList(t *testing.T) {
+	t.Parallel()
+	srv := NewServer(t)
+	do := datastoreRequest(t, srv)
+	const root = "/restconf/data"
+	const lib = root + "/example:library"
+	do("POST", root, MediaTypeXML, `<library xmlns="urn:example"/>`, 201, lib)
+	do("POST", lib, MediaTypeXML, `<album xmlns="urn:example"><name>A</name></album>`, 201, lib+"/album=A")
+	do("POST", lib, MediaTypeXML, `<album xmlns="urn:example"><name>B</name></album>`, 201, lib+"/album=B")
+
+	do("GET", lib+"/album", MediaTypeXML, "", 404, "data-missing")
+	do("DELETE", lib+"/album", MediaTypeXML, "", 404, "data-missing")
+	do("GET", lib+"/album=A", MediaTypeXML, "", 200, "<name>A</name>")
+	do("GET", lib+"/album=B", MediaTypeXML, "", 200, "<name>B</name>")
+
+	do("POST", lib, MediaTypeXML, `<album xmlns="urn:example"><note>summary</note></album>`, 201, lib+"/album")
+	do("GET", lib+"/album", MediaTypeXML, "", 200, "<note>summary</note>")
+	do("DELETE", lib+"/album", MediaTypeXML, "", 204, "")
+	do("GET", lib+"/album=A", MediaTypeXML, "", 200, "<name>A</name>")
+	do("GET", lib+"/album=B", MediaTypeXML, "", 200, "<name>B</name>")
+}
+
+func TestPlainPatchRejectsArrayForContainer(t *testing.T) {
+	t.Parallel()
+	srv := NewServer(t)
+	do := datastoreRequest(t, srv)
+	const box = "/restconf/data/example:box"
+	do("POST", "/restconf/data", MediaTypeJSON, `{"example:box":{"a":1}}`, 201, box)
+	do("PATCH", box, MediaTypeJSON, `{"example:box":[{"a":2}]}`, 400, "malformed-message")
+	do("GET", box, MediaTypeJSON, "", 200, `{"example:box":{"a":1}}`)
+
+	do("POST", box, MediaTypeJSON, `{"player":{"gap":"0.5"}}`, 201, box+"/player")
+	do("PATCH", box+"/example:player", MediaTypeJSON, `{"other:player":{"gap":"1.0"}}`, 204, "")
+	do("GET", box+"/player", MediaTypeJSON, "", 200, `"gap":"0.5"`)
+}
+
+func TestEscapedSlashInRoutingPrefixRejected(t *testing.T) {
+	t.Parallel()
+	srv := NewServer(t)
+	srv.SetResource("", []byte(`{"example:root":{}}`))
+	do := datastoreRequest(t, srv)
+	for _, bad := range []string{
+		"/restconf/data%2Fexample:box",
+		"/restconf%2Fdata/example:box",
+		"/restconf/ds/ietf-datastores:running%2Fexample:box",
+	} {
+		do("GET", bad, MediaTypeJSON, "", 404, "invalid-value")
+		do("DELETE", bad, MediaTypeJSON, "", 404, "invalid-value")
+	}
+	do("GET", "/restconf/data", MediaTypeJSON, "", 200, `{"example:root":{}}`)
+}
+
+func TestYANGPatchRootTargetMoveWithPoint(t *testing.T) {
+	t.Parallel()
+	const seed = `{"example:routing":{"route":[{"name":"a"},{"name":"b"}]}}`
+	for _, owner := range []string{"example:routing", ""} {
+		t.Run("owner="+owner, func(t *testing.T) {
+			srv := NewServer(t)
+			srv.SetResource(owner, []byte(seed))
+			do := datastoreRequest(t, srv)
+			point := "/route=b"
+			if owner == "" {
+				point = "/example:routing/route=b"
+			}
+			do("PATCH", "/restconf/data/example:routing/route=a", MediaTypeYANGPatchJSON, `{"ietf-yang-patch:yang-patch":{"patch-id":"m","edit":[
+ {"edit-id":"1","operation":"move","target":"/","where":"after","point":"`+point+`"}
+ ]}}`, 200, "")
+			do("GET", "/restconf/data/example:routing", MediaTypeJSON, "", 200, `"route":[{"name":"b"},{"name":"a"}]`)
+		})
+	}
+}
+
+func TestPlainPatchUnkeyedArray(t *testing.T) {
+	t.Parallel()
+	const root = "/restconf/data/"
+	for _, tc := range []struct{ name, path, seed string }{
+		{"direct", "example:tags", `{"example:tags":["a","b"]}`},
+		{"nested", "example:box/tags", `{"example:box":{"tags":["a","b"]}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := NewServer(t)
+			owner, _, _ := strings.Cut(tc.path, "/")
+			srv.SetResource(owner, []byte(tc.seed))
+			do := datastoreRequest(t, srv)
+			for _, items := range []string{`["c","d"]`, `[]`, `["e"]`, `[{"id":1,"old":true}]`, `[{"id":1}]`} {
+				body := `{"example:tags":` + items + `}`
+				do("PATCH", root+tc.path, MediaTypeJSON, body, 204, "")
+				do("GET", root+tc.path, MediaTypeJSON, "", 200, body)
+			}
+		})
+	}
+}

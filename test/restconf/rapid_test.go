@@ -253,6 +253,17 @@ func rapidRestconfNewModel(rt *rapid.T) *rapidRestconfModel {
 		etag:      intETag,
 	}
 
+	for _, ds := range rapidRestconfWritableDatastores {
+		for _, fixture := range []struct{ key, body, media string }{
+			{"example:store/json", `{}`, restconftest.MediaTypeJSON},
+			{"example:store/xml", `<xml/>`, restconftest.MediaTypeXML},
+		} {
+			etag := srv.SetDatastoreResource(ds, fixture.key, []byte(fixture.body))
+			m.etagSeq++
+			m.datastores[ds][fixture.key] = rapidRestconfResource{data: []byte(fixture.body), mediaType: fixture.media, etag: etag}
+		}
+	}
+
 	if rapid.Bool().Draw(rt, "seedInitialUser") {
 		srv.SetUser("admin", "pw-alpha")
 		m.users["admin"] = "pw-alpha"
@@ -499,11 +510,25 @@ func (m *rapidRestconfModel) putResource(rt *rapid.T) {
 }
 
 func (m *rapidRestconfModel) postCreateAndConflict(rt *rapid.T) {
-	ds, key, path := m.writableRoute(rt)
+	ds, original, path := m.writableRoute(rt)
 	payload, ct, storedMedia := m.drawWritePayload(rt)
+	key, child := "example:store/json", "entry"
+	var updated []byte
+	if storedMedia == restconftest.MediaTypeXML {
+		key, child = "example:store/xml", "rc:entry"
+		updated = []byte("<xml>" + string(payload) + "</xml>")
+	} else {
+		payload = []byte(`{"entry":` + string(payload) + "}")
+		var object map[string]any
+		if err := json.Unmarshal(payload, &object); err != nil {
+			rt.Fatal(err)
+		}
+		updated, _ = json.Marshal(object)
+	}
+	path = strings.TrimSuffix(path, original) + key
 	accept := rapid.SampledFrom(rapidRestconfValidAccepts).Draw(rt, "accept")
 	errMedia, _ := refNegotiateAccept(accept)
-	_, existed := m.datastores[ds][key]
+	existed := bytes.Contains(m.datastores[ds][key].data, []byte("entry"))
 
 	req := m.newRequest(rt, http.MethodPost, path, payload)
 	m.applyValidAuth(rt, req)
@@ -531,15 +556,15 @@ func (m *rapidRestconfModel) postCreateAndConflict(rt *rapid.T) {
 	if resp.StatusCode != http.StatusCreated {
 		rt.Fatalf("POST new %s status = %d, want 201", path, resp.StatusCode)
 	}
-	if gotLoc := resp.Header.Get("Location"); gotLoc != path {
-		rt.Fatalf("POST %s Location = %q, want %q", path, gotLoc, path)
+	if gotLoc := resp.Header.Get("Location"); gotLoc != path+"/"+child {
+		rt.Fatalf("POST %s Location = %q, want %q", path, gotLoc, path+"/"+child)
 	}
 	wantETag := m.nextETag()
 	if gotETag := resp.Header.Get("ETag"); gotETag != wantETag {
 		rt.Fatalf("POST %s ETag = %q, want %q", path, gotETag, wantETag)
 	}
 	m.datastores[ds][key] = rapidRestconfResource{
-		data:      bytes.Clone(payload),
+		data:      updated,
 		mediaType: storedMedia,
 		etag:      wantETag,
 	}
@@ -632,6 +657,9 @@ func (m *rapidRestconfModel) optimisticLockCAS(rt *rapid.T) {
 		method := rapid.SampledFrom([]string{http.MethodPut, http.MethodPost}).Draw(rt, "inmMethod")
 		payload, ct, storedMedia := m.drawWritePayload(rt)
 
+		if method == http.MethodPost && storedMedia == restconftest.MediaTypeJSON {
+			payload = []byte(`{"entry":` + string(payload) + "}")
+		}
 		req := m.newRequest(rt, method, path, payload)
 		m.applyValidAuth(rt, req)
 		req.Header.Set("Content-Type", ct)
@@ -642,6 +670,12 @@ func (m *rapidRestconfModel) optimisticLockCAS(rt *rapid.T) {
 
 		resp, body, intercepted := m.do(rt, req)
 		if intercepted {
+			return
+		}
+		if method == http.MethodPost && !existed {
+			if resp.StatusCode != http.StatusNotFound {
+				rt.Fatalf("POST to absent parent = %d", resp.StatusCode)
+			}
 			return
 		}
 		if existed {
@@ -656,9 +690,6 @@ func (m *rapidRestconfModel) optimisticLockCAS(rt *rapid.T) {
 
 		if resp.StatusCode != http.StatusCreated {
 			rt.Fatalf("%s If-None-Match:* on absent %s status = %d, want 201", method, path, resp.StatusCode)
-		}
-		if method == http.MethodPost && resp.Header.Get("Location") != path {
-			rt.Fatalf("POST If-None-Match:* Location = %q, want %q", resp.Header.Get("Location"), path)
 		}
 		wantETag := m.nextETag()
 		if gotETag := resp.Header.Get("ETag"); gotETag != wantETag {
@@ -1326,7 +1357,7 @@ func (m *rapidRestconfModel) resetAndWaitForRequest(rt *rapid.T) {
 func (m *rapidRestconfModel) checkInvariants(rt *rapid.T) {
 	synctest.Wait()
 
-	allKeys := append([]string{""}, rapidRestconfKeys...)
+	allKeys := append([]string{"", "example:store/json", "example:store/xml"}, rapidRestconfKeys...)
 	for _, ds := range allNMDADatastores {
 		for _, key := range allKeys {
 			gotData, gotOK := m.srv.DatastoreResource(ds, key)

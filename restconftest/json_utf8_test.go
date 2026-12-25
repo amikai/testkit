@@ -27,7 +27,7 @@ func TestInvalidUTF8JSONRejected(t *testing.T) {
 		body                      func(string) string
 		validStatus               int
 	}{
-		{"post", "POST", MediaTypeJSON, "example:new", plain, 201},
+		{"post", "POST", MediaTypeJSON, "", func(value string) string { return `{"example:new":` + value + "}" }, 201},
 		{"put-create", "PUT", MediaTypeJSON, "example:new", plain, 201},
 		{"put-replace", "PUT", MediaTypeJSON, existingPath, plain, 204},
 		{"patch", "PATCH", MediaTypeJSON, existingPath, plain, 204},

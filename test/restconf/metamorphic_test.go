@@ -349,6 +349,12 @@ func TestMetamorphicRestconfJSONVsXMLEquivalence(t *testing.T) {
 			srvB.SetOperation("example:fail", failOp)
 
 			etagsByTarget := make(map[string]string)
+			srvB.SetListKeys("meta:item")
+			const postParent = "meta:store/items"
+			for _, ds := range allNMDADatastores {
+				srvA.SetDatastoreResource(ds, postParent, []byte(`{}`))
+				srvB.SetDatastoreResource(ds, postParent, metaRestconfEncodeXMLMap("items", nil))
+			}
 			lastETag := `"1"`
 			seedCount := rapid.IntRange(1, 3).Draw(rt, "seedCount")
 			for i := range seedCount {
@@ -418,6 +424,9 @@ func TestMetamorphicRestconfJSONVsXMLEquivalence(t *testing.T) {
 				default:
 					method = rapid.SampledFrom([]string{"GET", "POST", "PUT", "DELETE"}).Draw(rt, fmt.Sprintf("crudMethod.%d", step))
 					key := rapid.SampledFrom(resourceKeys).Draw(rt, fmt.Sprintf("crudKey.%d", step))
+					if method == "POST" {
+						key = postParent
+					}
 					if rapid.Bool().Draw(rt, fmt.Sprintf("useDataAlias.%d", step)) {
 						path = joinRestconfRoot(rootPath, "/data/"+key)
 						targetID = string(restconftest.DatastoreRunning) + "|" + key
@@ -488,6 +497,9 @@ func TestMetamorphicRestconfJSONVsXMLEquivalence(t *testing.T) {
 					hdrB.Set("Content-Type", restconftest.MediaTypeXML)
 					bodyA = metaRestconfEncodeJSONMap(logicalPayload)
 					bodyB = metaRestconfEncodeXMLMap("item", logicalPayload)
+					if kind >= 3 && method == "POST" {
+						bodyA = []byte(`{"meta:item":` + string(bodyA) + "}")
+					}
 				}
 
 				urlA := srvA.URL + path
@@ -568,7 +580,7 @@ func TestMetamorphicRestconfJSONVsXMLEquivalence(t *testing.T) {
 				}
 
 				for _, ds := range allNMDADatastores {
-					for _, key := range append([]string{""}, resourceKeys...) {
+					for _, key := range append([]string{"", postParent + "/item"}, resourceKeys...) {
 						rawA, okA := srvA.DatastoreResource(ds, key)
 						rawB, okB := srvB.DatastoreResource(ds, key)
 						if okA != okB {
@@ -576,6 +588,13 @@ func TestMetamorphicRestconfJSONVsXMLEquivalence(t *testing.T) {
 						}
 						if !okA {
 							continue
+						}
+						if key == postParent+"/item" {
+							var wrapper map[string]json.RawMessage
+							if err := json.Unmarshal(rawA, &wrapper); err != nil {
+								rt.Fatal(err)
+							}
+							rawA = wrapper["meta:item"]
 						}
 						storedA, errA := metaRestconfDecodeJSONLogicalMap(rawA)
 						if errA != nil {
@@ -831,7 +850,14 @@ func TestMetamorphicRestconfStreamSegmentationInvariance(t *testing.T) {
 				restconftest.DatastoreCandidate,
 			}).Draw(rt, "xmlDS")
 
-			postJSONBody := metaRestconfEncodeJSONMap(metaRestconfDrawLogicalMap(rt, "postJSON"))
+			parent, child := "", jsonKey
+			if i := strings.LastIndexByte(jsonKey, '/'); i >= 0 {
+				parent, child = jsonKey[:i], jsonKey[i+1:]
+			}
+			name, key, _ := strings.Cut(child, "=")
+			entry := metaRestconfDrawLogicalMap(rt, "postJSON")
+			entry["name"] = key
+			postJSONBody, _ := json.Marshal(map[string]any{name: []any{entry}})
 			patchJSONBody := metaRestconfEncodeJSONMap(metaRestconfDrawLogicalMap(rt, "patchJSON"))
 			putXMLBody := metaRestconfEncodeXMLMap("config", metaRestconfDrawLogicalMap(rt, "putXML"))
 			echoBody := metaRestconfEncodeJSONMap(metaRestconfDrawLogicalMap(rt, "echoJSON"))
@@ -894,6 +920,11 @@ func TestMetamorphicRestconfStreamSegmentationInvariance(t *testing.T) {
 					res.etags = append(res.etags, rep.headers.Get("ETag"))
 				}
 
+				postPath := joinRestconfRoot(rootPath, "/data")
+				if parent != "" {
+					srv.SetResource(parent, []byte(`{}`))
+					postPath += "/" + parent
+				}
 				jsonPath := joinRestconfRoot(rootPath, "/data/"+jsonKey)
 				xmlPath := joinRestconfRoot(rootPath, "/ds/"+string(xmlDS)+"/"+xmlKey)
 				echoPath := joinRestconfRoot(rootPath, "/operations/example:echo")
@@ -904,7 +935,7 @@ func TestMetamorphicRestconfStreamSegmentationInvariance(t *testing.T) {
 				h2 := authedHdr()
 				h2.Set("Content-Type", restconftest.MediaTypeJSON)
 				h2.Set("Accept", restconftest.MediaTypeJSON)
-				rep2 := metaRestconfDoRequest(rt, client, "POST", srv.URL+jsonPath, h2, postJSONBody)
+				rep2 := metaRestconfDoRequest(rt, client, "POST", srv.URL+postPath, h2, postJSONBody)
 				record(rep2)
 				createdETag := rep2.headers.Get("ETag")
 				if rep2.status != http.StatusCreated || createdETag == "" {

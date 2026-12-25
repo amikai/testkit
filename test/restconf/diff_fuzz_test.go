@@ -1033,19 +1033,28 @@ func (o *refOracle) step(method, path, rawQuery string, hdr http.Header, body []
 		return refOutcome{status: http.StatusNoContent}
 
 	case "POST":
-		if exists {
+		// The generator wraps the fuzz value in a single "entry" container.
+		media, valid := validatePayload()
+		if !valid {
+			return errResp(http.StatusBadRequest, outMedia, "malformed-message", "expected one child resource with identifiable keys")
+		}
+		if !exists {
+			return errResp(http.StatusNotFound, outMedia, "data-missing", "parent resource not found")
+		}
+		if existing.mergedXML != nil || bytes.Contains(existing.payload, []byte(`"entry"`)) {
 			return errResp(http.StatusConflict, outMedia, "data-exists", "resource already exists")
 		}
-		bodyMedia, ok := validatePayload()
-		if !ok {
-			return errResp(http.StatusBadRequest, outMedia, "malformed-message", "invalid request payload")
+		if media == restconftest.MediaTypeXML {
+			existing.mergedXML = refParseXML(existing.payload)
+			existing.mergedXML.Children = []refXMLNode{*refParseXML(body)}
+		} else {
+			dec := json.NewDecoder(bytes.NewReader(body))
+			dec.UseNumber()
+			var entry map[string]any
+			_ = dec.Decode(&entry)
+			existing.payload, _ = json.Marshal(entry)
 		}
-		etag := o.putEntry(ds, resKey, refResourceEntry{payload: body, mediaType: bodyMedia})
-		return refOutcome{
-			status:   http.StatusCreated,
-			location: path,
-			etag:     etag,
-		}
+		return refOutcome{status: http.StatusCreated, location: path + "/entry", etag: o.putEntry(ds, resKey, existing)}
 
 	case "PUT":
 		bodyMedia, ok := validatePayload()
@@ -1279,6 +1288,15 @@ func FuzzRestconfDifferentialOracle(f *testing.F) {
 		srv.SetDatastoreResource(restconftest.DatastoreIntended, "example:item=1", roXML)
 		oracle.seedResource(restconftest.DatastoreIntended, "example:item=1", roXML)
 
+		const jsonParent, xmlParent = "example:store/json", "example:store/xml"
+		srv.SetListKeys("entry")
+		for _, ds := range allNMDADatastores {
+			srv.SetDatastoreResource(ds, jsonParent, []byte(`{}`))
+			oracle.seedResource(ds, jsonParent, []byte(`{}`))
+			srv.SetDatastoreResource(ds, xmlParent, []byte(`<xml/>`))
+			oracle.seedResource(ds, xmlParent, []byte(`<xml/>`))
+		}
+
 		srv.Start()
 		defer srv.Close()
 
@@ -1407,6 +1425,24 @@ func FuzzRestconfDifferentialOracle(f *testing.F) {
 				}
 			}
 
+			if method == "POST" {
+				// Give each encoding an existing parent. Keep the datastore,
+				// RPC, authentication and precondition selections independent.
+				base := path
+				for _, key := range resourceKeys {
+					base = strings.TrimSuffix(base, "/"+key)
+				}
+				if strings.HasSuffix(base, "/data") || strings.Contains(base, "/ds/ietf-datastores:") {
+					if strings.Contains(hdr.Get("Content-Type"), "xml") {
+						path = base + "/" + xmlParent
+						reqBody = append(append([]byte("<entry>"), reqBody...), []byte("</entry>")...)
+					} else {
+						path = base + "/" + jsonParent
+						reqBody = append(append([]byte(`{"entry":{"value":`), reqBody...), '}', '}')
+					}
+				}
+			}
+
 			fullURL := srv.URL + path
 			if rawQuery != "" {
 				fullURL += "?" + rawQuery
@@ -1510,7 +1546,7 @@ func FuzzRestconfDifferentialOracle(f *testing.F) {
 			}
 
 			for _, ds := range allNMDADatastores {
-				for _, rk := range append([]string{""}, resourceKeys...) {
+				for _, rk := range append([]string{"", jsonParent, xmlParent}, resourceKeys...) {
 					gotRes, gotOK := srv.DatastoreResource(ds, rk)
 					wantEntry, wantOK := oracle.store[ds][rk]
 					if gotOK != wantOK {
