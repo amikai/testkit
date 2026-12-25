@@ -717,5 +717,31 @@ func TestYANGPatchRootVisibility(t *testing.T) {
  {"edit-id":"1","operation":"replace","target":"/example:tags","value":{"example:tags":["d","e"]}}
  ]}}`, 200, "")
 		do("GET", "/restconf/data", MediaTypeJSON, "", 200, `"example:tags":["d","e"]`)
+
+		// Bare scalar/array replace on wrapped leaf/collection preserves the RFC 7951 wrapper.
+		do("PATCH", "/restconf/data/example:enabled", MediaTypeYANGPatchJSON, `{"ietf-yang-patch:yang-patch":{"patch-id":"rep-leaf","edit":[
+ {"edit-id":"1","operation":"replace","target":"/","value":false}
+ ]}}`, 200, "")
+		do("GET", "/restconf/data/example:enabled", MediaTypeJSON, "", 200, `{"example:enabled":false}`)
+		do("GET", "/restconf/data", MediaTypeJSON, "", 200, `"example:enabled":false`)
+		do("PATCH", "/restconf/data/example:enabled", MediaTypeJSON, `{"example:enabled":true}`, 204, "")
+
+		do("PATCH", "/restconf/data/example:tags", MediaTypeYANGPatchJSON, `{"ietf-yang-patch:yang-patch":{"patch-id":"rep-coll","edit":[
+ {"edit-id":"1","operation":"replace","target":"/","value":["f","g"]}
+ ]}}`, 200, "")
+		do("GET", "/restconf/data/example:tags", MediaTypeJSON, "", 200, `{"example:tags":["f","g"]}`)
+		do("GET", "/restconf/data", MediaTypeJSON, "", 200, `"example:tags":["f","g"]`)
 	})
+}
+
+func TestDepthQueryPreservesRFC7951Wrapper(t *testing.T) {
+	t.Parallel()
+	srv := NewServer(t)
+	do := datastoreRequest(t, srv)
+
+	do("POST", "/restconf/data", MediaTypeJSON, `{"example:box":{"player":{"gap":"0.5"}}}`, 201, "/restconf/data/example:box")
+	do("GET", "/restconf/data/example:box?depth=1", MediaTypeJSON, "", 200, `{"example:box":{}}`)
+	do("GET", "/restconf/data/example:box?depth=2", MediaTypeJSON, "", 200, `{"example:box":{"player":{}}}`)
+	do("GET", "/restconf/data/example:box?depth=3", MediaTypeJSON, "", 200, `{"example:box":{"player":{"gap":"0.5"}}}`)
+	do("GET", "/restconf/data/example:box/player/gap?depth=1", MediaTypeJSON, "", 200, `{"example:gap":"0.5"}`)
 }

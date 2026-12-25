@@ -15,29 +15,34 @@
 //   - Unified datastore: GET, HEAD, OPTIONS, POST, PUT, PATCH, and DELETE
 //     under {root}/data and {root}/data/{path}. Go datastore APIs
 //     ([Server.SetResource], [Server.Resource], [Server.DeleteResource])
-//     follow RFC 8040 URI path syntax: '/' and ',' inside list key values
-//     must be percent-encoded (%2F, %2C).
+//     follow RFC 8040 URI path syntax: '/', ',', and '%' inside list key values
+//     must be percent-encoded (%2F, %2C, %25).
 //   - POST to a datastore or existing parent creates one child and returns
 //     its URI in Location. Nested children share their enclosing document's
 //     encoding, ETag, and modification time. Top-level list entries are stored
 //     independently at list=key rather than under a top-level array document.
 //     A GET on the datastore without an explicit root combines wrapped
 //     top-level resources in the requested encoding. Independently seeded flat
-//     fixtures take precedence at their exact paths.
+//     fixtures take precedence at their exact paths; avoid mixing an explicit
+//     root ("") with standalone top-level resources in the same datastore.
 //   - POST accepts a JSON member or XML element. A singleton JSON array
 //     represents one list or leaf-list entry. Without [Server.SetListKeys],
 //     the first matching leaf among name, id, index, key, ip, and prefix
-//     supplies the key. An object in an array without a usable key is
-//     rejected. XML elements without a recognized key are treated as
-//     unkeyed nodes. The last URI component of an XML namespace supplies
-//     the module name when it is a valid YANG identifier.
+//     supplies the key; configure [Server.SetListKeys] for custom or composite
+//     list keys. An object in an array without a usable key is rejected. XML
+//     elements without a recognized key are treated as unkeyed nodes. The last
+//     URI component of an XML namespace supplies the module name when it is a
+//     valid YANG identifier.
 //   - Plain PATCH uses the stored encoding. For wrapped JSON containers and
 //     individual list entries, PATCH merges the inner object and preserves
 //     the wrapper. Object members merge recursively by exact name and array
 //     members are replaced. Scalar leaves require a single matching member
-//     with a scalar value. XML roots must match by
-//     namespace URI and local name. XML siblings merge by qualified name,
-//     without YANG schema or list-key resolution.
+//     with a scalar value. Enclosing list keys are preserved on nested writes,
+//     JSON standalone list-entry plain PATCH, and YANG Patch edits beneath
+//     keyed list entries (unwrapped flat fixtures and XML plain PATCH are not
+//     schema-validated). XML roots must match by namespace URI and local name.
+//     XML siblings merge by qualified name, without YANG schema or list-key
+//     resolution.
 //   - RFC 8072 YANG Patch in JSON/XML supports whole-resource edits for
 //     both encodings. Sub-resource targets operate on stored JSON resources.
 //     List targets and insertion points honor [Server.SetListKeys].

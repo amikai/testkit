@@ -268,12 +268,10 @@ func detectJSONResourceWrapper(raw []byte, key string) (wrapperKey string, inner
 		return "", nil, false, false
 	}
 	res := classifyJSONResource(top, key)
-	if res.kind == jsonResourceContainer || res.kind == jsonResourceListEntry {
-		if _, isMap := res.value.(map[string]any); isMap {
-			return res.key, res.value, res.kind == jsonResourceListEntry, true
-		}
+	if res.kind == jsonResourceUnwrapped {
+		return "", nil, false, false
 	}
-	return "", nil, false, false
+	return res.key, res.value, res.kind == jsonResourceListEntry, true
 }
 
 func applyWholeResourceEdit(

@@ -354,8 +354,8 @@ func (s *Server) onConnState(c net.Conn, state http.ConnState) {
 }
 
 // SetResource stores JSON data at path in the default running datastore and
-// returns its assigned ETag. List key values containing '/' or ',' must be
-// percent-encoded (e.g. %2F, %2C) as in RFC 8040 resource paths.
+// returns its assigned ETag. List key values containing '/', ',', or '%' must
+// be percent-encoded (e.g. %2F, %2C, %25) as in RFC 8040 resource paths.
 func (s *Server) SetResource(path string, data []byte) string {
 	return s.SetDatastoreResource(DatastoreRunning, path, data)
 }
@@ -363,22 +363,22 @@ func (s *Server) SetResource(path string, data []byte) string {
 // SetConfigResource stores a config-only (config true) resource at path in the
 // running datastore and returns its assigned ETag. Queries with
 // content=nonconfig omit this resource (returning 404). List key values
-// containing '/' or ',' must be percent-encoded.
+// containing '/', ',', or '%' must be percent-encoded.
 func (s *Server) SetConfigResource(path string, data []byte) string {
 	return s.setResourceWithClass(DatastoreRunning, path, data, resourceConfigOnly)
 }
 
 // SetStateResource stores a state-only (config false) resource at path in the
 // running datastore and returns its assigned ETag. Queries with content=config
-// omit this resource (returning 404). List key values containing '/' or ','
-// must be percent-encoded.
+// omit this resource (returning 404). List key values containing '/', ',',
+// or '%' must be percent-encoded.
 func (s *Server) SetStateResource(path string, data []byte) string {
 	return s.setResourceWithClass(DatastoreRunning, path, data, resourceNonConfigOnly)
 }
 
 // SetDatastoreResource stores JSON (or XML if data starts with '<') at path in
 // ds and returns its assigned ETag. Panics if ds is invalid. List key values
-// containing '/' or ',' must be percent-encoded.
+// containing '/', ',', or '%' must be percent-encoded.
 func (s *Server) SetDatastoreResource(ds Datastore, path string, data []byte) string {
 	return s.setResourceWithClass(ds, path, data, resourceUnclassified)
 }
@@ -387,7 +387,7 @@ func (s *Server) SetDatastoreResource(ds Datastore, path string, data []byte) st
 // SetListKeys("example:route", "prefix", "metric"). The name may be
 // module-qualified or local. Datastore URIs and YANG Patch targets and
 // points use the same key order. Call before populating the datastore.
-// Passing no keys disables XML list inference for a container.
+// Passing no keys disables key inference for that list name.
 func (s *Server) SetListKeys(name string, keys ...string) {
 	if !isValidYANGFieldToken(name) {
 		panic("restconftest: invalid list name")
@@ -417,13 +417,13 @@ func (s *Server) setResourceWithClass(ds Datastore, path string, data []byte, cl
 }
 
 // Resource returns a copy of the stored resource in the running datastore.
-// List key values containing '/' or ',' must be percent-encoded.
+// List key values containing '/', ',', or '%' must be percent-encoded.
 func (s *Server) Resource(path string) ([]byte, bool) {
 	return s.DatastoreResource(DatastoreRunning, path)
 }
 
 // DatastoreResource returns a copy of the stored resource in ds.
-// List key values containing '/' or ',' must be percent-encoded.
+// List key values containing '/', ',', or '%' must be percent-encoded.
 func (s *Server) DatastoreResource(ds Datastore, path string) ([]byte, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -435,7 +435,7 @@ func (s *Server) DatastoreResource(ds Datastore, path string) ([]byte, bool) {
 }
 
 // DeleteResource removes path from the running datastore.
-// List key values containing '/' or ',' must be percent-encoded.
+// List key values containing '/', ',', or '%' must be percent-encoded.
 func (s *Server) DeleteResource(path string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
