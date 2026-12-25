@@ -19,7 +19,7 @@ import (
 // connection.
 func TestSmuxCloseUnblocksWrite(t *testing.T) {
 	if os.Getenv("TESTKIT_UPSTREAM_BUGS") == "" {
-		t.Skip("upstream bug in xtaci/smux v1.5.63, not reported yet: Stream.Close does not unblock a blocked Stream.Write")
+		t.Skip("upstream bug: https://github.com/xtaci/smux/issues/127")
 	}
 	peer, conn := wiretest.NewPipePair()
 	defer peer.Close()

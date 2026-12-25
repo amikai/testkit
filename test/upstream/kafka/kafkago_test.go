@@ -21,7 +21,7 @@ import (
 // answers must not block the caller for longer.
 func TestKafkaGoDialSASLTimeout(t *testing.T) {
 	if os.Getenv("TESTKIT_UPSTREAM_BUGS") == "" {
-		t.Skip("upstream bug in segmentio/kafka-go v0.4.51, not reported yet: Dialer ignores its context and Timeout during SASL")
+		t.Skip("upstream bug: https://github.com/segmentio/kafka-go/issues/1485")
 	}
 	const timeout = 3 * time.Second
 	for _, tt := range []struct {

@@ -20,7 +20,7 @@ import (
 // modify fact of MLSD. MDTM returns the same time and GetTime reads it as UTC.
 func TestJlaffayeMLSDTimeIsUTC(t *testing.T) {
 	if os.Getenv("TESTKIT_UPSTREAM_BUGS") == "" {
-		t.Skip("upstream bug in jlaffaye/ftp v0.2.4, not reported yet: DialWithLocation shifts the UTC times of MLSD")
+		t.Skip("upstream bug: https://github.com/jlaffaye/ftp/issues/493")
 	}
 	conn := dial(t, ftp.DialWithLocation(time.FixedZone("UTC+8", 8*60*60)))
 	want := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
@@ -39,7 +39,7 @@ func TestJlaffayeMLSDTimeIsUTC(t *testing.T) {
 // first single one (RFC 959 appendix II).
 func TestJlaffayeCurrentDirQuotes(t *testing.T) {
 	if os.Getenv("TESTKIT_UPSTREAM_BUGS") == "" {
-		t.Skip("upstream bug in jlaffaye/ftp v0.2.4, not reported yet: CurrentDir does not undo the quoting of PWD")
+		t.Skip("upstream bug: https://github.com/jlaffaye/ftp/issues/494")
 	}
 	conn := dial(t)
 	dir, err := conn.CurrentDir()

@@ -21,7 +21,7 @@ import (
 // bubbles, so this test runs on the real clock.
 func TestHashicorpYamuxWriteDeadline(t *testing.T) {
 	if os.Getenv("TESTKIT_UPSTREAM_BUGS") == "" {
-		t.Skip("upstream bug in hashicorp/yamux v0.1.2, not reported yet: a Write blocked on the connection ignores SetWriteDeadline")
+		t.Skip("upstream bug: https://github.com/hashicorp/yamux/issues/192")
 	}
 	const (
 		deadline     = 200 * time.Millisecond

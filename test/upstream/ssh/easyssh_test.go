@@ -31,7 +31,7 @@ func rawEasySSH(t *testing.T, addr string, key ssh.PublicKey) *easyssh.MakeConfi
 // connection.
 func TestEasySSHClosesConnectionWhenSessionFails(t *testing.T) {
 	if os.Getenv("TESTKIT_UPSTREAM_BUGS") == "" {
-		t.Skip("upstream bug in appleboy/easyssh-proxy v1.5.4, not reported yet: Connect leaves the connection open when the session cannot be set up")
+		t.Skip("upstream bug: https://github.com/appleboy/easyssh-proxy/issues/106")
 	}
 	for _, tc := range []struct {
 		name string

@@ -22,7 +22,7 @@ import (
 // node, lives on. The next Lock must not wait for that node.
 func TestGoZookeeperLockRetry(t *testing.T) {
 	if os.Getenv("TESTKIT_UPSTREAM_BUGS") == "" {
-		t.Skip("upstream bug in go-zookeeper/zk v1.0.4, not reported yet: a Lock that fails leaves its node behind, so the next Lock waits forever")
+		t.Skip("upstream bug: https://github.com/go-zookeeper/zk/issues/171")
 	}
 	synctest.Test(t, func(t *testing.T) {
 		server := &server{nodes: map[string]bool{"/lock": true}}
@@ -49,7 +49,7 @@ func TestGoZookeeperLockRetry(t *testing.T) {
 // the lock.
 func TestGoZookeeperUnlockWithoutNode(t *testing.T) {
 	if os.Getenv("TESTKIT_UPSTREAM_BUGS") == "" {
-		t.Skip("upstream bug in go-zookeeper/zk v1.0.4, not reported yet: a Lock whose node is gone can neither be unlocked nor locked again")
+		t.Skip("upstream bug: https://github.com/go-zookeeper/zk/issues/172")
 	}
 	synctest.Test(t, func(t *testing.T) {
 		server := &server{nodes: map[string]bool{"/lock": true}}
@@ -67,7 +67,7 @@ func TestGoZookeeperUnlockWithoutNode(t *testing.T) {
 // exists." That must also work for a node directly below the root.
 func TestGoZookeeperProtectedCreateInRoot(t *testing.T) {
 	if os.Getenv("TESTKIT_UPSTREAM_BUGS") == "" {
-		t.Skip("upstream bug in go-zookeeper/zk v1.0.4, not reported yet: CreateProtectedEphemeralSequential cannot find its node after a reconnect when the parent is /")
+		t.Skip("upstream bug: https://github.com/go-zookeeper/zk/issues/173")
 	}
 	synctest.Test(t, func(t *testing.T) {
 		server := &server{nodes: map[string]bool{}}
