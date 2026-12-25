@@ -260,9 +260,16 @@ func TestEasySSHTimeoutWithoutExitStatus(t *testing.T) {
 
 			errc := make(chan error, 1)
 			go func() {
+				defer close(errc)
 				_, _, _, err := cfg.Run("show version", 300*time.Millisecond)
 				errc <- err
 			}()
+			// The server drops the connection when the test ends, which unblocks
+			// a Run that ignored its timeout.
+			t.Cleanup(func() {
+				for range errc {
+				}
+			})
 
 			select {
 			case err := <-errc:
@@ -288,7 +295,10 @@ type failingCloseFile struct {
 
 func (f *failingCloseFiles) Filewrite(r *sftp.Request) (io.WriterAt, error) {
 	w, err := f.FileWriter.Filewrite(r)
-	return failingCloseFile{w, &f.closed}, err
+	if err != nil {
+		return nil, err
+	}
+	return failingCloseFile{w, &f.closed}, nil
 }
 
 func (f failingCloseFile) Close() error {

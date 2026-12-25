@@ -1,7 +1,9 @@
 package smtp_test
 
 import (
+	"bytes"
 	"net"
+	"net/mail"
 	"net/smtp"
 	"net/textproto"
 	"os"
@@ -115,5 +117,13 @@ func TestJordanWrightEmailPoolSender(t *testing.T) {
 
 	require.NoError(t, p.Send(e, 5*time.Second))
 
-	assert.Equal(t, "bounce@example.com", onlyMessage(t, srv).From)
+	// onlyMessage expects sender as the envelope sender.
+	m := waitMessages(t, srv, 1)[0]
+	assert.Equal(t, "bounce@example.com", m.From)
+	got, err := mail.ReadMessage(bytes.NewReader(m.Data))
+	require.NoError(t, err)
+	from, err := got.Header.AddressList("From")
+	require.NoError(t, err)
+	require.Len(t, from, 1)
+	assert.Equal(t, sender, from[0].Address)
 }
