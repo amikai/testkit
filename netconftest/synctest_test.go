@@ -2,6 +2,7 @@ package netconftest_test
 
 import (
 	"bufio"
+	"net"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -174,12 +175,31 @@ func TestHalfCloseStillReceivesDelayedReply(t *testing.T) {
 	})
 }
 
+type deferredFaultListener struct {
+	*wiretest.PipeListener
+	accepted chan *wiretest.FaultConn
+}
+
+func newDeferredFaultListener() *deferredFaultListener {
+	return &deferredFaultListener{
+		PipeListener: wiretest.NewPipeListener(),
+		accepted:     make(chan *wiretest.FaultConn, 1),
+	}
+}
+
+func (l *deferredFaultListener) Accept() (net.Conn, error) {
+	c, err := l.PipeListener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	fc := wiretest.WrapConn(c, wiretest.StreamFault{})
+	l.accepted <- fc
+	return fc, nil
+}
+
 func TestSynctestOutboundFaultDelayWithConcurrentNotify(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		fln := wiretest.WrapListener(wiretest.NewPipeListener(), wiretest.StreamFault{
-			Delay:     5 * time.Millisecond,
-			Direction: wiretest.DirOutbound,
-		})
+		fln := newDeferredFaultListener()
 		srv := netconftest.NewUnstartedServer(t)
 		srv.Listener = fln
 		srv.Start()
@@ -191,8 +211,16 @@ func TestSynctestOutboundFaultDelayWithConcurrentNotify(t *testing.T) {
 			t.Fatal(err)
 		}
 		c := dialConn(t, srv, rawConn)
+		fc := <-fln.accepted
 		c.hello(netconftest.CapBase11)
 		c.rpc(`<create-subscription xmlns="urn:ietf:params:xml:ns:netconf:notification:1.0"/>`).ok(t)
+		synctest.Wait()
+
+		fc.SetFault(wiretest.StreamFault{
+			Delay:     5 * time.Millisecond,
+			Direction: wiretest.DirOutbound,
+		})
+		start := time.Now()
 
 		if got := srv.Notify(`<ev xmlns="urn:example"/>`); got != 1 {
 			t.Fatalf("Notify = %d, want 1", got)
@@ -210,6 +238,9 @@ func TestSynctestOutboundFaultDelayWithConcurrentNotify(t *testing.T) {
 		}
 		if !sawNotif || !sawReply {
 			t.Fatalf("sawNotif=%v sawReply=%v, want both true", sawNotif, sawReply)
+		}
+		if elapsed := time.Since(start); elapsed < 10*time.Millisecond {
+			t.Fatalf("virtual elapsed = %v, want >= 10ms", elapsed)
 		}
 	})
 }

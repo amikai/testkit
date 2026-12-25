@@ -47,4 +47,15 @@
 // or wiretest.NewPipeListener (optionally wrapped with wiretest.WrapListener)
 // to [Server.Listener] before calling [Server.Start], and dial through
 // wiretest.Net.DialContext or the listener's DialContext method.
+//
+// Inside [testing/synctest], do not enable outbound wiretest.FaultConn write
+// delays during the golang.org/x/crypto/ssh handshake. That restriction applies
+// whenever wiretest.StreamFault.Delay is positive with wiretest.DirOutbound or
+// wiretest.DirBoth. During the handshake, handshakeTransport.writePacket holds
+// a sync.Mutex across Write while kexLoop acquires the same mutex. A contended
+// sync.Mutex is not durably blocked in [testing/synctest], so the fake clock
+// stalls. Use wiretest.DirInbound delays instead, or wrap the accepted net.Conn
+// with a zero wiretest.StreamFault and call FaultConn.SetFault after
+// synctest.Wait confirms the handshake has settled. Do not close the peer
+// connection concurrently while an outbound write delay is active.
 package netconftest

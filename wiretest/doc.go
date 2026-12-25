@@ -53,4 +53,12 @@
 // Package initialization warms Go's pure-Go [net.Resolver] configuration
 // outside any bubble so PreferGo resolvers work across multiple
 // [testing/synctest] bubbles.
+//
+// [FaultConn] outbound [StreamFault.Delay] sleeps on a bubble timer inside
+// [FaultConn.Write]. If a protocol holds a [sync.Mutex] across Write while
+// another goroutine acquires that mutex, the contended mutex is not durably
+// blocking and stalls the [testing/synctest] clock. For example,
+// golang.org/x/crypto/ssh handshakeTransport hits this lock pattern during its
+// handshake. Enable outbound delay on a [FaultConn] with [FaultConn.SetFault]
+// after the handshake settles, or use [DirInbound] instead.
 package wiretest

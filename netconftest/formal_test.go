@@ -1332,7 +1332,29 @@ func (ch *virtualDelayChannel) CloseWrite() error                              {
 func (ch *virtualDelayChannel) SendRequest(string, bool, []byte) (bool, error) { return false, nil }
 func (ch *virtualDelayChannel) Stderr() io.ReadWriter                          { return &bytes.Buffer{} }
 
-func dialSynctestNETCONF(t *testing.T, ln *wiretest.FaultListener, srv *Server) (ssh.Channel, *framer) {
+type deferredFaultListener struct {
+	*wiretest.PipeListener
+	accepted chan *wiretest.FaultConn
+}
+
+func newDeferredFaultListener() *deferredFaultListener {
+	return &deferredFaultListener{
+		PipeListener: wiretest.NewPipeListener(),
+		accepted:     make(chan *wiretest.FaultConn, 1),
+	}
+}
+
+func (l *deferredFaultListener) Accept() (net.Conn, error) {
+	c, err := l.PipeListener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	fc := wiretest.WrapConn(c, wiretest.StreamFault{})
+	l.accepted <- fc
+	return fc, nil
+}
+
+func dialSynctestNETCONF(t *testing.T, ln *deferredFaultListener, srv *Server) (ssh.Channel, *framer, *wiretest.FaultConn) {
 	t.Helper()
 	rawConn, err := ln.DialContext(t.Context(), "tcp", srv.Addr)
 	if err != nil {
@@ -1365,7 +1387,8 @@ func dialSynctestNETCONF(t *testing.T, ln *wiretest.FaultListener, srv *Server) 
 		t.Fatalf("send client hello: %v", err)
 	}
 	fr.chunked = true
-	return ch, fr
+	fc := <-ln.accepted
+	return ch, fr, fc
 }
 
 func TestFormalSessionConcurrencyInvariants(t *testing.T) {
@@ -1602,16 +1625,13 @@ func TestFormalSessionConcurrencyInvariants(t *testing.T) {
 	t.Run("NotificationFramingOrder", func(t *testing.T) {
 		t.Run("sub_ok_strictly_precedes_notification", func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				fln := wiretest.WrapListener(wiretest.NewPipeListener(), wiretest.StreamFault{
-					Delay:     5 * time.Millisecond,
-					Direction: wiretest.DirOutbound,
-				})
+				fln := newDeferredFaultListener()
 				srv := NewUnstartedServer(t)
 				srv.Listener = fln
 				srv.Start()
 				defer srv.Close()
 
-				_, fr := dialSynctestNETCONF(t, fln, srv)
+				_, fr, fc := dialSynctestNETCONF(t, fln, srv)
 				synctest.Wait()
 
 				notified := make(chan struct{})
@@ -1624,6 +1644,12 @@ func TestFormalSessionConcurrencyInvariants(t *testing.T) {
 					}
 				}()
 				synctest.Wait()
+
+				fc.SetFault(wiretest.StreamFault{
+					Delay:     5 * time.Millisecond,
+					Direction: wiretest.DirOutbound,
+				})
+				start := time.Now()
 
 				if err := fr.writeMsg(rpcCreateSubscription); err != nil {
 					t.Fatalf("send create-subscription: %v", err)
@@ -1653,21 +1679,21 @@ func TestFormalSessionConcurrencyInvariants(t *testing.T) {
 					t.Fatalf("second frame = %+v (%q), want <notification>", secondFrame, secondRaw)
 				}
 				<-notified
+				if elapsed := time.Since(start); elapsed < 10*time.Millisecond {
+					t.Fatalf("virtual elapsed = %v, want >= 10ms", elapsed)
+				}
 			})
 		})
 
 		t.Run("no_notification_after_close_session_ok", func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				fln := wiretest.WrapListener(wiretest.NewPipeListener(), wiretest.StreamFault{
-					Delay:     5 * time.Millisecond,
-					Direction: wiretest.DirOutbound,
-				})
+				fln := newDeferredFaultListener()
 				srv := NewUnstartedServer(t)
 				srv.Listener = fln
 				srv.Start()
 				defer srv.Close()
 
-				_, fr := dialSynctestNETCONF(t, fln, srv)
+				_, fr, fc := dialSynctestNETCONF(t, fln, srv)
 				if err := fr.writeMsg(rpcCreateSubscription); err != nil {
 					t.Fatal(err)
 				}
@@ -1689,6 +1715,12 @@ func TestFormalSessionConcurrencyInvariants(t *testing.T) {
 					}
 				}()
 				synctest.Wait()
+
+				fc.SetFault(wiretest.StreamFault{
+					Delay:     5 * time.Millisecond,
+					Direction: wiretest.DirOutbound,
+				})
+				start := time.Now()
 
 				for range 4 {
 					srv.Notify(formalEv)
@@ -1717,15 +1749,15 @@ func TestFormalSessionConcurrencyInvariants(t *testing.T) {
 					t.Fatalf("frame arrived after close-session <ok/>: %q (err=%v), want io.EOF", extra, err)
 				}
 				<-watcherDone
+				if elapsed := time.Since(start); elapsed < 5*time.Millisecond {
+					t.Fatalf("virtual elapsed = %v, want >= 5ms", elapsed)
+				}
 			})
 		})
 
 		t.Run("no_notification_after_send_raw_abort", func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				fln := wiretest.WrapListener(wiretest.NewPipeListener(), wiretest.StreamFault{
-					Delay:     5 * time.Millisecond,
-					Direction: wiretest.DirOutbound,
-				})
+				fln := newDeferredFaultListener()
 				srv := NewUnstartedServer(t)
 				srv.Listener = fln
 				srv.SetOnRPC(func(r *Request) {
@@ -1736,7 +1768,7 @@ func TestFormalSessionConcurrencyInvariants(t *testing.T) {
 				srv.Start()
 				defer srv.Close()
 
-				ch, fr := dialSynctestNETCONF(t, fln, srv)
+				ch, fr, fc := dialSynctestNETCONF(t, fln, srv)
 				if err := fr.writeMsg(rpcCreateSubscription); err != nil {
 					t.Fatal(err)
 				}
@@ -1755,6 +1787,12 @@ func TestFormalSessionConcurrencyInvariants(t *testing.T) {
 				}()
 				synctest.Wait()
 
+				fc.SetFault(wiretest.StreamFault{
+					Delay:     5 * time.Millisecond,
+					Direction: wiretest.DirOutbound,
+				})
+				start := time.Now()
+
 				for range 4 {
 					srv.Notify(formalEv)
 				}
@@ -1768,6 +1806,9 @@ func TestFormalSessionConcurrencyInvariants(t *testing.T) {
 				}
 				_ = ch.Close()
 				<-watcherDone
+				if elapsed := time.Since(start); elapsed < 5*time.Millisecond {
+					t.Fatalf("virtual elapsed = %v, want >= 5ms", elapsed)
+				}
 				if !bytes.HasSuffix(rest, rawAbortPayload) {
 					t.Fatalf("wire bytes after SendRaw = %q, want trailing %q with no frames following it", rest, rawAbortPayload)
 				}
