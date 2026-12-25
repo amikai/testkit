@@ -59,8 +59,8 @@
 // another goroutine acquires that mutex, the contended mutex stalls the
 // [testing/synctest] clock. Locking a [sync.Mutex] is intentionally not durably
 // blocking because a mutex is not bound to a bubble and may be unlocked from
-// outside it. For example, golang.org/x/crypto/ssh handshakeTransport hits this
-// lock pattern during its handshake. Enable outbound delay on a [FaultConn]
-// with [FaultConn.SetFault] after the handshake settles, or use [DirInbound]
-// instead.
+// outside it. For example, [golang.org/x/crypto/ssh] handshakeTransport hits
+// this lock pattern during its handshake. Enable outbound delay on a
+// [FaultConn] with [FaultConn.SetFault] after the handshake settles, or use
+// [DirInbound] instead.
 package wiretest
