@@ -30,3 +30,14 @@
 2026-12-25  found@2e0b396                segmentio/kafka-go            to be reported                                           Dialer ignores its context and Timeout during SASL and blocks when the broker stops answering
 2026-12-25  found@7364aae                gomodule/redigo               to be reported                                           DoContext and ReceiveContext return an i/o timeout instead of context.DeadlineExceeded
 2026-12-25  found@17017e9                hashicorp/yamux               to be reported                                           Write blocked on the connection ignores SetWriteDeadline until ConnectionWriteTimeout
+2026-12-25  found@c55bfd8                things-go/go-socks5           to be reported                                           UDP reply from one IPv6 host carries the address of another host the client wrote to later
+2026-12-25  found@c55bfd8                things-go/go-socks5           to be reported                                           UDP ASSOCIATE forwards a fragment (FRAG other than 0) as a complete datagram
+2026-12-25  found@c8cc878                pin/tftp                      to be reported                                           SetAnticipate server panics with a nil pointer dereference when the handler's reader fails
+2026-12-25  found@c8cc878                pin/tftp                      to be reported                                           SetAnticipate with EnableSinglePort panics with "close of closed channel" after each download
+2026-12-25  found@c8cc878                pin/tftp                      to be reported                                           Mode is matched case-sensitively, so NETASCII transfers skip line ending conversion
+2026-12-25  found@81e548e                jlaffaye/ftp                  to be reported                                           DialWithLocation shifts the modify times of MLSD and MLST, which are always UTC
+2026-12-25  found@81e548e                jlaffaye/ftp                  to be reported                                           CurrentDir returns doubled quotes for a directory name that contains a quote
+2026-12-25  found@27bc0d6                go-zookeeper/zk               to be reported                                           Lock leaves its node behind when the connection drops, so the next Lock waits forever
+2026-12-25  found@27bc0d6                go-zookeeper/zk               to be reported                                           Lock whose node is gone (session expired) can neither be unlocked nor locked again
+2026-12-25  found@27bc0d6                go-zookeeper/zk               to be reported                                           CreateProtectedEphemeralSequential fails after a reconnect when the parent is /
+2026-12-25  found@7188fbb                nsqio/go-nsq                  to be reported                                           A connection that fails IDENTIFY stays open, even after Stop
