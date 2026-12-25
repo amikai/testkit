@@ -551,24 +551,22 @@ func (p *usmProcessor) encryptScopedPDU(user V3User, engineID []byte, engineBoot
 	}
 }
 
-func (p *usmProcessor) decryptScopedPDU(user V3User, engineID []byte, engineBoots, engineTime int32, privParams, ciphertext []byte) (scopedBytes []byte, allowPadding bool, err error) {
+func (p *usmProcessor) decryptScopedPDU(user V3User, engineID []byte, engineBoots, engineTime int32, privParams, ciphertext []byte) ([]byte, error) {
 	keyLen, err := privKeyLen(user.PrivProtocol)
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
 	privKey, err := p.localizedPrivKey(user.AuthProtocol, user.PrivProtocol, user.PrivPass, engineID)
 	if err != nil {
-		return nil, false, fmt.Errorf("%w: %v", ErrDecryptionFailure, err)
+		return nil, fmt.Errorf("%w: %v", ErrDecryptionFailure, err)
 	}
 	switch user.PrivProtocol {
 	case PrivDES:
-		scopedBytes, err = decryptDES(privKey, privParams, ciphertext)
-		return scopedBytes, true, err
+		return decryptDES(privKey, privParams, ciphertext)
 	case PrivAES128, PrivAES192, PrivAES256, PrivAES192C, PrivAES256C:
-		scopedBytes, err = decryptAES(privKey, keyLen, engineBoots, engineTime, privParams, ciphertext)
-		return scopedBytes, false, err
+		return decryptAES(privKey, keyLen, engineBoots, engineTime, privParams, ciphertext)
 	default:
-		return nil, false, ErrUnsupportedSecurityLevel
+		return nil, ErrUnsupportedSecurityLevel
 	}
 }
 
@@ -675,12 +673,11 @@ func (p *usmProcessor) decodeV3MessageWithUser(raw []byte, lookup v3UserLookup, 
 	}
 
 	var scopedBytes []byte
-	allowPadding := false
 	if priv {
 		if !parsed.encrypted {
 			return Packet{}, nil, ErrDecryptionFailure
 		}
-		scopedBytes, allowPadding, err = p.decryptScopedPDU(user, h.EngineID, h.EngineBoots, h.EngineTime, h.PrivParams, parsed.msgDataContent)
+		scopedBytes, err = p.decryptScopedPDU(user, h.EngineID, h.EngineBoots, h.EngineTime, h.PrivParams, parsed.msgDataContent)
 		if err != nil {
 			return Packet{}, nil, err
 		}
@@ -691,7 +688,7 @@ func (p *usmProcessor) decodeV3MessageWithUser(raw []byte, lookup v3UserLookup, 
 		scopedBytes = parsed.msgDataTLV
 	}
 
-	ctxEngineID, ctxName, pkt, err := unmarshalScopedPDU(scopedBytes, allowPadding)
+	ctxEngineID, ctxName, pkt, err := unmarshalScopedPDU(scopedBytes, priv)
 	if err != nil {
 		if priv {
 			return Packet{}, nil, fmt.Errorf("%w: %v", ErrDecryptionFailure, err)

@@ -22,6 +22,8 @@ require (
 	github.com/emersion/go-smtp v0.26.0
 	github.com/facebook/time v0.0.0-20261223104048-fc3696acc7e5
 	github.com/facebookincubator/tacquito v0.0.0-20261222151048-580a1b9e9b48
+	github.com/freeconf/restconf v0.0.0-20251026233019-dec59713048e
+	github.com/freeconf/yang v0.0.0-20240722123345-493940563c44
 	github.com/go-asn1-ber/asn1-ber v1.5.8
 	github.com/go-ldap/ldap/v3 v3.4.15
 	github.com/go-redsync/redsync/v4 v4.18.2
@@ -29,17 +31,20 @@ require (
 	github.com/go-zookeeper/zk v1.0.4
 	github.com/goburrow/modbus v0.1.0
 	github.com/gomodule/redigo v1.9.3
+	github.com/google/goexpect v0.0.0-20210430020637-ab937bf7fd6f
 	github.com/gosnmp/gosnmp v1.47.0
 	github.com/grid-x/modbus v1.5.1
 	github.com/hashicorp/yamux v0.1.2
 	github.com/jlaffaye/ftp v0.2.4
 	github.com/jordan-wright/email v4.0.1-0.20210109023952-943e75fe5223+incompatible
+	github.com/k-sone/snmpgo v3.2.0+incompatible
 	github.com/launchdarkly/eventsource v1.14.3
 	github.com/leodido/go-syslog/v4 v4.6.0
 	github.com/linxGnu/gosmpp v0.3.1
 	github.com/melbahja/goph/v2 v2.0.3
 	github.com/miekg/dns v1.1.74
 	github.com/nats-io/nats.go v1.56.0
+	github.com/netascode/go-restconf v0.1.18
 	github.com/nsqio/go-nsq v1.1.0
 	github.com/nwaples/tacplus v0.0.3
 	github.com/pin/tftp/v3 v3.2.0
@@ -62,6 +67,7 @@ require (
 	github.com/things-go/go-socks5 v0.1.4
 	github.com/tmaxmax/go-sse v0.12.0
 	github.com/wneessen/go-mail v0.8.3-0.20261224121044-d81a168d63ab
+	github.com/wxccs/radius v1.1.0
 	github.com/xhit/go-simple-mail/v2 v2.17.0
 	github.com/xtaci/smux v1.5.63
 	golang.org/x/crypto v0.62.0
@@ -88,10 +94,12 @@ require (
 	github.com/creack/pty v1.1.23 // indirect
 	github.com/dchest/bcrypt_pbkdf v0.0.0-20150205184540-83f37f9c154a // indirect
 	github.com/emersion/go-message v0.18.2 // indirect
+	github.com/geoffgarside/ber v1.2.0 // indirect
 	github.com/go-test/deep v1.1.2 // indirect
 	github.com/goburrow/serial v0.1.0 // indirect
 	github.com/golang-jwt/jwt/v5 v5.3.1 // indirect
 	github.com/golang/snappy v0.0.1 // indirect
+	github.com/google/goterm v0.0.0-20190703233501-fc88cf888a3f // indirect
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/gorilla/websocket v1.5.4-0.20240701034025-d67f41855da4 // indirect
 	github.com/grid-x/serial v0.0.0-20211107191517-583c7356b3aa // indirect
@@ -121,6 +129,10 @@ require (
 	github.com/quic-go/quic-go v0.66.0 // indirect
 	github.com/robfig/cron/v3 v3.0.1 // indirect
 	github.com/sirikothe/gotextfsm v1.0.1-0.20200816110946-6aa2cfd355e4 // indirect
+	github.com/tidwall/gjson v1.20.2 // indirect
+	github.com/tidwall/match v1.2.0 // indirect
+	github.com/tidwall/pretty v1.3.0 // indirect
+	github.com/tidwall/sjson v1.2.9 // indirect
 	github.com/toorop/go-dkim v0.0.0-20201103131630-e1cd1a0a5208 // indirect
 	github.com/wlynxg/anet v0.0.5 // indirect
 	github.com/xhit/go-str2duration/v2 v2.1.0 // indirect
