@@ -105,7 +105,7 @@ func TestJordanWrightEmailPoolReusesConnectionAfterReject(t *testing.T) {
 // GoDoc of Email.Sender: "override From as SMTP envelope sender (optional)".
 func TestJordanWrightEmailPoolSender(t *testing.T) {
 	if os.Getenv("TESTKIT_UPSTREAM_BUGS") == "" {
-		t.Skip("upstream bug, not reported yet: jordan-wright/email Pool.Send ignores Email.Sender")
+		t.Skip("upstream bug: https://github.com/jordan-wright/email/issues/171")
 	}
 	srv := newServer(t, smtptest.NewSTARTTLSServer)
 	addr, auth := jordanWrightTarget(t, srv)

@@ -12,3 +12,7 @@
 2026-12-24  found@c6e7be5/fixed@c17baee  scrapli/scrapligo           https://github.com/scrapli/scrapligo/issues/266          v2.0.4 fails the same NETCONF 1.1 replies with "next index to check out of range" (fixed in libscrapli)
 2026-12-24  found@c6e7be5/fixed@e44b1b0  scrapli/scrapligo           https://github.com/scrapli/scrapligo/issues/268          WithNetconfPreferredVersion("1.0") negotiates NETCONF 1.1 in v2.0.4 (fixed in libscrapli)
 2026-12-24  found@c6e7be5/fixed@4f96bd2  scrapli/scrapligo           https://github.com/scrapli/scrapligo/issues/269          Validate sends <validate> outside the NETCONF base namespace in v2.0.4 (fixed in libscrapli)
+2026-12-25  found@22672c7                domodwyer/mailyak           https://github.com/domodwyer/mailyak/issues/93           Send delivers a truncated message when reading an attachment fails mid-DATA
+2026-12-25  found@f09ed48                melbahja/goph               https://github.com/melbahja/goph/issues/82               Upload ignores remote file Close error and returns nil on flush/quota failures
+2026-12-25  found@a3aaa4e                appleboy/easyssh-proxy      https://github.com/appleboy/easyssh-proxy/issues/105     Run/Stream ignores timeout while waiting for exec reply or session.Wait()
+2026-12-25  found@943e75f                jordan-wright/email         https://github.com/jordan-wright/email/issues/171        Pool.Send ignores Email.Sender and uses Email.From as the SMTP envelope sender
