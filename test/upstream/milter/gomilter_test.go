@@ -18,6 +18,8 @@ import (
 // Session returns no session when the negotiation fails, so the caller has
 // nothing to close. An MTA that opens a session for each message collects one
 // open connection for each attempt while the milter is stuck.
+// A real socket is closed when the garbage collector finds it. A connection of
+// wiretest is not, so the test can wait for as long as it likes.
 func TestGoMilterFailedNegotiationClosesConn(t *testing.T) {
 	if os.Getenv("TESTKIT_UPSTREAM_BUGS") == "" {
 		t.Skip("upstream bug in emersion/go-milter v0.5.0, not reported yet: Session leaves the connection open when the negotiation fails")

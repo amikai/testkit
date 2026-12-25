@@ -52,7 +52,7 @@ func TestIRCEventDisconnectSendsBuffered(t *testing.T) {
 
 // Loop replaces a connection on which the server has gone silent, but does not
 // close the old one. For the server the old session is still there, with the nick,
-// and each reconnect leaks one more connection.
+// until the garbage collector of the client happens to close the connection.
 func TestIRCEventReconnectClosesOldConn(t *testing.T) {
 	skip(t, "a reconnect after a read timeout leaves the old connection open")
 	client, accepted := newClient(t)
