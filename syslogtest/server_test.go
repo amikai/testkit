@@ -390,6 +390,9 @@ func TestWaitUnblockedByTerminalReceiveError(t *testing.T) {
 	if _, err := srv.WaitFor(ctx, func(Message) bool { return true }); !errors.Is(err, termErr) {
 		t.Fatalf("WaitFor err = %v, want %v", err, termErr)
 	}
+	// Wait returns before the receive loop reports the error; Close waits for
+	// the loop to finish.
+	srv.Close()
 	if !ft.hasError("packet receive loop exited") {
 		t.Fatalf("expected terminal receive error reported to testing.TB, got %v", ft.errors)
 	}
