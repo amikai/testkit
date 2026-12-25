@@ -34,7 +34,9 @@ require (
 	github.com/hashicorp/yamux v0.1.2
 	github.com/jlaffaye/ftp v0.2.4
 	github.com/jordan-wright/email v4.0.1-0.20210109023952-943e75fe5223+incompatible
+	github.com/launchdarkly/eventsource v1.14.3
 	github.com/leodido/go-syslog/v4 v4.6.0
+	github.com/linxGnu/gosmpp v0.3.1
 	github.com/melbahja/goph/v2 v2.0.3
 	github.com/miekg/dns v1.1.74
 	github.com/nats-io/nats.go v1.56.0
@@ -58,6 +60,7 @@ require (
 	github.com/sirupsen/logrus v1.10.2
 	github.com/stretchr/testify v1.12.1
 	github.com/things-go/go-socks5 v0.1.4
+	github.com/tmaxmax/go-sse v0.12.0
 	github.com/wneessen/go-mail v0.8.3-0.20261224121044-d81a168d63ab
 	github.com/xhit/go-simple-mail/v2 v2.17.0
 	github.com/xtaci/smux v1.5.63
@@ -104,6 +107,7 @@ require (
 	github.com/mwitkow/go-conntrack v0.0.0-20190716064945-2f068394615f // indirect
 	github.com/nats-io/nkeys v0.4.16 // indirect
 	github.com/nats-io/nuid v1.0.1 // indirect
+	github.com/orcaman/concurrent-map/v2 v2.0.1 // indirect
 	github.com/pandatix/go-abnf v0.5.5 // indirect
 	github.com/pierrec/lz4/v4 v4.1.15 // indirect
 	github.com/pion/dtls/v3 v3.1.14 // indirect
