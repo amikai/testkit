@@ -2,13 +2,20 @@ package ssh_test
 
 import (
 	"context"
+	"crypto/ed25519"
+	"errors"
+	"io"
 	"net"
+	"os"
+	"path/filepath"
 	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/appleboy/easyssh-proxy"
 	"github.com/melbahja/goph/v2"
+	"github.com/pkg/sftp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/crypto/ssh"
@@ -171,4 +178,169 @@ func TestEasySSHFingerprintMismatch(t *testing.T) {
 
 	require.ErrorIs(t, err, easyssh.ErrFingerprintMismatch)
 	assert.Empty(t, srv.Commands())
+}
+
+// newRawServer serves one SSH connection that needs no authentication and
+// passes each session to handle. sshtest always answers exec requests and has
+// no SFTP, so the tests below need their own server.
+func newRawServer(t *testing.T, handle func(ssh.Channel, <-chan *ssh.Request)) (addr string, key ssh.PublicKey) {
+	t.Helper()
+	_, priv, err := ed25519.GenerateKey(nil)
+	require.NoError(t, err)
+	signer, err := ssh.NewSignerFromKey(priv)
+	require.NoError(t, err)
+	cfg := &ssh.ServerConfig{NoClientAuth: true}
+	cfg.AddHostKey(signer)
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+
+	done := make(chan struct{})
+	t.Cleanup(func() {
+		_ = l.Close()
+		<-done
+	})
+	go func() {
+		defer close(done)
+		c, err := l.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		// The test context ends before cleanups run, which unblocks handle.
+		defer context.AfterFunc(t.Context(), func() { _ = c.Close() })()
+		_, chans, reqs, err := ssh.NewServerConn(c, cfg)
+		if err != nil {
+			return
+		}
+		go ssh.DiscardRequests(reqs)
+		for nc := range chans {
+			ch, chReqs, err := nc.Accept()
+			if err != nil {
+				return
+			}
+			handle(ch, chReqs)
+		}
+	}()
+	return l.Addr().String(), signer.PublicKey()
+}
+
+func TestEasySSHTimeoutWithoutExitStatus(t *testing.T) {
+	if os.Getenv("TESTKIT_UPSTREAM_BUGS") == "" {
+		t.Skip("upstream bug, not reported yet: easyssh-proxy v1.5.4 Run ignores its timeout while it waits for the exec reply or the exit status")
+	}
+	for _, tc := range []struct {
+		name string
+		exec func(ssh.Channel, *ssh.Request)
+	}{
+		{"exec request not answered", func(ssh.Channel, *ssh.Request) {}},
+		{"EOF without exit status", func(ch ssh.Channel, req *ssh.Request) {
+			_ = req.Reply(true, nil)
+			_, _ = io.WriteString(ch, "Version 17.9\n")
+			_ = ch.CloseWrite()
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			addr, key := newRawServer(t, func(ch ssh.Channel, reqs <-chan *ssh.Request) {
+				for req := range reqs {
+					if req.Type == "exec" {
+						tc.exec(ch, req)
+					}
+				}
+			})
+			host, port, err := net.SplitHostPort(addr)
+			require.NoError(t, err)
+			cfg := &easyssh.MakeConfig{
+				User:        user,
+				Password:    pass,
+				Server:      host,
+				Port:        port,
+				Timeout:     5 * time.Second,
+				Fingerprint: ssh.FingerprintSHA256(key),
+			}
+
+			errc := make(chan error, 1)
+			go func() {
+				defer close(errc)
+				_, _, _, err := cfg.Run("show version", 300*time.Millisecond)
+				errc <- err
+			}()
+			// The server drops the connection when the test ends, which unblocks
+			// a Run that ignored its timeout.
+			t.Cleanup(func() {
+				for range errc {
+				}
+			})
+
+			select {
+			case err := <-errc:
+				require.ErrorIs(t, err, context.DeadlineExceeded)
+			case <-time.After(3 * time.Second):
+				t.Fatal("Run with a 300ms timeout still blocked after 3s")
+			}
+		})
+	}
+}
+
+// failingCloseFiles accepts writes and fails the close, as a server does that
+// finds out about a full disk or quota only when it flushes the file.
+type failingCloseFiles struct {
+	sftp.FileWriter
+	closed atomic.Bool
+}
+
+type failingCloseFile struct {
+	io.WriterAt
+	closed *atomic.Bool
+}
+
+func (f *failingCloseFiles) Filewrite(r *sftp.Request) (io.WriterAt, error) {
+	w, err := f.FileWriter.Filewrite(r)
+	if err != nil {
+		return nil, err
+	}
+	return failingCloseFile{w, &f.closed}, nil
+}
+
+func (f failingCloseFile) Close() error {
+	f.closed.Store(true)
+	return errors.New("quota exceeded")
+}
+
+func TestGophUploadCloseError(t *testing.T) {
+	if os.Getenv("TESTKIT_UPSTREAM_BUGS") == "" {
+		t.Skip("upstream bug, not reported yet: goph v2.0.3 Upload returns nil when closing the remote file fails")
+	}
+	handlers := sftp.InMemHandler()
+	files := &failingCloseFiles{FileWriter: handlers.FilePut}
+	handlers.FilePut = files
+	addr, key := newRawServer(t, func(ch ssh.Channel, reqs <-chan *ssh.Request) {
+		req, ok := <-reqs
+		if !ok {
+			return
+		}
+		_ = req.Reply(req.Type == "subsystem", nil)
+		go ssh.DiscardRequests(reqs)
+		srv := sftp.NewRequestServer(ch, handlers)
+		_ = srv.Serve()
+		_ = srv.Close()
+	})
+	host, p, err := net.SplitHostPort(addr)
+	require.NoError(t, err)
+	port, err := strconv.ParseUint(p, 10, 16)
+	require.NoError(t, err)
+	c, err := goph.New(user, host,
+		goph.WithPort(uint(port)),
+		goph.WithPassword(pass),
+		goph.WithHostKeyCallback(ssh.FixedHostKey(key)),
+		goph.WithTimeout(5*time.Second),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = c.Close() })
+	local := filepath.Join(t.TempDir(), "startup-config")
+	require.NoError(t, os.WriteFile(local, []byte("hostname sw1\n"), 0o600))
+
+	err = c.Upload(local, "/startup-config")
+
+	require.True(t, files.closed.Load(), "client did not close the remote file")
+	assert.ErrorContains(t, err, "quota exceeded")
 }

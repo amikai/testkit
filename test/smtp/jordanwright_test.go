@@ -1,9 +1,12 @@
 package smtp_test
 
 import (
+	"bytes"
 	"net"
+	"net/mail"
 	"net/smtp"
 	"net/textproto"
+	"os"
 	"strconv"
 	"testing"
 	"time"
@@ -97,4 +100,30 @@ func TestJordanWrightEmailPoolReusesConnectionAfterReject(t *testing.T) {
 			assert.EqualValues(t, 1, m.ConnID, "sent on a new connection")
 		})
 	}
+}
+
+// GoDoc of Email.Sender: "override From as SMTP envelope sender (optional)".
+func TestJordanWrightEmailPoolSender(t *testing.T) {
+	if os.Getenv("TESTKIT_UPSTREAM_BUGS") == "" {
+		t.Skip("upstream bug, not reported yet: jordan-wright/email Pool.Send ignores Email.Sender")
+	}
+	srv := newServer(t, smtptest.NewSTARTTLSServer)
+	addr, auth := jordanWrightTarget(t, srv)
+	p, err := email.NewPool(addr, 1, auth, localhostTLSConfig(srv))
+	require.NoError(t, err)
+	t.Cleanup(p.Close)
+	e := newJordanWrightMsg(rcpt)
+	e.Sender = "bounce@example.com"
+
+	require.NoError(t, p.Send(e, 5*time.Second))
+
+	// onlyMessage expects sender as the envelope sender.
+	m := waitMessages(t, srv, 1)[0]
+	assert.Equal(t, "bounce@example.com", m.From)
+	got, err := mail.ReadMessage(bytes.NewReader(m.Data))
+	require.NoError(t, err)
+	from, err := got.Header.AddressList("From")
+	require.NoError(t, err)
+	require.Len(t, from, 1)
+	assert.Equal(t, sender, from[0].Address)
 }
