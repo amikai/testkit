@@ -3,6 +3,7 @@ package tacacstest
 import (
 	"bytes"
 	"errors"
+	"math"
 	"testing"
 )
 
@@ -16,7 +17,12 @@ func TestReadPacketFrameRejectsOversizedUint32Length(t *testing.T) {
 		Length:    0xFFFFFFF8,
 	}
 	raw := hdr.Bytes()
-	if _, _, err := ReadPacketFrame(bytes.NewReader(raw[:]), ^uint32(0)); !errors.Is(err, ErrBodyTooLarge) && err == nil {
-		t.Fatal("expected error for oversized 0xFFFFFFF8 body length")
+	_, _, err := ReadPacketFrame(bytes.NewReader(raw[:]), ^uint32(0))
+	want := ErrTruncatedPacket
+	if uint64(hdr.Length) > uint64(math.MaxInt-HeaderLength) {
+		want = ErrBodyTooLarge
+	}
+	if !errors.Is(err, want) {
+		t.Fatalf("ReadPacketFrame(0xFFFFFFF8) err = %v, want %v", err, want)
 	}
 }

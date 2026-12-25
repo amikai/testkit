@@ -215,6 +215,9 @@ func TestDeliverNotificationsClearsPoppedSliceSlots(t *testing.T) {
 	cancel()
 	<-done
 
+	if ch.writes != 2 {
+		t.Fatalf("writes = %d, want 2", ch.writes)
+	}
 	if backing[0] != nil || backing[1] != nil {
 		t.Fatalf("popped backing slots retained references: [%v, %v]", backing[0] != nil, backing[1] != nil)
 	}

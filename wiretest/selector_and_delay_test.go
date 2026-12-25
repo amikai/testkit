@@ -57,6 +57,42 @@ func TestNetIPv6UnspecifiedSelectors(t *testing.T) {
 		if _, _, ok := ep.TryReadFrom(make([]byte, 1)); !ok {
 			t.Fatal("released IPv6 datagram was not delivered")
 		}
+
+		// Generic "udp" and "tcp" networks preserve IPv6 unspecified bindings so
+		// selectors match the bound [::1] endpoint.
+		epGen := vnet.MustListenPacket("udp", "[::]:5354")
+		if epGen.LocalAddr().String() != "[::1]:5354" {
+			t.Fatalf("udp [::]:5354 bound %v, want [::1]:5354", epGen.LocalAddr())
+		}
+		vnet.Isolate(&net.UDPAddr{IP: net.IPv6unspecified, Port: 5354})
+		if delivered(cli, epGen) {
+			t.Fatal("Isolate([::]:5354) failed to block generic udp [::]:5354 listener")
+		}
+		vnet.Rejoin(rawStringAddr("[::]:5354"))
+		if !delivered(cli, epGen) {
+			t.Fatal("Rejoin([::]:5354) failed to restore generic udp [::]:5354 listener")
+		}
+
+		lnGen := vnet.MustListen("tcp", "[::]:5355")
+		if lnGen.Addr().String() != "[::1]:5355" {
+			t.Fatalf("tcp [::]:5355 bound %v, want [::1]:5355", lnGen.Addr())
+		}
+		accepted := make(chan error, 1)
+		go func() {
+			sc, err := lnGen.Accept()
+			if sc != nil {
+				_ = sc.Close()
+			}
+			accepted <- err
+		}()
+		cc, err := vnet.Dial("tcp", "[::]:5355")
+		if err != nil {
+			t.Fatalf("Dial(tcp, [::]:5355) failed: %v", err)
+		}
+		_ = cc.Close()
+		if err := <-accepted; err != nil {
+			t.Fatalf("Accept on tcp [::]:5355 failed: %v", err)
+		}
 	})
 }
 

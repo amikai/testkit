@@ -1528,9 +1528,14 @@ func TestNetAddressErrorsRebindAndIPv6(t *testing.T) {
 		if _, err := vnet.Listen("tcp", "localhost:5353"); !errors.Is(err, syscall.EADDRINUSE) {
 			t.Fatalf("duplicate TCP Listen err = %v, want EADDRINUSE", err)
 		}
-		if _, err := vnet.Listen("tcp", "[::]:5353"); !errors.Is(err, syscall.EADDRINUSE) {
-			t.Fatalf("duplicate wildcard [::]:5353 on tcp err = %v, want EADDRINUSE", err)
+		ln1v6 := vnet.MustListen("tcp", "[::]:5353")
+		if ln1v6.Addr().String() != "[::1]:5353" {
+			t.Fatalf("tcp [::]:5353 normalized to %v, want [::1]:5353", ln1v6.Addr())
 		}
+		if _, err := vnet.Listen("tcp6", "[::]:5353"); !errors.Is(err, syscall.EADDRINUSE) {
+			t.Fatalf("duplicate IPv6 wildcard [::]:5353 err = %v, want EADDRINUSE", err)
+		}
+		_ = ln1v6.Close()
 		_ = ln1.Close()
 		if _, err := vnet.Dial("tcp", "127.0.0.1:5353"); !errors.Is(err, syscall.ECONNREFUSED) {
 			t.Fatalf("closed listener Dial err = %v, want ECONNREFUSED", err)
