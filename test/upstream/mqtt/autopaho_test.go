@@ -22,7 +22,7 @@ import (
 // ServerUrls, also when AttemptConnection makes the connection.
 func TestAutopahoConnectTimeoutWithAttemptConnection(t *testing.T) {
 	if os.Getenv("TESTKIT_UPSTREAM_BUGS") == "" {
-		t.Skip("upstream bug in eclipse-paho/paho.golang v0.24.0, not reported yet: ConnectTimeout does not reach AttemptConnection, so one unreachable server blocks the failover forever")
+		t.Skip("upstream bug in eclipse-paho/paho.golang v0.24.0, https://github.com/eclipse-paho/paho.golang/issues/383: ConnectTimeout does not reach AttemptConnection, so one unreachable server blocks the failover forever")
 	}
 	synctest.Test(t, func(t *testing.T) {
 		vnet := wiretest.NewNet(1)
@@ -49,7 +49,7 @@ func TestAutopahoConnectTimeoutWithAttemptConnection(t *testing.T) {
 // publish its will. The server can only do so once the connection is gone.
 func TestAutopahoDisconnectWithoutPacket(t *testing.T) {
 	if os.Getenv("TESTKIT_UPSTREAM_BUGS") == "" {
-		t.Skip("upstream bug in eclipse-paho/paho.golang v0.24.0, not reported yet: Disconnect leaves the connection open and keeps sending pings when DisconnectPacketBuilder returns nil")
+		t.Skip("upstream bug in eclipse-paho/paho.golang v0.24.0, https://github.com/eclipse-paho/paho.golang/issues/384: Disconnect leaves the connection open and keeps sending pings when DisconnectPacketBuilder returns nil")
 	}
 	synctest.Test(t, func(t *testing.T) {
 		vnet := wiretest.NewNet(1)

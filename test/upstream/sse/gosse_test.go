@@ -19,7 +19,7 @@ import (
 // in which the connection worked is not time spent on retries.
 func TestGoSSERetryAfterLongConnection(t *testing.T) {
 	if os.Getenv("TESTKIT_UPSTREAM_BUGS") == "" {
-		t.Skip("upstream bug in tmaxmax/go-sse v0.12.0, not reported yet: MaxElapsedTime counts the time while connected, so a long-lived connection is never retried")
+		t.Skip("upstream bug in tmaxmax/go-sse v0.12.0, https://github.com/tmaxmax/go-sse/issues/68: MaxElapsedTime counts the time while connected, so a long-lived connection is never retried")
 	}
 	synctest.Test(t, func(t *testing.T) {
 		vnet := wiretest.NewNet(1)
