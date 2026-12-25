@@ -14,12 +14,12 @@ import (
 
 func Example() {
 	srv := sshtest.NewUnstartedServer(nil)
-	srv.Modes = []sshtest.Mode{
+	srv.SetModes([]sshtest.Mode{
 		{Name: "exec", Prompt: "r1>", Next: map[string]string{"enable": "privileged"}},
 		{Name: "privileged", Prompt: "r1#", Password: "s3cret",
 			Next: map[string]string{"configure terminal": "config"}},
 		{Name: "config", Prompt: "r1(config)#", Next: map[string]string{"end": "privileged"}},
-	}
+	})
 	srv.SetUser("admin", "admin")
 	srv.SetOutput("show version", "Version 17.9")
 	srv.SetOutput("hostname r2", "")

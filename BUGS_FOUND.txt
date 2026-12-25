@@ -12,6 +12,9 @@
 2026-12-23  found@a966fef                grid-x/modbus                 to be reported                                           ReadDeviceIdentification panics with index out of range on a truncated object
 2026-12-23  found@a966fef                grid-x/modbus                 to be reported                                           ReadFIFOQueue rejects valid responses and panics on a short one
 2026-12-23  found@a966fef                grid-x/modbus                 to be reported                                           ReadDeviceIdentification recurses without bound when the device repeats NextObjectID
+2026-12-23  found@b3f431b                simonvetter/modbus            to be reported                                           WriteBytes and WriteRawBytes mutate the caller's input byte slice and spare capacity in place
+2026-12-23  found@b3f431b                simonvetter/modbus            to be reported                                           ReadUint32s, ReadFloat32s, ReadUint64s, and ReadFloat64s overflow uint16 quantity multiplication and bypass the >125 check
+2026-12-23  found@606c02f                goburrow/modbus               to be reported                                           ReadHoldingRegisters does not check that response ByteCount equals 2*quantity
 2026-12-24  found@c6e7be5/fixed@c17baee  scrapli/scrapligo             https://github.com/scrapli/scrapligo/issues/266          v2.0.4 fails the same NETCONF 1.1 replies with "next index to check out of range" (fixed in libscrapli)
 2026-12-24  found@c6e7be5/fixed@e44b1b0  scrapli/scrapligo             https://github.com/scrapli/scrapligo/issues/268          WithNetconfPreferredVersion("1.0") negotiates NETCONF 1.1 in v2.0.4 (fixed in libscrapli)
 2026-12-24  found@c6e7be5/fixed@4f96bd2  scrapli/scrapligo             https://github.com/scrapli/scrapligo/issues/269          Validate sends <validate> outside the NETCONF base namespace in v2.0.4 (fixed in libscrapli)

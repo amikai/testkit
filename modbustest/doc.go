@@ -3,8 +3,8 @@
 //
 // Use [NewServer], [NewTLSServer], or [NewMTLSServer] in tests, or
 // [NewUnstartedServer] to configure [Server.Listener], [Server.TLS],
-// [Server.MaxPDULength], [Server.ErrorLog], data tables, delays, or hooks before
-// calling [Server.Start].
+// [Server.MaxPDULength], data tables, delays, or hooks before calling
+// [Server.Start].
 //
 // # Supported Modbus Surface
 //

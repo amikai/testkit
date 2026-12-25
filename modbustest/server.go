@@ -126,11 +126,6 @@ type Server struct {
 	// [MaxPDULength] (253). Values above 65534 clamp to 65534.
 	MaxPDULength int
 
-	// ErrorLog specifies an optional logger for unexpected server errors when
-	// the server was constructed without a [testing.TB]. Configure before
-	// calling [Server.Start].
-	ErrorLog *log.Logger
-
 	t testing.TB
 
 	mu        sync.Mutex
@@ -145,7 +140,6 @@ type Server struct {
 	streamLn  net.Listener
 	conns     map[net.Conn]struct{}
 	pki       *tlstest.PKI
-	errorLog  *log.Logger
 	core      serverCore
 
 	reqCount atomic.Int64
@@ -186,11 +180,11 @@ func NewMTLSServer(t testing.TB) *Server {
 }
 
 // NewUnstartedServer returns an unstarted [Server]. Configure [Server.Listener],
-// [Server.TLS], [Server.MaxPDULength], [Server.ErrorLog], data tables, delays,
-// or hooks before calling [Server.Start].
+// [Server.TLS], [Server.MaxPDULength], data tables, delays, or hooks before
+// calling [Server.Start].
 //
 // Errors are reported on t, and [Server.Close] is registered with t.Cleanup.
-// Pass nil outside a test: errors then go to [Server.ErrorLog] and the caller
+// Pass nil outside a test: errors then go to the [log] package and the caller
 // must call Close.
 func NewUnstartedServer(t testing.TB) *Server {
 	s := &Server{
@@ -224,7 +218,6 @@ func (s *Server) Start() {
 	if s.MaxPDULength > 0 {
 		s.core.maxPDU = min(s.MaxPDULength, 65534)
 	}
-	s.errorLog = s.ErrorLog
 	maxPDU := s.core.effectiveMaxPDU()
 
 	if s.Listener == nil {
@@ -749,12 +742,5 @@ func (s *Server) reportError(format string, args ...any) {
 		s.t.Errorf(format, args...)
 		return
 	}
-	s.mu.Lock()
-	l := s.errorLog
-	s.mu.Unlock()
-	if l != nil {
-		l.Printf(format, args...)
-	} else {
-		log.Printf(format, args...)
-	}
+	log.Printf(format, args...)
 }

@@ -177,6 +177,7 @@ type modbusDSTClient struct {
 	gxHandler  *gridx.TCPClientHandler
 	gxClient   gridx.Client
 	nextTxID   uint16
+	maskSeq    int
 	maxSeenGen int
 	verifiedOK int
 	reconnects int
@@ -281,7 +282,8 @@ func runModbusDST(t *testing.T, seed uint64, steps int) modbusSimResult {
 		// Address layout:
 		//   Holding [0..3]: atomic 64-bit generation token (never written by clients)
 		//   Holding [500]:  Viewer RBAC canary register (must remain 0xBEEF forever)
-		//   Holding [100 + cid*10 ..]: per-client scratch registers
+		//   Holding [100 + cid*10 ..]: per-client FC 0x17 scratch registers
+		//   Holding [1000 + cid*1000 ..]: per-attempt FC 0x16 scratch registers
 		//   Unit(2) Holding [0]: isolated gateway register (0x2200 + gen)
 		const viewerGuardAddr uint16 = 500
 		const viewerGuardCanary uint16 = 0xBEEF
@@ -628,18 +630,20 @@ func runModbusDST(t *testing.T, seed uint64, steps int) modbusSimResult {
 					return true
 				}
 
+				maskAddr := uint16(1000 + c.id*1000 + c.maskSeq)
+				c.maskSeq++
 				seedVal := uint16(0x0012)
-				if _, ok := exchangeRaw(c, conn, 1, modbustest.FuncWriteSingleRegister, dstModbusU16Pair(scratchBase+2, seedVal)); !ok {
+				if _, ok := exchangeRaw(c, conn, 1, modbustest.FuncWriteSingleRegister, dstModbusU16Pair(maskAddr, seedVal)); !ok {
 					return false
 				}
 				mData := make([]byte, 6)
-				binary.BigEndian.PutUint16(mData[0:2], scratchBase+2)
+				binary.BigEndian.PutUint16(mData[0:2], maskAddr)
 				binary.BigEndian.PutUint16(mData[2:4], 0x00F2)
 				binary.BigEndian.PutUint16(mData[4:6], 0x0025)
 				if resp, ok := exchangeRaw(c, conn, 1, modbustest.FuncMaskWriteRegister, mData); !ok || resp.IsException() {
 					return false
 				}
-				verifyResp, ok := exchangeRaw(c, conn, 1, modbustest.FuncReadHoldingRegisters, dstModbusU16Pair(scratchBase+2, 1))
+				verifyResp, ok := exchangeRaw(c, conn, 1, modbustest.FuncReadHoldingRegisters, dstModbusU16Pair(maskAddr, 1))
 				if !ok {
 					return false
 				}
@@ -893,6 +897,7 @@ func FuzzDSTModbusChaos(f *testing.F) {
 	f.Add(uint64(1), uint8(12))
 	f.Add(uint64(20261223), uint8(15))
 	f.Add(uint64(0x05028802), uint8(16))
+	f.Add(uint64(20261066), uint8(7))
 	f.Fuzz(func(t *testing.T, seed uint64, rawSteps uint8) {
 		silenceStdLog(t)
 		steps := 10 + int(rawSteps%10)

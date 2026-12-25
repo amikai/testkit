@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net"
@@ -235,12 +236,10 @@ func TestRequestsResetWaitForRequestAndHookIsolation(t *testing.T) {
 
 	synctest.Test(t, func(t *testing.T) {
 		pipeLn := wiretest.NewPipeListener()
-		var errBuf bytes.Buffer
-		var errMu sync.Mutex
+		rec := &recordingTB{TB: t}
 
-		srv := NewUnstartedServer(nil)
+		srv := NewUnstartedServer(rec)
 		srv.Listener = pipeLn
-		srv.ErrorLog = log.New(&syncWriter{mu: &errMu, w: &errBuf}, "", 0)
 		srv.SetHoldingRegisters(0, 10)
 
 		srv.SetOnRequest(func(ex *Exchange) {
@@ -281,8 +280,6 @@ func TestRequestsResetWaitForRequestAndHookIsolation(t *testing.T) {
 			}
 		})
 		srv.Start()
-		// ErrorLog is snapshotted at Start(); post-Start mutation must not race or divert logs.
-		srv.ErrorLog = log.New(io.Discard, "", 0)
 
 		conn, err := pipeLn.DialContext(t.Context(), "tcp", srv.Addr)
 		if err != nil {
@@ -369,7 +366,6 @@ func TestRequestsResetWaitForRequestAndHookIsolation(t *testing.T) {
 			t.Fatalf("overridden write hooks mutated register 0 to %d, want 55", got)
 		}
 
-		// Tx 6: hook panics -> recovered to ErrorLog, connection closed, write NOT committed, NOT recorded.
 		w6, _ := (Frame{
 			Header:   MBAPHeader{TransactionID: 6, UnitID: 1},
 			Function: FuncWriteSingleRegister,
@@ -382,11 +378,9 @@ func TestRequestsResetWaitForRequestAndHookIsolation(t *testing.T) {
 		_ = conn.Close()
 		synctest.Wait()
 
-		errMu.Lock()
-		logged := errBuf.String()
-		errMu.Unlock()
+		logged := strings.Join(rec.reported(), "\n")
 		if !strings.Contains(logged, "panic in OnRequest: simulated hook boom") {
-			t.Fatalf("expected panic logged to ErrorLog, got %q", logged)
+			t.Fatalf("expected panic reported via t.Errorf, got %q", logged)
 		}
 		if srv.HoldingRegisters(0, 1)[0] != 55 || len(srv.Requests()) != 5 {
 			t.Fatalf("after panic: reg=%d len(Requests)=%d", srv.HoldingRegisters(0, 1)[0], len(srv.Requests()))
@@ -489,7 +483,6 @@ func TestExternalListenerCloseWakesWaitForRequestInSynctest(t *testing.T) {
 		pipeLn := wiretest.NewPipeListener()
 		srv := NewUnstartedServer(t)
 		srv.Listener = pipeLn
-		srv.ErrorLog = log.New(io.Discard, "", 0)
 		srv.Start()
 		defer srv.Close()
 
@@ -737,13 +730,80 @@ func TestRequestsAndWaitForRequestArrivalOrderWithOutOfOrderHooks(t *testing.T) 
 	})
 }
 
-type syncWriter struct {
-	mu *sync.Mutex
-	w  io.Writer
+type recordingTB struct {
+	testing.TB
+	mu   sync.Mutex
+	errs []string
 }
 
-func (sw *syncWriter) Write(p []byte) (int, error) {
-	sw.mu.Lock()
-	defer sw.mu.Unlock()
-	return sw.w.Write(p)
+func (r *recordingTB) Errorf(format string, args ...any) {
+	r.mu.Lock()
+	r.errs = append(r.errs, fmt.Sprintf(format, args...))
+	r.mu.Unlock()
+}
+
+func (r *recordingTB) reported() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.errs...)
+}
+
+type syncLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestStandaloneOnRequestPanicLogsToDefaultLogger(t *testing.T) {
+	origOut := log.Writer()
+	var logBuf syncLogBuffer
+	log.SetOutput(&logBuf)
+	defer log.SetOutput(origOut)
+
+	synctest.Test(t, func(t *testing.T) {
+		pipeLn := wiretest.NewPipeListener()
+		srv := NewUnstartedServer(nil)
+		srv.Listener = pipeLn
+		srv.SetOnRequest(func(*Exchange) {
+			panic("standalone-modbus-panic")
+		})
+		srv.Start()
+		defer srv.Close()
+
+		conn, err := pipeLn.DialContext(t.Context(), "tcp", srv.Addr)
+		if err != nil {
+			t.Fatalf("DialContext: %v", err)
+		}
+		req, err := (Frame{
+			Header:   MBAPHeader{TransactionID: 1, UnitID: 1},
+			Function: FuncReadHoldingRegisters,
+			Data:     []byte{0, 0, 0, 1},
+		}).MarshalBinary()
+		if err != nil {
+			t.Fatalf("MarshalBinary: %v", err)
+		}
+		if _, err := conn.Write(req); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+		if _, _, err := ReadFrame(conn, MaxPDULength); !errors.Is(err, io.EOF) {
+			t.Fatalf("expected EOF after OnRequest panic, got %v", err)
+		}
+		_ = conn.Close()
+		synctest.Wait()
+
+		if got := logBuf.String(); !strings.Contains(got, "panic in OnRequest: standalone-modbus-panic") {
+			t.Fatalf("default log output = %q, want panic message", got)
+		}
+	})
 }

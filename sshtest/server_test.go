@@ -100,7 +100,7 @@ func TestEchoFollowsTyping(t *testing.T) {
 }
 
 func TestCRLFSplitOverTwoWrites(t *testing.T) {
-	bubble(t, func(srv *sshtest.Server) { srv.Modes = routerModes() },
+	bubble(t, func(srv *sshtest.Server) { srv.SetModes(routerModes()) },
 		func(t *testing.T, srv *sshtest.Server, dial func() *ssh.Client) {
 			sh := openShell(t, dial())
 			sh.want("r1>")
@@ -152,7 +152,7 @@ func TestModesAndPasswords(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			bubble(t, func(srv *sshtest.Server) { srv.Modes = routerModes() },
+			bubble(t, func(srv *sshtest.Server) { srv.SetModes(routerModes()) },
 				func(t *testing.T, srv *sshtest.Server, dial func() *ssh.Client) {
 					got, err := play(t, dial(), tc.input)
 					if got != tc.want || err != nil {
@@ -166,7 +166,7 @@ func TestModesAndPasswords(t *testing.T) {
 func TestPasswordIsNotRecordedOrHooked(t *testing.T) {
 	var hooked []string
 	bubble(t, func(srv *sshtest.Server) {
-		srv.Modes = routerModes()
+		srv.SetModes(routerModes())
 		srv.SetOnCommand(func(e *sshtest.Exchange) { hooked = append(hooked, e.Line) })
 	}, func(t *testing.T, srv *sshtest.Server, dial func() *ssh.Client) {
 		if got, _ := play(t, dial(), "enable\nwrong\nenable\ns3cret\nshow x\n"); strings.Contains(got, "s3cret") || strings.Contains(got, "wrong") {
@@ -184,7 +184,7 @@ func TestPasswordIsNotRecordedOrHooked(t *testing.T) {
 
 func TestModeWithOutput(t *testing.T) {
 	bubble(t, func(srv *sshtest.Server) {
-		srv.Modes = routerModes()
+		srv.SetModes(routerModes())
 		srv.SetOutput("enable", "Be careful")
 		srv.SetOutput("end", "Leaving")
 		srv.SetOnCommand(func(e *sshtest.Exchange) {
@@ -202,9 +202,9 @@ func TestModeWithOutput(t *testing.T) {
 	})
 }
 
-func TestStartCopiesModes(t *testing.T) {
+func TestSetModesCopiesBeforeStart(t *testing.T) {
 	modes := routerModes()
-	bubble(t, func(srv *sshtest.Server) { srv.Modes = modes },
+	bubble(t, func(srv *sshtest.Server) { srv.SetModes(modes) },
 		func(t *testing.T, srv *sshtest.Server, dial func() *ssh.Client) {
 			delete(modes[0].Next, "enable")
 			modes[0].Prompt, modes[1].Password = "changed>", "changed"
@@ -217,7 +217,7 @@ func TestStartCopiesModes(t *testing.T) {
 
 func TestExec(t *testing.T) {
 	bubble(t, func(srv *sshtest.Server) {
-		srv.Modes = routerModes()
+		srv.SetModes(routerModes())
 		srv.SetOutput("show version", "Version\n17.9")
 		srv.SetOnCommand(func(e *sshtest.Exchange) {
 			switch e.Line {
@@ -331,7 +331,7 @@ func TestHookReplies(t *testing.T) {
 func TestDropKeepsTheModeChange(t *testing.T) {
 	stay := false
 	bubble(t, func(srv *sshtest.Server) {
-		srv.Modes = routerModes()
+		srv.SetModes(routerModes())
 		srv.SetOnCommand(func(e *sshtest.Exchange) {
 			if e.Line != "enable" {
 				return
@@ -491,7 +491,7 @@ func TestSetModesRightAfterShellReply(t *testing.T) {
 	bubble(t, func(srv *sshtest.Server) {
 		ln.Listener, srv.Listener = srv.Listener, ln
 		ln.resume = make(chan struct{})
-		srv.Modes = routerModes()
+		srv.SetModes(routerModes())
 	}, func(t *testing.T, srv *sshtest.Server, dial func() *ssh.Client) {
 		sess, err := dial().NewSession()
 		if err != nil {
@@ -577,10 +577,6 @@ func TestStartPanics(t *testing.T) {
 	}{
 		{"started", func() *sshtest.Server { return sshtest.NewServer(t) }, "already started"},
 		{"closed", func() *sshtest.Server { s := sshtest.NewUnstartedServer(t); s.Close(); return s }, "already closed"},
-		{"no name", withModes(sshtest.Mode{Prompt: ">"}), "has no Name"},
-		{"no prompt", withModes(sshtest.Mode{Name: "a"}), "has no Prompt"},
-		{"duplicate", withModes(sshtest.Mode{Name: "a", Prompt: ">"}, sshtest.Mode{Name: "a", Prompt: "#"}), "duplicate mode"},
-		{"unknown next", withModes(sshtest.Mode{Name: "a", Prompt: ">", Next: map[string]string{"x": "b"}}), "unknown mode"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			srv := tc.srv()
@@ -596,11 +592,27 @@ func TestStartPanics(t *testing.T) {
 	}
 }
 
-func withModes(modes ...sshtest.Mode) func() *sshtest.Server {
-	return func() *sshtest.Server {
-		s := sshtest.NewUnstartedServer(nil)
-		s.Modes = modes
-		return s
+func TestSetModesPanics(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		modes []sshtest.Mode
+		want  string
+	}{
+		{"no name", []sshtest.Mode{{Prompt: ">"}}, "has no Name"},
+		{"no prompt", []sshtest.Mode{{Name: "a"}}, "has no Prompt"},
+		{"duplicate", []sshtest.Mode{{Name: "a", Prompt: ">"}, {Name: "a", Prompt: "#"}}, "duplicate mode"},
+		{"unknown next", []sshtest.Mode{{Name: "a", Prompt: ">", Next: map[string]string{"x": "b"}}}, "unknown mode"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := sshtest.NewUnstartedServer(t)
+			defer func() {
+				msg, _ := recover().(string)
+				if !strings.HasPrefix(msg, "sshtest: ") || !strings.Contains(msg, tc.want) {
+					t.Errorf("panic = %q, want sshtest: ... %s", msg, tc.want)
+				}
+			}()
+			srv.SetModes(tc.modes)
+		})
 	}
 }
 
@@ -646,7 +658,7 @@ func TestSetUserDuringHandshake(t *testing.T) {
 
 func TestCommands(t *testing.T) {
 	bubble(t, func(srv *sshtest.Server) {
-		srv.Modes = routerModes()
+		srv.SetModes(routerModes())
 		srv.SetOnCommand(func(e *sshtest.Exchange) { e.Line, e.Command.User = "edited", "edited" })
 	}, func(t *testing.T, srv *sshtest.Server, dial func() *ssh.Client) {
 		conn := dial()
