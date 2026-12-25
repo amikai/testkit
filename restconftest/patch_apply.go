@@ -436,7 +436,7 @@ func encodeEditWholeValueWithShape(key string, ed yangPatchEdit, preserveWrapper
 	var val any
 	if preserveWrapper == "" {
 		if m, ok := ed.Value.(map[string]any); ok {
-			if res := classifyJSONResource(m, key); res.kind == jsonResourceContainer || res.kind == jsonResourceListEntry {
+			if res := classifyJSONResource(m, key); res.kind != jsonResourceUnwrapped {
 				val = m
 			}
 		}
@@ -645,6 +645,7 @@ func (c *serverCore) applyIntraJSONEdit(
 	}
 
 	parentObj := doc
+	var ancestors []keyedAncestor
 	if len(doc) == 1 && resKey != "" {
 		resLeaf, _ := ownerPath.leaf()
 		for k, v := range doc {
@@ -661,6 +662,15 @@ func (c *serverCore) applyIntraJSONEdit(
 					}
 				}
 			}
+		}
+	}
+	if resLeaf, hasLeaf := ownerPath.leaf(); hasLeaf && resLeaf.keyed {
+		if origKeys, origOK := c.extractListKeys(resLeaf.qualifiedName(), parentObj); origOK && slices.Equal(origKeys, resLeaf.keys) {
+			ancestors = append(ancestors, keyedAncestor{
+				listName: resLeaf.qualifiedName(),
+				entry:    parentObj,
+				wantKeys: resLeaf.keys,
+			})
 		}
 	}
 
@@ -704,6 +714,13 @@ func (c *serverCore) applyIntraJSONEdit(
 					ErrorMessage: "list entry is not an object",
 				}
 			}
+			if origKeys, origOK := c.extractListKeys(st.qualifiedName(), elemMap); origOK && slices.Equal(origKeys, st.keys) {
+				ancestors = append(ancestors, keyedAncestor{
+					listName: st.qualifiedName(),
+					entry:    elemMap,
+					wantKeys: st.keys,
+				})
+			}
 			parentObj = elemMap
 		} else {
 			childMap, isMap := child.(map[string]any)
@@ -738,6 +755,15 @@ func (c *serverCore) applyIntraJSONEdit(
 		}
 		if err := applyObjectMemberEdit(parentObj, last, parentMod, ed); err != nil {
 			return err
+		}
+	}
+
+	if !c.verifyAncestors(ancestors) {
+		return &Error{
+			ErrorType:    "protocol",
+			ErrorTag:     "invalid-value",
+			ErrorPath:    errPath,
+			ErrorMessage: "cannot modify enclosing list key",
 		}
 	}
 

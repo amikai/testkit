@@ -782,25 +782,7 @@ func (c *serverCore) prepareDatastoreOp(
 			return
 		}
 		if resPath == "" && !exists {
-			childPath := parseResourcePath(child)
-			if collKey, _, collOK := c.findCollectionOwner(ds, childPath); collOK {
-				doc, valid := c.openCollectionDoc(ds, collKey)
-				if !valid || doc.format != bodyFmt {
-					setErrorResp(ex, 400, format, protocolError("invalid-value", "POST requires a parent with matching encoding"))
-					return
-				}
-				if _, ok := c.accessChild(doc.node, "", segment, "create", value); !ok {
-					setErrorResp(ex, 400, format, protocolError("invalid-value", "cannot add child to this parent"))
-					return
-				}
-				prep.mutation = doc.mutation(ds)
-				if prep.mutation == nil {
-					setErrorResp(ex, 400, format, protocolError("invalid-value", "resulting document exceeds nesting limit"))
-					return
-				}
-			} else {
-				prep.mutation = &pendingMutation{kind: "put", ds: ds, path: child, data: bytes.Clone(req.Body), format: bodyFmt}
-			}
+			prep.mutation = &pendingMutation{kind: "put", ds: ds, path: child, data: bytes.Clone(req.Body), format: bodyFmt}
 		} else {
 			doc, valid := c.document(ds, resPath)
 			if !valid || doc.format != bodyFmt {
@@ -809,6 +791,10 @@ func (c *serverCore) prepareDatastoreOp(
 			}
 			if _, ok := c.accessChild(doc.node, resPath, segment, "create", value); !ok {
 				setErrorResp(ex, 400, format, protocolError("invalid-value", "cannot add child to this parent"))
+				return
+			}
+			if !c.verifyAncestors(doc.ancestors) {
+				setErrorResp(ex, 400, format, protocolError("invalid-value", "cannot modify enclosing list key"))
 				return
 			}
 			prep.mutation = doc.mutation(ds)
@@ -1113,8 +1099,15 @@ func (c *serverCore) mergePlainPatch(existing storedResource, path, ct string, p
 	}
 	res := classifyJSONResource(baseMap, path)
 	switch res.kind {
-	case jsonResourceUnwrapped, jsonResourceCollection:
+	case jsonResourceUnwrapped:
 		return encodeNode(plainPatchMode.deepMergeJSONValues(baseMap, patchMap)), true
+	case jsonResourceCollection:
+		pr := classifyJSONResource(patchMap, path)
+		if pr.kind != jsonResourceCollection {
+			return nil, false
+		}
+		baseMap[res.key] = pr.value
+		return encodeNode(baseMap), true
 	case jsonResourceLeaf:
 		return c.patchScalarLeaf(path, patch)
 	case jsonResourceListEntry:

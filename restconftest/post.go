@@ -56,10 +56,19 @@ func (c *serverCore) extractListKeys(name string, item any) ([]string, bool) {
 		}
 		return []string{value}, true
 	}
+	listMod, _, _ := strings.Cut(name, ":")
+	if !strings.Contains(name, ":") {
+		listMod = ""
+	}
+	lookupKey := func(key string) (any, bool) {
+		seg, _ := parseSegment(key, listMod, false)
+		_, v, ok := lookupJSONMember(fields, seg, listMod)
+		return v, ok
+	}
 	keys, configured := c.configuredListKeys(name)
 	if !configured {
 		for _, key := range preferredYANGListKeys {
-			if _, v, ok := lookupObjectKey(fields, key); ok && stringifyJSONScalar(v) != "" {
+			if v, ok := lookupKey(key); ok && stringifyJSONScalar(v) != "" {
 				keys = []string{key}
 				break
 			}
@@ -71,7 +80,7 @@ func (c *serverCore) extractListKeys(name string, item any) ([]string, bool) {
 	}
 	values := make([]string, len(keys))
 	for i, key := range keys {
-		_, v, _ := lookupObjectKey(fields, key)
+		v, _ := lookupKey(key)
 		value := stringifyJSONScalar(v)
 		if value == "" {
 			return nil, false

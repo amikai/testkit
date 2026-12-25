@@ -35,60 +35,20 @@ func decodeDocument(data []byte) (map[string]any, bool) {
 	return doc, err == nil && doc != nil
 }
 
-// findCollectionOwner resolves a top-level keyed path (e.g. "example:item=1"
-// or "example:item=1/cost") against a stored unkeyed top-level collection
-// ("example:item").
-func (c *serverCore) findCollectionOwner(ds Datastore, target resourcePath) (string, resourcePath, bool) {
-	if len(target) == 0 || !target[0].keyed {
-		return "", nil, false
-	}
-	collKey := target[0].unkeyed().canonical("")
-	r, ok := c.datastores[ds][collKey]
-	if !ok {
-		return "", nil, false
-	}
-	if r.format == formatJSON {
-		doc, valid := decodeDocument(r.data)
-		if !valid || classifyJSONResource(doc, collKey).kind != jsonResourceCollection {
-			return "", nil, false
-		}
-	}
-	return collKey, target, true
-}
-
 func (c *serverCore) document(ds Datastore, path string) (resourceDocument, bool) {
 	store := c.datastores[ds]
-	target := parseResourcePath(path)
-
-	var (
-		owner   string
-		tail    resourcePath
-		wrapped = true
-		ok      bool
-	)
-	if ownerKey, tailStr, found := findLongestContainingResource(store, path); found && ownerKey != "" {
-		owner = ownerKey
-		tail = target[len(parseResourcePath(ownerKey)):]
-		if tailStr == "" {
-			tail = nil
-		}
-		ok = true
-	} else if collKey, collTail, collOK := c.findCollectionOwner(ds, target); collOK {
-		owner = collKey
-		tail = collTail
-		wrapped = false // walk starts at the wrapper map so tail[0] indexes its array
-		ok = true
-	} else if found {
-		owner = ownerKey
-		tail = target
-		ok = true
-	}
+	owner, tailStr, ok := findLongestContainingResource(store, path)
 	if !ok {
 		return resourceDocument{}, false
 	}
+	target := parseResourcePath(path)
+	ownerPath := parseResourcePath(owner)
+	var tail resourcePath
+	if tailStr != "" {
+		tail = target[len(ownerPath):]
+	}
 
 	d := resourceDocument{path: owner, storedResource: store[owner]}
-	ownerPath := parseResourcePath(owner)
 	if d.format == formatXML {
 		d.root, ok = parseXMLTree(d.data)
 		if !ok {
@@ -96,11 +56,13 @@ func (c *serverCore) document(ds Datastore, path string) (resourceDocument, bool
 		}
 		d.node = d.root
 		if leaf, hasLeaf := ownerPath.leaf(); hasLeaf && leaf.keyed {
-			d.ancestors = append(d.ancestors, keyedAncestor{
-				listName: leaf.qualifiedName(),
-				entry:    d.node,
-				wantKeys: leaf.keys,
-			})
+			if origKeys, origOK := c.extractListKeys(leaf.qualifiedName(), d.node); origOK && slices.Equal(origKeys, leaf.keys) {
+				d.ancestors = append(d.ancestors, keyedAncestor{
+					listName: leaf.qualifiedName(),
+					entry:    d.node,
+					wantKeys: leaf.keys,
+				})
+			}
 		}
 	} else {
 		doc, valid := decodeDocument(d.data)
@@ -108,35 +70,30 @@ func (c *serverCore) document(ds Datastore, path string) (resourceDocument, bool
 			return resourceDocument{}, false
 		}
 		d.root = doc
-		if !wrapped {
-			d.node = doc
-		} else {
-			res := classifyJSONResource(doc, owner)
-			switch res.kind {
-			case jsonResourceUnwrapped, jsonResourceContainer:
-				d.node = res.value
-			case jsonResourceListEntry:
-				if _, isMap := res.value.(map[string]any); !isMap {
-					return resourceDocument{}, false
-				}
-				d.node = res.value
-				if leaf, hasLeaf := ownerPath.leaf(); hasLeaf && leaf.keyed {
+		res := classifyJSONResource(doc, owner)
+		switch res.kind {
+		case jsonResourceUnwrapped, jsonResourceContainer:
+			d.node = res.value
+		case jsonResourceListEntry:
+			if _, isMap := res.value.(map[string]any); !isMap {
+				return resourceDocument{}, false
+			}
+			d.node = res.value
+			if leaf, hasLeaf := ownerPath.leaf(); hasLeaf && leaf.keyed {
+				if origKeys, origOK := c.extractListKeys(leaf.qualifiedName(), d.node); origOK && slices.Equal(origKeys, leaf.keys) {
 					d.ancestors = append(d.ancestors, keyedAncestor{
 						listName: leaf.qualifiedName(),
 						entry:    d.node,
 						wantKeys: leaf.keys,
 					})
 				}
-			default:
-				return resourceDocument{}, false
 			}
+		default:
+			return resourceDocument{}, false
 		}
 	}
 
 	prefixPath := ownerPath
-	if !wrapped {
-		prefixPath = nil
-	}
 	for _, seg := range tail {
 		parentMod := prefixPath.effectiveModule()
 		segStr := seg.canonical(parentMod)
@@ -156,8 +113,8 @@ func (c *serverCore) document(ds Datastore, path string) (resourceDocument, bool
 	return d, true
 }
 
-func (c *serverCore) verifyAncestors(d resourceDocument) bool {
-	for _, anc := range d.ancestors {
+func (c *serverCore) verifyAncestors(ancestors []keyedAncestor) bool {
+	for _, anc := range ancestors {
 		got, ok := c.extractListKeys(anc.listName, anc.entry)
 		if !ok || !slices.Equal(got, anc.wantKeys) {
 			return false
@@ -313,32 +270,6 @@ func (c *serverCore) editNested(m *pendingMutation, mode nestedEditMode) (*pendi
 		op = "create"
 	}
 
-	// Top-level keyed resource backed by an existing top-level collection.
-	if len(parentPath) == 0 && lastSeg.keyed {
-		if collKey, _, collOK := c.findCollectionOwner(m.ds, target); collOK {
-			d, ok := c.openCollectionDoc(m.ds, collKey)
-			if !ok {
-				return nil, false
-			}
-			var value any
-			if op != "delete" {
-				if d.format != m.format {
-					return nil, false
-				}
-				name, v, valid := c.decodeChild("", m.data, m.format, false)
-				if !valid || name != segment {
-					return nil, false
-				}
-				value = v
-			}
-			if _, ok := c.accessChild(d.node, "", segment, op, value); !ok {
-				return nil, false
-			}
-			updated := d.mutation(m.ds)
-			return updated, updated != nil
-		}
-	}
-
 	if op == "create" && parent == "" {
 		// When an explicit root document exists and the PUT payload is a valid
 		// wrapped child matching its encoding, insert into the root document.
@@ -390,35 +321,11 @@ func (c *serverCore) editNested(m *pendingMutation, mode nestedEditMode) (*pendi
 	if _, ok := c.accessChild(d.node, parent, segment, op, value); !ok {
 		return nil, false
 	}
-	if !c.verifyAncestors(d) {
+	if !c.verifyAncestors(d.ancestors) {
 		return nil, false
 	}
 	updated := d.mutation(m.ds)
 	return updated, updated != nil
-}
-
-func (c *serverCore) openCollectionDoc(ds Datastore, collKey string) (resourceDocument, bool) {
-	r, ok := c.datastores[ds][collKey]
-	if !ok {
-		return resourceDocument{}, false
-	}
-	d := resourceDocument{path: collKey, storedResource: r}
-	if d.format == formatXML {
-		root, valid := parseXMLTree(d.data)
-		if !valid {
-			return resourceDocument{}, false
-		}
-		d.root = root
-		d.node = root
-		return d, true
-	}
-	doc, valid := decodeDocument(d.data)
-	if !valid {
-		return resourceDocument{}, false
-	}
-	d.root = doc
-	d.node = doc
-	return d, true
 }
 
 // Without an explicit root blob, assemble the datastore from top-level

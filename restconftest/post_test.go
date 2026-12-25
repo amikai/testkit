@@ -492,6 +492,11 @@ func TestPlainPatchUnkeyedArray(t *testing.T) {
 				do("PATCH", root+tc.path, MediaTypeJSON, body, 204, "")
 				do("GET", root+tc.path, MediaTypeJSON, "", 200, body)
 			}
+			// Unqualified same-module member replaces the wrapped array; unrelated keys fail.
+			do("PATCH", root+tc.path, MediaTypeJSON, `{"tags":["u1","u2"]}`, 204, "")
+			do("GET", root+tc.path, MediaTypeJSON, "", 200, `{"example:tags":["u1","u2"]}`)
+			do("PATCH", root+tc.path, MediaTypeJSON, `{"foo":1}`, 400, "malformed-message")
+			do("PATCH", root+tc.path, MediaTypeJSON, `{"other:tags":["bad"]}`, 400, "malformed-message")
 			// PUT replaces unkeyed arrays symmetrically on direct and nested targets.
 			for _, items := range []string{`["x","y"]`, `["z"]`, `[]`} {
 				body := `{"example:tags":` + items + `}`
@@ -549,6 +554,33 @@ func TestEscapedDelimitersInNodeNamesRejected(t *testing.T) {
 	}
 	do("GET", "/restconf/data/example:box/library/artist=Foo%20Fighters", MediaTypeJSON, "", 200, "Foo Fighters")
 	do("GET", "/restconf/data/example:box/library/artist=a%3Db", MediaTypeJSON, "", 200, `"name":"a=b"`)
+}
+
+func TestMalformedColonSegmentsRejected(t *testing.T) {
+	t.Parallel()
+	srv := NewServer(t)
+	srv.SetResource("", []byte(`{"example:root":{"ok":true}}`))
+	do := datastoreRequest(t, srv)
+
+	for _, bad := range []string{
+		"/restconf/data/:",
+		"/restconf/data/:state",
+		"/restconf/data/mod:",
+		"/restconf/data/mod:.",
+		"/restconf/data/mod:..",
+		"/restconf/data/a:b:c",
+	} {
+		do("GET", bad, MediaTypeJSON, "", 404, "invalid-value")
+		do("DELETE", bad, MediaTypeJSON, "", 404, "invalid-value")
+	}
+	// Explicit root must survive malformed colon DELETE attempts.
+	do("GET", "/restconf/data", MediaTypeJSON, "", 200, `{"example:root":{"ok":true}}`)
+
+	for _, badTarget := range []string{"/:", "/:state", "/mod:", "/mod:..", "/a:b:c"} {
+		do("PATCH", "/restconf/data", MediaTypeYANGPatchJSON, `{"ietf-yang-patch:yang-patch":{"patch-id":"bad","edit":[
+ {"edit-id":"1","operation":"delete","target":"`+badTarget+`"}
+ ]}}`, 400, "invalid-value")
+	}
 }
 
 func TestKeyInferenceSkipsEmptyAndNonScalarPreferredKeys(t *testing.T) {
@@ -611,23 +643,51 @@ func TestListKeyMutationInvariants(t *testing.T) {
 		do("PATCH", "/restconf/data/example:item=1", MediaTypeJSON, `{"v":"b"}`, 204, "")
 		do("GET", "/restconf/data/example:item=1", MediaTypeJSON, "", 200, `"v":"b"`)
 	})
-}
 
-func TestTopLevelCollectionAndYANGPatchRootVisibility(t *testing.T) {
-	t.Parallel()
-
-	t.Run("POST detects duplicates in stored top-level collection", func(t *testing.T) {
+	t.Run("POST cannot shadow inferred enclosing list key", func(t *testing.T) {
 		srv := NewServer(t)
-		srv.SetResource("example:item", []byte(`{"example:item":[{"id":1}]}`))
+		srv.SetResource("example:box", []byte(`{"example:box":{"item":[{"id":1}]}}`))
 		do := datastoreRequest(t, srv)
 
-		do("POST", "/restconf/data", MediaTypeJSON, `{"example:item":[{"id":1}]}`, 409, "data-exists")
-		do("POST", "/restconf/data", MediaTypeJSON, `{"example:item":[{"id":2}]}`, 201, "/restconf/data/example:item=2")
-		do("GET", "/restconf/data/example:item=2", MediaTypeJSON, "", 200, `"id":2`)
-		do("GET", "/restconf/data", MediaTypeJSON, "", 200, `{"example:item":[{"id":1},{"id":2}]}`)
+		do("POST", "/restconf/data/example:box/item=1", MediaTypeJSON, `{"name":"x"}`, 400, "invalid-value")
+		do("GET", "/restconf/data/example:box/item=1", MediaTypeJSON, "", 200, `"id":1`)
 	})
 
-	t.Run("YANG Patch wrapped top-level create appears in datastore GET", func(t *testing.T) {
+	t.Run("YANG Patch cannot delete or mutate enclosing list key", func(t *testing.T) {
+		srv := NewServer(t)
+		srv.SetListKeys("example:item", "id")
+		srv.SetResource("example:box", []byte(`{"example:box":{"item":[{"id":1,"v":"ok"}]}}`))
+		do := datastoreRequest(t, srv)
+
+		do("PATCH", "/restconf/data/example:box/item=1", MediaTypeYANGPatchJSON, `{"ietf-yang-patch:yang-patch":{"patch-id":"del-key","edit":[
+ {"edit-id":"1","operation":"delete","target":"/id"}
+ ]}}`, 400, "invalid-value")
+		do("PATCH", "/restconf/data/example:box/item=1", MediaTypeYANGPatchJSON, `{"ietf-yang-patch:yang-patch":{"patch-id":"rep-key","edit":[
+ {"edit-id":"1","operation":"replace","target":"/id","value":{"id":2}}
+ ]}}`, 400, "invalid-value")
+		do("GET", "/restconf/data/example:box/item=1", MediaTypeJSON, "", 200, `"id":1`)
+	})
+
+	t.Run("cross-module key does not hijack inferred list key", func(t *testing.T) {
+		srv := NewServer(t)
+		do := datastoreRequest(t, srv)
+		do("POST", "/restconf/data", MediaTypeJSON, `{"example:item":[{"other:name":"hijack","id":"real"}]}`, 201, "/restconf/data/example:item=real")
+		do("GET", "/restconf/data/example:item=real", MediaTypeJSON, "", 200, `"id":"real"`)
+	})
+
+	t.Run("seeded custom-keyed list entry allows nested edits", func(t *testing.T) {
+		srv := NewServer(t)
+		srv.SetResource("example:item=custom1", []byte(`{"example:item":[{"code":"custom1","v":"old"}]}`))
+		do := datastoreRequest(t, srv)
+		do("PUT", "/restconf/data/example:item=custom1/v", MediaTypeJSON, `{"example:v":"new"}`, 204, "")
+		do("GET", "/restconf/data/example:item=custom1", MediaTypeJSON, "", 200, `"v":"new"`)
+	})
+}
+
+func TestYANGPatchRootVisibility(t *testing.T) {
+	t.Parallel()
+
+	t.Run("wrapped container create appears in datastore GET", func(t *testing.T) {
 		srv := NewServer(t)
 		do := datastoreRequest(t, srv)
 		do("PATCH", "/restconf/data", MediaTypeYANGPatchJSON, `{"ietf-yang-patch:yang-patch":{"patch-id":"c","edit":[
@@ -635,5 +695,27 @@ func TestTopLevelCollectionAndYANGPatchRootVisibility(t *testing.T) {
  ]}}`, 200, "")
 		do("GET", "/restconf/data/example:box", MediaTypeJSON, "", 200, `{"example:box":{"a":1}}`)
 		do("GET", "/restconf/data", MediaTypeJSON, "", 200, `{"example:box":{"a":1}}`)
+	})
+
+	t.Run("wrapped leaf and collection create/replace stay wrapped and patchable", func(t *testing.T) {
+		srv := NewServer(t)
+		do := datastoreRequest(t, srv)
+		do("PATCH", "/restconf/data", MediaTypeYANGPatchJSON, `{"ietf-yang-patch:yang-patch":{"patch-id":"lc","edit":[
+ {"edit-id":"1","operation":"create","target":"/example:enabled","value":{"example:enabled":true}},
+ {"edit-id":"2","operation":"create","target":"/example:tags","value":{"example:tags":["a","b"]}}
+ ]}}`, 200, "")
+		do("GET", "/restconf/data", MediaTypeJSON, "", 200, `"example:enabled":true`)
+		do("GET", "/restconf/data", MediaTypeJSON, "", 200, `"example:tags":["a","b"]`)
+
+		do("PATCH", "/restconf/data/example:enabled", MediaTypeJSON, `{"example:enabled":false}`, 204, "")
+		do("GET", "/restconf/data/example:enabled", MediaTypeJSON, "", 200, `{"example:enabled":false}`)
+
+		do("PATCH", "/restconf/data/example:tags", MediaTypeJSON, `{"tags":["c"]}`, 204, "")
+		do("GET", "/restconf/data/example:tags", MediaTypeJSON, "", 200, `{"example:tags":["c"]}`)
+
+		do("PATCH", "/restconf/data", MediaTypeYANGPatchJSON, `{"ietf-yang-patch:yang-patch":{"patch-id":"rep","edit":[
+ {"edit-id":"1","operation":"replace","target":"/example:tags","value":{"example:tags":["d","e"]}}
+ ]}}`, 200, "")
+		do("GET", "/restconf/data", MediaTypeJSON, "", 200, `"example:tags":["d","e"]`)
 	})
 }

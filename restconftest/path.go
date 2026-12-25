@@ -145,15 +145,18 @@ func parseSegment(part, curMod string, strict bool) (pathSegment, bool) {
 		}
 		name = rawName
 	}
-	if strict && (name == "" || name == "." || name == "..") {
-		return pathSegment{}, false
-	}
 	seg := pathSegment{name: name, keyed: keyed}
 	if mod, local, hasMod := strings.Cut(name, ":"); hasMod {
+		if strict && (mod == "" || mod == "." || mod == ".." || strings.ContainsRune(local, ':')) {
+			return pathSegment{}, false
+		}
 		seg.module = mod
 		seg.name = local
 	} else {
 		seg.module = curMod
+	}
+	if strict && (seg.name == "" || seg.name == "." || seg.name == "..") {
+		return pathSegment{}, false
 	}
 	if keyed {
 		if strict && rawKeys == "" {
@@ -170,9 +173,6 @@ func parseSegment(part, curMod string, strict bool) (pathSegment, bool) {
 				raw = v
 			}
 			keys[i] = raw
-		}
-		if strict && len(keys) == 1 && keys[0] == "" {
-			return pathSegment{}, false
 		}
 		seg.keys = keys
 	}

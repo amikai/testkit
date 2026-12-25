@@ -19,10 +19,11 @@
 //     must be percent-encoded (%2F, %2C).
 //   - POST to a datastore or existing parent creates one child and returns
 //     its URI in Location. Nested children share their enclosing document's
-//     encoding, ETag, and modification time. A GET on the datastore without
-//     an explicit root combines wrapped top-level resources in the requested
-//     encoding. Independently seeded flat fixtures take precedence at their
-//     exact paths.
+//     encoding, ETag, and modification time. Top-level list entries are stored
+//     independently at list=key rather than under a top-level array document.
+//     A GET on the datastore without an explicit root combines wrapped
+//     top-level resources in the requested encoding. Independently seeded flat
+//     fixtures take precedence at their exact paths.
 //   - POST accepts a JSON member or XML element. A singleton JSON array
 //     represents one list or leaf-list entry. Without [Server.SetListKeys],
 //     the first matching leaf among name, id, index, key, ip, and prefix
