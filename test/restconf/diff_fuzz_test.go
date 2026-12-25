@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -777,6 +778,92 @@ func (o *refOracle) checkAuth(authHeader string) bool {
 	return false
 }
 
+func (o *refOracle) refRootData(ds restconftest.Datastore, outMedia string, depthTwo bool) ([]byte, *refXMLNode, bool) {
+	var keys []string
+	for k, e := range o.store[ds] {
+		if !strings.Contains(k, "/") && e.mediaType == outMedia {
+			keys = append(keys, k)
+		}
+	}
+	slices.Sort(keys)
+	if outMedia == restconftest.MediaTypeXML {
+		root := &refXMLNode{XMLName: xml.Name{Space: restconfXMLNS, Local: "data"}}
+		for _, k := range keys {
+			name, _, _ := strings.Cut(k, "=")
+			e := o.store[ds][k]
+			node := e.mergedXML
+			if node == nil {
+				node = refParseXML(e.payload)
+			}
+			if node == nil {
+				continue
+			}
+			ns := strings.TrimRight(node.XMLName.Space, "/")
+			mod := ns[strings.LastIndexAny(ns, ":/")+1:]
+			nodeName := node.XMLName.Local
+			if refIsValidYANGIdent(mod) {
+				nodeName = mod + ":" + nodeName
+			}
+			if nodeName == name {
+				root.Children = append(root.Children, *node)
+			}
+		}
+		if len(root.Children) == 0 {
+			return []byte(`<data xmlns="urn:ietf:params:xml:ns:yang:ietf-restconf"/>`), nil, true
+		}
+		if depthTwo {
+			root = root.depthTwo()
+		}
+		return nil, root, false
+	}
+	obj := map[string]any{}
+	for _, k := range keys {
+		name, _, keyed := strings.Cut(k, "=")
+		dec := json.NewDecoder(bytes.NewReader(o.store[ds][k].payload))
+		dec.UseNumber()
+		var doc map[string]any
+		if dec.Decode(&doc) != nil || len(doc) != 1 {
+			continue
+		}
+		val, ok := doc[name]
+		if !ok {
+			continue
+		}
+		if keyed {
+			list, _ := obj[name].([]any)
+			if entry, ok := val.([]any); ok {
+				obj[name] = append(list, entry...)
+			}
+		} else {
+			obj[name] = val
+		}
+	}
+	if len(obj) == 0 {
+		return []byte(`{}`), nil, true
+	}
+	out, _ := json.Marshal(obj)
+	if depthTwo {
+		out = refDepthTwoJSON(out)
+	}
+	return out, nil, false
+}
+
+func refIsValidYANGIdent(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := range len(s) {
+		c := s[i]
+		if i == 0 && !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_') {
+			return false
+		}
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.') {
+			return false
+		}
+	}
+	return true
+}
+
 func (o *refOracle) step(method, path, rawQuery string, hdr http.Header, body []byte) refOutcome {
 	outMedia, acceptOK := refNegotiateAccept(hdr.Get("Accept"))
 	authed := o.checkAuth(hdr.Get("Authorization"))
@@ -949,16 +1036,14 @@ func (o *refOracle) step(method, path, rawQuery string, hdr http.Header, body []
 		if !exists {
 			if resKey == "" {
 				res := refOutcome{
-					status:          http.StatusOK,
-					contentType:     outMedia,
-					isEmptyRootData: true,
+					status:      http.StatusOK,
+					contentType: outMedia,
 				}
 				if method == "GET" {
-					if outMedia == restconftest.MediaTypeXML {
-						res.body = []byte(`<data xmlns="urn:ietf:params:xml:ns:yang:ietf-restconf"/>`)
-					} else {
-						res.body = []byte(`{}`)
-					}
+					body, tree, empty := o.refRootData(ds, outMedia, depthTwo)
+					res.body = body
+					res.mergedXML = tree
+					res.isEmptyRootData = empty
 				}
 				return res
 			}
@@ -1033,19 +1118,42 @@ func (o *refOracle) step(method, path, rawQuery string, hdr http.Header, body []
 		return refOutcome{status: http.StatusNoContent}
 
 	case "POST":
-		if exists {
+		// The generator wraps the fuzz value in a single "entry" container.
+		media, valid := validatePayload()
+		if valid && media == restconftest.MediaTypeJSON {
+			dec := json.NewDecoder(bytes.NewReader(body))
+			dec.UseNumber()
+			tok, err := dec.Token()
+			if err != nil || tok != json.Delim('{') {
+				valid = false
+			} else {
+				keyTok, err := dec.Token()
+				var val any
+				if err != nil || keyTok != "entry" || dec.Decode(&val) != nil || dec.More() || val == nil {
+					valid = false
+				}
+			}
+		}
+		if !valid {
+			return errResp(http.StatusBadRequest, outMedia, "malformed-message", "expected one child resource with identifiable keys")
+		}
+		if !exists {
+			return errResp(http.StatusNotFound, outMedia, "data-missing", "parent resource not found")
+		}
+		if existing.mergedXML != nil || bytes.Contains(existing.payload, []byte(`"entry"`)) {
 			return errResp(http.StatusConflict, outMedia, "data-exists", "resource already exists")
 		}
-		bodyMedia, ok := validatePayload()
-		if !ok {
-			return errResp(http.StatusBadRequest, outMedia, "malformed-message", "invalid request payload")
+		if media == restconftest.MediaTypeXML {
+			existing.mergedXML = refParseXML(existing.payload)
+			existing.mergedXML.Children = []refXMLNode{*refParseXML(body)}
+		} else {
+			dec := json.NewDecoder(bytes.NewReader(body))
+			dec.UseNumber()
+			var entry map[string]any
+			_ = dec.Decode(&entry)
+			existing.payload, _ = json.Marshal(entry)
 		}
-		etag := o.putEntry(ds, resKey, refResourceEntry{payload: body, mediaType: bodyMedia})
-		return refOutcome{
-			status:   http.StatusCreated,
-			location: path,
-			etag:     etag,
-		}
+		return refOutcome{status: http.StatusCreated, location: path + "/entry", etag: o.putEntry(ds, resKey, existing)}
 
 	case "PUT":
 		bodyMedia, ok := validatePayload()
@@ -1279,6 +1387,15 @@ func FuzzRestconfDifferentialOracle(f *testing.F) {
 		srv.SetDatastoreResource(restconftest.DatastoreIntended, "example:item=1", roXML)
 		oracle.seedResource(restconftest.DatastoreIntended, "example:item=1", roXML)
 
+		const jsonParent, xmlParent = "example:store/json", "example:store/xml"
+		srv.SetListKeys("entry")
+		for _, ds := range allNMDADatastores {
+			srv.SetDatastoreResource(ds, jsonParent, []byte(`{}`))
+			oracle.seedResource(ds, jsonParent, []byte(`{}`))
+			srv.SetDatastoreResource(ds, xmlParent, []byte(`<xml/>`))
+			oracle.seedResource(ds, xmlParent, []byte(`<xml/>`))
+		}
+
 		srv.Start()
 		defer srv.Close()
 
@@ -1407,6 +1524,24 @@ func FuzzRestconfDifferentialOracle(f *testing.F) {
 				}
 			}
 
+			if method == "POST" {
+				// Give each encoding an existing parent. Keep the datastore,
+				// RPC, authentication and precondition selections independent.
+				base := path
+				for _, key := range resourceKeys {
+					base = strings.TrimSuffix(base, "/"+key)
+				}
+				if strings.HasSuffix(base, "/data") || strings.Contains(base, "/ds/ietf-datastores:") {
+					if strings.Contains(hdr.Get("Content-Type"), "xml") {
+						path = base + "/" + xmlParent
+						reqBody = append(append([]byte("<entry>"), reqBody...), []byte("</entry>")...)
+					} else {
+						path = base + "/" + jsonParent
+						reqBody = append(append([]byte(`{"entry":{"value":`), reqBody...), '}', '}')
+					}
+				}
+			}
+
 			fullURL := srv.URL + path
 			if rawQuery != "" {
 				fullURL += "?" + rawQuery
@@ -1510,7 +1645,7 @@ func FuzzRestconfDifferentialOracle(f *testing.F) {
 			}
 
 			for _, ds := range allNMDADatastores {
-				for _, rk := range append([]string{""}, resourceKeys...) {
+				for _, rk := range append([]string{"", jsonParent, xmlParent}, resourceKeys...) {
 					gotRes, gotOK := srv.DatastoreResource(ds, rk)
 					wantEntry, wantOK := oracle.store[ds][rk]
 					if gotOK != wantOK {

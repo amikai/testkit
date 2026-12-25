@@ -368,7 +368,7 @@ func applyQueryTransforms(raw []byte, resPath string, format wireFormat, q restc
 		out = filterJSONFields(out, resPath, q.fields)
 	}
 	if q.depth > 0 {
-		out = trimJSONDepth(out, q.depth)
+		out = trimJSONDepth(out, resPath, q.depth)
 	}
 	return out
 }
@@ -454,14 +454,29 @@ func filterJSONValue(v any, sel *fieldSel) any {
 
 // trimJSONDepth enforces RFC 8040 §4.8.2 depth pruning while returning raw
 // verbatim whenever no node exceeds maxDepth (preserving original key order and
-// formatting on shallow documents).
-func trimJSONDepth(raw []byte, maxDepth int) []byte {
+// formatting on shallow documents). For wrapped RFC 7951 resources, depth is
+// measured from the target resource rather than counting the outer wrapper key.
+func trimJSONDepth(raw []byte, resPath string, maxDepth int) []byte {
 	if maxDepth <= 0 {
 		return raw
 	}
 	root, ok := unmarshalJSONPreserveNumbers(raw)
 	if !ok {
 		return raw
+	}
+	if topMap, isMap := root.(map[string]any); isMap && resPath != "" {
+		if res := classifyJSONResource(topMap, resPath); res.kind != jsonResourceUnwrapped {
+			inner := topMap[res.key]
+			if jsonMaxDepth(inner, 1) <= maxDepth {
+				return raw
+			}
+			wrapped := map[string]any{res.key: pruneJSONValue(inner, 1, maxDepth)}
+			b, err := json.Marshal(wrapped)
+			if err != nil {
+				return raw
+			}
+			return b
+		}
 	}
 	if jsonMaxDepth(root, 1) <= maxDepth {
 		return raw

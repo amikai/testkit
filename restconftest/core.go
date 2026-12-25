@@ -157,14 +157,15 @@ type storedResource struct {
 }
 
 type coreRequest struct {
-	Method     string
-	Path       string
-	RawQuery   string
-	RemoteAddr string
-	TLS        *tls.ConnectionState
-	BaseURL    string
-	Headers    map[string][]string
-	Body       []byte
+	EscapedPath string // Original URI path, preserving delimiters inside list keys.
+	Method      string
+	Path        string
+	RawQuery    string
+	RemoteAddr  string
+	TLS         *tls.ConnectionState
+	BaseURL     string
+	Headers     map[string][]string
+	Body        []byte
 }
 
 type coreResponse struct {
@@ -183,6 +184,7 @@ type serverCore struct {
 
 	// datastores[ds][normalizedPath] -> storedResource
 	datastores  map[Datastore]map[string]storedResource
+	listKeys    map[string][]string
 	operations  map[string]OperationFunc
 	users       map[string]string
 	tokens      map[string]struct{}
@@ -218,11 +220,6 @@ func normalizeRootPath(p string) string {
 		return "/"
 	}
 	return trimmed
-}
-
-func normalizeResourcePath(p string) string {
-	p = strings.Trim(p, "/")
-	return p
 }
 
 func (c *serverCore) ensureRoot() {
@@ -264,9 +261,10 @@ func (c *serverCore) getResource(ds Datastore, path string) (storedResource, boo
 	if c.datastores == nil {
 		return storedResource{}, false
 	}
-	r, ok := c.datastores[ds][normalizeResourcePath(path)]
+	path = normalizeResourcePath(path)
+	r, ok := c.datastores[ds][path]
 	if !ok {
-		return storedResource{}, false
+		return c.nestedResource(ds, path)
 	}
 	r.data = bytes.Clone(r.data)
 	return r, true
@@ -587,12 +585,25 @@ func (c *serverCore) prepare(now time.Time, req coreRequest) preparedRestconf {
 	}
 
 	// Datastore routing: /data[/{path}] or /ds/{datastore}[/{path}]
+	var prefix []string
+	if trimmedRoot := strings.Trim(c.rootPath, "/"); trimmedRoot != "" {
+		prefix = strings.Split(trimmedRoot, "/")
+	}
 	var ds Datastore
 	var resPath string
 	switch {
 	case sub == "/data" || strings.HasPrefix(sub, "/data/"):
 		ds = DatastoreRunning
-		resPath = normalizeResourcePath(strings.TrimPrefix(sub, "/data"))
+		if req.EscapedPath != "" {
+			parsed, ok := parseEscapedHTTPPath(req.EscapedPath, append(prefix, "data"))
+			if !ok {
+				setErrorResp(ex, 404, format, protocolError("invalid-value", "unknown RESTCONF resource"))
+				return prep
+			}
+			resPath = parsed.canonical()
+		} else {
+			resPath = normalizeResourcePath(strings.TrimPrefix(sub, "/data"))
+		}
 	case strings.HasPrefix(sub, "/ds/"):
 		rest := strings.TrimPrefix(sub, "/ds/")
 		dsName, tail, _ := strings.Cut(rest, "/")
@@ -601,7 +612,16 @@ func (c *serverCore) prepare(now time.Time, req coreRequest) preparedRestconf {
 			setErrorResp(ex, 404, format, protocolError("invalid-value", "unknown datastore "+dsName))
 			return prep
 		}
-		resPath = normalizeResourcePath(tail)
+		if req.EscapedPath != "" {
+			parsed, ok := parseEscapedHTTPPath(req.EscapedPath, append(prefix, "ds", dsName))
+			if !ok {
+				setErrorResp(ex, 404, format, protocolError("invalid-value", "unknown RESTCONF resource"))
+				return prep
+			}
+			resPath = parsed.canonical()
+		} else {
+			resPath = normalizeResourcePath(tail)
+		}
 	default:
 		setErrorResp(ex, 404, format, protocolError("invalid-value", "unknown RESTCONF resource"))
 		return prep
@@ -663,15 +683,11 @@ func (c *serverCore) prepareDatastoreOp(
 				return
 			}
 			if resPath == "" {
-				// Empty root datastore returns an empty JSON/XML container.
+				// The datastore has no explicit root document.
 				ex.StatusCode = 200
 				ex.ResponseHeaders["Content-Type"] = []string{format.mediaType()}
 				if req.Method == "GET" {
-					if format == formatXML {
-						ex.ResponseBody = []byte(`<data xmlns="urn:ietf:params:xml:ns:yang:ietf-restconf"/>`)
-					} else {
-						ex.ResponseBody = []byte(`{}`)
-					}
+					ex.ResponseBody = c.rootData(ds, format, query)
 				}
 				return
 			}
@@ -719,6 +735,15 @@ func (c *serverCore) prepareDatastoreOp(
 	prep.writeQuery = query
 
 	// Write methods on writable datastore (RFC 9110 §13.1.1 & §13.1.2).
+	// A datastore is a valid POST target even without an explicit root blob.
+	virtualRoot := req.Method == "POST" && resPath == "" && !exists
+	if virtualRoot && strings.TrimSpace(ifMatch) == "*" {
+		ifMatch = ""
+	}
+	if virtualRoot && strings.TrimSpace(ifNoneMatch) == "*" {
+		setErrorResp(ex, 412, format, protocolError("operation-failed", "If-None-Match precondition failed"))
+		return
+	}
 	if ifMatch != "" && (!exists || !etagMatchesStrong(ifMatch, existing.etag)) {
 		setErrorResp(ex, 412, format, protocolError("operation-failed", "If-Match precondition failed"))
 		return
@@ -738,24 +763,48 @@ func (c *serverCore) prepareDatastoreOp(
 		prep.mutation = &pendingMutation{kind: "delete", ds: ds, path: resPath}
 
 	case "POST":
-		if exists {
+		bodyFmt := formatJSON
+		if isXMLDataType(parseContentMediaType(firstHeader(req.Headers, "Content-Type"))) {
+			bodyFmt = formatXML
+		}
+		segment, value, ok := c.postChild(resPath, req.Body, bodyFmt)
+		if !ok {
+			setErrorResp(ex, 400, format, protocolError("malformed-message", "expected one child resource with identifiable keys"))
+			return
+		}
+		child := strings.TrimPrefix(resPath+"/"+segment, "/")
+		if !exists && resPath != "" {
+			setErrorResp(ex, 404, format, protocolError("data-missing", "parent resource not found"))
+			return
+		}
+		if _, found := c.getResource(ds, child); found {
 			setErrorResp(ex, 409, format, protocolError("data-exists", "resource already exists"))
 			return
 		}
-		bodyFmt, ok := validateWritePayload(req.Headers, req.Body)
-		if !ok {
-			setErrorResp(ex, 400, format, protocolError("malformed-message", "invalid request payload"))
-			return
+		if resPath == "" && !exists {
+			prep.mutation = &pendingMutation{kind: "put", ds: ds, path: child, data: bytes.Clone(req.Body), format: bodyFmt}
+		} else {
+			doc, valid := c.document(ds, resPath)
+			if !valid || doc.format != bodyFmt {
+				setErrorResp(ex, 400, format, protocolError("invalid-value", "POST requires a parent with matching encoding"))
+				return
+			}
+			if _, ok := c.accessChild(doc.node, resPath, segment, "create", value); !ok {
+				setErrorResp(ex, 400, format, protocolError("invalid-value", "cannot add child to this parent"))
+				return
+			}
+			if !c.verifyAncestors(doc.ancestors) {
+				setErrorResp(ex, 400, format, protocolError("invalid-value", "cannot modify enclosing list key"))
+				return
+			}
+			prep.mutation = doc.mutation(ds)
+			if prep.mutation == nil {
+				setErrorResp(ex, 400, format, protocolError("invalid-value", "resulting document exceeds nesting limit"))
+				return
+			}
 		}
 		ex.StatusCode = 201
-		ex.ResponseHeaders["Location"] = []string{req.Path}
-		prep.mutation = &pendingMutation{
-			kind:   "put",
-			ds:     ds,
-			path:   resPath,
-			data:   bytes.Clone(req.Body),
-			format: bodyFmt,
-		}
+		ex.ResponseHeaders["Location"] = []string{strings.TrimRight(cmp.Or(req.EscapedPath, req.Path), "/") + "/" + segment}
 
 	case "PUT":
 		bodyFmt, ok := validateWritePayload(req.Headers, req.Body)
@@ -824,7 +873,7 @@ func (c *serverCore) prepareDatastoreOp(
 			setErrorResp(ex, 404, format, protocolError("data-missing", "resource not found"))
 			return
 		}
-		merged, ok := mergePlainPatch(existing, ct, req.Body)
+		merged, ok := c.mergePlainPatch(existing, resPath, ct, req.Body)
 		if !ok {
 			setErrorResp(ex, 400, format, protocolError("malformed-message", "PATCH requires matching JSON objects or XML resources"))
 			return
@@ -837,6 +886,19 @@ func (c *serverCore) prepareDatastoreOp(
 			data:   merged,
 			format: existing.format,
 			class:  existing.class,
+		}
+	}
+	if _, direct := c.datastores[ds][resPath]; !direct && req.Method != "POST" {
+		var ok bool
+		mode := nestedExisting
+		if !exists {
+			mode = nestedCreate
+		} else if req.Method == "PATCH" {
+			mode = nestedMerged
+		}
+		prep.mutation, ok = c.editNested(prep.mutation, mode)
+		if !ok {
+			setErrorResp(ex, 400, format, protocolError("invalid-value", "invalid nested resource edit"))
 		}
 	}
 }
@@ -1017,7 +1079,7 @@ func validJSONText(body []byte) bool {
 	return utf8.Valid(body) && json.Valid(body)
 }
 
-func mergePlainPatch(existing storedResource, ct string, patch []byte) ([]byte, bool) {
+func (c *serverCore) mergePlainPatch(existing storedResource, path, ct string, patch []byte) ([]byte, bool) {
 	if isXMLDataType(ct) != (existing.format == formatXML) {
 		return nil, false
 	}
@@ -1035,11 +1097,63 @@ func mergePlainPatch(existing storedResource, ct string, patch []byte) ([]byte, 
 	if !ok {
 		return nil, false
 	}
-	out, err := json.Marshal(plainPatchMode.deepMergeJSONValues(baseMap, patchMap))
-	if err != nil {
+	res := classifyJSONResource(baseMap, path)
+	switch res.kind {
+	case jsonResourceUnwrapped:
+		return encodeNode(plainPatchMode.deepMergeJSONValues(baseMap, patchMap)), true
+	case jsonResourceCollection:
+		pr := classifyJSONResource(patchMap, path)
+		if pr.kind != jsonResourceCollection {
+			return nil, false
+		}
+		baseMap[res.key] = pr.value
+		return encodeNode(baseMap), true
+	case jsonResourceLeaf:
+		return c.patchScalarLeaf(path, patch)
+	case jsonResourceListEntry:
+		if _, isMap := res.value.(map[string]any); !isMap {
+			return c.patchScalarLeaf(path, patch)
+		}
+		fallthrough
+	case jsonResourceContainer:
+		if pr := classifyJSONResource(patchMap, path); pr.kind != jsonResourceUnwrapped {
+			pm, ok := pr.value.(map[string]any)
+			if !ok {
+				return nil, false
+			}
+			patchMap = pm
+		}
+		merged := plainPatchMode.deepMergeJSONValues(res.value, patchMap)
+		if res.kind == jsonResourceListEntry {
+			leaf, _ := parseResourcePath(path).leaf()
+			if origKeys, origOK := c.extractListKeys(leaf.qualifiedName(), res.value); origOK && slices.Equal(origKeys, leaf.keys) {
+				if newKeys, newOK := c.extractListKeys(leaf.qualifiedName(), merged); !newOK || !slices.Equal(newKeys, leaf.keys) {
+					return nil, false
+				}
+			}
+			merged = []any{merged}
+		}
+		baseMap[res.key] = merged
+		return encodeNode(baseMap), true
+	default:
 		return nil, false
 	}
-	return out, true
+}
+
+func (c *serverCore) patchScalarLeaf(path string, patch []byte) ([]byte, bool) {
+	parentPath, leaf := parseResourcePath(path).parent()
+	parent := parentPath.canonical()
+	segment := leaf.canonical(parentPath.effectiveModule())
+	child, value, valid := c.postChild(parent, patch, formatJSON)
+	if !valid || child != segment {
+		return nil, false
+	}
+	switch value.(type) {
+	case string, bool, json.Number:
+		return patch, true
+	default:
+		return nil, false
+	}
 }
 
 func setErrorResp(ex *Exchange, status int, format wireFormat, err Error) {

@@ -390,31 +390,31 @@ func runRestconfDST(t *testing.T, seed uint64, steps int) restconfSimResult {
 			case 1:
 				c.ephemSeq++
 				ephemID := fmt.Sprintf("c%d-%d", c.id, c.ephemSeq)
-				ephemPath := "/restconf/ds/ietf-datastores:candidate/example:ephem=" + ephemID
+				const parent = "/restconf/ds/ietf-datastores:candidate"
+				ephemPath := parent + "/example:ephem=" + ephemID
 				contentType := restconftest.MediaTypeJSON
-				payload := []byte(fmt.Sprintf(`{"client":%d,"gen":%d}`, c.id, gen))
+				payload := []byte(fmt.Sprintf(`{"example:ephem":[{"id":%q,"client":%d,"gen":%d}]}`, ephemID, c.id, gen))
 				if c.useXML {
 					contentType = restconftest.MediaTypeXML
-					payload = []byte(fmt.Sprintf(`<ephem xmlns="urn:example"><client>%d</client><gen>%d</gen></ephem>`, c.id, gen))
+					payload = []byte(fmt.Sprintf(`<ephem xmlns="urn:example"><id>%s</id><client>%d</client><gen>%d</gen></ephem>`, ephemID, c.id, gen))
 				}
 				postResp, postBody, ok := doRequest(
 					c,
 					gen,
 					http.MethodPost,
-					ephemPath,
+					parent,
 					contentType,
 					payload,
-					[2]string{"If-None-Match", "*"},
 				)
 				if !ok {
 					return false
 				}
 				if postResp.StatusCode != http.StatusCreated {
-					t.Fatalf("client %d POST %s status = %d, want 201 (body=%q)", c.id, ephemPath, postResp.StatusCode, string(postBody))
+					t.Fatalf("client %d POST %s status = %d, want 201 (body=%q)", c.id, parent, postResp.StatusCode, string(postBody))
 				}
 				etag := postResp.Header.Get("ETag")
 				if etag == "" || postResp.Header.Get("Location") != ephemPath {
-					t.Fatalf("client %d POST %s headers ETag=%q Location=%q", c.id, ephemPath, etag, postResp.Header.Get("Location"))
+					t.Fatalf("client %d POST %s headers ETag=%q Location=%q", c.id, parent, etag, postResp.Header.Get("Location"))
 				}
 
 				delResp, delBody, ok := doRequest(
@@ -728,31 +728,31 @@ func TestDSTRestconfChaos(t *testing.T) {
 								initDoc.Applied[cid] = 1
 								payload, _ := json.Marshal(initDoc)
 
-								postReq, err := http.NewRequest(http.MethodPost, targetURL, bytes.NewReader(payload))
+								createReq, err := http.NewRequest(http.MethodPut, targetURL, bytes.NewReader(payload))
 								if err != nil {
-									t.Errorf("client %d NewRequest POST: %v", cid, err)
+									t.Errorf("client %d NewRequest PUT: %v", cid, err)
 									return
 								}
-								postReq.SetBasicAuth("ops", "cas-secret")
-								postReq.Header.Set("Accept", restconftest.MediaTypeJSON)
-								postReq.Header.Set("Content-Type", restconftest.MediaTypeJSON)
-								postReq.Header.Set("If-None-Match", "*")
+								createReq.SetBasicAuth("ops", "cas-secret")
+								createReq.Header.Set("Accept", restconftest.MediaTypeJSON)
+								createReq.Header.Set("Content-Type", restconftest.MediaTypeJSON)
+								createReq.Header.Set("If-None-Match", "*")
 
-								postResp, err := cli.Do(postReq)
+								createResp, err := cli.Do(createReq)
 								if err != nil {
 									continue
 								}
-								_, _ = io.Copy(io.Discard, postResp.Body)
-								_ = postResp.Body.Close()
+								_, _ = io.Copy(io.Discard, createResp.Body)
+								_ = createResp.Body.Close()
 
-								if postResp.StatusCode == http.StatusCreated {
+								if createResp.StatusCode == http.StatusCreated {
 									committed = true
 									break
 								}
-								if postResp.StatusCode == http.StatusPreconditionFailed || postResp.StatusCode == http.StatusConflict {
+								if createResp.StatusCode == http.StatusPreconditionFailed {
 									continue
 								}
-								t.Errorf("client %d unexpected POST status %d", cid, postResp.StatusCode)
+								t.Errorf("client %d unexpected PUT status %d", cid, createResp.StatusCode)
 								return
 							}
 

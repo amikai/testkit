@@ -133,11 +133,12 @@ func TestFormalRestconfCRUDAndPreconditionMatrix(t *testing.T) {
 							t.Fatalf("write %s failed If-None-Match (pc=%d): status=%d exists=%v->%v", method, pc, res.StatusCode, initiallyExists, existsAfter)
 						}
 					case method == "POST":
-						if initiallyExists && res.StatusCode != 409 {
-							t.Fatalf("POST existing status=%d, want 409", res.StatusCode)
+						_, child := core.getResource(ds, resPath+"/b")
+						if initiallyExists && (res.StatusCode != 201 || !child) {
+							t.Fatalf("POST to parent status=%d child=%v", res.StatusCode, child)
 						}
-						if !initiallyExists && (res.StatusCode != 201 || !existsAfter) {
-							t.Fatalf("POST create status=%d existsAfter=%v", res.StatusCode, existsAfter)
+						if !initiallyExists && (res.StatusCode != 404 || existsAfter || child) {
+							t.Fatalf("POST missing parent status=%d existsAfter=%v child=%v", res.StatusCode, existsAfter, child)
 						}
 					case method == "PUT":
 						wantStatus := 201
@@ -263,7 +264,7 @@ func TestFormalRestconfSequenceBFS(t *testing.T) {
 		{name: "GET", ds: DatastoreRunning, method: "GET"},
 		{name: "GET_ifnone_cur", ds: DatastoreRunning, method: "GET", pre: "none-cur"},
 		{name: "GET_ifmatch_stale", ds: DatastoreRunning, method: "GET", pre: "match-stale"},
-		{name: "POST_v1", ds: DatastoreRunning, method: "POST", body: val1},
+		{name: "POST_v1", ds: DatastoreRunning, method: "POST", body: `{"example:item":[{"id":1,"v":1}]}`},
 		{name: "PUT_v1", ds: DatastoreRunning, method: "PUT", body: val1},
 		{name: "PUT_v2_match", ds: DatastoreRunning, method: "PUT", body: val2, pre: "match-cur"},
 		{name: "PUT_v2_stale", ds: DatastoreRunning, method: "PUT", body: val2, pre: "match-stale"},
@@ -325,6 +326,9 @@ func TestFormalRestconfSequenceBFS(t *testing.T) {
 			}
 
 			path := "/restconf/ds/" + string(act.ds) + "/" + runPath
+			if act.method == "POST" {
+				path = "/restconf/ds/" + string(act.ds)
+			}
 			if act.ds == DatastoreOperational {
 				path = "/restconf/ds/" + string(act.ds) + "/" + opPath
 			}
