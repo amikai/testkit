@@ -186,3 +186,34 @@ func TestAdguardDNSProxyDoTZeroTimeoutDisablesDeadline(t *testing.T) {
 	require.Len(t, resp.Answer, 1)
 	assert.Equal(t, "192.0.2.123", resp.Answer[0].(*dns.A).A.String())
 }
+
+func TestAdguardDNSProxyDoTOtherQuestion(t *testing.T) {
+	if os.Getenv("TESTKIT_UPSTREAM_BUGS") == "" {
+		t.Skip("upstream bug in AdguardTeam/dnsproxy v0.87.1, not reported yet: DoT accepts a response to another question")
+	}
+	for _, tc := range []struct {
+		name   string
+		scheme string
+		server func(testing.TB) *dnstest.Server
+	}{
+		{"tcp", "tcp://", dnstest.NewServer}, // already rejects the response
+		{"dot", "tls://", dnstest.NewTLSServer},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := tc.server(t)
+			answerOtherName(t, srv)
+			opts := &upstream.Options{Timeout: 2 * time.Second}
+			if tc.scheme == "tls://" {
+				opts.RootCAs = srv.CertPool()
+			}
+			u, err := upstream.AddressToUpstream(tc.scheme+srv.Addr, opts)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = u.Close() })
+
+			_, err = u.Exchange(t.Context(), new(dns.Msg).SetQuestion("api.example.com.", dns.TypeA))
+
+			require.NotEmpty(t, srv.Queries())
+			assert.Error(t, err)
+		})
+	}
+}
