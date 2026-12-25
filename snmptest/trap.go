@@ -421,9 +421,7 @@ func (r *TrapReceiver) serve(ctx context.Context, conn net.PacketConn) {
 		n, addr, err := conn.ReadFrom(buf)
 		wasClosing := ctx.Err() != nil
 		if n > 0 {
-			raw := bytes.Clone(buf[:n])
-			r.wg.Add(1)
-			go r.handleDatagram(ctx, conn, raw, addr)
+			r.handleDatagram(ctx, conn, bytes.Clone(buf[:n]), addr)
 		}
 		if err != nil {
 			if !wasClosing {
@@ -435,9 +433,10 @@ func (r *TrapReceiver) serve(ctx context.Context, conn net.PacketConn) {
 	}
 }
 
+// handleDatagram records one datagram on the receive loop, so Seq and Traps
+// follow arrival order, and answers it on its own goroutine, so a slow hook or
+// Delay does not hold up later datagrams.
 func (r *TrapReceiver) handleDatagram(ctx context.Context, conn net.PacketConn, raw []byte, addr net.Addr) {
-	defer r.wg.Done()
-
 	remoteAP, _ := addrToAddrPort(addr)
 	parsed := parseTrapDatagram(raw)
 
@@ -447,6 +446,17 @@ func (r *TrapReceiver) handleDatagram(ctx context.Context, conn net.PacketConn, 
 	r.mu.Unlock()
 
 	ev := evalTrapDatagram(&r.core.stats, parsed, snap, remoteAP, raw)
+	var onTrap func(*TrapExchange)
+	if ev.record {
+		ev.ex.Trap, onTrap = r.recordTrap(ev.trap)
+	}
+	r.wg.Add(1)
+	go r.respond(ctx, conn, addr, snap.usm, ev, onTrap)
+}
+
+func (r *TrapReceiver) respond(ctx context.Context, conn net.PacketConn, addr net.Addr, usm *usmProcessor, ev trapEvalResult, onTrap func(*TrapExchange)) {
+	defer r.wg.Done()
+
 	if ev.immediateErr != nil {
 		if ctx.Err() == nil {
 			r.reportError("snmptest: TrapReceiver encode Report failed: %v", ev.immediateErr)
@@ -458,8 +468,6 @@ func (r *TrapReceiver) handleDatagram(ctx context.Context, conn net.PacketConn, 
 		return
 	}
 
-	recorded, onTrap := r.recordTrap(ev.trap)
-	ev.ex.Trap = recorded
 	if onTrap != nil && !r.invokeOnTrap(onTrap, ev.ex) {
 		return
 	}
@@ -471,7 +479,7 @@ func (r *TrapReceiver) handleDatagram(ctx context.Context, conn net.PacketConn, 
 		return
 	}
 
-	wire, _, send, err := encodeTrapExchange(snap.usm, ev.ex, ev.respUser)
+	wire, _, send, err := encodeTrapExchange(usm, ev.ex, ev.respUser)
 	if err != nil {
 		if ctx.Err() == nil {
 			r.reportError("snmptest: TrapReceiver encode response failed: %v", err)

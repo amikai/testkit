@@ -483,9 +483,7 @@ func (a *Agent) serve(ctx context.Context, conn net.PacketConn) {
 		n, addr, err := conn.ReadFrom(buf)
 		wasClosing := ctx.Err() != nil
 		if n > 0 {
-			raw := bytes.Clone(buf[:n])
-			a.wg.Add(1)
-			go a.handleDatagram(ctx, conn, raw, addr)
+			a.handleDatagram(ctx, conn, bytes.Clone(buf[:n]), addr)
 		}
 		if err != nil {
 			if !wasClosing {
@@ -497,9 +495,10 @@ func (a *Agent) serve(ctx context.Context, conn net.PacketConn) {
 	}
 }
 
+// handleDatagram records one datagram on the receive loop, so Seq and Requests
+// follow arrival order, and answers it on its own goroutine, so a slow hook or
+// Delay does not hold up later datagrams.
 func (a *Agent) handleDatagram(ctx context.Context, conn net.PacketConn, raw []byte, addr net.Addr) {
-	defer a.wg.Done()
-
 	parsed, err := parseAgentDatagram(raw)
 	if err != nil {
 		a.logDiscard("from=%v: %v", addr, err)
@@ -526,7 +525,13 @@ func (a *Agent) handleDatagram(ctx context.Context, conn net.PacketConn, raw []b
 		return
 	}
 
-	ex := buildAgentExchange(seq, remoteAP, raw, ev)
+	a.wg.Add(1)
+	go a.respond(ctx, conn, addr, snap, ev, buildAgentExchange(seq, remoteAP, raw, ev))
+}
+
+func (a *Agent) respond(ctx context.Context, conn net.PacketConn, addr net.Addr, snap agentSnapshot, ev agentEvalResult, ex *Exchange) {
+	defer a.wg.Done()
+
 	if snap.onPacket != nil && !a.invokeOnPacket(snap.onPacket, ex) {
 		return
 	}
