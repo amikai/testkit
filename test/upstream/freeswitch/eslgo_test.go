@@ -56,7 +56,7 @@ func TestESLGoDisconnectDuringCommand(t *testing.T) {
 
 func skip(t *testing.T, problem string) {
 	if os.Getenv("TESTKIT_UPSTREAM_BUGS") == "" {
-		t.Skip("upstream bug in percipia/eslgo v1.5.4, not reported yet: " + problem)
+		t.Skip("upstream bug in percipia/eslgo v1.5.4, https://github.com/percipia/eslgo/issues/58: " + problem)
 	}
 }
 

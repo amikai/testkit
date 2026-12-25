@@ -32,7 +32,7 @@ func TestRCONLoginInSegments(t *testing.T) {
 
 func skip(t *testing.T, problem string) {
 	if os.Getenv("TESTKIT_UPSTREAM_BUGS") == "" {
-		t.Skip("upstream bug in gorcon/rcon v1.4.0, not reported yet: " + problem)
+		t.Skip("upstream bug in gorcon/rcon v1.4.0, https://github.com/gorcon/rcon/issues/13: " + problem)
 	}
 }
 

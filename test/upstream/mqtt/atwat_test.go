@@ -22,7 +22,7 @@ import (
 // broker never releases the message.
 func TestMQTTGoRepeatedPubrel(t *testing.T) {
 	if os.Getenv("TESTKIT_UPSTREAM_BUGS") == "" {
-		t.Skip("upstream bug in at-wat/mqtt-go v0.19.6, not reported yet: a PUBREL that the broker repeats after a reconnect gets no PUBCOMP")
+		t.Skip("upstream bug in at-wat/mqtt-go v0.19.6, https://github.com/at-wat/mqtt-go/issues/279: a PUBREL that the broker repeats after a reconnect gets no PUBCOMP")
 	}
 	received, err := reconnectDuringQoS2(t, func(conn net.Conn) {
 		sendPubrel(conn)
@@ -37,7 +37,7 @@ func TestMQTTGoRepeatedPubrel(t *testing.T) {
 // when the connection breaks before the PUBREL.
 func TestMQTTGoReconnectBeforePubrel(t *testing.T) {
 	if os.Getenv("TESTKIT_UPSTREAM_BUGS") == "" {
-		t.Skip("upstream bug in at-wat/mqtt-go v0.19.6, not reported yet: a QoS 2 message is lost when the connection breaks between PUBREC and PUBREL")
+		t.Skip("upstream bug in at-wat/mqtt-go v0.19.6, https://github.com/at-wat/mqtt-go/issues/278: a QoS 2 message is lost when the connection breaks between PUBREC and PUBREL")
 	}
 	received, _ := reconnectDuringQoS2(t, func(net.Conn) {})
 	require.Equal(t, []string{"alarm"}, received)
