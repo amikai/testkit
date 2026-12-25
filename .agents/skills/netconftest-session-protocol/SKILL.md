@@ -9,6 +9,8 @@ Checks the concurrent session and datastore protocol of `netconftest` with TLA+ 
 
 ## Coverage and Sync Record
 
+The last confirmed sync commit is `f68cfa7`.
+
 - **Pinned covered-file SHA-256 digests (LF-normalized, enforced in CI via `--strict-drift`):**
   - `netconftest/server.go`: `804cb5b1267b40656b6fea4255e394828568388de2ae176d12192131ee810732` (`(*Server).Close`, `(*Server).SetConfig`, `(*Server).Config`, `(*Server).stopConfirmedLocked`, `(*Server).rollbackConfirmedLocked`, `(*Server).startConfirmTimerLocked`, `(*Server).Notify`, `(*Server).RPCs`, `(*Server).ResetRPCs`, `(*Server).WaitForRPC`)
   - `netconftest/session.go`: `b536d8e70fa4c74d4895190fe4963eb86be62d3de619a1d65fb0499f568bd1ba` (`type session`, `type chanMutex`, `(*Server).runSession`, `(*Server).endSession`, `(*session).teardownLocked`, `(*Server).releaseLocksLocked`, `(*Server).unlockLocked`, `(*session).handleMessage`, `(*session).handleParseError`, `(*session).respond`, `(*Server).recordLocked`, `(*session).abortWith`, `(*session).queueNotificationLocked`, `(*session).deliverNotifications`, `(*session).sleep`)
@@ -22,7 +24,7 @@ go run ./.agents/skills/netconftest-session-protocol/scripts/check.go --strict-d
 
 ## Run the Check
 
-From the repository root (`/Users/amikai/Workspace/testkit`), run:
+From the repository root, run:
 
 ```sh
 go run ./.agents/skills/netconftest-session-protocol/scripts/check.go
