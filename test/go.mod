@@ -15,6 +15,7 @@ require (
 	github.com/bradfitz/gomemcache v0.0.0-20260422231931-4d751bb6e37c
 	github.com/crewjam/rfc5424 v0.1.0
 	github.com/domodwyer/mailyak/v3 v3.6.2
+	github.com/eclipse/paho.golang v0.24.0
 	github.com/eclipse/paho.mqtt.golang v1.5.2
 	github.com/emersion/go-imap/v2 v2.0.0-beta.10
 	github.com/emersion/go-sasl v0.0.0-20241020182733-b788ff22d5a6
@@ -23,6 +24,7 @@ require (
 	github.com/facebookincubator/tacquito v0.0.0-20261222151048-580a1b9e9b48
 	github.com/go-asn1-ber/asn1-ber v1.5.8
 	github.com/go-ldap/ldap/v3 v3.4.15
+	github.com/go-redsync/redsync/v4 v4.18.2
 	github.com/go-stomp/stomp/v3 v3.2.1
 	github.com/go-zookeeper/zk v1.0.4
 	github.com/goburrow/modbus v0.1.0
@@ -32,13 +34,18 @@ require (
 	github.com/hashicorp/yamux v0.1.2
 	github.com/jlaffaye/ftp v0.2.4
 	github.com/jordan-wright/email v4.0.1-0.20210109023952-943e75fe5223+incompatible
+	github.com/launchdarkly/eventsource v1.14.3
 	github.com/leodido/go-syslog/v4 v4.6.0
+	github.com/linxGnu/gosmpp v0.3.1
 	github.com/melbahja/goph/v2 v2.0.3
 	github.com/miekg/dns v1.1.74
 	github.com/nats-io/nats.go v1.56.0
 	github.com/nsqio/go-nsq v1.1.0
 	github.com/nwaples/tacplus v0.0.3
 	github.com/pin/tftp/v3 v3.2.0
+	github.com/pion/logging v0.2.4
+	github.com/pion/sctp v1.12.3
+	github.com/pion/turn/v5 v5.1.5
 	github.com/pkg/sftp v1.13.13
 	github.com/prometheus/blackbox_exporter v0.30.0
 	github.com/prometheus/client_golang v1.25.0
@@ -53,6 +60,7 @@ require (
 	github.com/sirupsen/logrus v1.10.2
 	github.com/stretchr/testify v1.12.1
 	github.com/things-go/go-socks5 v0.1.4
+	github.com/tmaxmax/go-sse v0.12.0
 	github.com/wneessen/go-mail v0.8.3-0.20261224121044-d81a168d63ab
 	github.com/xhit/go-simple-mail/v2 v2.17.0
 	github.com/xtaci/smux v1.5.63
@@ -99,9 +107,13 @@ require (
 	github.com/mwitkow/go-conntrack v0.0.0-20190716064945-2f068394615f // indirect
 	github.com/nats-io/nkeys v0.4.16 // indirect
 	github.com/nats-io/nuid v1.0.1 // indirect
+	github.com/orcaman/concurrent-map/v2 v2.0.1 // indirect
 	github.com/pandatix/go-abnf v0.5.5 // indirect
 	github.com/pierrec/lz4/v4 v4.1.15 // indirect
-	github.com/pion/transport/v5 v5.1.6 // indirect
+	github.com/pion/dtls/v3 v3.1.14 // indirect
+	github.com/pion/randutil v0.1.0 // indirect
+	github.com/pion/stun/v4 v4.0.1 // indirect
+	github.com/pion/transport/v5 v5.1.7 // indirect
 	github.com/prometheus/client_model v0.6.3 // indirect
 	github.com/prometheus/procfs v0.23.0 // indirect
 	github.com/puzpuzpuz/xsync/v4 v4.5.1 // indirect
@@ -110,6 +122,7 @@ require (
 	github.com/robfig/cron/v3 v3.0.1 // indirect
 	github.com/sirikothe/gotextfsm v1.0.1-0.20200816110946-6aa2cfd355e4 // indirect
 	github.com/toorop/go-dkim v0.0.0-20201103131630-e1cd1a0a5208 // indirect
+	github.com/wlynxg/anet v0.0.5 // indirect
 	github.com/xhit/go-str2duration/v2 v2.1.0 // indirect
 	github.com/xtaci/xlib-go v1.0.0 // indirect
 	go.uber.org/atomic v1.12.0 // indirect
