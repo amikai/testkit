@@ -19,8 +19,10 @@ require (
 	github.com/facebook/time v0.0.0-20261223104048-fc3696acc7e5
 	github.com/facebookincubator/tacquito v0.0.0-20261222151048-580a1b9e9b48
 	github.com/goburrow/modbus v0.1.0
+	github.com/gomodule/redigo v1.9.3
 	github.com/gosnmp/gosnmp v1.47.0
 	github.com/grid-x/modbus v1.5.1
+	github.com/hashicorp/yamux v0.1.2
 	github.com/jordan-wright/email v4.0.1-0.20210109023952-943e75fe5223+incompatible
 	github.com/leodido/go-syslog/v4 v4.6.0
 	github.com/melbahja/goph/v2 v2.0.3
