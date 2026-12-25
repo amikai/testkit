@@ -226,7 +226,7 @@ func newRawServer(t *testing.T, handle func(ssh.Channel, <-chan *ssh.Request)) (
 
 func TestEasySSHTimeoutWithoutExitStatus(t *testing.T) {
 	if os.Getenv("TESTKIT_UPSTREAM_BUGS") == "" {
-		t.Skip("upstream bug, not reported yet: easyssh-proxy v1.5.4 Run ignores its timeout while it waits for the exec reply or the exit status")
+		t.Skip("upstream bug: https://github.com/appleboy/easyssh-proxy/issues/105")
 	}
 	for _, tc := range []struct {
 		name string
@@ -308,7 +308,7 @@ func (f failingCloseFile) Close() error {
 
 func TestGophUploadCloseError(t *testing.T) {
 	if os.Getenv("TESTKIT_UPSTREAM_BUGS") == "" {
-		t.Skip("upstream bug, not reported yet: goph v2.0.3 Upload returns nil when closing the remote file fails")
+		t.Skip("upstream bug: https://github.com/melbahja/goph/issues/82")
 	}
 	handlers := sftp.InMemHandler()
 	files := &failingCloseFiles{FileWriter: handlers.FilePut}

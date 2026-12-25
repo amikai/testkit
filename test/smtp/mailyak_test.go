@@ -122,7 +122,7 @@ func TestMailyakRejected(t *testing.T) {
 // accepted a message: a caller that retries would deliver a second one.
 func TestMailyakAttachmentReadError(t *testing.T) {
 	if os.Getenv("TESTKIT_UPSTREAM_BUGS") == "" {
-		t.Skip("upstream bug, not reported yet: mailyak v3.6.2 delivers a truncated message when reading an attachment fails")
+		t.Skip("upstream bug: https://github.com/domodwyer/mailyak/issues/93")
 	}
 	srv := newServer(t, smtptest.NewServer)
 	m := newMailyak(t, srv, false, rcpt)
