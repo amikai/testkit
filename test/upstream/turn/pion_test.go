@@ -16,11 +16,13 @@ import (
 )
 
 // An allocation lives for 10 minutes and the client refreshes it after 5. If
-// that refresh falls into a short outage, the next attempt comes only when the
-// allocation has already expired. The docs do not say what happens then. The
+// that refresh falls into a short outage, it gives up after 7.8 seconds, and
+// only then does the next 5-minute wait start. So the next refresh always comes
+// after the allocation has expired. The docs do not say what happens then. The
 // harm is that a 12-second outage, long over, ends the relay for good, while
-// WriteTo keeps reporting success. RFC 8656, section 8, suggests that "the
-// client refresh the allocation roughly 1 minute before it expires".
+// the relay stays open and WriteTo keeps reporting success. RFC 8656, section
+// 8, suggests that "the client refresh the allocation roughly 1 minute before
+// it expires".
 func TestPionRelaySurvivesShortOutage(t *testing.T) {
 	if os.Getenv("TESTKIT_UPSTREAM_BUGS") == "" {
 		t.Skip("upstream problem in pion/turn v5.1.5, not reported yet: a refresh that fails is not retried before the allocation expires, so a 12-second outage kills the relay minutes later")

@@ -16,7 +16,9 @@ import (
 // "Session will `non-stop`, automatically rebind (create new and authenticate
 // connection with SMSC) when unexpected error happened." A server that accepts
 // the new connection and never answers the bind must not end that. ReadTimeout,
-// "very important to detect connection failure", is not used there.
+// "very important to detect connection failure", is not used there. A Dialer
+// that sets a read deadline avoids the problem, but the docs do not ask for one,
+// and the README example uses NonTLSDialer, which sets none.
 func TestGosmppRebindToSilentServer(t *testing.T) {
 	if os.Getenv("TESTKIT_UPSTREAM_BUGS") == "" {
 		t.Skip("upstream bug in linxGnu/gosmpp v0.3.1, not reported yet: a bind without an answer has no timeout, so the session never rebinds")
