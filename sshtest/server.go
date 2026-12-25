@@ -178,7 +178,7 @@ func newModeSet(modes []Mode) modeSet {
 	byName := make(map[string]*mode, len(modes))
 	for i, m := range modes {
 		if m.Name == "" {
-			panic(fmt.Sprintf("sshtest: Modes[%d] has no Name", i))
+			panic(fmt.Sprintf("sshtest: SetModes: modes[%d] has no Name", i))
 		}
 		if m.Prompt == "" {
 			panic(fmt.Sprintf("sshtest: mode %q has no Prompt", m.Name))

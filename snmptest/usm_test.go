@@ -804,31 +804,56 @@ func TestUSMAESTrailingPadding(t *testing.T) {
 		AuthParams:    make([]byte, 12),
 	}
 	plainWithJunk := append(bytes.Clone(scoped), 0xde, 0xad, 0xbe, 0xef)
-	rawPlain, plainAuthOff, plainAuthLen, err := marshalV3Envelope(authHeader, plainWithJunk)
+	rawPlain, _, _, err := marshalV3Envelope(authHeader, plainWithJunk)
 	if err != nil {
-		t.Fatalf("marshalV3Envelope(authNoPriv): %v", err)
+		t.Fatalf("marshalV3Envelope(authNoPriv outer): %v", err)
+	}
+	if _, err := proc.decodeV3Message(rawPlain, func(name string, _ []byte) (V3User, bool) {
+		return authOnlyUser, name == authOnlyUser.Name
+	}); !errors.Is(err, errBERTrailingData) {
+		t.Fatalf("decodeV3Message(authNoPriv outer trailing) err = %v, want %v", err, errBERTrailingData)
+	}
+	if _, err := parseV3Raw(rawPlain); !errors.Is(err, errBERTrailingData) {
+		t.Fatalf("parseV3Raw(authNoPriv outer trailing) err = %v, want %v", err, errBERTrailingData)
+	}
+	if _, _, _, err := unmarshalScopedPDU(plainWithJunk, false); !errors.Is(err, errBERTrailingData) {
+		t.Fatalf("unmarshalScopedPDU(allowTrailingPadding=false) err = %v, want %v", err, errBERTrailingData)
+	}
+
+	scopedReader := newBERReader(scoped)
+	scopedSeq, _, err := scopedReader.readSequence()
+	if err != nil {
+		t.Fatalf("readSequence(scoped): %v", err)
+	}
+	scopedInnerJunk := appendBERTLV(nil, berTagSequence, append(bytes.Clone(scopedSeq.buf), 0xde, 0xad, 0xbe, 0xef))
+	rawInner, innerAuthOff, innerAuthLen, err := marshalV3Envelope(authHeader, scopedInnerJunk)
+	if err != nil {
+		t.Fatalf("marshalV3Envelope(authNoPriv inner): %v", err)
 	}
 	plainKul, err := proc.localizedKey(authOnlyUser.AuthProtocol, authOnlyUser.AuthPass, engineID)
 	if err != nil {
 		t.Fatalf("localizedKey(authNoPriv): %v", err)
 	}
-	plainMAC, err := computeUSMMAC(authOnlyUser.AuthProtocol, plainKul, rawPlain, plainAuthOff, plainAuthLen)
+	plainMAC, err := computeUSMMAC(authOnlyUser.AuthProtocol, plainKul, rawInner, innerAuthOff, innerAuthLen)
 	if err != nil {
 		t.Fatalf("computeUSMMAC(authNoPriv): %v", err)
 	}
-	copy(rawPlain[plainAuthOff:plainAuthOff+plainAuthLen], plainMAC)
+	copy(rawInner[innerAuthOff:innerAuthOff+innerAuthLen], plainMAC)
 
-	if _, err := proc.decodeV3Message(rawPlain, func(name string, _ []byte) (V3User, bool) {
+	if _, err := proc.decodeV3Message(rawInner, func(name string, _ []byte) (V3User, bool) {
 		return authOnlyUser, name == authOnlyUser.Name
-	}); err == nil {
-		t.Fatal("decodeV3Message accepted authNoPriv packet with trailing bytes after ScopedPDU")
+	}); !errors.Is(err, errBERTrailingData) {
+		t.Fatalf("decodeV3Message(authNoPriv inner trailing) err = %v, want %v", err, errBERTrailingData)
 	}
-	if parsedPlain, err := parseV3Raw(rawPlain); err == nil {
-		var plainStats usmStats
-		plainRes := proc.verifyAuthoritativeV3(rawPlain, parsedPlain, usmEngine{id: engineID, boots: 1, time: 100}, &authOnlyUser, &plainStats)
-		if plainRes.ok {
-			t.Fatal("verifyAuthoritativeV3 accepted authNoPriv packet with trailing bytes after ScopedPDU")
-		}
+	parsedInner, err := parseV3Raw(rawInner)
+	if err != nil {
+		t.Fatalf("parseV3Raw(authNoPriv inner trailing): %v", err)
+	}
+	var plainStats usmStats
+	plainRes := proc.verifyAuthoritativeV3(rawInner, parsedInner, usmEngine{id: engineID, boots: 1, time: 100}, &authOnlyUser, &plainStats)
+	if plainRes.ok || !plainRes.malformed || plainRes.err == nil {
+		t.Fatalf("verifyAuthoritativeV3(authNoPriv inner trailing) = {ok:%v malformed:%v err:%v}, want ok=false malformed=true non-nil err",
+			plainRes.ok, plainRes.malformed, plainRes.err)
 	}
 }
 

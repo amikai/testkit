@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/netip"
 	"reflect"
@@ -745,4 +746,64 @@ func (r *recordingTB) reported() []string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return append([]string(nil), r.errs...)
+}
+
+type syncLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestStandaloneOnRequestPanicLogsToDefaultLogger(t *testing.T) {
+	origOut := log.Writer()
+	var logBuf syncLogBuffer
+	log.SetOutput(&logBuf)
+	defer log.SetOutput(origOut)
+
+	synctest.Test(t, func(t *testing.T) {
+		pipeLn := wiretest.NewPipeListener()
+		srv := NewUnstartedServer(nil)
+		srv.Listener = pipeLn
+		srv.SetOnRequest(func(*Exchange) {
+			panic("standalone-modbus-panic")
+		})
+		srv.Start()
+		defer srv.Close()
+
+		conn, err := pipeLn.DialContext(t.Context(), "tcp", srv.Addr)
+		if err != nil {
+			t.Fatalf("DialContext: %v", err)
+		}
+		req, err := (Frame{
+			Header:   MBAPHeader{TransactionID: 1, UnitID: 1},
+			Function: FuncReadHoldingRegisters,
+			Data:     []byte{0, 0, 0, 1},
+		}).MarshalBinary()
+		if err != nil {
+			t.Fatalf("MarshalBinary: %v", err)
+		}
+		if _, err := conn.Write(req); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+		if _, _, err := ReadFrame(conn, MaxPDULength); !errors.Is(err, io.EOF) {
+			t.Fatalf("expected EOF after OnRequest panic, got %v", err)
+		}
+		_ = conn.Close()
+		synctest.Wait()
+
+		if got := logBuf.String(); !strings.Contains(got, "panic in OnRequest: standalone-modbus-panic") {
+			t.Fatalf("default log output = %q, want panic message", got)
+		}
+	})
 }

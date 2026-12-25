@@ -217,6 +217,9 @@ func TestDTLSOverWiretestNetCorruptionAndTruncation(t *testing.T) {
 			}
 		}
 
+		time.Sleep(20 * time.Millisecond)
+		synctest.Wait()
+
 		vnet.ClearLinkPacketConfig(cliPC.LocalAddr(), srvPC.LocalAddr())
 		sentinel := []byte("sentinel-after-corruption")
 		if _, err := cliConn.Write(sentinel); err != nil {
@@ -306,6 +309,7 @@ func TestDTLSOverWiretestNetHoldReleaseMicroburst(t *testing.T) {
 				t.Fatalf("Write(%q): %v", msg, err)
 			}
 		}
+		time.Sleep(50 * time.Millisecond)
 		synctest.Wait()
 
 		if held := vnet.HeldPackets(); held != burst {
