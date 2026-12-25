@@ -3,58 +3,16 @@ package restconftest
 import (
 	"bytes"
 	"encoding/json"
-	"net/url"
 	"slices"
 	"strings"
 )
 
-// SetListKeys specifies ordered key leaf names for a list, e.g.
-// SetListKeys("example:route", "prefix", "metric"). The name may be
-// module-qualified or local. Datastore URIs and YANG Patch targets and
-// points use the same key order. Call before populating the datastore.
-// Passing no keys disables XML list inference for a container.
-func (s *Server) SetListKeys(name string, keys ...string) {
-	if !isValidYANGFieldToken(name) {
-		panic("restconftest: invalid list name")
+func (c *serverCore) setListKeys(name string, keys ...string) {
+	if c.listKeys == nil {
+		c.listKeys = make(map[string][]string)
 	}
-	for _, k := range keys {
-		if !isValidYANGFieldToken(k) {
-			panic("restconftest: invalid key name")
-		}
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.core.listKeys == nil {
-		s.core.listKeys = make(map[string][]string)
-	}
-	s.core.listKeys[name] = slices.Clone(keys)
-	s.core.writeGen++
-}
-
-// A RESTCONF path omits the module on children in the parent's module.
-func pathModule(parent string) string {
-	var nameModule string
-	for s := range strings.SplitSeq(parent, "/") {
-		node, _, _ := strings.Cut(s, "=")
-		if mod, _, ok := strings.Cut(node, ":"); ok {
-			nameModule = mod
-		}
-	}
-	return nameModule
-}
-
-func qualifiedName(parent, name string) string {
-	if mod := pathModule(parent); mod != "" && !strings.Contains(name, ":") {
-		return mod + ":" + name
-	}
-	return name
-}
-
-func childName(parent, name string) string {
-	if nameModule := pathModule(parent); nameModule != "" {
-		return strings.TrimPrefix(name, nameModule+":")
-	}
-	return name
+	c.listKeys[name] = slices.Clone(keys)
+	c.writeGen++
 }
 
 // XML carries namespace URIs, so use the last component for common
@@ -67,63 +25,6 @@ func xmlNodeName(n *xmlTreeNode) string {
 	return n.start.Name.Local
 }
 
-func escapeKey(s string) string {
-	return strings.ReplaceAll(url.QueryEscape(s), "+", "%20")
-}
-
-func normalizeResourcePath(p string) string {
-	p = strings.Trim(p, "/")
-	if p == "" {
-		return ""
-	}
-	parts := strings.Split(p, "/")
-	var curMod string
-	for i, part := range parts {
-		rawName, rawKeys, keyed := strings.Cut(part, "=")
-		name, err := url.PathUnescape(rawName)
-		if err != nil {
-			name = rawName
-		}
-		if mod, local, hasMod := strings.Cut(name, ":"); hasMod {
-			if curMod != "" && mod == curMod {
-				name = local
-			} else {
-				curMod = mod
-			}
-		}
-		if keyed {
-			values := strings.Split(rawKeys, ",")
-			for j, v := range values {
-				raw, err := url.PathUnescape(v)
-				if err != nil {
-					raw = v
-				}
-				values[j] = escapeKey(raw)
-			}
-			name += "=" + strings.Join(values, ",")
-		}
-		parts[i] = name
-	}
-	return strings.Join(parts, "/")
-}
-
-func stripEscapedPrefix(escaped string, want []string) (string, bool) {
-	s := strings.TrimPrefix(escaped, "/")
-	for _, seg := range want {
-		head, rest, hasRest := strings.Cut(s, "/")
-		unesc, err := url.PathUnescape(head)
-		if err != nil || unesc != seg {
-			return "", false
-		}
-		if hasRest {
-			s = rest
-		} else {
-			s = ""
-		}
-	}
-	return s, true
-}
-
 func (c *serverCore) configuredListKeys(name string) ([]string, bool) {
 	keys, configured := c.listKeys[name]
 	if !configured {
@@ -132,7 +33,11 @@ func (c *serverCore) configuredListKeys(name string) ([]string, bool) {
 	return keys, configured
 }
 
-func (c *serverCore) keySuffix(name string, item any) (string, bool) {
+// extractListKeys returns the decoded list key values for item under list name.
+// For an XML container with no configured or inferred keys, it returns (nil, true).
+// For a JSON object with no usable key (or any item missing a configured key), it
+// returns (nil, false).
+func (c *serverCore) extractListKeys(name string, item any) ([]string, bool) {
 	var fields map[string]any
 	switch v := item.(type) {
 	case map[string]any:
@@ -146,31 +51,71 @@ func (c *serverCore) keySuffix(name string, item any) (string, bool) {
 		}
 	default:
 		value := stringifyJSONScalar(v)
-		return "=" + escapeKey(value), value != ""
+		if value == "" {
+			return nil, false
+		}
+		return []string{value}, true
 	}
 	keys, configured := c.configuredListKeys(name)
 	if !configured {
 		for _, key := range preferredYANGListKeys {
-			if _, _, ok := lookupObjectKey(fields, key); ok {
+			if _, v, ok := lookupObjectKey(fields, key); ok && stringifyJSONScalar(v) != "" {
 				keys = []string{key}
 				break
 			}
 		}
 	}
 	if len(keys) == 0 {
-		_, xml := item.(*xmlTreeNode)
-		return "", xml
+		_, isXML := item.(*xmlTreeNode)
+		return nil, isXML
 	}
-	var values []string
-	for _, key := range keys {
+	values := make([]string, len(keys))
+	for i, key := range keys {
 		_, v, _ := lookupObjectKey(fields, key)
 		value := stringifyJSONScalar(v)
 		if value == "" {
-			return "", false
+			return nil, false
 		}
-		values = append(values, escapeKey(value))
+		values[i] = value
 	}
-	return "=" + strings.Join(values, ","), true
+	return values, true
+}
+
+// matchListEntry locates the entry matching wantKeys using extractListKeys so
+// RESTCONF navigation and YANG Patch resolve the same list entry.
+func (c *serverCore) matchListEntry(arr []any, name string, wantKeys []string, allowCustomFallback bool) int {
+	for i, elem := range arr {
+		if keys, ok := c.extractListKeys(name, elem); ok && len(keys) > 0 && slices.Equal(keys, wantKeys) {
+			return i
+		}
+	}
+	if !allowCustomFallback || len(wantKeys) != 1 {
+		return -1
+	}
+	if _, configured := c.configuredListKeys(name); configured {
+		return -1
+	}
+	keyVal := wantKeys[0]
+	for i, elem := range arr {
+		item, ok := elem.(map[string]any)
+		if !ok {
+			continue
+		}
+		if keys, ok := c.extractListKeys(name, item); ok && len(keys) > 0 {
+			continue
+		}
+		keys := make([]string, 0, len(item))
+		for k := range item {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		for _, k := range keys {
+			if s := stringifyJSONScalar(item[k]); s != "" && s == keyVal {
+				return i
+			}
+		}
+	}
+	return -1
 }
 
 func (c *serverCore) postChild(parent string, data []byte, format wireFormat) (string, any, bool) {
@@ -180,7 +125,9 @@ func (c *serverCore) postChild(parent string, data []byte, format wireFormat) (s
 // Decode one member explicitly so duplicate top-level names cannot be
 // silently collapsed by unmarshalling into a map.
 func (c *serverCore) decodeChild(parent string, data []byte, format wireFormat, preserveArray bool) (string, any, bool) {
-	var name, suffix string
+	parentMod := parseResourcePath(parent).effectiveModule()
+	var name string
+	var keys []string
 	var value any
 	var ok bool
 	if format == formatXML {
@@ -190,7 +137,11 @@ func (c *serverCore) decodeChild(parent string, data []byte, format wireFormat, 
 		}
 		name = xmlNodeName(node)
 		value = node
-		suffix, ok = c.keySuffix(qualifiedName(parent, name), node)
+		qual := name
+		if parentMod != "" && !strings.Contains(name, ":") {
+			qual = parentMod + ":" + name
+		}
+		keys, ok = c.extractListKeys(qual, node)
 		if !ok {
 			return "", nil, false
 		}
@@ -214,7 +165,11 @@ func (c *serverCore) decodeChild(parent string, data []byte, format wireFormat, 
 			}
 			if arr[0] != nil {
 				value = arr[0]
-				suffix, ok = c.keySuffix(qualifiedName(parent, name), value)
+				qual := name
+				if parentMod != "" && !strings.Contains(name, ":") {
+					qual = parentMod + ":" + name
+				}
+				keys, ok = c.extractListKeys(qual, value)
 				if !ok {
 					return "", nil, false
 				}
@@ -224,5 +179,13 @@ func (c *serverCore) decodeChild(parent string, data []byte, format wireFormat, 
 	if !isValidYANGFieldToken(name) {
 		return "", nil, false
 	}
-	return childName(parent, name) + suffix, value, true
+	seg := pathSegment{name: name, keys: keys, keyed: len(keys) > 0}
+	if mod, local, hasMod := strings.Cut(name, ":"); hasMod {
+		seg.module = mod
+		seg.explicit = true
+		seg.name = local
+	} else {
+		seg.module = parentMod
+	}
+	return seg.canonical(parentMod), value, true
 }

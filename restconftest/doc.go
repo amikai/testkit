@@ -13,7 +13,10 @@
 //     GET {root}/yang-library-version (RFC 8525), and stream discovery at
 //     GET {root}/data/ietf-restconf-monitoring:restconf-state/streams.
 //   - Unified datastore: GET, HEAD, OPTIONS, POST, PUT, PATCH, and DELETE
-//     under {root}/data and {root}/data/{path}.
+//     under {root}/data and {root}/data/{path}. Go datastore APIs
+//     ([Server.SetResource], [Server.Resource], [Server.DeleteResource])
+//     follow RFC 8040 URI path syntax: '/' and ',' inside list key values
+//     must be percent-encoded (%2F, %2C).
 //   - POST to a datastore or existing parent creates one child and returns
 //     its URI in Location. Nested children share their enclosing document's
 //     encoding, ETag, and modification time. A GET on the datastore without

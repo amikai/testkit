@@ -21,10 +21,13 @@ func TestSansIOCoreHasNoIOOrClockDependencies(t *testing.T) {
 
 	coreFiles := []string{
 		"core.go",
+		"document.go",
 		"error.go",
 		"media.go",
 		"patch_apply.go",
 		"patch_codec.go",
+		"path.go",
+		"post.go",
 		"query.go",
 		"sse_format.go",
 	}

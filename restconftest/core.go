@@ -590,19 +590,19 @@ func (c *serverCore) prepare(now time.Time, req coreRequest) preparedRestconf {
 		prefix = strings.Split(trimmedRoot, "/")
 	}
 	var ds Datastore
-	var rawTail string
+	var resPath string
 	switch {
 	case sub == "/data" || strings.HasPrefix(sub, "/data/"):
 		ds = DatastoreRunning
 		if req.EscapedPath != "" {
-			var ok bool
-			rawTail, ok = stripEscapedPrefix(req.EscapedPath, append(prefix, "data"))
+			parsed, ok := parseEscapedHTTPPath(req.EscapedPath, append(prefix, "data"))
 			if !ok {
 				setErrorResp(ex, 404, format, protocolError("invalid-value", "unknown RESTCONF resource"))
 				return prep
 			}
+			resPath = parsed.canonical()
 		} else {
-			rawTail = strings.TrimPrefix(sub, "/data")
+			resPath = normalizeResourcePath(strings.TrimPrefix(sub, "/data"))
 		}
 	case strings.HasPrefix(sub, "/ds/"):
 		rest := strings.TrimPrefix(sub, "/ds/")
@@ -613,20 +613,19 @@ func (c *serverCore) prepare(now time.Time, req coreRequest) preparedRestconf {
 			return prep
 		}
 		if req.EscapedPath != "" {
-			var ok bool
-			rawTail, ok = stripEscapedPrefix(req.EscapedPath, append(prefix, "ds", dsName))
+			parsed, ok := parseEscapedHTTPPath(req.EscapedPath, append(prefix, "ds", dsName))
 			if !ok {
 				setErrorResp(ex, 404, format, protocolError("invalid-value", "unknown RESTCONF resource"))
 				return prep
 			}
+			resPath = parsed.canonical()
 		} else {
-			rawTail = tail
+			resPath = normalizeResourcePath(tail)
 		}
 	default:
 		setErrorResp(ex, 404, format, protocolError("invalid-value", "unknown RESTCONF resource"))
 		return prep
 	}
-	resPath := normalizeResourcePath(rawTail)
 
 	// Validate query parameters (RFC 8040 §4.8 content, depth, fields).
 	parsedQuery, qErr := parseDatastoreQuery(req.RawQuery)

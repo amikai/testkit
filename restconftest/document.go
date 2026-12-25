@@ -89,11 +89,11 @@ func (c *serverCore) nestedResource(ds Datastore, path string) (storedResource, 
 	}
 	value := d.node
 	if d.format == formatJSON {
-		name, list := splitResourceLeafNode(path)
-		if list {
+		leaf, _ := parseResourcePath(path).leaf()
+		if leaf.keyed {
 			value = []any{value}
 		}
-		value = map[string]any{qualifiedName(path, name): value}
+		value = map[string]any{leaf.qualifiedName(): value}
 	}
 	d.data = encodeNode(value)
 	return d.storedResource, true
@@ -102,28 +102,29 @@ func (c *serverCore) nestedResource(ds Datastore, path string) (storedResource, 
 // accessChild resolves exactly one URI segment. For edits, it updates
 // the containing object or list in place, preserving other siblings.
 func (c *serverCore) accessChild(parent any, path, segment, op string, value any) (any, bool) {
-	name, _, keyed := strings.Cut(segment, "=")
-	suffix := strings.TrimPrefix(segment, name)
-	qualified := qualifiedName(path, name)
-	matches := func(item any) bool {
-		got, ok := c.keySuffix(qualified, item)
-		return ok && got == suffix
-	}
+	parentMod := parseResourcePath(path).effectiveModule()
+	seg, _ := parseSegment(segment, parentMod, false)
+	name := seg.wireName(parentMod)
+	qualified := seg.qualifiedName()
 	switch node := parent.(type) {
 	case *xmlTreeNode:
 		if strings.TrimSpace(node.text) != "" {
 			return nil, false
 		}
 		for i, ch := range node.children {
-			if childName(path, xmlNodeName(ch)) != name {
+			chName := xmlNodeName(ch)
+			if parentMod != "" {
+				chName = strings.TrimPrefix(chName, parentMod+":")
+			}
+			if chName != name {
 				continue
 			}
-			got, ok := c.keySuffix(qualified, ch)
-			if keyed {
-				if !ok || got != suffix {
+			got, ok := c.extractListKeys(qualified, ch)
+			if seg.keyed {
+				if !ok || !slices.Equal(got, seg.keys) {
 					continue
 				}
-			} else if ok && got != "" {
+			} else if ok && len(got) > 0 {
 				continue
 			}
 			switch op {
@@ -141,14 +142,11 @@ func (c *serverCore) accessChild(parent any, path, segment, op string, value any
 			return value, true
 		}
 	case map[string]any:
-		key := name
-		elem, found := node[key]
-		if !found && qualified != key {
-			if v, ok := node[qualified]; ok {
-				elem, found, key = v, true, qualified
-			}
+		key, elem, found := lookupJSONMember(node, seg, parentMod)
+		if !found {
+			key = name
 		}
-		if !keyed {
+		if !seg.keyed {
 			switch op {
 			case "create":
 				if found {
@@ -167,10 +165,8 @@ func (c *serverCore) accessChild(parent any, path, segment, op string, value any
 		if found && !ok {
 			return nil, false
 		}
-		for i, item := range list {
-			if !matches(item) {
-				continue
-			}
+		if idx := c.matchListEntry(list, qualified, seg.keys, false); idx >= 0 {
+			item := list[idx]
 			switch op {
 			case "create":
 				return nil, false
@@ -178,10 +174,10 @@ func (c *serverCore) accessChild(parent any, path, segment, op string, value any
 				if len(list) == 1 {
 					delete(node, key)
 				} else {
-					node[key] = slices.Delete(list, i, i+1)
+					node[key] = slices.Delete(list, idx, idx+1)
 				}
 			case "put":
-				list[i] = value
+				list[idx] = value
 			}
 			return item, true
 		}
@@ -237,8 +233,8 @@ func (c *serverCore) editNested(m *pendingMutation, mode nestedEditMode) (*pendi
 			return nil, false
 		}
 		// A merged collection must keep its array, even with one entry.
-		_, keyed := splitResourceLeafNode(segment)
-		name, v, valid := c.decodeChild(parent, m.data, m.format, mode == nestedMerged && !keyed)
+		seg, _ := parseSegment(segment, parseResourcePath(parent).effectiveModule(), false)
+		name, v, valid := c.decodeChild(parent, m.data, m.format, mode == nestedMerged && !seg.keyed)
 		if !valid || name != segment {
 			return nil, false
 		}
@@ -273,8 +269,8 @@ func (c *serverCore) rootData(ds Datastore, format wireFormat, query restconfQue
 	if format == formatXML {
 		root, _ := parseXMLTree([]byte(emptyXML))
 		for _, key := range keys {
-			name, _ := splitResourceLeafNode(key)
-			if node, ok := parseXMLTree(c.datastores[ds][key].data); ok && xmlNodeName(node) == name {
+			leaf, _ := parseResourcePath(key).leaf()
+			if node, ok := parseXMLTree(c.datastores[ds][key].data); ok && xmlNodeName(node) == leaf.qualifiedName() {
 				root.children = append(root.children, node)
 			}
 		}
@@ -285,7 +281,8 @@ func (c *serverCore) rootData(ds Datastore, format wireFormat, query restconfQue
 	}
 	obj := map[string]any{}
 	for _, key := range keys {
-		name, keyed := splitResourceLeafNode(key)
+		leaf, _ := parseResourcePath(key).leaf()
+		name := leaf.qualifiedName()
 		doc, ok := decodeDocument(c.datastores[ds][key].data)
 		if !ok || len(doc) != 1 {
 			continue
@@ -294,7 +291,7 @@ func (c *serverCore) rootData(ds Datastore, format wireFormat, query restconfQue
 		if !ok {
 			continue
 		}
-		if keyed {
+		if leaf.keyed {
 			list, _ := obj[name].([]any)
 			entry, ok := value.([]any)
 			if ok {
