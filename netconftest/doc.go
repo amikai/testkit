@@ -52,9 +52,10 @@
 // delays during the golang.org/x/crypto/ssh handshake. That restriction applies
 // whenever wiretest.StreamFault.Delay is positive with wiretest.DirOutbound or
 // wiretest.DirBoth. During the handshake, handshakeTransport.writePacket holds
-// a sync.Mutex across Write while kexLoop acquires the same mutex. A contended
-// sync.Mutex is not durably blocked in [testing/synctest], so the fake clock
-// stalls. Use wiretest.DirInbound delays instead, or wrap the accepted net.Conn
+// a sync.Mutex across Write while kexLoop acquires the same mutex. In
+// [testing/synctest], locking a sync.Mutex is intentionally not durably
+// blocking because a mutex is not bound to a bubble and may be unlocked from
+// outside it, so the fake clock stalls. Use wiretest.DirInbound delays instead, or wrap the accepted net.Conn
 // with a zero wiretest.StreamFault and call FaultConn.SetFault after
 // synctest.Wait confirms the handshake has settled. Do not close the peer
 // connection concurrently while an outbound write delay is active.
