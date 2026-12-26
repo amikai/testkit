@@ -215,10 +215,25 @@ func evalTrapDatagram(stats *usmStats, p trapParsedDatagram, snap trapSnapshot, 
 	}
 }
 
+// checkNotification returns an error if the version of pkt does not allow its PDU
+// as a trap or inform: only Trap-PDU in RFC 1157, and only SNMPv2-Trap-PDU and
+// InformRequest-PDU in RFC 3416.
+func checkNotification(pkt Packet) error {
+	ok := pkt.PDUType == PDUTrapV2 || pkt.PDUType == PDUInformRequest
+	if pkt.Version == Version1 {
+		ok = pkt.PDUType == PDUTrapV1
+	}
+	if !ok {
+		return fmt.Errorf("snmptest: %v is not a trap or inform in %v", pkt.PDUType, pkt.Version)
+	}
+	return nil
+}
+
 func evalTrapV1V2c(pkt Packet, remoteAP netip.AddrPort, raw []byte) trapEvalResult {
 	trap := trapFromPacket(remoteAP, pkt, raw)
+	trap.ParseErr = checkNotification(pkt)
 	ex := &TrapExchange{action: actionDrop}
-	if pkt.PDUType == PDUInformRequest {
+	if trap.ParseErr == nil && pkt.PDUType == PDUInformRequest {
 		ex.action = actionReply
 		ex.Response = Packet{
 			Version:   pkt.Version,
@@ -261,6 +276,7 @@ func evalTrapV3NonReportable(parsed parsedV3Raw, snap trapSnapshot, remoteAP net
 	}
 
 	trap := trapFromPacket(remoteAP, pkt, raw)
+	trap.ParseErr = checkNotification(pkt)
 	ex := &TrapExchange{action: actionDrop}
 	var respUser *V3User
 	if pkt.PDUType == PDUInformRequest {

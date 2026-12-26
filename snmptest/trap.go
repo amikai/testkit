@@ -26,7 +26,7 @@ type Trap struct {
 	ReceivedAt    time.Time      // UTC arrival time recorded by the receiver
 	RemoteAddr    netip.AddrPort // unmapped sender address and port
 	Version       Version        // SNMP protocol version on the wire
-	PDUType       PDUType        // PDU tag ([PDUTrapV1], [PDUTrapV2], or [PDUInformRequest])
+	PDUType       PDUType        // PDU tag ([PDUTrapV1], [PDUTrapV2], or [PDUInformRequest]; others only with ParseErr)
 	Community     string         // SNMPv1 and SNMPv2c only
 	UserName      string         // SNMPv3 only
 	SecurityLevel SecurityLevel  // SNMPv3 only
@@ -40,7 +40,7 @@ type Trap struct {
 	SpecificTrap  int32          // SNMPv1 only
 	VarBinds      []VarBind      // all varbinds as received, including sysUpTime.0 and snmpTrapOID.0 on SNMPv2c and SNMPv3
 	Raw           []byte         // full received datagram bytes
-	ParseErr      error          // non-nil for malformed datagrams or failed SNMPv3 USM verification
+	ParseErr      error          // non-nil for malformed datagrams, failed SNMPv3 USM verification, or a PDU that is no trap or inform in Version
 }
 
 func cloneTrap(t Trap) Trap {
@@ -294,7 +294,8 @@ func (r *TrapReceiver) Traps() []Trap {
 }
 
 // Count returns the number of traps and informs recorded since
-// [TrapReceiver.Start] or the last [TrapReceiver.Reset].
+// [TrapReceiver.Start] or the last [TrapReceiver.Reset], including records with
+// a [Trap.ParseErr].
 func (r *TrapReceiver) Count() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
