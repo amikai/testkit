@@ -1707,3 +1707,128 @@ func TestNetPartitionKeepsObservedPeerSignals(t *testing.T) {
 		})
 	})
 }
+
+func TestNetBlockHidesRefusalFromPendingDial(t *testing.T) {
+	type dialResult struct {
+		conn net.Conn
+		err  error
+	}
+	startDial := func(ctx context.Context, vnet *wiretest.Net, ln *wiretest.StreamListener) <-chan dialResult {
+		done := make(chan dialResult, 1)
+		go func() {
+			c, err := vnet.DialFromContext(ctx, "tcp", "10.0.0.1:0", ln.Addr().String())
+			done <- dialResult{c, err}
+		}()
+		synctest.Wait()
+		return done
+	}
+	cliHost := &net.IPAddr{IP: net.IPv4(10, 0, 0, 1)}
+
+	for _, tc := range []struct {
+		name  string
+		block func(vnet *wiretest.Net, srv net.Addr)
+	}{
+		{"Isolate", func(vnet *wiretest.Net, srv net.Addr) { vnet.Isolate(srv) }},
+		{"SetPartition", func(vnet *wiretest.Net, srv net.Addr) { vnet.SetPartition(srv, cliHost, true) }},
+		{"Hold", func(vnet *wiretest.Net, srv net.Addr) { vnet.Hold(cliHost, srv) }},
+	} {
+		t.Run(tc.name+"/does not count a cancel", func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				vnet := wiretest.NewNet(1)
+				defer vnet.Close()
+				ln := vnet.MustListen("tcp", "10.0.0.2:80")
+				ctx, cancel := context.WithCancel(t.Context())
+				dialed := startDial(ctx, vnet, ln)
+				tc.block(vnet, ln.Addr())
+				cancel()
+				if got := <-dialed; !errors.Is(got.err, context.Canceled) {
+					t.Fatalf("dial err = %v, want context.Canceled", got.err)
+				}
+				if got := vnet.StreamStats(); got != (wiretest.StreamStats{}) {
+					t.Errorf("Net stats = %+v, want zero", got)
+				}
+			})
+		})
+
+		t.Run(tc.name+"/hides a refusal", func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				vnet := wiretest.NewNet(1)
+				defer vnet.Close()
+				ln := vnet.MustListen("tcp", "10.0.0.2:80")
+				dialed := startDial(t.Context(), vnet, ln)
+				tc.block(vnet, ln.Addr())
+				_ = ln.Close()
+				synctest.Wait()
+				select {
+				case got := <-dialed:
+					t.Fatalf("dial returned across a blocked path: %+v", got)
+				default:
+				}
+				vnet.HealAll()
+				vnet.ReleaseAll()
+				if got := <-dialed; !errors.Is(got.err, syscall.ECONNREFUSED) {
+					t.Fatalf("dial err = %v, want ECONNREFUSED", got.err)
+				}
+			})
+		})
+	}
+
+	t.Run("rule after the close sets the timeout reason", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			vnet := wiretest.NewNet(1)
+			defer vnet.Close()
+			ln := vnet.MustListen("tcp", "10.0.0.2:80")
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			dialed := startDial(ctx, vnet, ln)
+			vnet.Hold(cliHost, ln.Addr())
+			_ = ln.Close()
+			fresh := vnet.MustListen("tcp", "10.0.0.2:80")
+			synctest.Wait() // The dial waits again before the next rule.
+			vnet.Isolate(ln.Addr())
+			if got := <-dialed; !errors.Is(got.err, context.DeadlineExceeded) {
+				t.Fatalf("dial err = %v, want context.DeadlineExceeded", got.err)
+			}
+			want := wiretest.StreamStats{Partitioned: 1}
+			if got := vnet.StreamStats(); got != want {
+				t.Errorf("Net stats = %+v, want %+v", got, want)
+			}
+			if got := ln.Stats(); got != want {
+				t.Errorf("closed listener stats = %+v, want %+v", got, want)
+			}
+			if got := fresh.Stats(); got != (wiretest.StreamStats{}) {
+				t.Errorf("new listener stats = %+v, want zero", got)
+			}
+		})
+	})
+
+	t.Run("unrelated rule keeps the dial order", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			vnet := wiretest.NewNet(1)
+			defer vnet.Close()
+			ln := vnet.MustListen("tcp", "10.0.0.2:80")
+			dials := make([]<-chan dialResult, 4)
+			for i := range dials {
+				dials[i] = startDial(t.Context(), vnet, ln)
+			}
+			vnet.Isolate(&net.IPAddr{IP: net.IPv4(10, 9, 9, 9)})
+			vnet.HealAll()
+			synctest.Wait()
+			for i, dialed := range dials {
+				srv, err := ln.Accept()
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer srv.Close()
+				got := <-dialed
+				if got.err != nil {
+					t.Fatal(got.err)
+				}
+				defer got.conn.Close()
+				if a, b := srv.RemoteAddr().String(), got.conn.LocalAddr().String(); a != b {
+					t.Fatalf("Accept %d took %s, want %s", i, a, b)
+				}
+			}
+		})
+	})
+}

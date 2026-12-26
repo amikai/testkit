@@ -263,6 +263,23 @@ func (q *tcpDialQueue) closeLocked(err error) {
 	*q = nil
 }
 
+// refuseLocked refuses every dial whose path is open and returns the dials on a
+// blocked path, which cannot see the refusal yet.
+func (q tcpDialQueue) refuseLocked() tcpDialQueue {
+	var blocked tcpDialQueue
+	for _, d := range q {
+		if d.ended() {
+			continue
+		}
+		if d.blocked {
+			blocked = append(blocked, d)
+		} else {
+			d.closeErr = syscall.ECONNREFUSED
+		}
+	}
+	return blocked
+}
+
 func chanClosed(ch <-chan struct{}) bool {
 	select {
 	case <-ch:
@@ -305,6 +322,7 @@ type Net struct {
 	tcpListeners   map[netip.AddrPort]*StreamListener
 	tcpClientPorts map[netip.AddrPort]bool
 	blockedDials   tcpDialQueue
+	refusedDials   tcpDialQueue // Blocked dials from the queue of a closed listener.
 	udpEndpoints   map[netip.AddrPort]*PacketEndpoint
 
 	streams map[*PipeConn]*activeStream
@@ -986,9 +1004,12 @@ func (n *Net) dialTCP(ctx, blockedCtx context.Context, fam addrFamily, localAddr
 	// The state under the lock decides, because a rule, Accept, or Close can land
 	// between a wake and the next turn of the loop.
 	for !pd.claimed && !pd.ended() {
-		var shareDone <-chan struct{}
+		lnClosed, shareDone := ln.pipe.closed, blockedDone
 		if pd.blocked {
-			shareDone = blockedDone
+			// The client cannot see a refusal across a blocked path.
+			lnClosed = nil
+		} else {
+			shareDone = nil
 		}
 		blockWake, partWake := pd.blockWake, n.partWake
 		n.mu.Unlock()
@@ -997,7 +1018,7 @@ func (n *Net) dialTCP(ctx, blockedCtx context.Context, fam addrFamily, localAddr
 			return cliConn, nil
 		case <-blockWake:
 		case <-partWake:
-		case <-ln.pipe.closed:
+		case <-lnClosed:
 		case <-n.closedCh:
 		case <-ctxDone:
 		case <-shareDone:
@@ -1009,6 +1030,7 @@ func (n *Net) dialTCP(ctx, blockedCtx context.Context, fam addrFamily, localAddr
 		return cliConn, nil
 	}
 	ln.pending.removeLocked(pd)
+	n.refusedDials.removeLocked(pd)
 	n.mu.Unlock()
 
 	_ = srvConn.Close()
@@ -1174,7 +1196,8 @@ func (n *Net) unregisterListenerLocked(ln *StreamListener) {
 	if n.tcpListeners[ln.ap] == ln {
 		delete(n.tcpListeners, ln.ap)
 	}
-	ln.pending.closeLocked(syscall.ECONNREFUSED)
+	n.refusedDials = append(n.refusedDials, ln.pending.refuseLocked()...)
+	ln.pending = nil
 	for _, bd := range n.blockedDials {
 		if bd.ln == ln && !bd.ended() {
 			bd.ln = n.openTCPListenerLocked(bd.srvAP)
@@ -1471,6 +1494,8 @@ func (n *Net) syncActiveStreamsLocked() {
 	for _, ln := range n.tcpListeners {
 		n.syncPendingDialsLocked(ln.pending)
 	}
+	n.syncPendingDialsLocked(n.refusedDials)
+	n.refusedDials = n.refusedDials.refuseLocked()
 }
 
 func (n *Net) syncPendingDialsLocked(dials tcpDialQueue) {
@@ -1574,6 +1599,7 @@ func (n *Net) Close() error {
 			lns = append(lns, ln)
 		}
 		n.blockedDials.closeLocked(net.ErrClosed)
+		n.refusedDials.closeLocked(net.ErrClosed)
 		close(n.closedCh)
 		clear(n.tcpListeners)
 		streams = make([]*activeStream, 0, len(n.streams))
