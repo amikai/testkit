@@ -110,7 +110,7 @@ rollback image. A rejected request leaves the old deadline unchanged.
 | Property | Go implementation | AST facts | Mutations | Related Go tests |
 |---|---|---|---|---|
 | ConfirmedCommitEventuallyResolves | server.go Server.startConfirmTimerLocked, rollbackConfirmedLocked | ConfirmTimerCallsRollback | timer-no-rollback | TestSynctestConfirmedCommitDefaultTimeoutRollback, TestSynctestRejectedRenewalKeepsOriginalTimeout, TestSynctestConfirmedCommitPersistLifecycle |
-| TimeoutEffects | server.go Server.startConfirmTimerLocked | ConfirmTimerChecksIdentity | timer-stale | TestConfirmTimerIgnoresSupersededCommit, TestSynctestConfirmedCommitFollowUpPreservesInitialRollback, TestSynctestConfirmedCommitConfirmStopsTimer |
+| TimeoutEffects | server.go Server.startConfirmTimerLocked | ConfirmTimerChecksIdentity | timer-stale | TestConfirmTimerIgnoresSupersededCommit, TestSynctestConfirmedCommitFollowUpPreservesInitialRollback, TestSynctestConfirmedCommitConfirmStopsTimer, TestSynctestRollbackKeepsCandidateEdits |
 
 Weak fairness applies to ticks and dispatch of expired callbacks. There is
 no fairness assumption that a client sends another RPC or that rollback succeeds.
@@ -118,7 +118,7 @@ A pending commit must eventually clear. Confirmation, cancellation, ephemeral
 owner disconnect and server shutdown can resolve it before timeout. Persistent
 commits can outlive their owner. Without intervention the timer must resolve it.
 The action property checks that a callback clearing the commit restores the
-saved running value, and a superseded callback leaves session state unchanged.
+saved running value and keeps uncommitted candidate edits, and that a superseded callback leaves session state unchanged.
 A callback may already be waiting for the server lock when a renewal arrives.
 Ticks model ordering only. Go `synctest` tests check the actual timeout durations.
 
@@ -162,10 +162,10 @@ See [NETCONF bounds](../skills/netconftest-session-protocol/SKILL.md). Paths are
 | RPCEffectAtomicity | session.go session.respond, handleParseError, abortWith, Server.recordLocked | RespondChecksCtxUnderSrvMu, RespondRecordsUnderSrvMu, ParseErrLocksWmuAndChecksCtx | cancelled-rpc, missing-record | TestKillSessionAbortsPendingWork, TestWaitForRPCReturnsAfterStateApplied |
 | NotificationFramingOrder | session.go session.respond, deliverNotifications | RespondLockOrder | notification-order | TestNotificationNeverPrecedesSubscriptionReply |
 | SynctestWmuDurableBlocking | session.go Server.runSession, chanMutex.Lock, Unlock | WmuIsChannelMutex | sync-mutex | TestSynctestOutboundFaultDelayWithConcurrentNotify |
-| ConfirmedCommitSafety | session.go session.teardownLocked, server.go Server.rollbackConfirmedLocked | TeardownRollsBackConfirmed | no-rollback, rollback-helper | TestSynctestConfirmedCommitSessionTerminationRollback, TestTLAReplay |
+| ConfirmedCommitSafety | session.go session.teardownLocked, server.go Server.rollbackConfirmedLocked | TeardownRollsBackConfirmed | no-rollback, rollback-helper, rollback-candidate | TestSynctestConfirmedCommitSessionTerminationRollback, TestTLAReplay |
 
 The rollback fact groups owner checks, persistent detachment, clearing the pending
-commit and restoring running configuration. The model treats failure of this pattern
+commit, restoring running configuration and leaving the candidate alone. The model treats failure of this pattern
 as a missing teardown rollback. The invariant checks ownership, not byte-for-byte
 configuration equality. Review syntax changes and the corresponding model together
 before updating digests.

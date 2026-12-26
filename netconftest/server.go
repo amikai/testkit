@@ -360,6 +360,9 @@ func (s *Server) stopConfirmedLocked() {
 	}
 }
 
+// rollbackConfirmedLocked restores running to its image from before the
+// confirmed commit. Uncommitted candidate edits, of any session, stay: only
+// commit, discard-changes, and releasing the candidate lock drop them.
 func (s *Server) rollbackConfirmedLocked() {
 	cc := s.confirmed
 	if cc == nil {
@@ -370,9 +373,6 @@ func (s *Server) rollbackConfirmedLocked() {
 	}
 	s.confirmed = nil
 	s.running = cc.rollbackRunning
-	if s.locks[Candidate] == 0 {
-		s.candidate = nil
-	}
 }
 
 func (s *Server) startConfirmTimerLocked(cc *confirmedCommit, timeout time.Duration) {

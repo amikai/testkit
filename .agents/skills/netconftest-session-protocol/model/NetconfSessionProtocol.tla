@@ -80,15 +80,10 @@ CandValAfterRelease(lks, sid, dirty, cval, runVal) ==
     THEN runVal
     ELSE IF dirty THEN cval ELSE runVal
 
-\* Server.rollbackConfirmedLocked preserves locked candidate edits while resetting unlocked candidate.
-RollbackCandDirty(lks, dirty) ==
-    IF lks["candidate"] = "none" THEN FALSE ELSE dirty
-
-RollbackCandVal(lks, dirty, cval, rbVal) ==
-    IF lks["candidate"] = "none" \/ ~dirty THEN rbVal ELSE cval
-
-RollbackCandUnowned(lks, unowned) ==
-    IF lks["candidate"] = "none" THEN FALSE ELSE unowned
+\* Server.rollbackConfirmedLocked restores running and keeps candidate edits, locked or not.
+\* An unmodified candidate follows running. Callers leave candDirty and candDirtyUnowned unchanged.
+RollbackCandVal(dirty, cval, rbVal) ==
+    IF dirty THEN cval ELSE rbVal
 
 \* Ephemeral confirmed-commit rollback on owning session teardown (RFC 6241 §8.4.1).
 EphemeralRollbackFires(sid) ==
@@ -97,24 +92,16 @@ EphemeralRollbackFires(sid) ==
 RunningAfterTeardown(sid) ==
     IF EphemeralRollbackFires(sid) THEN ccRollback ELSE running
 
+\* teardownLocked releases the locks first, which discards the edits in a candidate the session
+\* had locked. The rollback that may follow drops nothing else.
 CandDirtyAfterTeardown(lks, sid, dirty) ==
-    LET postLocks == ReleaseLocksFor(lks, sid) IN
-    IF EphemeralRollbackFires(sid)
-    THEN RollbackCandDirty(postLocks, dirty)
-    ELSE CandDirtyAfterRelease(lks, sid, dirty)
+    CandDirtyAfterRelease(lks, sid, dirty)
 
 CandValAfterTeardown(lks, sid, dirty, cval) ==
-    LET postLocks == ReleaseLocksFor(lks, sid)
-        nextRun == RunningAfterTeardown(sid)
-    IN IF EphemeralRollbackFires(sid)
-       THEN RollbackCandVal(postLocks, dirty, cval, nextRun)
-       ELSE CandValAfterRelease(lks, sid, dirty, cval, nextRun)
+    CandValAfterRelease(lks, sid, dirty, cval, RunningAfterTeardown(sid))
 
 CandUnownedAfterTeardown(lks, sid, unowned) ==
-    LET postLocks == ReleaseLocksFor(lks, sid) IN
-    IF EphemeralRollbackFires(sid)
-    THEN RollbackCandUnowned(postLocks, unowned)
-    ELSE IF TeardownReleasesLocks /\ lks["candidate"] = sid /\ UnlockCandidateClearsDirty THEN FALSE ELSE unowned
+    IF TeardownReleasesLocks /\ lks["candidate"] = sid /\ UnlockCandidateClearsDirty THEN FALSE ELSE unowned
 
 CCModeAfterTeardown(sid) ==
     IF EphemeralRollbackFires(sid) THEN "none" ELSE ccMode
@@ -432,9 +419,9 @@ ApplyBuiltin(s, op) ==
                  /\ UNCHANGED <<running, candDirty, candVal, candDirtyUnowned, ccMode, ccOwner, ccRollback, locks, subscribed, ctxDone, notifQ, live, lockViolation, pendingClose>>
             ELSE /\ lockViolation' = (lockViolation \/ runBlocked \/ candBlocked)
                  /\ running' = ccRollback
-                 /\ candDirty' = RollbackCandDirty(locks, candDirty)
-                 /\ candVal' = RollbackCandVal(locks, candDirty, candVal, ccRollback)
-                 /\ candDirtyUnowned' = RollbackCandUnowned(locks, candDirtyUnowned)
+                 /\ candDirty' = candDirty
+                 /\ candVal' = RollbackCandVal(candDirty, candVal, ccRollback)
+                 /\ candDirtyUnowned' = candDirtyUnowned
                  /\ ccMode' = "none"
                  /\ ccOwner' = "none"
                  /\ ccRollback' = "init"
@@ -446,9 +433,9 @@ ApplyBuiltin(s, op) ==
                  /\ UNCHANGED <<running, candDirty, candVal, candDirtyUnowned, ccMode, ccOwner, ccRollback, locks, subscribed, ctxDone, notifQ, live, lockViolation, pendingClose>>
             ELSE /\ lockViolation' = (lockViolation \/ runBlocked \/ candBlocked)
                  /\ running' = ccRollback
-                 /\ candDirty' = RollbackCandDirty(locks, candDirty)
-                 /\ candVal' = RollbackCandVal(locks, candDirty, candVal, ccRollback)
-                 /\ candDirtyUnowned' = RollbackCandUnowned(locks, candDirtyUnowned)
+                 /\ candDirty' = candDirty
+                 /\ candVal' = RollbackCandVal(candDirty, candVal, ccRollback)
+                 /\ candDirtyUnowned' = candDirtyUnowned
                  /\ ccMode' = "none"
                  /\ ccOwner' = "none"
                  /\ ccRollback' = "init"
@@ -685,9 +672,9 @@ ConfirmTimeoutExpire ==
     /\ ~srvClosed
     /\ ccMode # "none"
     /\ running' = ccRollback
-    /\ candDirty' = RollbackCandDirty(locks, candDirty)
-    /\ candVal' = RollbackCandVal(locks, candDirty, candVal, ccRollback)
-    /\ candDirtyUnowned' = RollbackCandUnowned(locks, candDirtyUnowned)
+    /\ candDirty' = candDirty
+    /\ candVal' = RollbackCandVal(candDirty, candVal, ccRollback)
+    /\ candDirtyUnowned' = candDirtyUnowned
     /\ ccMode' = "none"
     /\ ccOwner' = "none"
     /\ ccRollback' = "init"

@@ -392,6 +392,48 @@ func TestSynctestConfirmedCommitSessionTerminationRollback(t *testing.T) {
 	}
 }
 
+func TestSynctestRollbackKeepsCandidateEdits(t *testing.T) {
+	const stagedCfg = `<system xmlns="urn:example:sys"><hostname>staged</hostname></system>`
+	for _, mode := range []string{"cancel-commit", "timeout", "close-session", "kill-session", "disconnect"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				srv, dial := newPipeServer(t)
+				srv.SetConfig(netconftest.Running, runningCfg)
+				srv.SetConfig(netconftest.Candidate, otherCfg)
+
+				a, b := dial(), dial()
+				a.rpc(`<commit><confirmed/></commit>`).ok(t)
+				b.rpc(`<copy-config><target><candidate/></target><source><config>` + stagedCfg + `</config></source></copy-config>`).ok(t)
+
+				switch mode {
+				case "cancel-commit":
+					a.rpc(`<cancel-commit/>`).ok(t)
+				case "timeout":
+					time.Sleep(600 * time.Second)
+				case "close-session":
+					a.rpc(`<close-session/>`).ok(t)
+				case "kill-session":
+					b.rpc(`<kill-session><session-id>` + a.serverHello.SessionID + `</session-id></kill-session>`).ok(t)
+				case "disconnect":
+					_ = a.conn.Close()
+				}
+				synctest.Wait()
+
+				if got := srv.Config(netconftest.Running); got != runningCfg {
+					t.Errorf("running after rollback = %q, want %q", got, runningCfg)
+				}
+				if got := srv.Config(netconftest.Candidate); got != stagedCfg {
+					t.Fatalf("rollback dropped another session's edits: candidate = %q, want %q", got, stagedCfg)
+				}
+				b.rpc(`<commit/>`).ok(t)
+				if got := srv.Config(netconftest.Running); got != stagedCfg {
+					t.Errorf("running after commit = %q, want %q", got, stagedCfg)
+				}
+			})
+		})
+	}
+}
+
 func TestSynctestConfirmedCommitPersistLifecycle(t *testing.T) {
 	t.Run("confirm_from_new_session", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {

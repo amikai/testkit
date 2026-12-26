@@ -41,7 +41,8 @@
 // lock-denied while another session has an ongoing confirmed commit; the session
 // that issued the commit may still lock it. Unconfirmed commits roll
 // back automatically when confirm-timeout (default 600s) expires or when the
-// owning session ends without a persist token.
+// owning session ends without a persist token. A rollback restores running and
+// keeps uncommitted candidate edits.
 //
 // The server has no YANG schema. Datastores hold opaque XML, built-in
 // edit-config checks the target and lock without mutating datastore content,

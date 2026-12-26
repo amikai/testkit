@@ -35,7 +35,7 @@ type coveredFile struct {
 }
 
 var coveredFiles = []coveredFile{
-	{path: "netconftest/server.go", sha256: "e24a40b5698ef0c13108933a784121a74d2fa1bc2538ae88c7221f2d0a951ea4"},
+	{path: "netconftest/server.go", sha256: "71f279ee52c518a0e70865dd22ed50e5c782875a7b5b68170168be66df12cf95"},
 	{path: "netconftest/session.go", sha256: "d000beedc88e9f1061186a4e572f5e74b074816901ab6778aaa5b10ecedc9471"},
 	{path: "netconftest/ops.go", sha256: "e48fc47839773cfbc161d0e18227879ec049dddf50553e2af1bb4ea7cd1ef2ae"},
 }
@@ -103,7 +103,7 @@ func main() {
 }
 
 func run() int {
-	thorough := flag.Bool("thorough", false, "run MaxRPCs=3 6.98M-state sweep instead of fast MaxRPCs=2 check")
+	thorough := flag.Bool("thorough", false, "run MaxRPCs=3 6.92M-state sweep instead of fast MaxRPCs=2 check")
 	replay := flag.Bool("replay", false, "emit sequential RPC expectations instead of the concurrent safety sweep")
 	strictDrift := flag.Bool("strict-drift", false, "exit non-zero if covered Go files or SKILL.md drift from pinned SHA-256 digests")
 	exportDir := flag.String("export-dir", "", "optional scratch directory outside the repo to stage TLA+ files")
@@ -752,6 +752,10 @@ func checkRollbackHelper(server *ast.File) bool {
 	}
 	cleared, restored := false, false
 	for _, stmt := range rollback {
+		// The model keeps candidate edits through a rollback.
+		if stmtMutatesField(stmt, "candidate") {
+			return false
+		}
 		switch syntax(stmt) {
 		case "s.confirmed = nil":
 			cleared = true
