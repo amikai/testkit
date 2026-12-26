@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"math"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/amikai/testkit/internal/tlstest"
@@ -284,7 +285,7 @@ func (c *serverCore) lookup(q Question) ([]Record, RCode) {
 
 		recs, exists := c.records[curName]
 		if !exists {
-			if len(answers) > 0 {
+			if len(answers) > 0 || c.isEmptyNonTerminal(curName) {
 				return answers, RCodeNoError
 			}
 			return nil, RCodeNXDomain
@@ -321,6 +322,21 @@ func (c *serverCore) lookup(q Question) ([]Record, RCode) {
 		curName = NormalizeName(target)
 	}
 	return answers, RCodeNoError
+}
+
+// isEmptyNonTerminal reports whether name, which has no records itself, is an
+// ancestor of a name that has some. Such a name exists (RFC 8020 §3.1).
+func (c *serverCore) isEmptyNonTerminal(name string) bool {
+	if name == "." {
+		return len(c.records) > 0
+	}
+	for owner := range c.records {
+		// The dot before name must separate labels, not be an escaped byte.
+		if prefix, ok := strings.CutSuffix(owner, name); ok && hasUnescapedTrailingDot(prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 func encodeDNSReply(prep preparedDNS) (coreReply, error) {

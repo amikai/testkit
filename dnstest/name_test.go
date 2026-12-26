@@ -78,3 +78,32 @@ func TestNormalizeNameKeepsUnencodableNames(t *testing.T) {
 		}
 	}
 }
+
+func TestEmptyNonTerminalIsNoData(t *testing.T) {
+	t.Parallel()
+
+	core := newServerCore()
+	core.addRecord(RecordA("a.b.example", "192.0.2.1", 60))
+	core.addRecord(RecordA(`x\.dotted.test`, "192.0.2.2", 60))
+	for name, want := range map[string]RCode{
+		"b.example.":     RCodeNoError,
+		"B.Example.":     RCodeNoError,
+		"example.":       RCodeNoError,
+		".":              RCodeNoError,
+		"test.":          RCodeNoError,
+		"dotted.test.":   RCodeNXDomain, // the dot in x\.dotted is part of the label
+		"ample.":         RCodeNXDomain,
+		"c.example.":     RCodeNXDomain,
+		"z.a.b.example.": RCodeNXDomain,
+	} {
+		resp := stepQuery(t, &core, Question{Name: name, Type: TypeA, Class: ClassIN})
+		if resp.Header.RCode != want || len(resp.Answers) != 0 {
+			t.Errorf("query %q: RCode %d with %d answers, want RCode %d and none", name, resp.Header.RCode, len(resp.Answers), want)
+		}
+	}
+
+	core.deleteRecords("a.b.example")
+	if resp := stepQuery(t, &core, Question{Name: "b.example.", Type: TypeA, Class: ClassIN}); resp.Header.RCode != RCodeNXDomain {
+		t.Errorf("after deleting the only descendant: RCode %d, want NXDOMAIN", resp.Header.RCode)
+	}
+}
