@@ -70,7 +70,10 @@ func (e *Exchange) SendRaw(wire []byte) {
 	e.rawWire = bytes.Clone(wire)
 }
 
-// SetRCode replaces the response RCode and clears any answer records.
+// SetRCode replaces the response RCode and clears any answer records. An extended
+// code (above 15) needs an EDNS0 OPT record, which the default response has only
+// when the query has one; without it, the response is reported as an encoding
+// error and dropped.
 func (e *Exchange) SetRCode(rc RCode) {
 	e.Response.Header.RCode = rc
 	e.Response.Answers = nil

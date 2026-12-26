@@ -359,6 +359,21 @@ func assertRecordAgreesWithMiekg(t *testing.T, label string, rec dnstest.Record,
 	}
 }
 
+// miekgRCodeAsDnstest returns the RCode that dnstest should report for mk. dnstest
+// reads the extended bits from the first OPT record and miekg from the last one.
+func miekgRCodeAsDnstest(mk *dns.Msg) int {
+	rc := mk.Rcode & 0x0F
+	for _, rr := range mk.Extra {
+		if opt, ok := rr.(*dns.OPT); ok {
+			if full := opt.ExtendedRcode() | rc; full <= 0xFF {
+				return full
+			}
+			break
+		}
+	}
+	return rc
+}
+
 func assertMessagesAgreeWithMiekg(t *testing.T, label string, dt dnstest.Message, mk *dns.Msg) {
 	t.Helper()
 	if dt.Header.ID != mk.Id ||
@@ -368,7 +383,7 @@ func assertMessagesAgreeWithMiekg(t *testing.T, label string, dt dnstest.Message
 		dt.Header.Truncated != mk.Truncated ||
 		dt.Header.RecursionDesired != mk.RecursionDesired ||
 		dt.Header.RecursionAvailable != mk.RecursionAvailable ||
-		int(dt.Header.RCode) != (mk.Rcode&0x0F) {
+		int(dt.Header.RCode) != miekgRCodeAsDnstest(mk) {
 		t.Fatalf("%s: header mismatch:\ndt=%+v\nmk=%+v", label, dt.Header, mk.MsgHdr)
 	}
 	if len(dt.Questions) != len(mk.Question) {
@@ -470,6 +485,15 @@ func FuzzDiffDNSWireAndMiekg(f *testing.F) {
 			}
 		}
 	}
+	for _, ttl := range []uint32{1 << 24, 0xFF << 24} { // extended RCODE 16 and one above 255
+		extended := dnstest.Message{
+			Header:      dnstest.Header{ID: 0x4243, Response: true},
+			Additionals: []dnstest.Record{{Name: ".", Type: dnstest.TypeOPT, Class: 1232, TTL: ttl}},
+		}
+		if raw, err := extended.MarshalBinary(); err == nil {
+			f.Add(raw)
+		}
+	}
 	f.Add([]byte{})
 	f.Add(make([]byte, 12))
 	f.Add([]byte{0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0xC0, 12, 0, 1, 0, 1})
@@ -501,7 +525,6 @@ func FuzzDiffDNSWireAndMiekg(f *testing.F) {
 			}
 
 			if mkErr == nil && !mkRaw.Truncated {
-				flags := binary.BigEndian.Uint16(data[2:4])
 				if dtRaw.Header.ID != mkRaw.Id ||
 					dtRaw.Header.Response != mkRaw.Response ||
 					int(dtRaw.Header.Opcode) != mkRaw.Opcode ||
@@ -509,7 +532,7 @@ func FuzzDiffDNSWireAndMiekg(f *testing.F) {
 					dtRaw.Header.Truncated != mkRaw.Truncated ||
 					dtRaw.Header.RecursionDesired != mkRaw.RecursionDesired ||
 					dtRaw.Header.RecursionAvailable != mkRaw.RecursionAvailable ||
-					uint16(dtRaw.Header.RCode) != (flags&0x0F) {
+					int(dtRaw.Header.RCode) != miekgRCodeAsDnstest(mkRaw) {
 					t.Fatalf("raw header disagreement:\ndt=%+v\nmk=%+v", dtRaw.Header, mkRaw.MsgHdr)
 				}
 				if len(dtRaw.Questions) != len(mkRaw.Question) ||

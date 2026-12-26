@@ -43,7 +43,11 @@ const (
 	ClassANY Class = 255
 )
 
-// RCode is a DNS 4-bit response code (RFC 1035 §4.1.1).
+// RCode is a DNS response code (RFC 1035 §4.1.1). Values above 15 are extended
+// codes whose upper bits travel in the TTL of an EDNS0 OPT record (RFC 6891
+// §6.1.3): [Message.MarshalBinary] writes them there and fails without an OPT
+// record. An extended code above 255 does not fit; [ParseMessage] then reports
+// only the low 4 bits, and the OPT record in [Message.Additionals] has the rest.
 type RCode uint8
 
 const (
@@ -902,6 +906,9 @@ func ParseMessage(wire []byte) (Message, error) {
 				udp = defaultUDPSize
 			}
 			msg.UDPSize = udp
+			if rc := r.TTL>>24<<4 | uint32(msg.Header.RCode); rc <= 0xFF {
+				msg.Header.RCode = RCode(rc)
+			}
 			break
 		}
 	}
@@ -1059,11 +1066,21 @@ func parseRecords(wire []byte, off, count int) ([]Record, int, error) {
 }
 
 // MarshalBinary encodes msg to DNS wire format, without the 2-byte length prefix
-// used over TCP. It implements [encoding.BinaryMarshaler].
+// used over TCP. It implements [encoding.BinaryMarshaler]. An [RCode] above 15
+// needs an EDNS0 OPT record in Additionals.
 func (msg Message) MarshalBinary() ([]byte, error) {
 	if len(msg.Questions) > 0xFFFF || len(msg.Answers) > 0xFFFF ||
 		len(msg.Authorities) > 0xFFFF || len(msg.Additionals) > 0xFFFF {
 		return nil, errors.New("dnstest: DNS section count exceeds uint16")
+	}
+	if msg.Header.RCode > 0x0F {
+		i := slices.IndexFunc(msg.Additionals, func(r Record) bool { return r.Type == TypeOPT })
+		if i < 0 {
+			return nil, fmt.Errorf("dnstest: extended RCode %d requires an EDNS0 OPT record", msg.Header.RCode)
+		}
+		msg.Additionals = slices.Clone(msg.Additionals)
+		opt := &msg.Additionals[i]
+		opt.TTL = opt.TTL&0x00FFFFFF | uint32(msg.Header.RCode>>4)<<24
 	}
 	buf := make([]byte, dnsHeaderSize, 64)
 	binary.BigEndian.PutUint16(buf[0:2], msg.Header.ID)
