@@ -31,6 +31,9 @@
 //   - Legacy RFC 1492 TACACS.
 //   - Vendor-specific AV pair semantics.
 //   - MS-CHAP / MS-CHAPv2 / ARAP authentication exchanges.
+//   - Authentication actions other than [AuthenActionLogin]. A START with
+//     [AuthenActionChPass], [AuthenActionSendAuth], or an undefined action gets
+//     [AuthenStatusFail] (RFC 8907 §5.4.2).
 //   - Built-in RBAC policy engine.
 //
 // # testing/synctest

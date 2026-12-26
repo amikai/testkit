@@ -384,3 +384,38 @@ func TestSendRawFirstReplyDeclinesSingleConnect(t *testing.T) {
 		t.Fatalf("raw reply flags=%x close=%v err=%v", rh.Flags, closeConn, err)
 	}
 }
+
+func TestSansIOAuthenActionOtherThanLoginFails(t *testing.T) {
+	t.Parallel()
+	cfg := &coreConfig{
+		secret: "k",
+		users:  map[string]userRecord{"alice": {Password: "pw"}},
+	}
+	for _, tc := range []struct {
+		name   string
+		action AuthenAction
+		typ    AuthenType
+		minor  uint8
+		data   []byte
+	}{
+		{"ChPassASCII", AuthenActionChPass, AuthenTypeASCII, MinorVersionDefault, nil},
+		{"SendAuthPAP", AuthenActionSendAuth, AuthenTypePAP, MinorVersionOne, []byte("pw")},
+		{"UndefinedPAP", AuthenAction(0x99), AuthenTypePAP, MinorVersionOne, []byte("pw")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn := newConnState()
+			body, _ := (AuthenStart{Action: tc.action, Type: tc.typ, Service: AuthenServiceLogin, User: "alice", Data: tc.data}).MarshalBinary()
+			hdr := Header{Version: VersionByte(MajorVersion, tc.minor), Type: TypeAuthentication, SeqNo: 1, SessionID: 60}
+			_, rb, closeConn, err := runStep(t, cfg, conn, 1, hdr, body, false, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if rep, _ := ParseAuthenReply(rb); rep.Status != AuthenStatusFail {
+				t.Fatalf("action %#x status = %d, want Fail", uint8(tc.action), rep.Status)
+			}
+			if !closeConn || len(conn.sessions) != 0 {
+				t.Fatalf("close = %v, open sessions = %d, want a finished session", closeConn, len(conn.sessions))
+			}
+		})
+	}
+}

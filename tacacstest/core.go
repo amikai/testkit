@@ -565,6 +565,12 @@ func setProtocolError(ex *Exchange, typ PacketType, msg string) {
 }
 
 func (c *coreConfig) handleAuthenStart(ex *Exchange, sess *sessionState, start AuthenStart) {
+	if start.Action != AuthenActionLogin {
+		// RFC 8907 §5.4.2: an option the server does not implement gets FAIL.
+		sess.phase = phaseDone
+		ex.Fail(fmt.Sprintf("unsupported authentication action %d", start.Action))
+		return
+	}
 	switch start.Type {
 	case AuthenTypeASCII:
 		if start.Service == AuthenServiceEnable {
