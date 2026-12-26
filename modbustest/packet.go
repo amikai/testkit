@@ -245,6 +245,12 @@ func (f Frame) MarshalBinary() ([]byte, error) {
 	if f.Header.ProtocolID != ProtocolIDModbus {
 		return nil, fmt.Errorf("%w: 0x%04X", ErrInvalidProtocolID, f.Header.ProtocolID)
 	}
+	return f.marshalAnyProtocol()
+}
+
+// marshalAnyProtocol is MarshalBinary without the ProtocolID check, for replies
+// in which a hook injects a bad ProtocolID.
+func (f Frame) marshalAnyProtocol() ([]byte, error) {
 	if len(f.Data) > math.MaxUint16-2 {
 		return nil, fmt.Errorf("%w: data length %d", ErrFrameTooLarge, len(f.Data))
 	}

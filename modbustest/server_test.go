@@ -883,3 +883,73 @@ func TestConnectionResetIsNotCountedAsRequest(t *testing.T) {
 		t.Fatalf("second request = %+v, want Seq 2", reqs[len(reqs)-1])
 	}
 }
+
+func TestHookResponseProtocolIDIsSent(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		hook    func(*Exchange)
+		wantPDU []byte
+		wantReg uint16
+	}{
+		{
+			name:    "default reply",
+			hook:    func(*Exchange) {},
+			wantPDU: []byte{byte(FuncWriteSingleRegister), 0, 0, 0, 9},
+			wantReg: 9,
+		},
+		{
+			name:    "ReplyPDU",
+			hook:    func(ex *Exchange) { ex.ReplyPDU(0x41, []byte{1}) },
+			wantPDU: []byte{0x41, 1},
+		},
+		{
+			name:    "ReplyException",
+			hook:    func(ex *Exchange) { ex.ReplyException(ExceptionServerDeviceBusy) },
+			wantPDU: []byte{byte(FuncWriteSingleRegister | ExceptionBit), byte(ExceptionServerDeviceBusy)},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			srv := NewServer(t)
+			srv.SetOnRequest(func(ex *Exchange) {
+				tc.hook(ex)
+				ex.Response.Header.ProtocolID = 7
+				ex.Response.Header.Length = 99 // always recomputed
+			})
+			conn, err := net.Dial("tcp", srv.Addr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+			req, err := (Frame{
+				Header:   MBAPHeader{TransactionID: 3, UnitID: 1},
+				Function: FuncWriteSingleRegister,
+				Data:     u16Pair(0, 9),
+			}).MarshalBinary()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := conn.Write(req); err != nil {
+				t.Fatal(err)
+			}
+
+			wantHdr := MBAPHeader{TransactionID: 3, ProtocolID: 7, Length: uint16(1 + len(tc.wantPDU)), UnitID: 1}
+			want := append(wantHdr.Bytes(), tc.wantPDU...)
+			got := make([]byte, len(want))
+			if n, err := io.ReadFull(conn, got); err != nil {
+				t.Fatalf("read reply: n=%d err=%v", n, err)
+			}
+			if !bytes.Equal(got, want) {
+				t.Fatalf("reply = % x, want % x", got, want)
+			}
+			if reg := srv.HoldingRegisters(0, 1)[0]; reg != tc.wantReg {
+				t.Fatalf("register = %d, want %d", reg, tc.wantReg)
+			}
+			if rec := srv.Requests()[0]; rec.Response.Header != wantHdr {
+				t.Fatalf("recorded header = %+v, want %+v", rec.Response.Header, wantHdr)
+			}
+		})
+	}
+}
