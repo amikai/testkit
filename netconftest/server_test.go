@@ -382,6 +382,9 @@ func TestCandidateLockRules(t *testing.T) {
 	if e.Info.Inner != "<session-id>0</session-id>" {
 		t.Errorf("modified-candidate lock-denied info = %q", e.Info.Inner)
 	}
+	if e.Message != "candidate has uncommitted changes" {
+		t.Errorf("modified-candidate lock-denied message = %q", e.Message)
+	}
 	a.rpc(`<discard-changes/>`).ok(t)
 	a.rpc(`<lock><target><candidate/></target></lock>`).ok(t)
 }

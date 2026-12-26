@@ -143,7 +143,9 @@ func (se *session) builtinLocked(p *parsedRPC) (reply, builtinEffect) {
 		if ds == Candidate && s.candidate != nil {
 			// RFC 6241 §7.5: a modified candidate cannot be locked; session-id
 			// 0 means no session holds a lock.
-			return errorReply(lockDenied(0)), effectNone
+			rerr := lockDenied(0)
+			rerr.Message = "candidate has uncommitted changes"
+			return errorReply(rerr), effectNone
 		}
 		if cc := s.confirmed; ds == Running && cc != nil && cc.sessionID != se.id {
 			// RFC 6241 §7.5: running cannot be locked while another session has
