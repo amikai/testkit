@@ -40,14 +40,35 @@ var (
 // PacketConfig configures deterministic packet delay, reordering, loss,
 // duplication, truncation, corruption, and receive-queue capacity on a [Net].
 type PacketConfig struct {
-	MinDelay     time.Duration
-	MaxDelay     time.Duration
-	DropRate     float64
-	DupRate      float64
+	// MinDelay and MaxDelay bound the uniform random flight delay of each
+	// datagram, both inclusive. When MaxDelay is zero, every datagram takes
+	// exactly MinDelay. Datagrams with different delays can arrive out of order.
+	MinDelay time.Duration
+	MaxDelay time.Duration
+
+	// DropRate is the probability in [0, 1] of losing a datagram.
+	DropRate float64
+
+	// DupRate is the probability in [0, 1] of delivering a second copy. The copy
+	// takes up to MaxDelay (or MinDelay, if larger) longer than the original.
+	DupRate float64
+
+	// TruncateRate is the probability in [0, 1] of cutting a datagram short.
 	TruncateRate float64
-	CorruptRate  float64
-	MaxTruncate  int
-	QueueCap     int
+
+	// CorruptRate is the probability in [0, 1] of flipping one random bit.
+	CorruptRate float64
+
+	// MaxTruncate caps the bytes that a truncated datagram keeps. Zero allows
+	// any length from one byte to one less than the full payload. A one-byte
+	// payload always truncates to zero bytes.
+	MaxTruncate int
+
+	// QueueCap is the receive queue capacity of each endpoint in datagrams. A
+	// datagram that arrives at a full queue is dropped. Zero selects
+	// [DefaultPacketQueueCap], or the switch-wide capacity in a config for
+	// [Net.SetLinkPacketConfig].
+	QueueCap int
 }
 
 func validatePacketConfig(cfg PacketConfig) {
@@ -96,17 +117,48 @@ type PacketStats struct {
 // StreamConfig configures ranges and probabilities used by [StreamListener] to
 // draw deterministic per-connection [StreamFault] values.
 type StreamConfig struct {
-	MinDelay          time.Duration
-	MaxDelay          time.Duration
-	MaxJitter         time.Duration
-	MinSegment        int
-	MaxSegment        int
-	DisconnectRate    float64
+	// MinDelay and MaxDelay bound the uniform random draw of
+	// [StreamFault.Delay], both inclusive. When MaxDelay is zero, the delay is
+	// exactly MinDelay.
+	MinDelay time.Duration
+	MaxDelay time.Duration
+
+	// MaxJitter is the inclusive upper bound of the uniform random draw of
+	// [StreamFault.Jitter]. Zero disables jitter.
+	MaxJitter time.Duration
+
+	// MinSegment and MaxSegment bound the uniform random draw of
+	// [StreamFault.MaxSegment], both inclusive. When MaxSegment is zero, the
+	// segment limit is exactly MinSegment. When both are zero, there is no limit.
+	// When only MinSegment is zero, the draw starts at one byte.
+	MinSegment int
+	MaxSegment int
+
+	// DisconnectRate is the probability in [0, 1] that a connection gets a
+	// [StreamFault.DisconnectAfterBytes] cutoff. DisconnectRate alone, with both
+	// byte bounds zero, disconnects after one byte.
+	DisconnectRate float64
+
+	// MinDisconnectByte and MaxDisconnectByte bound the uniform random draw of
+	// the cutoff, both inclusive. A zero MinDisconnectByte means one byte. When
+	// MaxDisconnectByte is zero, the cutoff is exactly MinDisconnectByte.
 	MinDisconnectByte int64
 	MaxDisconnectByte int64
-	ResetRate         float64
-	Direction         Direction
-	ReadBufferSize    int
+
+	// ResetRate is the probability in [0, 1] that a connection with a cutoff
+	// ends with a reset instead of a close. It has no effect on other
+	// connections.
+	ResetRate float64
+
+	// Direction selects which direction of the server connection gets the
+	// faults. The zero value is [DirBoth].
+	Direction Direction
+
+	// ReadBufferSize is the initial read buffer size of both ends in bytes. Zero
+	// selects [DefaultPipeBufferSize], and a negative size removes the limit.
+	// This differs from [PipeListener.SetReadBufferSize], where zero blocks
+	// writes.
+	ReadBufferSize int
 }
 
 func validateStreamConfig(cfg StreamConfig) {
@@ -143,6 +195,11 @@ func validateStreamConfig(cfg StreamConfig) {
 // by [Net.SetPartition] or [Net.Isolate]; Held counts TCP dials that timed out
 // while stalled solely by [Net.Hold]. A dial to a host name counts once for each
 // resolved address that timed out.
+//
+// SegmentedConns, DelayedConns, Disconnects, and Resets count the faults that
+// [StreamListener.Accept] drew, at the time of Accept. Disconnects and Resets
+// therefore include a connection that never transfers enough bytes to reach its
+// cutoff.
 type StreamStats struct {
 	Accepted       uint64
 	Dialed         uint64
@@ -627,13 +684,15 @@ func (n *Net) MustListenPacket(network, address string) *PacketEndpoint {
 	return ep
 }
 
-// Dial connects to address on network with [context.Background].
+// Dial connects to address on network with [context.Background]. See
+// [Net.DialFromContext] for how long a TCP dial waits.
 func (n *Net) Dial(network, address string) (net.Conn, error) {
 	return n.DialFromContext(context.Background(), network, "", address)
 }
 
 // DialContext connects to address on network with ctx and a loopback local
-// address that matches the remote address family.
+// address that matches the remote address family. See [Net.DialFromContext] for
+// how long a TCP dial waits.
 func (n *Net) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
 	return n.DialFromContext(ctx, network, "", address)
 }
@@ -651,6 +710,12 @@ func (n *Net) DialContext(ctx context.Context, network, address string) (net.Con
 // path opens. An empty or zero local port allocates the next free port of the
 // local host IP. Give concurrent clients distinct host IPs or fixed ports to
 // keep their seeded faults reproducible.
+//
+// A TCP dial has no listen backlog: it waits for [StreamListener.Accept] to
+// take the connection, and fails if ctx ends or the listener closes first. While
+// [Net.SetPartition], [Net.Isolate], or [Net.Hold] blocks either direction of
+// the path, Accept does not see the dial, and the dial does not see a closed
+// listener.
 func (n *Net) DialFromContext(ctx context.Context, network, localAddr, remoteAddr string) (net.Conn, error) {
 	if ctx == nil {
 		panic("wiretest: nil Context")
@@ -1210,14 +1275,23 @@ func (n *Net) unregisterListenerLocked(ln *StreamListener) {
 // [*net.UDPAddr], [*net.TCPAddr], or host:port [net.Addr] to match one ip:port.
 // Pass port 0 or a [*net.IPAddr] to match all ports on that virtual IP.
 //
-// For UDP, partition rules apply when datagrams are sent via
-// [PacketEndpoint.WriteTo] or released via [Net.Release] and [Net.ReleaseAll];
-// datagrams already scheduled in flight or queued at the destination deliver
-// normally. For TCP, partition rules apply to pending dials until
-// [StreamListener.Accept] claims them and to underlying [PipeConn] halves;
-// bytes already read from the underlying connection into a [FaultConn] inbound
-// delay staging buffer drain before isolation takes effect on the next
-// underlying read. SetPartition panics if from or to is nil or invalid.
+// Unblocking removes only the rule set for exactly the same from and to.
+// Unlike [Net.Release], a whole-host pair does not clear rules for single ports
+// on those hosts; use [Net.Heal] or [Net.HealAll] for that.
+//
+// For UDP, a rule applies when [PacketEndpoint.WriteTo] or
+// [PacketEndpoint.Write] sends a datagram, or when [Net.Release] or
+// [Net.ReleaseAll] releases it. A datagram already in flight or queued at the
+// destination still arrives.
+//
+// For TCP, a rule applies to a dial until [StreamListener.Accept] claims it, and
+// to both halves of an established stream. There it hides delivered bytes that
+// the application has not read yet, and any EOF, reset, or closed-peer error
+// that no Read or Write has returned yet. Once Read or Write returned such an
+// error, it stays in force. Bytes that a [FaultConn] already read into its
+// inbound delay buffer still drain first.
+//
+// SetPartition panics if from or to is nil or invalid.
 func (n *Net) SetPartition(from, to net.Addr, blocked bool) {
 	lk := mustLinkKey("SetPartition", from, to)
 	n.mu.Lock()
@@ -1235,20 +1309,9 @@ func (n *Net) SetPartition(from, to net.Addr, blocked bool) {
 
 // Isolate blocks all inbound and outbound UDP and TCP traffic involving addr.
 // Passing port 0 or [*net.IPAddr] isolates the entire virtual host IP. Call
-// [Net.Rejoin] with the same address to undo it.
-//
-// Isolation follows the same timing boundary as [Net.SetPartition]: UDP
-// isolation applies at [PacketEndpoint.WriteTo], [Net.Release], and
-// [Net.ReleaseAll] (datagrams already in flight or queued at the destination
-// still deliver), while TCP isolation applies to pending dials until
-// [StreamListener.Accept] claims them and to underlying [PipeConn] halves
-// (bytes already staged in a [FaultConn] inbound delay buffer drain before
-// isolation takes effect on the next underlying read).
-//
-// On an established TCP stream, Isolate hides delivered bytes that the
-// application has not read yet, and any EOF, reset, or closed-peer error that no
-// Read or Write has returned yet. Once Read or Write returned such an error, it
-// stays in force. Isolate panics if addr is nil or invalid.
+// [Net.Rejoin] with the same address to undo it. See [Net.SetPartition] for what
+// a rule does to traffic already on its way. Isolate panics if addr is nil or
+// invalid.
 func (n *Net) Isolate(addr net.Addr) {
 	sel := mustAddrSelector("Isolate", addr)
 	n.mu.Lock()
@@ -1292,7 +1355,8 @@ func mustAddrSelector(method string, addr net.Addr) netip.AddrPort {
 // [Net.ReleaseAll] to flush held traffic in a burst; [Net.Heal] and
 // [Net.HealAll] do not clear Hold rules. An active [Net.SetPartition] or
 // [Net.Isolate] rule takes precedence over Hold and drops UDP datagrams. Hold
-// panics if from or to is nil or invalid.
+// panics if from or to is nil or invalid. Like a partition, Hold does not stop
+// a UDP datagram that is already in flight.
 func (n *Net) Hold(from, to net.Addr) {
 	lk := mustLinkKey("Hold", from, to)
 	n.mu.Lock()
