@@ -2,6 +2,7 @@ package snmptest
 
 import (
 	"bytes"
+	"crypto/des"
 	"fmt"
 	"net/netip"
 	"time"
@@ -80,6 +81,25 @@ func (c *agentCore) recordRequest(r RecordedRequest) int {
 func (c *agentCore) nextSeq() int {
 	c.seq++
 	return c.seq
+}
+
+// accept records the evaluated datagram and returns the exchange to answer, or
+// nil if there is none. Without a hook it also commits a SET, so the change is
+// visible as soon as the request is, and before the next datagram is evaluated.
+// A hook can still veto the SET, so with one the caller commits afterwards.
+func (c *agentCore) accept(ev agentEvalResult, hooked bool, now time.Time, remoteAP netip.AddrPort, raw []byte) *Exchange {
+	var seq int
+	if ev.record {
+		seq = c.recordRequest(ev.recordedRequest(now, remoteAP, raw))
+	}
+	if !ev.hasExchange {
+		return nil
+	}
+	ex := buildAgentExchange(seq, remoteAP, raw, ev)
+	if !hooked && shouldCommitAgentSet(ev, ex) {
+		c.commitSet(ev.req, ex)
+	}
+	return ex
 }
 
 func (c *agentCore) commitSet(req Packet, ex *Exchange) {
@@ -169,6 +189,7 @@ type agentEvalResult struct {
 	action        exchangeAction
 	respUser      *V3User
 	setValid      bool
+	callbackErr   error // failed SetFunc callback, answered with genErr
 }
 
 func (ev agentEvalResult) recordedRequest(now time.Time, remoteAP netip.AddrPort, raw []byte) RecordedRequest {
@@ -200,12 +221,9 @@ func evalAgentV1V2c(req Packet, snap agentSnapshot) agentEvalResult {
 		return agentEvalResult{discardErr: fmt.Errorf("unsupported request PDU %v", req.PDUType)}
 	}
 
-	if req.Version == Version1 && req.PDUType == PDUGetBulkRequest {
-		return agentEvalResult{
-			record:        true,
-			req:           req,
-			authenticated: authenticated,
-		}
+	if req.Version == Version1 && hasCounter64(req.VarBinds) {
+		// RFC 3584 section 4.2.2.1 calls the request ill-formed and forbids a response.
+		return agentEvalResult{discardErr: fmt.Errorf("Counter64 value in SNMPv1 %v", req.PDUType)}
 	}
 
 	resp := Packet{
@@ -217,19 +235,28 @@ func evalAgentV1V2c(req Packet, snap agentSnapshot) agentEvalResult {
 	}
 
 	action := actionDrop
-	setValid := false
-	if authenticated {
+	var callbackErr error
+	// SNMPv1 has no GetBulk, so only a hook can answer it.
+	v1Bulk := req.Version == Version1 && req.PDUType == PDUGetBulkRequest
+	if authenticated && !v1Bulk {
 		action = actionReply
 		switch req.PDUType {
 		case PDUGetRequest:
-			resp.VarBinds, resp.ErrorStatus, resp.ErrorIndex = evalGet(snap.entries, req.Version, req.VarBinds)
+			resp.VarBinds, resp.ErrorStatus, resp.ErrorIndex, callbackErr = evalGet(snap.entries, req.Version, req.VarBinds)
 		case PDUGetNextRequest:
-			resp.VarBinds, resp.ErrorStatus, resp.ErrorIndex = evalGetNext(snap.entries, req.Version, req.VarBinds)
+			resp.VarBinds, resp.ErrorStatus, resp.ErrorIndex, callbackErr = evalGetNext(snap.entries, req.Version, req.VarBinds)
 		case PDUGetBulkRequest:
-			resp.VarBinds = evalGetBulk(snap.entries, req.NonRepeaters, req.MaxRepetitions, defaultBulkMaxBytes, req.VarBinds)
+			resp.VarBinds, resp.ErrorStatus, resp.ErrorIndex, callbackErr = evalGetBulk(snap.entries, req.NonRepeaters, req.MaxRepetitions, defaultBulkMaxBytes, req.VarBinds)
 		case PDUSetRequest:
 			resp.ErrorStatus, resp.ErrorIndex = validateSet(snap.entries, req.Version, req.VarBinds)
-			setValid = resp.ErrorStatus == ErrNoError
+		}
+		var fits bool
+		resp, fits = limitResponse(req, resp, maxUDPPayload, func(p Packet) (int, error) {
+			b, err := p.MarshalBinary()
+			return len(b), err
+		})
+		if !fits {
+			action = actionDrop
 		}
 	}
 
@@ -240,7 +267,8 @@ func evalAgentV1V2c(req Packet, snap agentSnapshot) agentEvalResult {
 		authenticated: authenticated,
 		resp:          resp,
 		action:        action,
-		setValid:      setValid,
+		setValid:      authenticated && resp.ErrorStatus == ErrNoError,
+		callbackErr:   callbackErr,
 	}
 }
 
@@ -299,12 +327,12 @@ func evalAgentV3(stats *usmStats, parsed parsedV3Raw, snap agentSnapshot, raw []
 		},
 	}
 
-	setValid := false
+	var callbackErr error
 	switch req.PDUType {
 	case PDUGetRequest:
-		resp.VarBinds, resp.ErrorStatus, resp.ErrorIndex = evalGet(snap.entries, Version3, req.VarBinds)
+		resp.VarBinds, resp.ErrorStatus, resp.ErrorIndex, callbackErr = evalGet(snap.entries, Version3, req.VarBinds)
 	case PDUGetNextRequest:
-		resp.VarBinds, resp.ErrorStatus, resp.ErrorIndex = evalGetNext(snap.entries, Version3, req.VarBinds)
+		resp.VarBinds, resp.ErrorStatus, resp.ErrorIndex, callbackErr = evalGetNext(snap.entries, Version3, req.VarBinds)
 	case PDUGetBulkRequest:
 		maxBytes := defaultBulkMaxBytes
 		if req.V3.MaxSize > 0 {
@@ -314,10 +342,21 @@ func evalAgentV3(stats *usmStats, parsed parsedV3Raw, snap agentSnapshot, raw []
 			}
 			maxBytes = min(int(req.V3.MaxSize)-overhead, defaultBulkMaxBytes)
 		}
-		resp.VarBinds = evalGetBulk(snap.entries, req.NonRepeaters, req.MaxRepetitions, maxBytes, req.VarBinds)
+		resp.VarBinds, resp.ErrorStatus, resp.ErrorIndex, callbackErr = evalGetBulk(snap.entries, req.NonRepeaters, req.MaxRepetitions, maxBytes, req.VarBinds)
 	case PDUSetRequest:
 		resp.ErrorStatus, resp.ErrorIndex = validateSet(snap.entries, Version3, req.VarBinds)
-		setValid = resp.ErrorStatus == ErrNoError
+	}
+
+	limit := maxUDPPayload
+	if req.V3.MaxSize > 0 {
+		limit = min(max(int(req.V3.MaxSize), v3MinMaxSize), maxUDPPayload)
+	}
+	action := actionReply
+	resp, fits := limitResponse(req, resp, limit, func(p Packet) (int, error) {
+		return v3MessageLen(p, res.user)
+	})
+	if !fits {
+		action = actionDrop
 	}
 
 	var respUser *V3User
@@ -332,9 +371,10 @@ func evalAgentV3(stats *usmStats, parsed parsedV3Raw, snap agentSnapshot, raw []
 		req:           req,
 		authenticated: true,
 		resp:          resp,
-		action:        actionReply,
+		action:        action,
 		respUser:      respUser,
-		setValid:      setValid,
+		setValid:      resp.ErrorStatus == ErrNoError,
+		callbackErr:   callbackErr,
 	}
 }
 
@@ -347,6 +387,13 @@ func v3ResponseOverhead(resp Packet, user V3User) (int, error) {
 	const growth = 5*2 + 7
 
 	resp.VarBinds = nil
+	n, err := v3MessageLen(resp, user)
+	return n + growth, err
+}
+
+// v3MessageLen returns the length of resp once it is encrypted and signed for
+// user, without using up a privacy salt.
+func v3MessageLen(resp Packet, user V3User) (int, error) {
 	h := resp.V3.Clone()
 	msgData, err := marshalScopedPDU(h.ContextEngineID, h.ContextName, resp)
 	if err != nil {
@@ -357,13 +404,51 @@ func v3ResponseOverhead(resp Packet, user V3User) (int, error) {
 	}
 	if h.Flags&v3FlagPriv != 0 {
 		h.PrivParams = make([]byte, 8)
+		if rem := len(msgData) % des.BlockSize; user.PrivProtocol == PrivDES && rem != 0 {
+			msgData = append(msgData, make([]byte, des.BlockSize-rem)...)
+		}
 		msgData = appendBEROctetString(nil, berTagOctetString, msgData)
 	}
 	raw, _, _, err := marshalV3Envelope(h, msgData)
-	if err != nil {
-		return 0, err
+	return len(raw), err
+}
+
+// limitResponse makes resp fit in limit bytes, as RFC 3416 section 4.2 and
+// RFC 1157 section 4.1 describe: GetBulk loses varbinds from the end, and every
+// other request gets tooBig. It reports false if even that does not fit.
+func limitResponse(req, resp Packet, limit int, size func(Packet) (int, error)) (Packet, bool) {
+	probe := resp
+	if req.PDUType == PDUSetRequest {
+		// The check comes before the assignment, so it has to leave room for any
+		// error-status and error-index.
+		probe.ErrorStatus, probe.ErrorIndex = ErrInconsistentName, int32(len(req.VarBinds))
 	}
-	return len(raw) + growth, nil
+	n, err := size(probe)
+	if err != nil || n <= limit {
+		return resp, true // an encoding error is reported when resp is sent
+	}
+
+	if req.PDUType == PDUGetBulkRequest && resp.ErrorStatus == ErrNoError {
+		for n > limit && len(resp.VarBinds) > 0 {
+			for excess := n - limit; excess > 0 && len(resp.VarBinds) > 0; {
+				last := len(resp.VarBinds) - 1
+				excess -= encodedVarBindLen(resp.VarBinds[last])
+				resp.VarBinds = resp.VarBinds[:last]
+			}
+			if n, err = size(resp); err != nil {
+				return resp, true
+			}
+		}
+		return resp, n <= limit
+	}
+
+	resp.ErrorStatus, resp.ErrorIndex = ErrTooBig, 0
+	resp.VarBinds = nil
+	if resp.Version == Version1 {
+		resp.VarBinds = cloneVarBinds(req.VarBinds)
+	}
+	n, err = size(resp)
+	return resp, err != nil || n <= limit
 }
 
 func buildAgentExchange(seq int, remoteAP netip.AddrPort, raw []byte, ev agentEvalResult) *Exchange {
@@ -398,12 +483,13 @@ func encodeAgentExchange(usm *usmProcessor, ex *Exchange, respUser *V3User) ([]b
 }
 
 type agentStepResult struct {
-	discardErr error
-	recorded   bool
-	wire       []byte
-	delay      time.Duration
-	send       bool
-	encodeErr  error
+	discardErr  error
+	callbackErr error
+	recorded    bool
+	wire        []byte
+	delay       time.Duration
+	send        bool
+	encodeErr   error
 }
 
 func (c *agentCore) step(now time.Time, remoteAP netip.AddrPort, raw []byte) agentStepResult {
@@ -416,30 +502,28 @@ func (c *agentCore) step(now time.Time, remoteAP netip.AddrPort, raw []byte) age
 	if ev.discardErr != nil {
 		return agentStepResult{discardErr: ev.discardErr}
 	}
-	var seq int
-	if ev.record {
-		seq = c.recordRequest(ev.recordedRequest(now, remoteAP, raw))
+	hooked := snap.onPacket != nil
+	ex := c.accept(ev, hooked, now, remoteAP, raw)
+	if ex == nil {
+		return agentStepResult{recorded: ev.record, callbackErr: ev.callbackErr}
 	}
-	if !ev.hasExchange {
-		return agentStepResult{recorded: ev.record}
-	}
-	ex := buildAgentExchange(seq, remoteAP, raw, ev)
-	if snap.onPacket != nil {
+	if hooked {
 		snap.onPacket(ex)
 	}
 	if ex.action == actionDrop {
-		return agentStepResult{recorded: ev.record}
+		return agentStepResult{recorded: ev.record, callbackErr: ev.callbackErr}
 	}
-	if shouldCommitAgentSet(ev, ex) {
+	if hooked && shouldCommitAgentSet(ev, ex) {
 		c.commitSet(ev.req, ex)
 	}
 	delay := snap.delay + max(ex.Delay, 0)
 	wire, err := encodeAgentExchange(snap.usm, ex, ev.respUser)
 	return agentStepResult{
-		recorded:  ev.record,
-		wire:      wire,
-		delay:     delay,
-		send:      err == nil,
-		encodeErr: err,
+		callbackErr: ev.callbackErr,
+		recorded:    ev.record,
+		wire:        wire,
+		delay:       delay,
+		send:        err == nil,
+		encodeErr:   err,
 	}
 }

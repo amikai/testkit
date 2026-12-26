@@ -63,6 +63,12 @@ type usmEngine struct {
 	time  int32
 }
 
+// accepts reports whether h is in the time window of e (RFC 3414 section 3.2
+// step 7a).
+func (e usmEngine) accepts(h *V3Header) bool {
+	return e.boots != math.MaxInt32 && h.EngineBoots == e.boots && inTimeWindow(h.EngineTime, e.time)
+}
+
 // verifyAuthoritativeV3 checks a message sent to engine. known is the
 // registered user named in the message, or nil if there is none.
 func (p *usmProcessor) verifyAuthoritativeV3(
@@ -140,10 +146,10 @@ func (p *usmProcessor) verifyAuthoritativeV3(
 			return makeReport(oidUsmStatsWrongDigests, count, ErrAuthenticationFailure, nil)
 		}
 
-		if engine.boots == math.MaxInt32 || h.EngineBoots != engine.boots || !inTimeWindow(h.EngineTime, engine.time) {
+		if !engine.accepts(h) {
 			count := stats.notInTimeWindows.Add(1)
 			u := user
-			res := makeReport(oidUsmStatsNotInTimeWindows, count, errors.New("snmptest: SNMPv3 message not in time window"), &u)
+			res := makeReport(oidUsmStatsNotInTimeWindows, count, ErrNotInTimeWindow, &u)
 			res.isTimeSync = true
 			return res
 		}
@@ -233,6 +239,32 @@ func peekPacketVersion(raw []byte) (Version, error) {
 		return 0, fmt.Errorf("snmptest: version: %w", err)
 	}
 	return Version(v), nil
+}
+
+// engineClock is the local notion of the clock of a remote authoritative engine.
+type engineClock struct {
+	boots int32
+	time  int32 // latest received engine time
+	at    time.Time
+}
+
+// engineClocks holds an engineClock for each engine ID that sent an authentic
+// message.
+type engineClocks map[string]engineClock
+
+// check updates the clock of engine id from an authentic message received at now
+// and reports whether the message is in the time window. It implements RFC 3414
+// section 3.2 step 7b.
+func (c engineClocks) check(now time.Time, id []byte, boots, engTime int32) bool {
+	clock, known := c[string(id)]
+	if !known || boots > clock.boots || (boots == clock.boots && engTime > clock.time) {
+		clock = engineClock{boots: boots, time: engTime, at: now}
+		c[string(id)] = clock
+	}
+	if clock.boots == math.MaxInt32 || boots < clock.boots {
+		return false
+	}
+	return int64(engTime) >= int64(clock.time)+int64(elapsedEngineTime(clock.at, now))-150
 }
 
 func inTimeWindow(reqTime, engTime int32) bool {

@@ -821,7 +821,7 @@ func TestFormalMIBTreeGetAndGetNextExhaustive(t *testing.T) {
 				seenNoSuchObj++
 			}
 
-			v1GetVBs, v1GetErr, v1GetIdx := evalGet(store.entries, Version1, req[:])
+			v1GetVBs, v1GetErr, v1GetIdx, _ := evalGet(store.entries, Version1, req[:])
 			if inSet {
 				if v1GetErr != ErrNoError || v1GetIdx != 0 || len(v1GetVBs) != 1 || !v1GetVBs[0].OID.Equal(q) || !v1GetVBs[0].Value.Equal(exactVal) {
 					t.Fatalf("mask=0x%03x q=%s v1 evalGet = (%+v, %v, %d), want (%s=%v, noError, 0)",
@@ -834,7 +834,7 @@ func TestFormalMIBTreeGetAndGetNextExhaustive(t *testing.T) {
 				}
 			}
 
-			v2GetVBs, v2GetErr, v2GetIdx := evalGet(store.entries, Version2c, req[:])
+			v2GetVBs, v2GetErr, v2GetIdx, _ := evalGet(store.entries, Version2c, req[:])
 			wantV2GetVal := NoSuchObject()
 			if inSet {
 				wantV2GetVal = exactVal
@@ -853,7 +853,7 @@ func TestFormalMIBTreeGetAndGetNextExhaustive(t *testing.T) {
 				seenEndOfView++
 			}
 
-			v1NextVBs, v1NextErr, v1NextIdx := evalGetNext(store.entries, Version1, req[:])
+			v1NextVBs, v1NextErr, v1NextIdx, _ := evalGetNext(store.entries, Version1, req[:])
 			if hasSucc {
 				if v1NextErr != ErrNoError || v1NextIdx != 0 || len(v1NextVBs) != 1 || !v1NextVBs[0].OID.Equal(succOID) || !v1NextVBs[0].Value.Equal(succVal) {
 					t.Fatalf("mask=0x%03x q=%s v1 evalGetNext = (%+v, %v, %d), want (%s=%v, noError, 0)",
@@ -866,7 +866,7 @@ func TestFormalMIBTreeGetAndGetNextExhaustive(t *testing.T) {
 				}
 			}
 
-			v2NextVBs, v2NextErr, v2NextIdx := evalGetNext(store.entries, Version2c, req[:])
+			v2NextVBs, v2NextErr, v2NextIdx, _ := evalGetNext(store.entries, Version2c, req[:])
 			wantNextOID := q
 			wantNextVal := EndOfMibView()
 			if hasSucc {

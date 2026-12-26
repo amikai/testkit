@@ -1472,3 +1472,57 @@ func TestAgentV3GetBulkRespectsSmallMaxSize(t *testing.T) {
 		})
 	}
 }
+
+func TestAgentSetRejectsNull(t *testing.T) {
+	const oid, readOnlyOID = "1.3.6.1.4.1.8072.1.0", "1.3.6.1.4.1.8072.2.0"
+	agent := NewAgent(t)
+	agent.Set(oid, Integer(1))
+	agent.SetReadOnly(readOnlyOID, Integer(2))
+	conn := dialUDP(t, agent.Addr)
+	for _, tc := range []struct {
+		version Version
+		oid     string
+		want    ErrorStatus
+	}{
+		{Version1, oid, ErrBadValue},
+		{Version2c, oid, ErrWrongType},
+		{Version1, readOnlyOID, ErrReadOnly},
+		{Version2c, readOnlyOID, ErrNotWritable},
+	} {
+		resp := roundTripPacket(t, conn, Packet{
+			Version: tc.version, Community: "private", PDUType: PDUSetRequest, RequestID: 1,
+			VarBinds: []VarBind{{OID: MustParseOID(tc.oid), Value: Null()}},
+		})
+		if resp.ErrorStatus != tc.want || resp.ErrorIndex != 1 {
+			t.Errorf("%v SET of %s to Null = (%v, %d), want (%v, 1)", tc.version, tc.oid, resp.ErrorStatus, resp.ErrorIndex, tc.want)
+		}
+	}
+	if v, _ := agent.Get(oid); !v.Equal(Integer(1)) {
+		t.Errorf("value = %v (%v), want 1", v, v.Type())
+	}
+}
+
+// The package documentation lists these deviations from RFC 3412.
+func TestAgentV3AcceptsLenientHeaders(t *testing.T) {
+	agent := NewAgent(t)
+	agent.SetUser(V3User{Name: "u"})
+	conn := dialUDP(t, agent.Addr)
+	ask := func(h V3Header) Packet {
+		t.Helper()
+		h.EngineID, h.UserName, h.Flags = agent.EngineID(), "u", h.Flags|v3FlagReportable
+		return roundTripPacket(t, conn, Packet{Version: Version3, PDUType: PDUGetRequest, RequestID: 1, V3: &h})
+	}
+	for _, h := range []V3Header{
+		{ContextEngineID: []byte{0x80, 9, 9, 9, 9}, ContextName: "unknown"},
+		{MsgID: -1},
+		{MaxSize: 1},
+		{MaxSize: -1},
+	} {
+		if resp := ask(h); resp.PDUType != PDUGetResponse || resp.ErrorStatus != ErrNoError {
+			t.Errorf("header %+v: response = %+v, want noError", h, resp)
+		}
+	}
+	if resp := ask(V3Header{Flags: v3FlagPriv}); resp.PDUType != PDUReport {
+		t.Errorf("privacy without authentication: response = %+v, want a Report", resp)
+	}
+}

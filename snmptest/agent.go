@@ -27,6 +27,9 @@ type Exchange struct {
 	IsDiscovery   bool           // true for SNMPv3 empty-engineID discovery probes
 
 	// Response is pre-filled with the default GetResponse or SNMPv3 Report PDU.
+	// The agent drops a request with a wrong community, an SNMPv1 GetBulk, and
+	// an invalid SNMPv3 message without the reportable flag, unless the hook
+	// calls SendRaw or SetError.
 	Response Packet
 
 	// Delay adds a close-aware wait on top of Agent's configured delay before
@@ -113,9 +116,9 @@ type Agent struct {
 }
 
 // NewAgent starts an [Agent] bound to t, registers [Agent.Close] with
-// t.Cleanup, reports panics in the hook set by [Agent.SetOnPacket] and
-// unexpected socket errors via t.Errorf, and logs discarded datagrams via
-// t.Logf. Do not call inside a [testing/synctest] bubble.
+// t.Cleanup, reports panics in the hook set by [Agent.SetOnPacket], failed
+// [Agent.SetFunc] callbacks, and unexpected socket errors via t.Errorf, and logs
+// discarded datagrams via t.Logf. Do not call inside a [testing/synctest] bubble.
 func NewAgent(t testing.TB) *Agent {
 	t.Helper()
 	a := NewUnstartedAgent(t)
@@ -218,16 +221,19 @@ func (a *Agent) Port() uint16 {
 	return splitPort(a.Addr)
 }
 
-// Set stores a writable static value at oid. It panics if oid is invalid.
+// Set stores a writable static value at oid. It panics if oid is invalid or v
+// has no wire encoding, such as the zero [Value].
 func (a *Agent) Set(oid string, v Value) {
 	a.SetOID(MustParseOID(oid), v)
 }
 
-// SetOID stores a writable static value at oid. It panics if oid is invalid.
+// SetOID stores a writable static value at oid. It panics if oid is invalid or v
+// has no wire encoding, such as the zero [Value].
 func (a *Agent) SetOID(oid OID, v Value) {
 	if err := validateOID(oid); err != nil {
 		panic(fmt.Sprintf("snmptest: invalid OID %v: %v", oid, err))
 	}
+	mustEncodable(oid, v)
 	a.mu.Lock()
 	a.core.mib.set(oid, v, false)
 	a.mu.Unlock()
@@ -235,18 +241,34 @@ func (a *Agent) SetOID(oid OID, v Value) {
 
 // SetReadOnly stores a read-only static value at oid. SNMP SetRequests targeting
 // oid fail with error-status [ErrNotWritable] (v2c/v3) or [ErrReadOnly] (v1).
-// It panics if oid is invalid.
+// RFC 3584 section 4.4 maps notWritable to noSuchName for v1; to test a client
+// against such an agent, call [Exchange.SetError] with [ErrNoSuchName] in a hook.
+// It panics if oid is invalid or v has no wire encoding, such as the zero
+// [Value].
 func (a *Agent) SetReadOnly(oid string, v Value) {
 	parsed := MustParseOID(oid)
+	mustEncodable(parsed, v)
 	a.mu.Lock()
 	a.core.mib.set(parsed, v, true)
 	a.mu.Unlock()
+}
+
+func mustEncodable(oid OID, v Value) {
+	if _, err := appendBERValue(nil, v); err != nil {
+		panic(fmt.Sprintf("snmptest: invalid value for %v: %v", oid, err))
+	}
 }
 
 // SetFunc stores a dynamic value callback at oid. The callback runs outside the
 // agent mutex on each read. Entries registered with SetFunc are read-only for
 // SNMP SetRequests until overwritten with [Agent.Set] or [Agent.SetOID]. It
 // panics if oid is invalid or fn is nil.
+//
+// The agent handles requests in arrival order, so a slow callback delays every
+// later request, also those from other clients. The callback must not call
+// [Agent.Close]. If it panics, calls [runtime.Goexit] (as t.Fatal does), or
+// returns a value without a wire encoding, the agent reports an error and
+// answers the request with [ErrGenErr].
 func (a *Agent) SetFunc(oid string, fn func() Value) {
 	parsed := MustParseOID(oid)
 	if fn == nil {
@@ -356,8 +378,16 @@ func (a *Agent) SetDelay(d time.Duration) {
 }
 
 // SetOnPacket sets a per-packet hook invoked concurrently across per-packet
-// goroutines for each decoded request. Pass nil to restore default behavior.
+// goroutines for each request in [Agent.Requests], except a valid SNMPv3 message
+// with another PDU, such as an inform. Pass nil to restore default behavior.
 // Hooks must not block or call [Agent.Close].
+//
+// Without a hook, a SetRequest changes the MIB in arrival order and before
+// [Agent.WaitForRequest] can return it. A hook can veto the change, so with one
+// the MIB changes after the hook returns and before the response is sent:
+// [Agent.WaitForRequest] can return a SetRequest whose change is still pending,
+// and SetRequests sent without waiting for the response can take effect in any
+// order.
 func (a *Agent) SetOnPacket(fn func(*Exchange)) {
 	a.mu.Lock()
 	a.core.onPacket = fn
@@ -383,12 +413,13 @@ func (a *Agent) ResetRequests() {
 
 // WaitForRequest blocks until a recorded request satisfies pred, or until ctx
 // is canceled, the [Agent] is closed, or the receive loop fails.
-// Already-recorded requests are checked first in arrival order. pred is
-// evaluated outside the agent mutex on detached copies. Calling
-// [Agent.ResetRequests] concurrently with WaitForRequest may still return a
-// request snapshotted before the reset; call [Agent.ResetRequests] before
-// starting the next WaitForRequest to separate test phases. Panics if pred is
-// nil.
+// Already-recorded requests are checked first in arrival order. The change made
+// by a returned SetRequest is visible to [Agent.Get], unless a hook is set (see
+// [Agent.SetOnPacket]). pred is evaluated outside the agent mutex on detached
+// copies. Calling [Agent.ResetRequests] concurrently with WaitForRequest may
+// still return a request snapshotted before the reset; call
+// [Agent.ResetRequests] before starting the next WaitForRequest to separate test
+// phases. Panics if pred is nil.
 func (a *Agent) WaitForRequest(ctx context.Context, pred func(RecordedRequest) bool) (RecordedRequest, error) {
 	if pred == nil {
 		panic("snmptest: WaitForRequest predicate is nil")
@@ -399,6 +430,8 @@ func (a *Agent) WaitForRequest(ctx context.Context, pred func(RecordedRequest) b
 	haveGen := false
 
 	for {
+		// Read before the scan, so a record stored before ctx ended still wins.
+		ctxErr := ctx.Err()
 		a.mu.Lock()
 		if !haveGen {
 			gen = a.core.reqGen
@@ -433,11 +466,13 @@ func (a *Agent) WaitForRequest(ctx context.Context, pred func(RecordedRequest) b
 		if serveErr != nil {
 			return RecordedRequest{}, fmt.Errorf("snmptest: WaitForRequest aborted: %w", serveErr)
 		}
+		if ctxErr != nil {
+			return RecordedRequest{}, fmt.Errorf("snmptest: WaitForRequest failed: %w", ctxErr)
+		}
 
 		select {
 		case <-ch:
 		case <-ctx.Done():
-			return RecordedRequest{}, fmt.Errorf("snmptest: WaitForRequest failed: %w", ctx.Err())
 		}
 	}
 }
@@ -465,17 +500,6 @@ func (a *Agent) failServe(err error) {
 	a.mu.Unlock()
 }
 
-func (a *Agent) recordRequest(r RecordedRequest) int {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.closed {
-		return a.core.nextSeq()
-	}
-	seq := a.core.recordRequest(r)
-	a.broadcastLocked()
-	return seq
-}
-
 func (a *Agent) serve(ctx context.Context, conn net.PacketConn) {
 	defer a.wg.Done()
 	buf := make([]byte, readBufferSize)
@@ -495,9 +519,9 @@ func (a *Agent) serve(ctx context.Context, conn net.PacketConn) {
 	}
 }
 
-// handleDatagram records one datagram on the receive loop, so Seq and Requests
-// follow arrival order, and answers it on its own goroutine, so a slow hook or
-// Delay does not hold up later datagrams.
+// handleDatagram evaluates and records one datagram on the receive loop, so Seq,
+// Requests, and SETs without a hook follow arrival order, and answers it on its
+// own goroutine, so a slow hook or Delay does not hold up later datagrams.
 func (a *Agent) handleDatagram(ctx context.Context, conn net.PacketConn, raw []byte, addr net.Addr) {
 	parsed, err := parseAgentDatagram(raw)
 	if err != nil {
@@ -516,17 +540,25 @@ func (a *Agent) handleDatagram(ctx context.Context, conn net.PacketConn, raw []b
 		return
 	}
 
-	remoteAP, _ := addrToAddrPort(addr)
-	var seq int
-	if ev.record {
-		seq = a.recordRequest(ev.recordedRequest(time.Now(), remoteAP, raw))
+	if ev.callbackErr != nil {
+		a.reportError("%v", ev.callbackErr)
 	}
-	if !ev.hasExchange {
+
+	remoteAP, _ := addrToAddrPort(addr)
+	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		return
+	}
+	ex := a.core.accept(ev, snap.onPacket != nil, time.Now(), remoteAP, raw)
+	a.broadcastLocked()
+	a.mu.Unlock()
+	if ex == nil {
 		return
 	}
 
 	a.wg.Add(1)
-	go a.respond(ctx, conn, addr, snap, ev, buildAgentExchange(seq, remoteAP, raw, ev))
+	go a.respond(ctx, conn, addr, snap, ev, ex)
 }
 
 func (a *Agent) respond(ctx context.Context, conn net.PacketConn, addr net.Addr, snap agentSnapshot, ev agentEvalResult, ex *Exchange) {
@@ -539,7 +571,7 @@ func (a *Agent) respond(ctx context.Context, conn net.PacketConn, addr net.Addr,
 		return
 	}
 
-	if shouldCommitAgentSet(ev, ex) {
+	if snap.onPacket != nil && shouldCommitAgentSet(ev, ex) {
 		a.mu.Lock()
 		a.core.commitSet(ev.req, ex)
 		a.mu.Unlock()

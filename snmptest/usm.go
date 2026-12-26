@@ -116,6 +116,9 @@ var (
 	ErrUnsupportedSecurityLevel = errors.New("snmptest: unsupported SNMPv3 security level")
 	// ErrAuthenticationFailure indicates an SNMPv3 USM HMAC verification failure.
 	ErrAuthenticationFailure = errors.New("snmptest: SNMPv3 authentication failure")
+	// ErrNotInTimeWindow indicates an authentic SNMPv3 message whose engine boots
+	// or engine time are too old (RFC 3414 section 3.2 step 7).
+	ErrNotInTimeWindow = errors.New("snmptest: SNMPv3 message not in time window")
 	// ErrDecryptionFailure indicates an SNMPv3 USM decryption or ScopedPDU decode failure.
 	ErrDecryptionFailure = errors.New("snmptest: SNMPv3 decryption failure")
 )
@@ -207,7 +210,10 @@ func authDigestLen(proto AuthProtocol) int {
 	}
 }
 
-const usmPasswordExpandLen = 1 << 20
+const (
+	usmPasswordExpandLen = 1 << 20
+	usmPasswordBlockLen  = 1 << 14
+)
 
 func passwordToKey(proto AuthProtocol, password string) ([]byte, error) {
 	if password == "" {
@@ -218,20 +224,12 @@ func passwordToKey(proto AuthProtocol, password string) ([]byte, error) {
 		return nil, err
 	}
 	h := newHash()
-	pw := []byte(password)
-	pwLen := len(pw)
-
-	var buf [64]byte
-	pwIdx := 0
-	for count := 0; count < usmPasswordExpandLen; count += len(buf) {
-		for i := range buf {
-			buf[i] = pw[pwIdx]
-			pwIdx++
-			if pwIdx == pwLen {
-				pwIdx = 0
-			}
-		}
-		h.Write(buf[:])
+	// Whole repeats of the password, so writing the block again continues the
+	// repetition. Large writes matter: hashing 1 MiB in small pieces takes most
+	// of a second under -race -cover.
+	block := bytes.Repeat([]byte(password), usmPasswordBlockLen/len(password)+1)
+	for left := usmPasswordExpandLen; left > 0; left -= len(block) {
+		h.Write(block[:min(left, len(block))])
 	}
 	return h.Sum(nil), nil
 }
