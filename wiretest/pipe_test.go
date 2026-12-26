@@ -1616,6 +1616,38 @@ func TestFaultConnHalfCloseAndBufferSize(t *testing.T) {
 	})
 }
 
+func TestResetAfterCloseKeepsUnreadPeerData(t *testing.T) {
+	type resetConn interface {
+		net.Conn
+		Reset() error
+	}
+	for _, tc := range []struct {
+		name string
+		wrap func(*wiretest.PipeConn) resetConn
+	}{
+		{"PipeConn", func(c *wiretest.PipeConn) resetConn { return c }},
+		{"FaultConn", func(c *wiretest.PipeConn) resetConn { return wiretest.WrapConn(c, wiretest.StreamFault{}) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pipe, cli := wiretest.NewPipePair()
+			defer cli.Close()
+			srv := tc.wrap(pipe)
+			if _, err := srv.Write([]byte("bye")); err != nil {
+				t.Fatal(err)
+			}
+			if err := srv.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if err := srv.Reset(); err != nil {
+				t.Fatalf("Reset after Close: %v", err)
+			}
+			if got, err := io.ReadAll(cli); err != nil || string(got) != "bye" {
+				t.Fatalf("peer read (%q, %v), want (\"bye\", nil)", got, err)
+			}
+		})
+	}
+}
+
 func TestPipeConnReset(t *testing.T) {
 	t.Run("DiscardsUnreadBufferAndReturnsECONNRESET", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {

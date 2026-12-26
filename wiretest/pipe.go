@@ -311,14 +311,20 @@ func (c *PipeConn) lockHalves() (first, second *pipeHalf) {
 // locally (waking local callers with [net.ErrClosed]), discards buffered unread
 // bytes in both directions, and wakes peer [PipeConn.Read] and [PipeConn.Write]
 // calls with [syscall.ECONNRESET] instead of [io.EOF] or [io.ErrClosedPipe].
-// Reset is idempotent and always returns nil.
+// After [PipeConn.Close], or once both halves are closed locally, Reset does
+// nothing, so the peer can still drain bytes written before the close. Reset is
+// idempotent and always returns nil.
 func (c *PipeConn) Reset() error {
+	fire := false
 	first, second := c.lockHalves()
-	f1 := c.r.resetReadLocked()
-	f2 := c.w.resetWriteLocked()
+	if !c.r.readClosed || !c.w.writeClosed {
+		f1 := c.r.resetReadLocked()
+		f2 := c.w.resetWriteLocked()
+		fire = f1 || f2
+	}
 	second.mu.Unlock()
 	first.mu.Unlock()
-	if f1 || f2 {
+	if fire {
 		c.r.tracker.fire()
 	}
 	return nil
