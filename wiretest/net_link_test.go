@@ -1270,3 +1270,139 @@ func TestNetDialTCPHoldAfterTimeoutDoesNotCountHeld(t *testing.T) {
 		}
 	})
 }
+
+type observedStreamStatsContext struct {
+	context.Context
+	n *wiretest.Net
+}
+
+func (c observedStreamStatsContext) Err() error {
+	err := c.Context.Err()
+	if err != nil {
+		_ = c.n.StreamStats()
+	}
+	return err
+}
+
+func TestNetDialTCPCancelThenHoldNoDeadlock(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := wiretest.NewNet(1)
+		defer n.Close()
+
+		ln := n.MustListen("tcp", "10.0.0.2:8080")
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		done := make(chan error, 1)
+		go func() {
+			_, err := n.DialContext(observedStreamStatsContext{Context: ctx, n: n}, "tcp", ln.Addr().String())
+			done <- err
+		}()
+		synctest.Wait()
+
+		cancel()
+		n.Hold(&net.IPAddr{IP: net.ParseIP("127.0.0.1")}, ln.Addr())
+
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatalf("DialContext err = %v, want context.Canceled", err)
+		}
+	})
+}
+
+func TestNetDialTCPRebindAfterDeadlineCreditsOriginalListener(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := wiretest.NewNet(1)
+		defer n.Close()
+
+		const address = "10.0.0.2:8080"
+		old := n.MustListen("tcp", address)
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+
+		done := make(chan error, 1)
+		time.AfterFunc(time.Millisecond, func() {
+			_, err := n.DialContext(ctx, "tcp", address)
+			done <- err
+		})
+		time.AfterFunc(2*time.Millisecond, func() {
+			n.Hold(&net.IPAddr{IP: net.ParseIP("127.0.0.1")}, old.Addr())
+		})
+
+		<-ctx.Done()
+		if err := old.Close(); err != nil {
+			t.Fatalf("old.Close: %v", err)
+		}
+		fresh := n.MustListen("tcp", address)
+
+		if err := <-done; !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("DialContext err = %v, want context.DeadlineExceeded", err)
+		}
+		if old.Stats().Held != 1 || fresh.Stats().Held != 0 || n.StreamStats().Held != 1 {
+			t.Fatalf("Held original=%d replacement=%d net=%d, want 1/0/1", old.Stats().Held, fresh.Stats().Held, n.StreamStats().Held)
+		}
+	})
+}
+
+func TestNetDialTCPHoldBeforeDialIsolateAfterTimeoutKeepsHeld(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := wiretest.NewNet(1)
+		defer n.Close()
+
+		ln := n.MustListen("tcp", "10.0.0.2:80")
+		n.Hold(&net.IPAddr{IP: net.ParseIP("127.0.0.1")}, ln.Addr())
+
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+
+		done := make(chan error, 1)
+		time.AfterFunc(time.Millisecond, func() {
+			_, err := n.DialContext(ctx, "tcp", ln.Addr().String())
+			done <- err
+		})
+
+		<-ctx.Done()
+		n.Isolate(ln.Addr())
+
+		if err := <-done; !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("DialContext err = %v, want context.DeadlineExceeded", err)
+		}
+		if got := n.StreamStats(); got.Held != 1 || got.Partitioned != 0 {
+			t.Fatalf("StreamStats Held=%d Partitioned=%d, want 1/0", got.Held, got.Partitioned)
+		}
+		if got := ln.Stats(); got.Held != 1 || got.Partitioned != 0 {
+			t.Fatalf("ln.Stats Held=%d Partitioned=%d, want 1/0", got.Held, got.Partitioned)
+		}
+	})
+}
+
+func TestNetDialTCPHoldBeforeDialReleaseAfterTimeoutKeepsHeld(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := wiretest.NewNet(1)
+		defer n.Close()
+
+		ln := n.MustListen("tcp", "10.0.0.2:80")
+		n.Hold(&net.IPAddr{IP: net.ParseIP("127.0.0.1")}, ln.Addr())
+
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+
+		done := make(chan error, 1)
+		time.AfterFunc(time.Millisecond, func() {
+			_, err := n.DialContext(ctx, "tcp", ln.Addr().String())
+			done <- err
+		})
+
+		<-ctx.Done()
+		n.ReleaseAll()
+
+		if err := <-done; !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("DialContext err = %v, want context.DeadlineExceeded", err)
+		}
+		if got := n.StreamStats(); got.Held != 1 || got.Partitioned != 0 {
+			t.Fatalf("StreamStats Held=%d Partitioned=%d, want 1/0", got.Held, got.Partitioned)
+		}
+		if got := ln.Stats(); got.Held != 1 || got.Partitioned != 0 {
+			t.Fatalf("ln.Stats Held=%d Partitioned=%d, want 1/0", got.Held, got.Partitioned)
+		}
+	})
+}
