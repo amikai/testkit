@@ -70,8 +70,9 @@ const (
 // passed to the hook registered with [Server.SetOnRequest].
 //
 // AuthenStart, AuthenContinue, AuthorRequest, and AcctRequest are nil unless
-// the body was decoded as that type. All four are nil when the planned reply is
-// a protocol ERROR, for example because the client used a different secret.
+// the body was decoded as that type. All four are nil when the server rejects
+// the packet before decoding its body or cannot decode it, for example because
+// the client used a different secret.
 //
 // Hooks must not block, must not call [Server.Close], and must not retain
 // [*Exchange] after returning.
