@@ -1715,7 +1715,7 @@ func (e *PacketEndpoint) Write(b []byte) (int, error) {
 			Err:    syscall.EDESTADDRREQ,
 		}
 	}
-	return e.WriteTo(b, e.remoteAddr)
+	return e.writeTo(b, e.remoteAddr)
 }
 
 // TryReadFrom pops one delivered datagram from e's receive queue without
@@ -1790,8 +1790,23 @@ func (e *PacketEndpoint) ReadFrom(p []byte) (int, net.Addr, error) {
 }
 
 // WriteTo schedules p for delivery to addr across the [Net] without blocking
-// for link flight delay.
+// for link flight delay. Like [*net.UDPConn], a connected e accepts only
+// [PacketEndpoint.Write]: WriteTo returns a [*net.OpError] that wraps
+// [net.ErrWriteToConnected], even when addr is the connected remote address.
 func (e *PacketEndpoint) WriteTo(p []byte, addr net.Addr) (int, error) {
+	if e.connected {
+		return 0, &net.OpError{
+			Op:     "write",
+			Net:    "udp",
+			Source: cloneUDPAddr(e.localAddr),
+			Addr:   addr,
+			Err:    net.ErrWriteToConnected,
+		}
+	}
+	return e.writeTo(p, addr)
+}
+
+func (e *PacketEndpoint) writeTo(p []byte, addr net.Addr) (int, error) {
 	dstAP, ok := resolvePacketDestAddrPort(addr, e.ap.Addr().Is6())
 	vn := e.net
 	vn.mu.Lock()

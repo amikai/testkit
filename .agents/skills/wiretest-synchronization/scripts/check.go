@@ -1777,7 +1777,7 @@ func exprMentionsSelector(e ast.Expr, selName string) bool {
 }
 
 func checkSchedulerFlushesBeforeLazyStart(netFile *ast.File) bool {
-	writeToFn := findMethod(netFile, "PacketEndpoint", "WriteTo")
+	writeToFn := findMethod(netFile, "PacketEndpoint", "writeTo")
 	flushFn := findMethod(netFile, "Net", "flushDueLocked")
 	if writeToFn == nil || writeToFn.Body == nil || blockHasDeferUnlock(writeToFn.Body) {
 		return false
@@ -1880,7 +1880,7 @@ func checkLazySchedulerStartOnly(b *ast.BlockStmt) bool {
 }
 
 func checkSchedulerWakesOnEmptyOrEarlierHead(netFile *ast.File) bool {
-	writeToFn := findMethod(netFile, "PacketEndpoint", "WriteTo")
+	writeToFn := findMethod(netFile, "PacketEndpoint", "writeTo")
 	if writeToFn == nil || writeToFn.Body == nil || blockHasDeferUnlock(writeToFn.Body) {
 		return false
 	}
@@ -2846,7 +2846,7 @@ func checkHeldCompaction(body *ast.BlockStmt) (forwards, drains bool) {
 }
 
 func checkHoldReleaseAccounting(netFile *ast.File) bool {
-	writeToFn := findMethod(netFile, "PacketEndpoint", "WriteTo")
+	writeToFn := findMethod(netFile, "PacketEndpoint", "writeTo")
 	holdPktFn := findMethod(netFile, "Net", "holdPacketLocked")
 	schedRelFn := findMethod(netFile, "Net", "scheduleReleasedLocked")
 	healFn := findMethod(netFile, "Net", "Heal")

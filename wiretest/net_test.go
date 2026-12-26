@@ -124,6 +124,46 @@ func TestNetMultiClientUDPRoutingAndDial(t *testing.T) {
 	})
 }
 
+func TestNetConnectedUDPRejectsWriteTo(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		vnet := wiretest.NewNet(1)
+		defer vnet.Close()
+		srv := vnet.MustListenPacket("udp", "10.0.0.1:53")
+		other := vnet.MustListenPacket("udp", "10.0.0.2:53")
+		conn, err := vnet.Dial("udp", "10.0.0.1:53")
+		if err != nil {
+			t.Fatal(err)
+		}
+		cli := conn.(*wiretest.PacketEndpoint)
+
+		for _, dst := range []net.Addr{other.LocalAddr(), srv.LocalAddr()} {
+			n, err := cli.WriteTo([]byte("wrong"), dst)
+			var opErr *net.OpError
+			if n != 0 || !errors.Is(err, net.ErrWriteToConnected) || !errors.As(err, &opErr) || opErr.Op != "write" {
+				t.Errorf("connected WriteTo(%v) = (%d, %v), want a write OpError wrapping net.ErrWriteToConnected", dst, n, err)
+			}
+		}
+		if got := vnet.PacketStats().Sent; got != 0 {
+			t.Errorf("rejected WriteTo calls sent %d datagrams", got)
+		}
+
+		if _, err := cli.Write([]byte("ping")); err != nil {
+			t.Fatalf("connected Write: %v", err)
+		}
+		buf := make([]byte, 8)
+		n, from, ok := srv.TryReadFrom(buf)
+		if !ok || string(buf[:n]) != "ping" {
+			t.Fatalf("server got (%q, %v), want ping", buf[:n], ok)
+		}
+		if _, err := srv.WriteTo([]byte("pong"), from); err != nil {
+			t.Fatalf("unconnected WriteTo: %v", err)
+		}
+		if n, err := cli.Read(buf); err != nil || string(buf[:n]) != "pong" {
+			t.Fatalf("client Read = (%q, %v), want pong", buf[:n], err)
+		}
+	})
+}
+
 func TestNetDelayedDeliveryWakesBlockedReader(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		vnet := wiretest.NewNet(34)
