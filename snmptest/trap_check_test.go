@@ -180,3 +180,34 @@ func TestTrapReceiverChecksSenderTimeWindow(t *testing.T) {
 		})
 	}
 }
+
+// A trap with the receiver's own engine ID is checked against its clock if it
+// is reportable (RFC 3414 section 3.2 step 7a).
+func TestTrapReceiverChecksOwnTimeWindow(t *testing.T) {
+	user := V3User{Name: "auth", AuthProtocol: AuthSHA1, AuthPass: "authpass123"}
+	recv := NewTrapReceiver(t)
+	recv.SetUser(user)
+	conn := dialUDP(t, recv.Addr)
+	for i, tc := range []struct {
+		flags       byte
+		boots, time int32
+		want        error
+	}{
+		{v3FlagAuth | v3FlagReportable, 1, 0, nil},
+		{v3FlagAuth | v3FlagReportable, 2, 0, ErrNotInTimeWindow},
+		{v3FlagAuth | v3FlagReportable, 1, 1000, ErrNotInTimeWindow},
+		{v3FlagAuth, 0, 0, nil},
+	} {
+		wire, err := encodeV3Message(Packet{
+			Version: Version3, PDUType: PDUTrapV2, RequestID: 1,
+			V3: &V3Header{MsgID: 1, Flags: tc.flags, UserName: user.Name, EngineID: recv.EngineID(), EngineBoots: tc.boots, EngineTime: tc.time},
+		}, &user)
+		if err != nil {
+			t.Fatal(err)
+		}
+		expectNoReply(t, conn, wire)
+		if tr := waitTrap(t, recv, i+1); !errors.Is(tr.ParseErr, tc.want) {
+			t.Errorf("flags %#x boots %d time %d: ParseErr = %v, want %v", tc.flags, tc.boots, tc.time, tr.ParseErr, tc.want)
+		}
+	}
+}

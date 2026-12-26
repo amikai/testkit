@@ -63,6 +63,12 @@ type usmEngine struct {
 	time  int32
 }
 
+// accepts reports whether h is in the time window of e (RFC 3414 section 3.2
+// step 7a).
+func (e usmEngine) accepts(h *V3Header) bool {
+	return e.boots != math.MaxInt32 && h.EngineBoots == e.boots && inTimeWindow(h.EngineTime, e.time)
+}
+
 // verifyAuthoritativeV3 checks a message sent to engine. known is the
 // registered user named in the message, or nil if there is none.
 func (p *usmProcessor) verifyAuthoritativeV3(
@@ -140,7 +146,7 @@ func (p *usmProcessor) verifyAuthoritativeV3(
 			return makeReport(oidUsmStatsWrongDigests, count, ErrAuthenticationFailure, nil)
 		}
 
-		if engine.boots == math.MaxInt32 || h.EngineBoots != engine.boots || !inTimeWindow(h.EngineTime, engine.time) {
+		if !engine.accepts(h) {
 			count := stats.notInTimeWindows.Add(1)
 			u := user
 			res := makeReport(oidUsmStatsNotInTimeWindows, count, ErrNotInTimeWindow, &u)

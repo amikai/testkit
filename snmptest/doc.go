@@ -36,7 +36,9 @@
 // [TrapReceiver] remembers the engine boots and engine time of every SNMPv3
 // sender. An authenticated trap is recorded with [ErrNotInTimeWindow] if its
 // boots went down or its time is more than 150 seconds behind, as RFC 3414
-// section 3.2 requires. The time of the sender must therefore advance with the
+// section 3.2 requires. A trap that carries [TrapReceiver.EngineID] is checked
+// against the receiver's own clock, but only if it has the reportable flag. The
+// time of the sender must therefore advance with the
 // clock, also inside a synctest bubble. [TrapReceiver.Reset] does not forget the
 // senders.
 //
