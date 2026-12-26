@@ -94,13 +94,21 @@ jobs:
         uses: actions/setup-go@v7
         with:
           go-version: '1.27.x'
-          cache-dependency-path: go.sum
+          cache-dependency-path: |
+            go.sum
+            .agents/skills/wiretest-fizzbee-mbt/mbt/go.sum
 
       - name: Cache pinned TLA+ tools
         uses: actions/cache@v6
         with:
           path: ~/.cache/testkit-tla
           key: tla2tools-v1.7.4
+
+      - name: Cache pinned FizzBee tools
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/testkit-fizzbee
+          key: fizzbee-v0.6.1-mbt-v0.2.0-${{ runner.os }}-${{ runner.arch }}
 
       - name: Check verification matrix
         run: go test -count=1 -vet=all -run '^TestVerificationMatrix$' ./.agents/verification
@@ -115,6 +123,10 @@ jobs:
       - name: Verify wiretest TLA+ synchronization model
         run: |
           go run ./.agents/skills/wiretest-synchronization/scripts/check.go --thorough --strict-drift
+
+      - name: Verify wiretest FizzBee model and Go MBT
+        run: |
+          go run ./.agents/skills/wiretest-fizzbee-mbt/scripts/check.go --thorough --strict-drift --check-scaffold
 
   min-go:
     runs-on: ubuntu-latest
