@@ -1,0 +1,253 @@
+---
+deadlock_detection: false
+---
+# Each action ends with an explicit `else: pass` self-loop when its transition
+# precondition does not hold so FizzBee emits a link in every reachable state
+# and fizzbee-mbt-server validates 100% of every step in every random trace.
+
+role NetSwitch:
+    action Init:
+        self.part_c2s = False
+        self.part_s2c = False
+        self.isolated_cli = False
+        self.hold_c2s = False
+        self.hold_s2c = False
+
+        self.listener_open = True
+        self.accept_waiting = False
+        self.dial_state = "idle"
+        self.last_err = "none"
+
+        self.dials_started = 0
+        self.dialed = 0
+        self.accepted = 0
+        self.net_partitioned = 0
+        self.ln_partitioned = 0
+        self.net_held = 0
+        self.ln_held = 0
+
+    atomic func is_partitioned():
+        return self.part_c2s or self.part_s2c or self.isolated_cli
+
+    atomic func is_held():
+        return self.hold_c2s or self.hold_s2c
+
+    atomic func is_blocked():
+        part = self.is_partitioned()
+        held = self.is_held()
+        return part or held
+
+    atomic func complete_unblocked_dial():
+        if not self.listener_open:
+            self.dial_state = "idle"
+            self.last_err = "refused"
+        elif self.accept_waiting:
+            self.dial_state = "open"
+            self.accept_waiting = False
+            self.dialed += 1
+            self.accepted += 1
+            self.last_err = "none"
+        else:
+            self.dial_state = "await_accept"
+
+    atomic func maybe_block_dial():
+        if self.dial_state == "await_accept":
+            self.dial_state = "queued_blocked"
+
+    atomic func maybe_unblock_dial():
+        blocked = self.is_blocked()
+        if (self.dial_state == "blocked" or self.dial_state == "queued_blocked") and not blocked:
+            self.complete_unblocked_dial()
+
+    atomic action SetPartC2S:
+        if not self.part_c2s:
+            self.part_c2s = True
+            self.maybe_block_dial()
+        else:
+            pass
+
+    atomic action ClearPartC2S:
+        if self.part_c2s:
+            self.part_c2s = False
+            self.maybe_unblock_dial()
+        else:
+            pass
+
+    atomic action SetPartS2C:
+        if not self.part_s2c:
+            self.part_s2c = True
+            self.maybe_block_dial()
+        else:
+            pass
+
+    atomic action ClearPartS2C:
+        if self.part_s2c:
+            self.part_s2c = False
+            self.maybe_unblock_dial()
+        else:
+            pass
+
+    atomic action IsolateCli:
+        if not self.isolated_cli:
+            self.isolated_cli = True
+            self.maybe_block_dial()
+        else:
+            pass
+
+    atomic action RejoinCli:
+        if self.isolated_cli:
+            self.isolated_cli = False
+            self.maybe_unblock_dial()
+        else:
+            pass
+
+    atomic action HealAll:
+        if self.part_c2s or self.part_s2c or self.isolated_cli:
+            self.part_c2s = False
+            self.part_s2c = False
+            self.isolated_cli = False
+            self.maybe_unblock_dial()
+        else:
+            pass
+
+    atomic action HoldC2S:
+        if not self.hold_c2s:
+            self.hold_c2s = True
+            self.maybe_block_dial()
+        else:
+            pass
+
+    atomic action ReleaseC2S:
+        if self.hold_c2s:
+            self.hold_c2s = False
+            self.maybe_unblock_dial()
+        else:
+            pass
+
+    atomic action HoldS2C:
+        if not self.hold_s2c:
+            self.hold_s2c = True
+            self.maybe_block_dial()
+        else:
+            pass
+
+    atomic action ReleaseS2C:
+        if self.hold_s2c:
+            self.hold_s2c = False
+            self.maybe_unblock_dial()
+        else:
+            pass
+
+    atomic action ReleaseAll:
+        if self.hold_c2s or self.hold_s2c:
+            self.hold_c2s = False
+            self.hold_s2c = False
+            self.maybe_unblock_dial()
+        else:
+            pass
+
+    atomic action StartDial:
+        if self.dial_state == "idle" and self.dials_started < 2:
+            self.dials_started += 1
+            self.last_err = "none"
+            blocked = self.is_blocked()
+            if blocked:
+                self.dial_state = "blocked"
+            else:
+                self.complete_unblocked_dial()
+        else:
+            pass
+
+    atomic action ProbeDuplicatePort:
+        if self.dial_state != "idle":
+            self.last_err = "addr_in_use"
+        else:
+            pass
+
+    atomic action StartAccept:
+        if self.listener_open and not self.accept_waiting and self.dial_state != "open":
+            if self.dial_state == "await_accept":
+                self.dial_state = "open"
+                self.dialed += 1
+                self.accepted += 1
+                self.last_err = "none"
+            else:
+                self.accept_waiting = True
+        else:
+            pass
+
+    atomic action CancelDial:
+        if self.dial_state == "blocked" or self.dial_state == "await_accept" or self.dial_state == "queued_blocked":
+            self.dial_state = "idle"
+            self.last_err = "canceled"
+        else:
+            pass
+
+    atomic action TimeoutDial:
+        if self.dial_state == "blocked" or self.dial_state == "await_accept" or self.dial_state == "queued_blocked":
+            if self.dial_state == "blocked" or self.dial_state == "queued_blocked":
+                part = self.is_partitioned()
+                count_ln = self.listener_open or self.dial_state == "queued_blocked"
+                if part:
+                    self.net_partitioned += 1
+                    if count_ln:
+                        self.ln_partitioned += 1
+                else:
+                    self.net_held += 1
+                    if count_ln:
+                        self.ln_held += 1
+            self.dial_state = "idle"
+            self.last_err = "deadline"
+        else:
+            pass
+
+    atomic action CloseConn:
+        if self.dial_state == "open":
+            self.dial_state = "idle"
+        else:
+            pass
+
+    atomic action CloseListener:
+        if self.listener_open:
+            self.listener_open = False
+            self.accept_waiting = False
+            if self.dial_state == "await_accept":
+                self.dial_state = "idle"
+                self.last_err = "refused"
+        else:
+            pass
+
+
+action Init:
+    net = NetSwitch()
+
+
+always assertion BlockedDialRequiresBlocker:
+    return (
+        (net.dial_state != "blocked" and net.dial_state != "queued_blocked")
+        or net.part_c2s
+        or net.part_s2c
+        or net.isolated_cli
+        or net.hold_c2s
+        or net.hold_s2c
+    )
+
+always assertion OpenListenerStatsParity:
+    return not net.listener_open or (
+        net.net_partitioned == net.ln_partitioned and net.net_held == net.ln_held
+    )
+
+always assertion DialedEqualsAccepted:
+    return net.dialed == net.accepted
+
+always assertion NetStatsGeListenerStats:
+    return net.net_partitioned >= net.ln_partitioned and net.net_held >= net.ln_held
+
+always assertion NoAwaitAcceptWithoutListener:
+    return net.listener_open or net.dial_state != "await_accept"
+
+always assertion NoAcceptWaitingWhenAwaitAcceptOrClosed:
+    return not net.accept_waiting or (net.listener_open and net.dial_state != "await_accept")
+
+always assertion OpenConnRequiresAccepted:
+    return net.dial_state != "open" or net.accepted > 0

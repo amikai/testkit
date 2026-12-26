@@ -17,12 +17,19 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version: '1.27.x'
+          cache-dependency-path: |
+            go.sum
+            .agents/skills/wiretest-fizzbee-mbt/mbt/go.sum
       - uses: actions/cache@v6
         with:
           path: ~/.cache/testkit-tla
           key: tla2tools-v1.7.4
+      - uses: actions/cache@v6
+        with:
+          path: ~/.cache/testkit-fizzbee
+          key: fizzbee-v0.6.1-mbt-v0.2.0-${{ runner.os }}-${{ runner.arch }}
 
-      - name: Check Go mutations against TLC
+      - name: Check Go mutations against TLC and FizzBee
         shell: bash
         run: |
           set -o pipefail
@@ -38,12 +45,14 @@ jobs:
                  /: AST REJECTED / { rejected++; next }
                  /: TEMPORAL COUNTEREXAMPLE / { fairness++; next }
                  /: REPLAY MISMATCH / { replay++; next }
+                 /: MBT MISMATCH / { mbt++; next }
+                 /: MODEL VIOLATION / { model++; next }
                  /^[[:space:]]+(mutations|matrix)_test\.go:[0-9]+: / { errors++ }
                  END {
                    printf "Detected %d · Survived %d · AST rejections %d · Errors %d\n\n", detected, survived, rejected, errors
-                   printf "Expected counterexamples · Fairness %d · Replay %d\n", fairness, replay
+                   printf "Expected counterexamples · Fairness %d · Replay %d · MBT %d · Model %d\n", fairness, replay, mbt, model
                  }' mutations.log
             echo '```text'
-            awk '/: (DETECTED|SURVIVED|AST REJECTED|TEMPORAL COUNTEREXAMPLE|REPLAY MISMATCH) |^[[:space:]]*--- FAIL: |^FAIL|^ok[[:space:]]/ || /^[[:space:]]+(mutations|matrix)_test\.go:[0-9]+: /' mutations.log
+            awk '/: (DETECTED|SURVIVED|AST REJECTED|TEMPORAL COUNTEREXAMPLE|REPLAY MISMATCH|MBT MISMATCH|MODEL VIOLATION) |^[[:space:]]*--- FAIL: |^FAIL|^ok[[:space:]]/ || /^[[:space:]]+(mutations|matrix)_test\.go:[0-9]+: /' mutations.log
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
