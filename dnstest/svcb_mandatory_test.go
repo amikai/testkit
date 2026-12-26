@@ -27,3 +27,22 @@ func TestRecordSVCBRawMandatoryValidationPanics(t *testing.T) {
 		RecordSVCB("example.com", 1, ".", 60, SvcALPN("h2"), SvcPort(443), SvcParam{Key: SvcParamMandatory, Value: []byte{0x00, 0x03, 0x00, 0x01}})
 	})
 }
+
+func TestRecordSVCBNoDefaultALPNRequiresALPN(t *testing.T) {
+	t.Parallel()
+
+	RecordHTTPS("example.com", 1, ".", 60, SvcNoDefaultALPN(), SvcALPN("h3"))
+	for name, build := range map[string]func(string, uint16, string, uint32, ...SvcParam) Record{
+		"RecordHTTPS": RecordHTTPS,
+		"RecordSVCB":  RecordSVCB,
+	} {
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Errorf("%s accepted no-default-alpn without alpn", name)
+				}
+			}()
+			build("example.com", 1, ".", 60, SvcNoDefaultALPN(), SvcPort(443))
+		}()
+	}
+}

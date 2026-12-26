@@ -455,7 +455,8 @@ func SvcALPN(protos ...string) SvcParam {
 	return SvcParam{Key: SvcParamALPN, Value: buf}
 }
 
-// SvcNoDefaultALPN constructs a "no-default-alpn" SvcParam (key 2, RFC 9460 §7.1.2).
+// SvcNoDefaultALPN constructs a "no-default-alpn" SvcParam (key 2, RFC 9460
+// §7.1.1). The record must also have an "alpn" SvcParam ([SvcALPN]).
 func SvcNoDefaultALPN() SvcParam {
 	return SvcParam{Key: SvcParamNoDefaultALPN}
 }
@@ -553,6 +554,9 @@ func buildSVCBRData(priority uint16, target string, params []SvcParam) []byte {
 			}
 			prev = mk
 		}
+	}
+	if present[SvcParamNoDefaultALPN] && !present[SvcParamALPN] {
+		panic("dnstest: SvcParamNoDefaultALPN requires SvcParamALPN")
 	}
 	buf := make([]byte, 0, total)
 	buf = binary.BigEndian.AppendUint16(buf, priority)
