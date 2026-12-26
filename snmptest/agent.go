@@ -241,6 +241,8 @@ func (a *Agent) SetOID(oid OID, v Value) {
 
 // SetReadOnly stores a read-only static value at oid. SNMP SetRequests targeting
 // oid fail with error-status [ErrNotWritable] (v2c/v3) or [ErrReadOnly] (v1).
+// RFC 3584 section 4.4 maps notWritable to noSuchName for v1; to test a client
+// against such an agent, call [Exchange.SetError] with [ErrNoSuchName] in a hook.
 // It panics if oid is invalid or v has no wire encoding, such as the zero
 // [Value].
 func (a *Agent) SetReadOnly(oid string, v Value) {

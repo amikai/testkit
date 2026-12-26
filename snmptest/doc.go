@@ -17,9 +17,18 @@
 // exceeds the UDP limit or the client's msgMaxSize, GetBulk returns fewer
 // variable bindings and every other request gets [ErrTooBig].
 //
+// [Agent] is more lenient than a real agent in some places. A SET may create an
+// object or change the type of its value. SNMPv3 requests are answered for any
+// contextEngineID and contextName, and for a msgID or msgMaxSize outside the
+// range in RFC 3412 section 6; a msgMaxSize from 1 to 483 counts as 484. A
+// message with privacy but no authentication gets a Report, where RFC 3412
+// section 7.2 discards it.
+//
 // [TrapReceiver] captures SNMPv1 traps (mapping [Trap.TrapOID] per RFC 3584),
 // SNMPv2c traps and informs, and SNMPv3 traps and informs, and acknowledges
-// informs automatically. Malformed datagrams and failed SNMPv3 trap
+// informs automatically. An SNMPv3 inform without the reportable flag is
+// acknowledged with the engine ID it carries, even if that is not
+// [TrapReceiver.EngineID]. Malformed datagrams and failed SNMPv3 trap
 // authentications are recorded with [Trap.Raw] and [Trap.ParseErr] populated. A
 // reportable SNMPv3 message for another engine that cannot be decrypted counts
 // as an inform that needs discovery: it gets a Report and is not recorded.

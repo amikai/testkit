@@ -1491,3 +1491,28 @@ func TestAgentSetRejectsNull(t *testing.T) {
 		t.Errorf("value = %v (%v), want 1", v, v.Type())
 	}
 }
+
+// The package documentation lists these deviations from RFC 3412.
+func TestAgentV3AcceptsLenientHeaders(t *testing.T) {
+	agent := NewAgent(t)
+	agent.SetUser(V3User{Name: "u"})
+	conn := dialUDP(t, agent.Addr)
+	ask := func(h V3Header) Packet {
+		t.Helper()
+		h.EngineID, h.UserName, h.Flags = agent.EngineID(), "u", h.Flags|v3FlagReportable
+		return roundTripPacket(t, conn, Packet{Version: Version3, PDUType: PDUGetRequest, RequestID: 1, V3: &h})
+	}
+	for _, h := range []V3Header{
+		{ContextEngineID: []byte{0x80, 9, 9, 9, 9}, ContextName: "unknown"},
+		{MsgID: -1},
+		{MaxSize: 1},
+		{MaxSize: -1},
+	} {
+		if resp := ask(h); resp.PDUType != PDUGetResponse || resp.ErrorStatus != ErrNoError {
+			t.Errorf("header %+v: response = %+v, want noError", h, resp)
+		}
+	}
+	if resp := ask(V3Header{Flags: v3FlagPriv}); resp.PDUType != PDUReport {
+		t.Errorf("privacy without authentication: response = %+v, want a Report", resp)
+	}
+}
