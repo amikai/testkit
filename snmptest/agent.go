@@ -399,6 +399,8 @@ func (a *Agent) WaitForRequest(ctx context.Context, pred func(RecordedRequest) b
 	haveGen := false
 
 	for {
+		// Read before the scan, so a record stored before ctx ended still wins.
+		ctxErr := ctx.Err()
 		a.mu.Lock()
 		if !haveGen {
 			gen = a.core.reqGen
@@ -433,11 +435,13 @@ func (a *Agent) WaitForRequest(ctx context.Context, pred func(RecordedRequest) b
 		if serveErr != nil {
 			return RecordedRequest{}, fmt.Errorf("snmptest: WaitForRequest aborted: %w", serveErr)
 		}
+		if ctxErr != nil {
+			return RecordedRequest{}, fmt.Errorf("snmptest: WaitForRequest failed: %w", ctxErr)
+		}
 
 		select {
 		case <-ch:
 		case <-ctx.Done():
-			return RecordedRequest{}, fmt.Errorf("snmptest: WaitForRequest failed: %w", ctx.Err())
 		}
 	}
 }

@@ -337,6 +337,8 @@ func (r *TrapReceiver) WaitFor(ctx context.Context, pred func(Trap) bool) (Trap,
 	haveGen := false
 
 	for {
+		// Read before the scan, so a record stored before ctx ended still wins.
+		ctxErr := ctx.Err()
 		r.mu.Lock()
 		if !haveGen {
 			gen = r.core.gen
@@ -371,11 +373,13 @@ func (r *TrapReceiver) WaitFor(ctx context.Context, pred func(Trap) bool) (Trap,
 		if serveErr != nil {
 			return Trap{}, fmt.Errorf("snmptest: WaitFor aborted: %w", serveErr)
 		}
+		if ctxErr != nil {
+			return Trap{}, fmt.Errorf("snmptest: WaitFor failed: %w", ctxErr)
+		}
 
 		select {
 		case <-ch:
 		case <-ctx.Done():
-			return Trap{}, fmt.Errorf("snmptest: WaitFor failed: %w", ctx.Err())
 		}
 	}
 }
