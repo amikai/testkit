@@ -70,13 +70,15 @@ type Server struct {
 
 	// Capabilities lists the capability URIs sent in the server hello. Nil
 	// means [DefaultCapabilities]. It must contain [CapBase10] or [CapBase11],
-	// optionally with parameters after '?', or [Server.Start] panics. Candidate
+	// or [Server.Start] panics. Every URI may carry parameters after '?', which
+	// the server advertises and otherwise ignores. Candidate
 	// exists only with [CapCandidate], startup only with [CapStartup],
 	// edit-config and copy-config may target running only with
 	// [CapWritableRunning], commit and discard-changes need [CapCandidate],
 	// confirmed commit and cancel-commit need [CapCandidate] plus
 	// [CapConfirmedCommit] (or [CapConfirmedCommit10] for basic confirmed
-	// commit), validate needs [CapValidate], create-subscription needs
+	// commit), validate needs [CapValidate] or its version 1.0,
+	// urn:ietf:params:netconf:capability:validate:1.0, create-subscription needs
 	// [CapNotification],
 	// and subscribed sessions accept RPCs other than close-session only with
 	// [CapInterleave].
@@ -176,7 +178,7 @@ func (s *Server) Start() {
 	if caps == nil {
 		caps = DefaultCapabilities()
 	}
-	if !hasBase(caps, CapBase10) && !hasBase(caps, CapBase11) {
+	if !hasCap(caps, CapBase10) && !hasCap(caps, CapBase11) {
 		panic("netconftest: Server.Capabilities must contain CapBase10 or CapBase11")
 	}
 	s.caps = slices.Clone(caps)
@@ -358,6 +360,9 @@ func (s *Server) stopConfirmedLocked() {
 	}
 }
 
+// rollbackConfirmedLocked restores running to its image from before the
+// confirmed commit. Uncommitted candidate edits, of any session, stay: only
+// commit, discard-changes, and releasing the candidate lock drop them.
 func (s *Server) rollbackConfirmedLocked() {
 	cc := s.confirmed
 	if cc == nil {
@@ -368,9 +373,6 @@ func (s *Server) rollbackConfirmedLocked() {
 	}
 	s.confirmed = nil
 	s.running = cc.rollbackRunning
-	if s.locks[Candidate] == 0 {
-		s.candidate = nil
-	}
 }
 
 func (s *Server) startConfirmTimerLocked(cc *confirmedCommit, timeout time.Duration) {
@@ -451,10 +453,14 @@ func (s *Server) Sessions() []Session {
 // An RPC is recorded in the same step that applies its effect, after its
 // handler ran and before its reply is written (or when the handler drops
 // the session), so the server state already reflects it and a client that
-// has the reply also finds it here. RPCs interrupted by kill-session,
+// has the reply also finds it here. The slice is therefore in the order the
+// RPCs took effect, not in [RPC.Seq] order: a request that [Request.Delay]
+// holds back on one session comes after later arrivals on other sessions.
+// Sort by Seq for arrival order. RPCs interrupted by kill-session,
 // disconnect, or [Server.Close] change nothing and are not recorded, nor are
 // messages rejected before parsing finished (malformed-message,
-// missing-attribute, missing-element, unknown-element). The guarantee covers
+// missing-attribute, no operation element, or more than one). An operation
+// refused for one of its parameters is recorded. The guarantee covers
 // the built-in operations; changes a handler makes by calling [Server]
 // methods directly take effect when made and are not undone if its
 // session is interrupted.
@@ -492,6 +498,7 @@ func (s *Server) WaitForRPC(ctx context.Context, match func(RPC) bool) (RPC, err
 		panic("netconftest: WaitForRPC match is nil")
 	}
 	next := 0
+	var ctxErr error
 	var gen uint64
 	haveGen := false
 	for {
@@ -520,13 +527,18 @@ func (s *Server) WaitForRPC(ctx context.Context, match func(RPC) bool) (RPC, err
 				return r, nil
 			}
 		}
+		if ctxErr != nil {
+			return RPC{}, fmt.Errorf("netconftest: WaitForRPC: %w", ctxErr)
+		}
 		if closed {
 			return RPC{}, fmt.Errorf("netconftest: WaitForRPC: %w", net.ErrClosed)
 		}
 		select {
 		case <-ch:
 		case <-ctx.Done():
-			return RPC{}, fmt.Errorf("netconftest: WaitForRPC: %w", ctx.Err())
+			// An RPC may have been recorded at the same moment. Scan once more
+			// so that a stored match always wins.
+			ctxErr = ctx.Err()
 		}
 	}
 }

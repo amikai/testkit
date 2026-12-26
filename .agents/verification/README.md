@@ -110,7 +110,7 @@ rollback image. A rejected request leaves the old deadline unchanged.
 | Property | Go implementation | AST facts | Mutations | Related Go tests |
 |---|---|---|---|---|
 | ConfirmedCommitEventuallyResolves | server.go Server.startConfirmTimerLocked, rollbackConfirmedLocked | ConfirmTimerCallsRollback | timer-no-rollback | TestSynctestConfirmedCommitDefaultTimeoutRollback, TestSynctestRejectedRenewalKeepsOriginalTimeout, TestSynctestConfirmedCommitPersistLifecycle |
-| TimeoutEffects | server.go Server.startConfirmTimerLocked | ConfirmTimerChecksIdentity | timer-stale | TestConfirmTimerIgnoresSupersededCommit, TestSynctestConfirmedCommitFollowUpPreservesInitialRollback, TestSynctestConfirmedCommitConfirmStopsTimer |
+| TimeoutEffects | server.go Server.startConfirmTimerLocked, rollbackConfirmedLocked | ConfirmTimerChecksIdentity, RollbackPreservesCandidate | timer-stale, rollback-candidate | TestConfirmTimerIgnoresSupersededCommit, TestSynctestConfirmedCommitFollowUpPreservesInitialRollback, TestSynctestConfirmedCommitConfirmStopsTimer, TestSynctestRollbackKeepsCandidateEdits |
 
 Weak fairness applies to ticks and dispatch of expired callbacks. There is
 no fairness assumption that a client sends another RPC or that rollback succeeds.
@@ -118,7 +118,7 @@ A pending commit must eventually clear. Confirmation, cancellation, ephemeral
 owner disconnect and server shutdown can resolve it before timeout. Persistent
 commits can outlive their owner. Without intervention the timer must resolve it.
 The action property checks that a callback clearing the commit restores the
-saved running value, and a superseded callback leaves session state unchanged.
+saved running value and keeps uncommitted candidate edits, and that a superseded callback leaves session state unchanged.
 A callback may already be waiting for the server lock when a renewal arrives.
 Ticks model ordering only. Go `synctest` tests check the actual timeout durations.
 

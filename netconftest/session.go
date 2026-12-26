@@ -161,9 +161,9 @@ func (s *Server) runSession(ctx context.Context, cancel context.CancelFunc, conn
 		return false
 	}
 	switch {
-	case hasBase(caps, CapBase11) && hasBase(clientCaps, CapBase11):
+	case hasCap(caps, CapBase11) && hasCap(clientCaps, CapBase11):
 		se.fr.chunked = true
-	case hasBase(caps, CapBase10) && hasBase(clientCaps, CapBase10):
+	case hasCap(caps, CapBase10) && hasCap(clientCaps, CapBase10):
 	default:
 		s.logf("netconftest: session %d: no common base capability in client hello %q", se.id, clientCaps)
 		return false
@@ -206,11 +206,11 @@ func (s *Server) runSession(ctx context.Context, cancel context.CancelFunc, conn
 	}
 }
 
-// hasBase reports whether caps holds the base protocol URI, ignoring any
-// parameters after '?' (RFC 6241 §8.1).
-func hasBase(caps []string, base string) bool {
+// hasCap reports whether caps holds the capability uri, ignoring any
+// parameters after '?'.
+func hasCap(caps []string, uri string) bool {
 	for _, c := range caps {
-		if uri, _, _ := strings.Cut(c, "?"); uri == base {
+		if base, _, _ := strings.Cut(c, "?"); base == uri {
 			return true
 		}
 	}
@@ -395,7 +395,7 @@ func (se *session) interleaveCheck(p *parsedRPC) *RPCError {
 	s := se.srv
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !se.subscribed || slices.Contains(s.caps, CapInterleave) ||
+	if !se.subscribed || hasCap(s.caps, CapInterleave) ||
 		(p.op.Space == baseNS && p.op.Local == "close-session") {
 		return nil
 	}

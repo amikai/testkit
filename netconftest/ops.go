@@ -24,6 +24,9 @@ func (se *session) builtinLocked(p *parsedRPC) (reply, builtinEffect) {
 	if rerr := s.supportedLocked(p.op); rerr != nil {
 		return errorReply(*rerr), effectNone
 	}
+	if rerr := s.checkChildrenLocked(p); rerr != nil {
+		return errorReply(*rerr), effectNone
+	}
 	if p.op.Space == notifNS {
 		return se.createSubscriptionLocked(p.params)
 	}
@@ -140,7 +143,9 @@ func (se *session) builtinLocked(p *parsedRPC) (reply, builtinEffect) {
 		if ds == Candidate && s.candidate != nil {
 			// RFC 6241 §7.5: a modified candidate cannot be locked; session-id
 			// 0 means no session holds a lock.
-			return errorReply(lockDenied(0)), effectNone
+			rerr := lockDenied(0)
+			rerr.Message = "candidate has uncommitted changes"
+			return errorReply(rerr), effectNone
 		}
 		if cc := s.confirmed; ds == Running && cc != nil && cc.sessionID != se.id {
 			// RFC 6241 §7.5: running cannot be locked while another session has
@@ -260,7 +265,7 @@ func (s *Server) parseCommitParamsLocked(params opParams) (commitParams, *RPCErr
 		}
 	}
 	if len(params.Confirmed) > 0 || len(params.ConfirmTimeout) > 0 {
-		if !slices.Contains(s.caps, CapConfirmedCommit) && !slices.Contains(s.caps, CapConfirmedCommit10) {
+		if !hasCap(s.caps, CapConfirmedCommit) && !hasCap(s.caps, CapConfirmedCommit10) {
 			return commitParams{}, &RPCError{
 				Type: ErrorTypeProtocol, Tag: ErrorTagOperationNotSupported,
 				Message: "confirmed commit needs " + CapConfirmedCommit,
@@ -421,15 +426,6 @@ func (se *session) commitLocked(cp commitParams) reply {
 }
 
 func parseCancelCommitParams(params opParams) (persistID string, hasPersistID bool, rerr *RPCError) {
-	if len(params.Confirmed) > 0 {
-		return "", false, unknownElemError("confirmed")
-	}
-	if len(params.ConfirmTimeout) > 0 {
-		return "", false, unknownElemError("confirm-timeout")
-	}
-	if len(params.Persist) > 0 {
-		return "", false, unknownElemError("persist")
-	}
 	if len(params.PersistID) > 1 {
 		return "", false, duplicateElemError("persist-id")
 	}
@@ -496,12 +492,70 @@ func duplicateElemError(elem string) *RPCError {
 	}
 }
 
-func unknownElemError(elem string) *RPCError {
-	return &RPCError{
-		Type: ErrorTypeProtocol, Tag: ErrorTagUnknownElement,
-		Message: "unexpected " + elem + " element",
-		Info:    "<bad-element>" + elem + "</bad-element>",
+// operationParams lists the parameters each built-in operation accepts, in
+// the operation's own namespace (RFC 6241 Appendix C, RFC 5277 §4).
+var operationParams = map[string][]string{
+	"get":                 {"filter"},
+	"get-config":          {"source", "filter"},
+	"edit-config":         {"target", "default-operation", "test-option", "error-option", "config", "url"},
+	"copy-config":         {"target", "source"},
+	"delete-config":       {"target"},
+	"lock":                {"target"},
+	"unlock":              {"target"},
+	"commit":              {"confirmed", "confirm-timeout", "persist", "persist-id"},
+	"cancel-commit":       {"persist-id"},
+	"validate":            {"source"},
+	"kill-session":        {"session-id"},
+	"create-subscription": {"stream", "filter", "startTime", "stopTime"},
+}
+
+// checkChildrenLocked refuses an operation with a child element the server
+// does not know, so that a misspelled or wrongly qualified parameter cannot
+// turn, for example, a confirmed commit into a permanent one.
+func (s *Server) checkChildrenLocked(p *parsedRPC) *RPCError {
+	params := operationParams[p.op.Local]
+	for _, c := range p.children {
+		isParam := slices.Contains(params, c.Local)
+		if c.Space == p.op.Space {
+			if isParam {
+				continue
+			}
+			return &RPCError{
+				Type: ErrorTypeProtocol, Tag: ErrorTagUnknownElement,
+				Message: "unexpected " + c.Local + " element in " + p.op.Local,
+				Info:    badElementInfo(c),
+			}
+		}
+		// Clients such as ncclient qualify the create-subscription filter with
+		// the base namespace. The server ignores the filter either way.
+		if p.op.Space == notifNS && c == (xml.Name{Space: baseNS, Local: "filter"}) {
+			continue
+		}
+		if !isParam && s.extensionLocked(p.op, c) {
+			continue
+		}
+		return &RPCError{
+			Type: ErrorTypeProtocol, Tag: ErrorTagUnknownNamespace,
+			Message: "unexpected namespace " + strconv.Quote(c.Space) + " on " + c.Local + " element in " + p.op.Local,
+			Info:    badElementInfo(c) + "<bad-namespace>" + escapeString(c.Space) + "</bad-namespace>",
+		}
 	}
+	return nil
+}
+
+// extensionLocked reports whether child c extends op through an advertised
+// capability: with-defaults (RFC 6243 §4.5.1), or a YANG module, whose
+// capability URI is its namespace plus parameters (RFC 6020 §5.6.4).
+func (s *Server) extensionLocked(op, c xml.Name) bool {
+	if c.Space == "" || c.Space == baseNS || c.Space == notifNS ||
+		strings.HasPrefix(c.Space, "urn:ietf:params:netconf:") {
+		return false
+	}
+	if c.Space == withDefaultsNS {
+		return c.Local == "with-defaults" && hasCap(s.caps, capWithDefaults) &&
+			(op.Local == "get" || op.Local == "get-config" || op.Local == "copy-config")
+	}
+	return hasCap(s.caps, c.Space)
 }
 
 func (se *session) createSubscriptionLocked(params opParams) (reply, builtinEffect) {
@@ -613,8 +667,8 @@ func (s *Server) readableLocked(ref *datastoreRef, elem string) (Datastore, *RPC
 	ds := Datastore(name)
 	switch {
 	case ds == Running:
-	case ds == Candidate && slices.Contains(s.caps, CapCandidate):
-	case ds == Startup && slices.Contains(s.caps, CapStartup):
+	case ds == Candidate && hasCap(s.caps, CapCandidate):
+	case ds == Startup && hasCap(s.caps, CapStartup):
 	default:
 		return "", &RPCError{
 			Type: ErrorTypeProtocol, Tag: ErrorTagInvalidValue,
@@ -633,7 +687,7 @@ func (se *session) writableLocked(ref *datastoreRef, allowed ...Datastore) (Data
 	if rerr != nil {
 		return "", rerr
 	}
-	if !slices.Contains(allowed, ds) || (ds == Running && !slices.Contains(s.caps, CapWritableRunning)) {
+	if !slices.Contains(allowed, ds) || (ds == Running && !hasCap(s.caps, CapWritableRunning)) {
 		return "", &RPCError{
 			Type: ErrorTypeProtocol, Tag: ErrorTagInvalidValue,
 			Message: "the " + string(ds) + " datastore is not a valid target here",
@@ -675,7 +729,7 @@ func (s *Server) copySourceLocked(p *parsedRPC, ref *datastoreRef) (string, *RPC
 }
 
 func (s *Server) needCapLocked(capability, op string) *RPCError {
-	if slices.Contains(s.caps, capability) {
+	if hasCap(s.caps, capability) {
 		return nil
 	}
 	return &RPCError{
@@ -735,6 +789,9 @@ func (s *Server) supportedLocked(op xml.Name) *RPCError {
 			}
 			return s.needCapLocked(CapConfirmedCommit, op.Local)
 		case "validate":
+			if hasCap(s.caps, capValidate10) {
+				return nil
+			}
 			return s.needCapLocked(CapValidate, op.Local)
 		}
 	}

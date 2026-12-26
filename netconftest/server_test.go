@@ -286,6 +286,47 @@ func TestCapabilitiesGateDatastoresAndOperations(t *testing.T) {
 		err(t, "operation-not-supported")
 }
 
+func TestCapabilityParametersAreIgnored(t *testing.T) {
+	start := func(t *testing.T, caps ...string) *client {
+		srv := netconftest.NewUnstartedServer(t)
+		srv.Capabilities = append([]string{netconftest.CapBase11}, caps...)
+		srv.Start()
+		return open(t, srv)
+	}
+	t.Run("parameterized", func(t *testing.T) {
+		caps := netconftest.DefaultCapabilities()[2:]
+		for i := range caps {
+			caps[i] += "?x=1"
+		}
+		c := start(t, caps...)
+		for _, ds := range []string{"running", "candidate", "startup"} {
+			c.rpc(`<copy-config><target><` + ds + `/></target><source><config/></source></copy-config>`).ok(t)
+		}
+		c.rpc(`<validate><source><candidate/></source></validate>`).ok(t)
+		c.rpc(`<commit><confirmed/><persist>p</persist></commit>`).ok(t)
+		c.rpc(`<cancel-commit><persist-id>p</persist-id></cancel-commit>`).ok(t)
+		c.rpc(subscribe).ok(t)
+		c.rpc(`<get/>`).data(t) // needs :interleave
+	})
+	t.Run("interleave", func(t *testing.T) {
+		c := start(t, netconftest.CapNotification, netconftest.CapInterleave+"?x=1")
+		c.rpc(subscribe).ok(t)
+		c.rpc(`<get/>`).data(t)
+	})
+	t.Run("confirmed_commit_1_0", func(t *testing.T) {
+		c := start(t, netconftest.CapCandidate, netconftest.CapConfirmedCommit10+"?x=1")
+		c.rpc(`<commit><confirmed/></commit>`).ok(t)
+	})
+	t.Run("validate_1_0", func(t *testing.T) {
+		c := start(t, "urn:ietf:params:netconf:capability:validate:1.0")
+		c.rpc(`<validate><source><running/></source></validate>`).ok(t)
+	})
+	t.Run("longer_uri_is_another_capability", func(t *testing.T) {
+		c := start(t, netconftest.CapValidate+"1")
+		c.rpc(`<validate><source><running/></source></validate>`).err(t, "operation-not-supported")
+	})
+}
+
 func TestStartPanicsWithoutBaseCapability(t *testing.T) {
 	srv := netconftest.NewUnstartedServer(t)
 	srv.Capabilities = []string{netconftest.CapCandidate}
@@ -340,6 +381,9 @@ func TestCandidateLockRules(t *testing.T) {
 	e := a.rpc(`<lock><target><candidate/></target></lock>`).err(t, "lock-denied")
 	if e.Info.Inner != "<session-id>0</session-id>" {
 		t.Errorf("modified-candidate lock-denied info = %q", e.Info.Inner)
+	}
+	if e.Message != "candidate has uncommitted changes" {
+		t.Errorf("modified-candidate lock-denied message = %q", e.Message)
 	}
 	a.rpc(`<discard-changes/>`).ok(t)
 	a.rpc(`<lock><target><candidate/></target></lock>`).ok(t)

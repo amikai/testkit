@@ -29,16 +29,28 @@
 // commits with confirm-timeout, persist, and persist-id), cancel-commit,
 // discard-changes, validate, close-session, kill-session, and
 // create-subscription (RFC 5277), gated by [Server.Capabilities]. Unknown
-// operations return operation-not-supported. Locks follow RFC 6241 §7.5 and
+// operations return operation-not-supported. A child element that the operation
+// does not define returns unknown-element, and one in another namespace or in
+// none returns unknown-namespace, so a misspelled or unqualified parameter
+// never passes as if it were absent. Two kinds of extension are accepted and
+// ignored: elements in a YANG module namespace listed in
+// [Server.Capabilities], and with-defaults (RFC 6243) when that capability is
+// listed. An element named like a parameter of the operation is refused even
+// in such a namespace. The content of <config> and <filter> is not checked. A handler set
+// with [Server.SetOnRPC] sees the request first and may answer it. Locks follow RFC 6241 §7.5 and
 // release when the holding session ends or is killed. Locking running fails with
 // lock-denied while another session has an ongoing confirmed commit; the session
 // that issued the commit may still lock it. Unconfirmed commits roll
 // back automatically when confirm-timeout (default 600s) expires or when the
-// owning session ends without a persist token.
+// owning session ends without a persist token. A rollback restores running and
+// keeps uncommitted candidate edits.
 //
 // The server has no YANG schema. Datastores hold opaque XML, built-in
 // edit-config checks the target and lock without mutating datastore content,
-// and get and get-config ignore filters and return the whole datastore. Use
+// and get and get-config ignore filters and return the whole datastore.
+// create-subscription also ignores its <filter>, in the notification or the
+// base namespace: it returns <ok/> for any filter, and [Server.Notify] reaches
+// the session whether or not the event matches. Use
 // [Server.SetOnRPC] to model schema-specific edits, filters, or faults.
 //
 // # testing/synctest

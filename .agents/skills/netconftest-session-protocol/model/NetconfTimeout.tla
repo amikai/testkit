@@ -56,9 +56,13 @@ TimeoutSpec ==
 ConfirmedCommitEventuallyResolves == (ccMode # "none") ~> (ccMode = "none")
 
 \* A superseded callback cannot affect the session state. If a callback
-\* clears a pending commit, it must restore its original running image.
+\* clears a pending commit, it must restore its original running image
+\* and keep uncommitted candidate edits.
 TimeoutEffects ==
     [][\A g \in (ready \ ready') :
         IF g # timer THEN UNCHANGED vars
-        ELSE ccMode' = "none" => running' = ccRollback]_timedVars
+        ELSE ccMode' = "none" =>
+            /\ running' = ccRollback
+            /\ candDirty' = candDirty
+            /\ candDirty => candVal' = candVal]_timedVars
 ====
