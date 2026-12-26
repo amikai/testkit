@@ -295,6 +295,8 @@ github.com/redis/go-redis/v9 v9.24.1 h1:WZ9a1QO2mkLFLYyQ1IPFvS4xBuCuZy9eXtIxppdj
 github.com/redis/go-redis/v9 v9.24.1/go.mod h1:ted97kpLnB4S2KJkTkw+7GzRjgkFnU909IIrksu+ut4=
 github.com/redis/rueidis v1.0.80 h1:/vVSk3kO3wU7xCkyfzHdFAaGTKyu+XU7tO5K+g+7CZs=
 github.com/redis/rueidis v1.0.80/go.mod h1:lczrf+WTjpMDF3R53dLM1TMCrwMtsg2Tcea3RX4Za4w=
+github.com/redis/rueidis v1.0.81 h1:7u7PY/quV25d0JyEk7wcc5I2NxsPDYPWJRS5NerIiuU=
+github.com/redis/rueidis v1.0.81/go.mod h1:lczrf+WTjpMDF3R53dLM1TMCrwMtsg2Tcea3RX4Za4w=
 github.com/redis/rueidis/rueidiscompat v1.0.80 h1:S6FtrjI1SDAMwOxb+gwSEPRnN5soQWqShjlXPCSXC6o=
 github.com/redis/rueidis/rueidiscompat v1.0.80/go.mod h1:CKkY8N2y6McTmGE7siQs0s19dn2RnEtibHZfb9XQkzQ=
 github.com/robfig/cron/v3 v3.0.1 h1:WdRxkvbJztn8LMz/QEvLN5sBU+xKpSqwwUO1Pjr4qDs=
