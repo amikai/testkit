@@ -65,6 +65,33 @@
 //     ([Server.SetClientCertUser]) enforcement returning 401 with
 //     access-denied errors.
 //
+// # YANG schema boundary
+//
+// restconftest has no YANG parser or schema compiler. Its built-in datastore
+// does not validate YANG leaf types, ranges, patterns, must/when constraints,
+// leafref targets, choice/case exclusivity, config-false subtrees inside a
+// mixed document, YANG 1.1 actions, or arbitrary module-to-namespace mappings.
+// Built-in list key handling relies on explicit [Server.SetListKeys] rules or
+// common key name heuristics rather than a compiled schema.
+//
+// When a test requires real YANG schema validation or schema-driven semantics,
+// install an external [net/http.Handler] with [Server.SetHandler] using a YANG
+// parser in the test module (such as github.com/freeconf/yang,
+// github.com/freeconf/restconf, github.com/openconfig/goyang, or an internal
+// tool) rather than relying on built-in schemaless inference:
+//
+//   - restconftest owns transport (TCP, TLS, mTLS, wiretest, and
+//     testing/synctest), the 10 MiB body limit, configured authentication
+//     ([Server.SetUser], [Server.SetToken], [Server.SetClientCertUser]),
+//     fault injection ([Server.SetOnRequest], [Server.SetDelay]), and request
+//     recording ([Server.Requests], [Server.WaitForRequest]).
+//   - The external handler owns YANG parsing, schema validation, path and
+//     query semantics, XML/JSON encoding, RPC/action dispatch, and datastore
+//     state.
+//   - Delegate unmatched routes to [Server.DefaultHandler] when you want the
+//     external handler to serve specific paths while keeping built-in
+//     discovery, SSE streams, or fixture resources.
+//
 // # testing/synctest
 //
 // Inside a [testing/synctest] bubble, use the in-memory transports from

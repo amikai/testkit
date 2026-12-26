@@ -65,6 +65,7 @@ type Server struct {
 	transports []*http.Transport
 	pki        *tlstest.PKI
 	sseSubs    map[string]map[*sseSubscriber]struct{}
+	handler    http.Handler
 
 	core serverCore
 }
@@ -638,16 +639,29 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	s.mu.Lock()
+	customHandler := s.handler
+	s.mu.Unlock()
+	if customHandler != nil {
+		s.serveCustomHandler(w, r, body, customHandler)
+		return
+	}
+
+	s.serveBuiltin(w, r, body, 0)
+}
+
+func (s *Server) serveBuiltin(w http.ResponseWriter, r *http.Request, body []byte, preSeq int) {
 	escapedPath := r.URL.EscapedPath()
 	if escapedPath == "" {
 		escapedPath = r.URL.Path
 	}
 	if streamSub, ok := s.isStreamRequest(escapedPath); ok {
-		s.serveSSE(w, r, streamSub, body)
+		s.serveSSE(w, r, streamSub, body, preSeq)
 		return
 	}
 
 	req := coreRequest{
+		Seq:         preSeq,
 		Method:      r.Method,
 		Path:        r.URL.Path,
 		EscapedPath: escapedPath,

@@ -103,7 +103,7 @@ func (s *Server) isStreamRequest(escapedPath string) (sub string, matched bool) 
 	return matchStreamEscapedPath(root, escapedPath)
 }
 
-func (s *Server) serveSSE(w http.ResponseWriter, r *http.Request, sub string, body []byte) {
+func (s *Server) serveSSE(w http.ResponseWriter, r *http.Request, sub string, body []byte, preSeq int) {
 	now := time.Now()
 	accept := firstHeader(r.Header, "Accept")
 	errFmt, acceptOK := negotiateAccept(accept)
@@ -111,8 +111,11 @@ func (s *Server) serveSSE(w http.ResponseWriter, r *http.Request, sub string, bo
 	s.mu.Lock()
 	s.core.ensureRoot()
 	s.core.ensureDefaultStreams()
-	s.core.seq++
-	seq := s.core.seq
+	seq := preSeq
+	if seq == 0 {
+		s.core.seq++
+		seq = s.core.seq
+	}
 	authed := s.core.checkAuth(r.Header, r.TLS)
 	onReq := s.core.onRequest
 	srvDelay := s.core.delay

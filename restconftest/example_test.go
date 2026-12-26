@@ -128,3 +128,41 @@ func ExampleServer_Client_wiretestNet() {
 	// Output:
 	// 200 {"hostname":"r1"}
 }
+
+func ExampleServer_SetHandler() {
+	srv := restconftest.NewUnstartedServer(nil)
+	srv.Start()
+	defer srv.Close()
+
+	builtin := srv.DefaultHandler()
+	srv.SetHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, srv.RootPath+"/data/example-device:") {
+			w.Header().Set("Content-Type", restconftest.MediaTypeJSON)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"example-device:hostname":"edge-1"}`))
+			return
+		}
+		builtin.ServeHTTP(w, r)
+	}))
+
+	client := srv.Client()
+
+	metaResp, err := client.Get(srv.URL + "/.well-known/host-meta")
+	if err != nil {
+		panic(err)
+	}
+	metaResp.Body.Close()
+
+	dataResp, err := client.Get(srv.URL + "/restconf/data/example-device:hostname")
+	if err != nil {
+		panic(err)
+	}
+	dataBody, _ := io.ReadAll(dataResp.Body)
+	dataResp.Body.Close()
+
+	fmt.Println("host-meta:", metaResp.StatusCode)
+	fmt.Println("data:", dataResp.StatusCode, string(dataBody))
+	// Output:
+	// host-meta: 200
+	// data: 200 {"example-device:hostname":"edge-1"}
+}

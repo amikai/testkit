@@ -66,4 +66,26 @@
 // [github.com/amikai/testkit/wiretest.FaultConn.SetFault] after
 // [testing/synctest.Wait] confirms the handshake has settled. Do not close the
 // peer connection concurrently while an outbound write delay is active.
+//
+// # YANG schema boundary
+//
+// netconftest has no YANG parser or schema compiler. It does not validate YANG
+// types, constraints, list keys, <edit-config> merge/replace/delete operations,
+// subtree or XPath filters, or custom YANG RPC payloads.
+//
+// When a test requires real YANG schema validation or schema-driven datastore
+// edits, plug an external YANG parser (such as github.com/freeconf/yang,
+// github.com/openconfig/goyang, or an internal tool) into [Server.SetOnRPC]
+// and advertise the module URIs in [Server.Capabilities]:
+//
+//   - netconftest owns SSH transport, base:1.0 and base:1.1 framing, <hello>
+//     exchange, XML <rpc> envelope parsing, session IDs, datastore locks,
+//     confirmed commit timers and rollback, RFC 5277 notifications, and RPC
+//     recording ([Server.RPCs], [Server.WaitForRPC]).
+//   - The external [Server.SetOnRPC] handler owns YANG parsing and validation
+//     of [Request.Body] and [Request.Message], schema-aware <edit-config> and
+//     filter evaluation, and custom YANG RPCs. Update [Server.SetConfig] if
+//     built-in <get-config>, <commit>, or rollback should reflect those edits,
+//     and return without replying for operations that should fall through to
+//     the built-in protocol engine.
 package netconftest

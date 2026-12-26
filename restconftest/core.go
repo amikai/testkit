@@ -157,6 +157,7 @@ type storedResource struct {
 }
 
 type coreRequest struct {
+	Seq         int    // Pre-assigned sequence number when > 0.
 	EscapedPath string // Original URI path, preserving delimiters inside list keys.
 	Method      string
 	Path        string
@@ -463,8 +464,11 @@ type preparedRestconf struct {
 
 func (c *serverCore) prepare(now time.Time, req coreRequest) preparedRestconf {
 	c.ensureRoot()
-	c.seq++
-	seq := c.seq
+	seq := req.Seq
+	if seq == 0 {
+		c.seq++
+		seq = c.seq
+	}
 
 	accept := firstHeader(req.Headers, "Accept")
 	format, acceptOK := negotiateAccept(accept)
