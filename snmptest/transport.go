@@ -30,13 +30,22 @@ func newUSMProcessor() *usmProcessor {
 func listenLoopbackUDP() net.PacketConn {
 	conn, err := net.ListenPacket("udp4", "127.0.0.1:0")
 	if err == nil {
-		return conn
+		return allowMaxDatagram(conn)
 	}
 	conn6, err6 := net.ListenPacket("udp6", "[::1]:0")
 	if err6 == nil {
-		return conn6
+		return allowMaxDatagram(conn6)
 	}
 	panic(fmt.Sprintf("snmptest: failed to listen on loopback UDP: %v; %v", err, err6))
+}
+
+// allowMaxDatagram lets conn send datagrams up to the UDP limit. macOS rejects
+// datagrams larger than the send buffer, which holds 9216 bytes by default.
+func allowMaxDatagram(conn net.PacketConn) net.PacketConn {
+	if c, ok := conn.(*net.UDPConn); ok {
+		_ = c.SetWriteBuffer(readBufferSize)
+	}
+	return conn
 }
 
 func dialableAddr(addr net.Addr) string {

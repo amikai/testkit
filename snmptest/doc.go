@@ -13,7 +13,9 @@
 // RFC 3826, RFC 7860) with MD5, SHA-1, SHA-224, SHA-256, SHA-384, and SHA-512
 // authentication and DES, AES-128, AES-192, and AES-256 privacy (both
 // Blumenthal and Reeder/Cisco key-extension variants). [Agent] handles SNMPv3
-// engineID discovery and timeliness Report PDUs automatically.
+// engineID discovery and timeliness Report PDUs automatically. If a response
+// exceeds the UDP limit or the client's msgMaxSize, GetBulk returns fewer
+// variable bindings and every other request gets [ErrTooBig].
 //
 // [TrapReceiver] captures SNMPv1 traps (mapping [Trap.TrapOID] per RFC 3584),
 // SNMPv2c traps and informs, and SNMPv3 traps and informs, and acknowledges

@@ -266,7 +266,7 @@ func evalGetNext(entries []mibEntry, ver Version, reqVars []VarBind) ([]VarBind,
 
 // evalGetBulk stops before the repetition that would exceed maxBytes. It always
 // returns the non-repeaters and at least one VarBind if the request has any, even
-// if they exceed maxBytes.
+// if they exceed maxBytes; limitResponse applies the hard limit.
 func evalGetBulk(entries []mibEntry, nonRepeaters, maxRepetitions int32, maxBytes int, reqVars []VarBind) ([]VarBind, ErrorStatus, int32, error) {
 	n := int(max(nonRepeaters, 0))
 	if n > len(reqVars) {

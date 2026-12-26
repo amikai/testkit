@@ -166,11 +166,16 @@ func (s SecurityLevel) String() string {
 }
 
 const (
+	maxUDPPayload = 65507 // over IPv4
+	v3MinMaxSize  = 484   // smallest msgMaxSize that RFC 3412 section 6 allows
+)
+
+const (
 	v3FlagAuth       byte  = 0x01
 	v3FlagPriv       byte  = 0x02
 	v3FlagReportable byte  = 0x04
 	v3SecurityUSM    int32 = 3
-	v3DefaultMaxSize int32 = 65507
+	v3DefaultMaxSize int32 = maxUDPPayload
 )
 
 // ErrEncryptedPDU is returned by [ParsePacket] when an SNMPv3 message
