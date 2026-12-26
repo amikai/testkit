@@ -1205,3 +1205,68 @@ func TestNetIsolationTimingInFlightUDPAndStagedTCP(t *testing.T) {
 		})
 	})
 }
+
+func TestNetDialTCPCancelBeforeAcceptSkipsCanceledDial(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := wiretest.NewNet(1)
+		defer n.Close()
+
+		ln := n.MustListen("tcp", "10.0.0.2:8080")
+		dial := func(ctx context.Context, local string) <-chan error {
+			done := make(chan error, 1)
+			go func() {
+				c, err := n.DialFromContext(ctx, "tcp", local, ln.Addr().String())
+				if c != nil {
+					_ = c.Close()
+				}
+				done <- err
+			}()
+			synctest.Wait()
+			return done
+		}
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		first := dial(ctx, "10.0.0.1:40001")
+		const live = "10.0.0.1:40002"
+		second := dial(t.Context(), live)
+
+		cancel()
+		srv, err := ln.Accept()
+		if err != nil {
+			t.Fatalf("Accept: %v", err)
+		}
+		defer srv.Close()
+		_ = ln.Close()
+
+		a, b := <-first, <-second
+		if srv.RemoteAddr().String() != live || !errors.Is(a, context.Canceled) || b != nil {
+			t.Fatalf("accepted %v, canceled dial err=%v, live dial err=%v", srv.RemoteAddr(), a, b)
+		}
+	})
+}
+
+func TestNetDialTCPHoldAfterTimeoutDoesNotCountHeld(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		vnet := wiretest.NewNet(1)
+		defer vnet.Close()
+
+		l := vnet.MustListen("tcp", "10.0.0.2:80")
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+
+		done := make(chan error, 1)
+		time.AfterFunc(time.Millisecond, func() {
+			_, err := vnet.DialContext(ctx, "tcp", l.Addr().String())
+			done <- err
+		})
+
+		<-ctx.Done()
+		vnet.Hold(&net.IPAddr{IP: net.ParseIP("127.0.0.1")}, l.Addr())
+
+		dErr := <-done
+		if !errors.Is(dErr, context.DeadlineExceeded) || l.Stats().Held != 0 || vnet.StreamStats().Held != 0 {
+			t.Fatalf("dial err=%v, ln stats=%+v, net stats=%+v, want DeadlineExceeded and Held=0", dErr, l.Stats(), vnet.StreamStats())
+		}
+	})
+}

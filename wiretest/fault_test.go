@@ -2631,3 +2631,76 @@ func TestFaultConnStagedInboundReadDrainsBeforePeerReset(t *testing.T) {
 		}
 	})
 }
+
+func TestFaultConnStagedInboundDisconnectLimit(t *testing.T) {
+	t.Run("SetFaultInboundLimit", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			srv, cli := wiretest.NewPipePair()
+			defer srv.Close()
+			f := wiretest.WrapConn(cli, wiretest.StreamFault{Delay: time.Second, Direction: wiretest.DirInbound})
+			defer f.Close()
+
+			if _, err := srv.Write([]byte("abcd")); err != nil {
+				t.Fatalf("srv.Write: %v", err)
+			}
+			buf := make([]byte, 4)
+			if err := f.SetReadDeadline(time.Now().Add(time.Millisecond)); err != nil {
+				t.Fatalf("SetReadDeadline: %v", err)
+			}
+			if n, err := f.Read(buf); n != 0 || !errors.Is(err, os.ErrDeadlineExceeded) {
+				t.Fatalf("staging read = (%d, %v), want (0, os.ErrDeadlineExceeded)", n, err)
+			}
+
+			f.SetFault(wiretest.StreamFault{Direction: wiretest.DirInbound, DisconnectAfterBytes: 2})
+			if err := f.SetReadDeadline(time.Time{}); err != nil {
+				t.Fatalf("clear SetReadDeadline: %v", err)
+			}
+			n, err := f.Read(buf)
+			if string(buf[:n]) != "ab" || err != nil {
+				t.Fatalf("Read = (%q, %v), want (\"ab\", nil)", buf[:n], err)
+			}
+			if _, err = f.Read(buf); !errors.Is(err, wiretest.ErrDisconnected) {
+				t.Fatalf("next read err = %v, want ErrDisconnected", err)
+			}
+		})
+	})
+
+	t.Run("SharedDirBothLimit", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			srv, cli := wiretest.NewPipePair()
+			defer srv.Close()
+			f := wiretest.WrapConn(cli, wiretest.StreamFault{
+				Delay:                time.Second,
+				Direction:            wiretest.DirBoth,
+				DisconnectAfterBytes: 4,
+			})
+			defer f.Close()
+
+			if _, err := srv.Write([]byte("abcd")); err != nil {
+				t.Fatalf("srv.Write: %v", err)
+			}
+			if err := f.SetReadDeadline(time.Now().Add(time.Millisecond)); err != nil {
+				t.Fatalf("SetReadDeadline: %v", err)
+			}
+			b := make([]byte, 4)
+			if n, err := f.Read(b); n != 0 || !errors.Is(err, os.ErrDeadlineExceeded) {
+				t.Fatalf("staging read = (%d, %v), want (0, os.ErrDeadlineExceeded)", n, err)
+			}
+			if err := f.SetReadDeadline(time.Time{}); err != nil {
+				t.Fatalf("clear SetReadDeadline: %v", err)
+			}
+
+			nw, err := f.Write([]byte("123"))
+			if nw != 3 || err != nil {
+				t.Fatalf("Write = (%d, %v), want (3, nil)", nw, err)
+			}
+			nr, err := f.Read(b)
+			if nr != 1 || string(b[:nr]) != "a" || err != nil {
+				t.Fatalf("total %d (read %q, err %v), want total 4 (read \"a\", nil)", nw+nr, b[:nr], err)
+			}
+			if _, err = f.Read(b); !errors.Is(err, wiretest.ErrDisconnected) {
+				t.Fatalf("next read err = %v, want ErrDisconnected", err)
+			}
+		})
+	})
+}
