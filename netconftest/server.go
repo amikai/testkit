@@ -453,7 +453,10 @@ func (s *Server) Sessions() []Session {
 // An RPC is recorded in the same step that applies its effect, after its
 // handler ran and before its reply is written (or when the handler drops
 // the session), so the server state already reflects it and a client that
-// has the reply also finds it here. RPCs interrupted by kill-session,
+// has the reply also finds it here. The slice is therefore in the order the
+// RPCs took effect, not in [RPC.Seq] order: a request that [Request.Delay]
+// holds back on one session comes after later arrivals on other sessions.
+// Sort by Seq for arrival order. RPCs interrupted by kill-session,
 // disconnect, or [Server.Close] change nothing and are not recorded, nor are
 // messages rejected before parsing finished (malformed-message,
 // missing-attribute, no operation element, or more than one). An operation
