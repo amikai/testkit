@@ -43,7 +43,11 @@ const (
 	ClassANY Class = 255
 )
 
-// RCode is a DNS 4-bit response code (RFC 1035 §4.1.1).
+// RCode is a DNS response code (RFC 1035 §4.1.1). Values above 15 are extended
+// codes whose upper bits travel in the TTL of an EDNS0 OPT record (RFC 6891
+// §6.1.3): [Message.MarshalBinary] writes them there and fails without an OPT
+// record. An extended code above 255 does not fit; [ParseMessage] then reports
+// only the low 4 bits, and the OPT record in [Message.Additionals] has the rest.
 type RCode uint8
 
 const (
@@ -53,6 +57,7 @@ const (
 	RCodeNXDomain RCode = 3
 	RCodeNotImp   RCode = 4
 	RCodeRefused  RCode = 5
+	rcodeBadVers  RCode = 16 // unsupported EDNS version (RFC 6891 §6.1.3)
 )
 
 // Opcode is a DNS 4-bit opcode (RFC 1035 §4.1.1).
@@ -68,7 +73,9 @@ const (
 var (
 	ErrTruncatedPacket = errors.New("dnstest: truncated DNS message")
 	ErrInvalidName     = errors.New("dnstest: invalid DNS domain name")
-	ErrPointerLoop     = errors.New("dnstest: DNS name compression pointer loop")
+	// ErrPointerLoop reports a compression pointer that does not point to an
+	// earlier part of the message (RFC 1035 §4.1.4), and so could loop.
+	ErrPointerLoop = errors.New("dnstest: DNS name compression pointer loop")
 )
 
 const (
@@ -173,7 +180,20 @@ func lowerASCII(s string) string {
 
 // NormalizeName returns the canonical lowercase FQDN with a trailing dot
 // (e.g. "Example.COM" -> "example.com.", "" or "." -> ".").
+//
+// Bytes that need escaping take the form that [ParseMessage] returns: \. and \\
+// for a dot or backslash inside a label, and \DDD for a space, a control byte,
+// or a non-ASCII byte (e.g. "My Printer.local" -> "my\032printer.local."). Only
+// ASCII letters are lowercased. A name that is not a valid domain name keeps its
+// spelling apart from the case and the trailing dot.
 func NormalizeName(name string) string {
+	if needsNameEscape(name) {
+		if enc, err := encodeName(name); err == nil {
+			if canonical, _, err := decodeName(enc, 0); err == nil {
+				return lowerASCII(canonical)
+			}
+		}
+	}
 	name = lowerASCII(trimUnescapedSpace(name))
 	if name == "" || name == "." {
 		return "."
@@ -435,7 +455,8 @@ func SvcALPN(protos ...string) SvcParam {
 	return SvcParam{Key: SvcParamALPN, Value: buf}
 }
 
-// SvcNoDefaultALPN constructs a "no-default-alpn" SvcParam (key 2, RFC 9460 §7.1.2).
+// SvcNoDefaultALPN constructs a "no-default-alpn" SvcParam (key 2, RFC 9460
+// §7.1.1). The record must also have an "alpn" SvcParam ([SvcALPN]).
 func SvcNoDefaultALPN() SvcParam {
 	return SvcParam{Key: SvcParamNoDefaultALPN}
 }
@@ -534,6 +555,9 @@ func buildSVCBRData(priority uint16, target string, params []SvcParam) []byte {
 			prev = mk
 		}
 	}
+	if present[SvcParamNoDefaultALPN] && !present[SvcParamALPN] {
+		panic("dnstest: SvcParamNoDefaultALPN requires SvcParamALPN")
+	}
 	buf := make([]byte, 0, total)
 	buf = binary.BigEndian.AppendUint16(buf, priority)
 	buf = append(buf, encTarget...)
@@ -547,6 +571,11 @@ func buildSVCBRData(priority uint16, target string, params []SvcParam) []byte {
 
 // RecordSVCB constructs an SVCB resource record (RFC 9460). Parameters are
 // automatically sorted by SvcParamKey into strictly ascending wire order.
+//
+// Panics on SvcParams that a server should not publish: any SvcParam in
+// AliasMode (priority 0), duplicate keys, a mandatory key that is missing, or
+// no-default-alpn without alpn. To test how a client handles such a record, build
+// a [Record] with [TypeSVCB] or [TypeHTTPS] and the RDATA in Data.
 func RecordSVCB(name string, priority uint16, target string, ttl uint32, params ...SvcParam) Record {
 	return Record{
 		Name:  NormalizeName(name),
@@ -559,7 +588,7 @@ func RecordSVCB(name string, priority uint16, target string, ttl uint32, params 
 
 // RecordHTTPS constructs an HTTPS service-binding resource record (RFC 9460).
 // Parameters are automatically sorted by SvcParamKey into strictly ascending
-// wire order.
+// wire order. Panics on the same SvcParams as [RecordSVCB].
 func RecordHTTPS(name string, priority uint16, target string, ttl uint32, params ...SvcParam) Record {
 	return Record{
 		Name:  NormalizeName(name),
@@ -589,6 +618,17 @@ func mustEncodeName(name string) []byte {
 		panic(fmt.Sprintf("dnstest: invalid domain name %q: %v", name, err))
 	}
 	return b
+}
+
+// needsNameEscape reports whether the canonical spelling of name can differ from
+// name by more than case and the trailing dot.
+func needsNameEscape(name string) bool {
+	for i := 0; i < len(name); i++ {
+		if c := name[i]; c == '\\' || c <= ' ' || c >= 0x7f {
+			return true
+		}
+	}
+	return false
 }
 
 func needsLabelEscape(raw []byte) bool {
@@ -709,6 +749,7 @@ func decodeNameBounded(wire []byte, off, bound int) (string, int, error) {
 	}
 	var labels []string
 	cur := off
+	segStart := off // where the labels being read began
 	limit := bound
 	endOff := -1
 	jumps := 0
@@ -756,11 +797,15 @@ func decodeNameBounded(wire []byte, off, bound int) (string, int, error) {
 			if endOff < 0 {
 				endOff = cur + 2
 			}
+			if ptr >= segStart {
+				return "", 0, ErrPointerLoop
+			}
 			jumps++
 			if jumps > maxPointerJumps {
 				return "", 0, ErrPointerLoop
 			}
 			cur = ptr
+			segStart = ptr
 			limit = len(wire)
 
 		default:
@@ -878,6 +923,9 @@ func ParseMessage(wire []byte) (Message, error) {
 				udp = defaultUDPSize
 			}
 			msg.UDPSize = udp
+			if rc := r.TTL>>24<<4 | uint32(msg.Header.RCode); rc <= 0xFF {
+				msg.Header.RCode = RCode(rc)
+			}
 			break
 		}
 	}
@@ -896,25 +944,28 @@ func expandRData(wire []byte, rrType Type, dataStart, dataEnd int) ([]byte, erro
 		}
 		return encodeName(target)
 
-	case TypeMX:
-		if dataEnd-dataStart < 3 {
+	case TypeMX, TypeSRV:
+		// RFC 2782 forbids a compressed SRV target, but RFC 3597 §4 tells
+		// receivers to expand one.
+		fixed := 2
+		if rrType == TypeSRV {
+			fixed = 6
+		}
+		if dataEnd-dataStart < fixed+1 {
 			return nil, ErrTruncatedPacket
 		}
-		exchange, nextOff, err := decodeNameBounded(wire, dataStart+2, dataEnd)
+		target, nextOff, err := decodeNameBounded(wire, dataStart+fixed, dataEnd)
 		if err != nil {
 			return nil, err
 		}
 		if nextOff != dataEnd {
 			return nil, ErrInvalidName
 		}
-		enc, err := encodeName(exchange)
+		enc, err := encodeName(target)
 		if err != nil {
 			return nil, err
 		}
-		out := make([]byte, 2+len(enc))
-		copy(out[0:2], wire[dataStart:dataStart+2])
-		copy(out[2:], enc)
-		return out, nil
+		return append(bytes.Clone(wire[dataStart:dataStart+fixed]), enc...), nil
 
 	case TypeSOA:
 		mname, off1, err := decodeNameBounded(wire, dataStart, dataEnd)
@@ -1035,11 +1086,21 @@ func parseRecords(wire []byte, off, count int) ([]Record, int, error) {
 }
 
 // MarshalBinary encodes msg to DNS wire format, without the 2-byte length prefix
-// used over TCP. It implements [encoding.BinaryMarshaler].
+// used over TCP. It implements [encoding.BinaryMarshaler]. An [RCode] above 15
+// needs an EDNS0 OPT record in Additionals.
 func (msg Message) MarshalBinary() ([]byte, error) {
 	if len(msg.Questions) > 0xFFFF || len(msg.Answers) > 0xFFFF ||
 		len(msg.Authorities) > 0xFFFF || len(msg.Additionals) > 0xFFFF {
 		return nil, errors.New("dnstest: DNS section count exceeds uint16")
+	}
+	if msg.Header.RCode > 0x0F {
+		i := slices.IndexFunc(msg.Additionals, func(r Record) bool { return r.Type == TypeOPT })
+		if i < 0 {
+			return nil, fmt.Errorf("dnstest: extended RCode %d requires an EDNS0 OPT record", msg.Header.RCode)
+		}
+		msg.Additionals = slices.Clone(msg.Additionals)
+		opt := &msg.Additionals[i]
+		opt.TTL = opt.TTL&0x00FFFFFF | uint32(msg.Header.RCode>>4)<<24
 	}
 	buf := make([]byte, dnsHeaderSize, 64)
 	binary.BigEndian.PutUint16(buf[0:2], msg.Header.ID)

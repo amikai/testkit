@@ -14,10 +14,12 @@
 // # Supported DNS Surface
 //
 //   - Record types: A, AAAA, CNAME, PTR, NS, TXT, MX, SRV, SOA, CAA, SVCB,
-//     HTTPS, and EDNS0 OPT.
+//     HTTPS, and EDNS0 OPT. A query with an EDNS version other than 0 gets
+//     BADVERS.
 //   - Zone semantics: case-insensitive FQDN matching, CNAME chaining (up to 8
 //     hops), NODATA (NOERROR with empty answer) when a name exists for other
-//     types, and NXDOMAIN when a name does not exist.
+//     types or only has names below it (RFC 8020 §3.1), and NXDOMAIN when a
+//     name does not exist.
 //   - Transports & framing: UDP 512-byte (or EDNS0 / [Server.SetUDPSizeLimit])
 //     truncation setting TC=1, RFC 1035 §4.2.2 2-byte length-prefixed TCP/DoT
 //     framing, RFC 8484 DNS-over-HTTPS GET/POST over HTTP/2 and HTTP/1.1, and

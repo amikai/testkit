@@ -2,10 +2,13 @@ package dnstest
 
 import (
 	"bytes"
+	"cmp"
 	"crypto/tls"
 	"encoding/binary"
+	"fmt"
 	"math"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/amikai/testkit/internal/tlstest"
@@ -15,6 +18,10 @@ const (
 	defaultServerTTL     uint32 = 60
 	defaultServerUDPSize uint16 = 4096
 	maxCNAMEHops                = 8
+
+	// maxStreamMessageSize is the largest message that the 2-byte TCP length
+	// prefix can frame (RFC 1035 §4.2.2) and that RFC 8484 §6 allows over DoH.
+	maxStreamMessageSize = 65535
 )
 
 // RecordedQuery captures one DNS query received by a [Server].
@@ -61,14 +68,19 @@ func (e *Exchange) Drop() {
 	e.rawWire = nil
 }
 
-// SendRaw replaces the encoded DNS response with a defensive copy of wire.
+// SendRaw replaces the encoded DNS response with a defensive copy of wire. Over
+// TCP and DoT, a wire longer than 65535 bytes cannot be framed: it is reported as
+// an error and the connection is closed.
 func (e *Exchange) SendRaw(wire []byte) {
 	e.dropConn = false
 	e.rawSet = true
 	e.rawWire = bytes.Clone(wire)
 }
 
-// SetRCode replaces the response RCode and clears any answer records.
+// SetRCode replaces the response RCode and clears any answer records. An extended
+// code (above 15) needs an EDNS0 OPT record, which the default response has only
+// when the query has one; without it, the response is reported as an encoding
+// error and dropped.
 func (e *Exchange) SetRCode(rc RCode) {
 	e.Response.Header.RCode = rc
 	e.Response.Answers = nil
@@ -164,6 +176,8 @@ func (c *serverCore) resetQueries() {
 }
 
 type preparedDNS struct {
+	seq         int
+	receivedAt  time.Time
 	ex          *Exchange
 	reqTLS      *tls.ConnectionState
 	serverDelay time.Duration
@@ -176,7 +190,9 @@ func shouldIgnoreWire(wire []byte) bool {
 	return len(wire) < dnsHeaderSize || wire[2]&0x80 != 0
 }
 
-func (c *serverCore) prepare(req coreQuery) preparedDNS {
+// prepare assigns the next Seq and builds the default response, so callers must
+// invoke it in arrival order. It does not retain req.Wire.
+func (c *serverCore) prepare(now time.Time, req coreQuery) preparedDNS {
 	c.seq++
 	var exTLS *tls.ConnectionState
 	if c.onQuery != nil {
@@ -189,6 +205,8 @@ func (c *serverCore) prepare(req coreQuery) preparedDNS {
 		TLS:        exTLS,
 	}
 	prep := preparedDNS{
+		seq:         c.seq,
+		receivedAt:  now,
 		ex:          ex,
 		reqTLS:      tlstest.CloneConnectionState(req.TLS),
 		serverDelay: c.delay,
@@ -212,9 +230,11 @@ func (c *serverCore) prepare(req coreQuery) preparedDNS {
 	ex.Query = msg
 	optCount := 0
 	badOPT := false
+	var ednsVersion uint8
 	for _, r := range msg.Additionals {
 		if r.Type == TypeOPT {
 			optCount++
+			ednsVersion = uint8(r.TTL >> 16)
 			if r.Name != "." {
 				badOPT = true
 			}
@@ -242,6 +262,14 @@ func (c *serverCore) prepare(req coreQuery) preparedDNS {
 		resp.EDNS = true
 		resp.UDPSize = defaultServerUDPSize
 		resp.Additionals = []Record{makeOPTRecord(defaultServerUDPSize)}
+	}
+	if ednsVersion != 0 {
+		if len(msg.Questions) > 0 {
+			ex.Question = msg.Questions[0]
+		}
+		resp.Header.RCode = rcodeBadVers
+		ex.Response = resp
+		return prep
 	}
 
 	if msg.Header.Opcode != OpcodeQuery {
@@ -277,7 +305,7 @@ func (c *serverCore) lookup(q Question) ([]Record, RCode) {
 
 		recs, exists := c.records[curName]
 		if !exists {
-			if len(answers) > 0 {
+			if len(answers) > 0 || c.isEmptyNonTerminal(curName) {
 				return answers, RCodeNoError
 			}
 			return nil, RCodeNXDomain
@@ -316,6 +344,21 @@ func (c *serverCore) lookup(q Question) ([]Record, RCode) {
 	return answers, RCodeNoError
 }
 
+// isEmptyNonTerminal reports whether name, which has no records itself, is an
+// ancestor of a name that has some. Such a name exists (RFC 8020 §3.1).
+func (c *serverCore) isEmptyNonTerminal(name string) bool {
+	if name == "." {
+		return len(c.records) > 0
+	}
+	for owner := range c.records {
+		// The dot before name must separate labels, not be an escaped byte.
+		if prefix, ok := strings.CutSuffix(owner, name); ok && hasUnescapedTrailingDot(prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 func encodeDNSReply(prep preparedDNS) (coreReply, error) {
 	ex := prep.ex
 	if ex.dropConn {
@@ -323,6 +366,12 @@ func encodeDNSReply(prep preparedDNS) (coreReply, error) {
 	}
 	delay := responseDelay(prep.serverDelay, ex.Delay)
 	if ex.rawSet {
+		// HTTP can carry an oversized body, so DoH sends it as the hook asked.
+		if ex.Network == "tcp" || ex.Network == "tls" {
+			if err := checkStreamSize(ex.rawWire); err != nil {
+				return coreReply{Drop: true}, err
+			}
+		}
 		rc := ex.Response.Header.RCode
 		trunc := ex.Response.Header.Truncated
 		if parsed, err := ParseMessage(ex.rawWire); err == nil {
@@ -352,6 +401,11 @@ func encodeDNSReply(prep preparedDNS) (coreReply, error) {
 	if err != nil {
 		return coreReply{Drop: true}, err
 	}
+	if ex.Network != "udp" {
+		if err := checkStreamSize(wire); err != nil {
+			return coreReply{Drop: true}, err
+		}
+	}
 	return coreReply{
 		Wire:      wire,
 		Delay:     delay,
@@ -360,30 +414,43 @@ func encodeDNSReply(prep preparedDNS) (coreReply, error) {
 	}, nil
 }
 
-func (c *serverCore) recordQuery(now time.Time, prep preparedDNS, reply coreReply) {
+func checkStreamSize(wire []byte) error {
+	if len(wire) > maxStreamMessageSize {
+		return fmt.Errorf("dnstest: DNS message length %d exceeds %d", len(wire), maxStreamMessageSize)
+	}
+	return nil
+}
+
+// recordQuery inserts the completed query by Seq, because concurrent queries can
+// complete in a different order than they arrived.
+func (c *serverCore) recordQuery(prep preparedDNS, reply coreReply) {
 	ex := prep.ex
-	c.queries = append(c.queries, RecordedQuery{
-		Seq:           ex.Seq,
-		ReceivedAt:    now.UTC(),
+	rec := RecordedQuery{
+		Seq:           prep.seq,
+		ReceivedAt:    prep.receivedAt.UTC(),
 		RemoteAddr:    ex.RemoteAddr,
 		Network:       ex.Network,
 		TLS:           prep.reqTLS,
 		Message:       cloneMessage(ex.Query),
 		ResponseRCode: reply.RCode,
 		Truncated:     reply.Truncated,
+	}
+	idx, _ := slices.BinarySearchFunc(c.queries, rec.Seq, func(q RecordedQuery, seq int) int {
+		return cmp.Compare(q.Seq, seq)
 	})
+	c.queries = slices.Insert(c.queries, idx, rec)
 }
 
 func (c *serverCore) step(now time.Time, req coreQuery) coreReply {
 	if shouldIgnoreWire(req.Wire) {
 		return coreReply{Drop: true}
 	}
-	prep := c.prepare(req)
+	prep := c.prepare(now, req)
 	if prep.onQuery != nil && !prep.malformed {
 		prep.onQuery(prep.ex)
 	}
 	reply, _ := encodeDNSReply(prep) // on error reply.Drop is set
-	c.recordQuery(now, prep, reply)
+	c.recordQuery(prep, reply)
 	return reply
 }
 

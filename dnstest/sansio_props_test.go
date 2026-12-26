@@ -367,10 +367,12 @@ func TestDNSCodecBoundaryAndPanicGuards(t *testing.T) {
 	}
 
 	wire := make([]byte, 12)
-	binary.BigEndian.PutUint16(wire[4:6], 1)
-	wire = append(wire, 0xC0, 18, 0, 1, 0, 1, 0xC0, 20, 9, 'l', 'o', 'c', 'a', 'l', 'h', 'o', 's', 't', 0)
+	binary.BigEndian.PutUint16(wire[4:6], 3)
+	wire = append(wire, 9, 'l', 'o', 'c', 'a', 'l', 'h', 'o', 's', 't', 0, 0, 1, 0, 1)
+	wire = append(wire, 0xC0, 12, 0, 1, 0, 1) // offset 27
+	wire = append(wire, 0xC0, 27, 0, 1, 0, 1)
 	msg, err := ParseMessage(wire)
-	if err != nil || len(msg.Questions) != 1 || msg.Questions[0].Name != "localhost." {
+	if err != nil || len(msg.Questions) != 3 || msg.Questions[2].Name != "localhost." {
 		t.Fatalf("double pointer ParseMessage = (%+v, %v)", msg, err)
 	}
 
@@ -407,14 +409,14 @@ func TestDNSCodecBoundaryAndPanicGuards(t *testing.T) {
 			compMsg.Answers[0].Data, wantCNAME.Data, compMsg.Answers[1].Data, wantMX.Data)
 	}
 
-	if got := NormalizeName("foo\\ "); got != "foo\\ ." {
-		t.Fatalf("NormalizeName(escaped trailing space) = %q, want %q", got, "foo\\ .")
+	if got := NormalizeName("foo\\ "); got != "foo\\032." {
+		t.Fatalf("NormalizeName(escaped trailing space) = %q, want %q", got, "foo\\032.")
 	}
 	if enc, err := encodeName(NormalizeName("foo\\ ")); err != nil || !bytes.Equal(enc, []byte{4, 'f', 'o', 'o', ' ', 0}) {
 		t.Fatalf("encodeName(NormalizeName(escaped trailing space)) = (%x, %v)", enc, err)
 	}
-	if got := NormalizeName("A\u212ab.EXAMPLE.com"); got != "a\u212ab.example.com." {
-		t.Fatalf("NormalizeName(non-ASCII Kelvin sign) = %q, want %q", got, "a\u212ab.example.com.")
+	if got := NormalizeName("A\u212ab.EXAMPLE.com"); got != "a\\226\\132\\170b.example.com." {
+		t.Fatalf("NormalizeName(non-ASCII Kelvin sign) = %q, want %q", got, "a\\226\\132\\170b.example.com.")
 	}
 
 	emptyTXT := RecordTXT("txt.example.com", 60)
