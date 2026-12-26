@@ -207,7 +207,10 @@ func authDigestLen(proto AuthProtocol) int {
 	}
 }
 
-const usmPasswordExpandLen = 1 << 20
+const (
+	usmPasswordExpandLen = 1 << 20
+	usmPasswordBlockLen  = 1 << 14
+)
 
 func passwordToKey(proto AuthProtocol, password string) ([]byte, error) {
 	if password == "" {
@@ -218,20 +221,12 @@ func passwordToKey(proto AuthProtocol, password string) ([]byte, error) {
 		return nil, err
 	}
 	h := newHash()
-	pw := []byte(password)
-	pwLen := len(pw)
-
-	var buf [64]byte
-	pwIdx := 0
-	for count := 0; count < usmPasswordExpandLen; count += len(buf) {
-		for i := range buf {
-			buf[i] = pw[pwIdx]
-			pwIdx++
-			if pwIdx == pwLen {
-				pwIdx = 0
-			}
-		}
-		h.Write(buf[:])
+	// Whole repeats of the password, so writing the block again continues the
+	// repetition. Large writes matter: hashing 1 MiB in small pieces takes most
+	// of a second under -race -cover.
+	block := bytes.Repeat([]byte(password), usmPasswordBlockLen/len(password)+1)
+	for left := usmPasswordExpandLen; left > 0; left -= len(block) {
+		h.Write(block[:min(left, len(block))])
 	}
 	return h.Sum(nil), nil
 }

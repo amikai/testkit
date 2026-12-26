@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -873,4 +874,23 @@ func userIf(u V3User, ok bool) *V3User {
 		return nil
 	}
 	return &u
+}
+
+// RFC 3414 Appendix A.2 hashes the first 2^20 octets of the repeated password.
+func TestPasswordToKeyHashesRepeatedPassword(t *testing.T) {
+	for _, n := range []int{1, 7, 8, 64, 65, usmPasswordBlockLen - 1, usmPasswordBlockLen, usmPasswordBlockLen + 1, usmPasswordExpandLen + 3} {
+		password := make([]byte, n)
+		for i := range password {
+			password[i] = byte('!' + i%89)
+		}
+		repeated := bytes.Repeat(password, usmPasswordExpandLen/n+1)[:usmPasswordExpandLen]
+		want := sha1.Sum(repeated)
+		got, err := passwordToKey(AuthSHA1, string(password))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got, want[:]) {
+			t.Errorf("password of %d bytes: key = %x, want %x", n, got, want)
+		}
+	}
 }
