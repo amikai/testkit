@@ -15,7 +15,7 @@ func (a stubNetAddr) Network() string { return "udp" }
 func (a stubNetAddr) String() string  { return string(a) }
 
 func TestMIBNoSuchInstanceAndExceptionBoundaries(t *testing.T) {
-	v2Empty, st, idx := evalGet(nil, Version2c, []VarBind{{OID: MustParseOID("1.3.6.1.2.1.1.1.0"), Value: Null()}})
+	v2Empty, st, idx, _ := evalGet(nil, Version2c, []VarBind{{OID: MustParseOID("1.3.6.1.2.1.1.1.0"), Value: Null()}})
 	if st != ErrNoError || idx != 0 || v2Empty[0].Value.Type() != TypeNoSuchObject {
 		t.Fatalf("empty MIB v2c evalGet = (%+v, %v, %d)", v2Empty, st, idx)
 	}
@@ -63,7 +63,7 @@ func TestMIBNoSuchInstanceAndExceptionBoundaries(t *testing.T) {
 			{OID: MustParseOID("1.3.6.1.2.1.1.1.0"), Value: Null()},
 			{OID: MustParseOID("1.3.6.1.2.1.1.2.0"), Value: Null()},
 		}
-		gotVBs, gotErr, gotIdx := evalGet(s.entries, Version1, req)
+		gotVBs, gotErr, gotIdx, _ := evalGet(s.entries, Version1, req)
 		if gotErr != ErrNoSuchName || gotIdx != 2 || gotVBs[0].Value.Type() != TypeNull {
 			t.Fatalf("exc[%d] (%v) v1 evalGet = (%+v, %v, %d), want (Null, noSuchName, 2)", i, exc.Type(), gotVBs, gotErr, gotIdx)
 		}
@@ -71,13 +71,13 @@ func TestMIBNoSuchInstanceAndExceptionBoundaries(t *testing.T) {
 			{OID: MustParseOID("1.3.6.1.2.1.1.1"), Value: Null()},
 			{OID: MustParseOID("1.3.6.1.2.1.1.1.0"), Value: Null()},
 		}
-		nextVBs, nextErr, nextIdx := evalGetNext(s.entries, Version1, nextReq)
+		nextVBs, nextErr, nextIdx, _ := evalGetNext(s.entries, Version1, nextReq)
 		if nextErr != ErrNoSuchName || nextIdx != 2 || nextVBs[0].Value.Type() != TypeNull || nextVBs[1].Value.Type() != TypeNull {
 			t.Fatalf("exc[%d] (%v) v1 evalGetNext = (%+v, %v, %d), want (Null, noSuchName, 2)", i, exc.Type(), nextVBs, nextErr, nextIdx)
 		}
 	}
 	// Guard 32-bit int multiplication overflow in evalGetBulk preallocation when maxRepetitions is MaxInt32.
-	bulkOut := evalGetBulk(nil, 0, 1<<31-1, defaultBulkMaxBytes, []VarBind{
+	bulkOut, _, _, _ := evalGetBulk(nil, 0, 1<<31-1, defaultBulkMaxBytes, []VarBind{
 		{OID: OID{1, 3}, Value: Null()},
 		{OID: OID{1, 4}, Value: Null()},
 	})
@@ -92,7 +92,7 @@ func TestMIBGetBulkTruncationAndUnequalRepeaters(t *testing.T) {
 	s.set(MustParseOID("1.3.6.1.4.1.2.1"), OctetString("b1"), false)
 	s.set(MustParseOID("1.3.6.1.4.1.2.2"), OctetString("b2"), false)
 
-	vbs := evalGetBulk(s.snapshot(), 0, 5, defaultBulkMaxBytes, []VarBind{
+	vbs, _, _, _ := evalGetBulk(s.snapshot(), 0, 5, defaultBulkMaxBytes, []VarBind{
 		{OID: MustParseOID("1.3.6.1.4.1.2.2"), Value: Null()},
 		{OID: MustParseOID("1.3.6.1.4.1.1"), Value: Null()},
 	})
@@ -109,13 +109,13 @@ func TestMIBGetBulkTruncationAndUnequalRepeaters(t *testing.T) {
 		t.Fatalf("unexpected repeater 1 progression: %+v", vbs)
 	}
 
-	nrOnly := evalGetBulk(s.snapshot(), 1, 3, defaultBulkMaxBytes, []VarBind{
+	nrOnly, _, _, _ := evalGetBulk(s.snapshot(), 1, 3, defaultBulkMaxBytes, []VarBind{
 		{OID: MustParseOID("1.3.6.1.4.1.1"), Value: Null()},
 	})
 	if len(nrOnly) != 1 || nrOnly[0].OID.String() != "1.3.6.1.4.1.1.1" {
 		t.Fatalf("non-repeaters only = %+v", nrOnly)
 	}
-	zeroRep := evalGetBulk(s.snapshot(), 1, 0, defaultBulkMaxBytes, []VarBind{
+	zeroRep, _, _, _ := evalGetBulk(s.snapshot(), 1, 0, defaultBulkMaxBytes, []VarBind{
 		{OID: MustParseOID("1.3.6.1.4.1.1"), Value: Null()},
 		{OID: MustParseOID("1.3.6.1.4.1.2"), Value: Null()},
 	})
@@ -128,14 +128,14 @@ func TestMIBGetBulkTruncationAndUnequalRepeaters(t *testing.T) {
 	for i := 1; i <= 5; i++ {
 		bigStore.set(OID{1, 3, 6, 1, 4, 1, 9, uint32(i)}, OctetString(payload), false)
 	}
-	truncated := evalGetBulk(bigStore.snapshot(), 0, 5, 256, []VarBind{
+	truncated, _, _, _ := evalGetBulk(bigStore.snapshot(), 0, 5, 256, []VarBind{
 		{OID: MustParseOID("1.3.6.1.4.1.9"), Value: Null()},
 	})
 	if len(truncated) != 2 {
 		t.Fatalf("maxBytes=256 len = %d, want 2 (~126B each fits 2 rows <= 256B)", len(truncated))
 	}
 	for _, tooSmall := range []int{100, 0, -1} {
-		oneRow := evalGetBulk(bigStore.snapshot(), 0, 5, tooSmall, []VarBind{
+		oneRow, _, _, _ := evalGetBulk(bigStore.snapshot(), 0, 5, tooSmall, []VarBind{
 			{OID: MustParseOID("1.3.6.1.4.1.9"), Value: Null()},
 		})
 		if len(oneRow) != 1 {
@@ -146,14 +146,14 @@ func TestMIBGetBulkTruncationAndUnequalRepeaters(t *testing.T) {
 	var hugeStore mibStore
 	hugeStore.set(OID{1, 3, 6, 1, 4, 1, 9, 1}, OctetString(string(bytes.Repeat([]byte("H"), 300))), false)
 	hugeStore.set(OID{1, 3, 6, 1, 4, 1, 9, 2}, OctetString("second"), false)
-	atLeastOne := evalGetBulk(hugeStore.snapshot(), 0, 5, 256, []VarBind{
+	atLeastOne, _, _, _ := evalGetBulk(hugeStore.snapshot(), 0, 5, 256, []VarBind{
 		{OID: MustParseOID("1.3.6.1.4.1.9"), Value: Null()},
 	})
 	if len(atLeastOne) != 1 {
 		t.Fatalf("oversized first row len = %d, want 1", len(atLeastOne))
 	}
 
-	withNRBudget := evalGetBulk(bigStore.snapshot(), 2, 5, 400, []VarBind{
+	withNRBudget, _, _, _ := evalGetBulk(bigStore.snapshot(), 2, 5, 400, []VarBind{
 		{OID: MustParseOID("1.3.6.1.4.1.9"), Value: Null()},
 		{OID: MustParseOID("1.3.6.1.4.1.9.1"), Value: Null()},
 		{OID: MustParseOID("1.3.6.1.4.1.9.2"), Value: Null()},
@@ -166,14 +166,14 @@ func TestMIBGetBulkTruncationAndUnequalRepeaters(t *testing.T) {
 	ebLen := encodedVarBindLen(VarBind{OID: OID{1, 3, 6, 1, 4, 1, 9, 1}, Value: OctetString(payload)})
 	endLen := encodedVarBindLen(VarBind{OID: OID{1, 3, 6, 1, 4, 1, 9, 5}, Value: EndOfMibView()})
 	exactTwoRowBudget := (endLen + ebLen) * 2
-	exactFit := evalGetBulk(bigStore.snapshot(), 0, 5, exactTwoRowBudget, []VarBind{
+	exactFit, _, _, _ := evalGetBulk(bigStore.snapshot(), 0, 5, exactTwoRowBudget, []VarBind{
 		{OID: OID{1, 3, 6, 1, 4, 1, 9, 5}, Value: Null()},
 		{OID: OID{1, 3, 6, 1, 4, 1, 9}, Value: Null()},
 	})
 	if len(exactFit) != 4 {
 		t.Fatalf("exact maxBytes=%d fit len = %d, want 4 (2 rows x 2 cols)", exactTwoRowBudget, len(exactFit))
 	}
-	oneByteLess := evalGetBulk(bigStore.snapshot(), 0, 5, exactTwoRowBudget-1, []VarBind{
+	oneByteLess, _, _, _ := evalGetBulk(bigStore.snapshot(), 0, 5, exactTwoRowBudget-1, []VarBind{
 		{OID: OID{1, 3, 6, 1, 4, 1, 9, 5}, Value: Null()},
 		{OID: OID{1, 3, 6, 1, 4, 1, 9}, Value: Null()},
 	})

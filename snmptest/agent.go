@@ -113,9 +113,9 @@ type Agent struct {
 }
 
 // NewAgent starts an [Agent] bound to t, registers [Agent.Close] with
-// t.Cleanup, reports panics in the hook set by [Agent.SetOnPacket] and
-// unexpected socket errors via t.Errorf, and logs discarded datagrams via
-// t.Logf. Do not call inside a [testing/synctest] bubble.
+// t.Cleanup, reports panics in the hook set by [Agent.SetOnPacket], failed
+// [Agent.SetFunc] callbacks, and unexpected socket errors via t.Errorf, and logs
+// discarded datagrams via t.Logf. Do not call inside a [testing/synctest] bubble.
 func NewAgent(t testing.TB) *Agent {
 	t.Helper()
 	a := NewUnstartedAgent(t)
@@ -218,16 +218,19 @@ func (a *Agent) Port() uint16 {
 	return splitPort(a.Addr)
 }
 
-// Set stores a writable static value at oid. It panics if oid is invalid.
+// Set stores a writable static value at oid. It panics if oid is invalid or v
+// has no wire encoding, such as the zero [Value].
 func (a *Agent) Set(oid string, v Value) {
 	a.SetOID(MustParseOID(oid), v)
 }
 
-// SetOID stores a writable static value at oid. It panics if oid is invalid.
+// SetOID stores a writable static value at oid. It panics if oid is invalid or v
+// has no wire encoding, such as the zero [Value].
 func (a *Agent) SetOID(oid OID, v Value) {
 	if err := validateOID(oid); err != nil {
 		panic(fmt.Sprintf("snmptest: invalid OID %v: %v", oid, err))
 	}
+	mustEncodable(oid, v)
 	a.mu.Lock()
 	a.core.mib.set(oid, v, false)
 	a.mu.Unlock()
@@ -235,18 +238,32 @@ func (a *Agent) SetOID(oid OID, v Value) {
 
 // SetReadOnly stores a read-only static value at oid. SNMP SetRequests targeting
 // oid fail with error-status [ErrNotWritable] (v2c/v3) or [ErrReadOnly] (v1).
-// It panics if oid is invalid.
+// It panics if oid is invalid or v has no wire encoding, such as the zero
+// [Value].
 func (a *Agent) SetReadOnly(oid string, v Value) {
 	parsed := MustParseOID(oid)
+	mustEncodable(parsed, v)
 	a.mu.Lock()
 	a.core.mib.set(parsed, v, true)
 	a.mu.Unlock()
+}
+
+func mustEncodable(oid OID, v Value) {
+	if _, err := appendBERValue(nil, v); err != nil {
+		panic(fmt.Sprintf("snmptest: invalid value for %v: %v", oid, err))
+	}
 }
 
 // SetFunc stores a dynamic value callback at oid. The callback runs outside the
 // agent mutex on each read. Entries registered with SetFunc are read-only for
 // SNMP SetRequests until overwritten with [Agent.Set] or [Agent.SetOID]. It
 // panics if oid is invalid or fn is nil.
+//
+// The agent handles requests in arrival order, so a slow callback delays every
+// later request, also those from other clients. The callback must not call
+// [Agent.Close]. If it panics, calls [runtime.Goexit] (as t.Fatal does), or
+// returns a value without a wire encoding, the agent reports an error and
+// answers the request with [ErrGenErr].
 func (a *Agent) SetFunc(oid string, fn func() Value) {
 	parsed := MustParseOID(oid)
 	if fn == nil {
@@ -518,6 +535,10 @@ func (a *Agent) handleDatagram(ctx context.Context, conn net.PacketConn, raw []b
 	if ev.discardErr != nil {
 		a.logDiscard("from=%v: %v", addr, ev.discardErr)
 		return
+	}
+
+	if ev.callbackErr != nil {
+		a.reportError("%v", ev.callbackErr)
 	}
 
 	remoteAP, _ := addrToAddrPort(addr)

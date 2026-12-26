@@ -169,6 +169,7 @@ type agentEvalResult struct {
 	action        exchangeAction
 	respUser      *V3User
 	setValid      bool
+	callbackErr   error // failed SetFunc callback, answered with genErr
 }
 
 func (ev agentEvalResult) recordedRequest(now time.Time, remoteAP netip.AddrPort, raw []byte) RecordedRequest {
@@ -218,15 +219,16 @@ func evalAgentV1V2c(req Packet, snap agentSnapshot) agentEvalResult {
 
 	action := actionDrop
 	setValid := false
+	var callbackErr error
 	if authenticated {
 		action = actionReply
 		switch req.PDUType {
 		case PDUGetRequest:
-			resp.VarBinds, resp.ErrorStatus, resp.ErrorIndex = evalGet(snap.entries, req.Version, req.VarBinds)
+			resp.VarBinds, resp.ErrorStatus, resp.ErrorIndex, callbackErr = evalGet(snap.entries, req.Version, req.VarBinds)
 		case PDUGetNextRequest:
-			resp.VarBinds, resp.ErrorStatus, resp.ErrorIndex = evalGetNext(snap.entries, req.Version, req.VarBinds)
+			resp.VarBinds, resp.ErrorStatus, resp.ErrorIndex, callbackErr = evalGetNext(snap.entries, req.Version, req.VarBinds)
 		case PDUGetBulkRequest:
-			resp.VarBinds = evalGetBulk(snap.entries, req.NonRepeaters, req.MaxRepetitions, defaultBulkMaxBytes, req.VarBinds)
+			resp.VarBinds, resp.ErrorStatus, resp.ErrorIndex, callbackErr = evalGetBulk(snap.entries, req.NonRepeaters, req.MaxRepetitions, defaultBulkMaxBytes, req.VarBinds)
 		case PDUSetRequest:
 			resp.ErrorStatus, resp.ErrorIndex = validateSet(snap.entries, req.Version, req.VarBinds)
 			setValid = resp.ErrorStatus == ErrNoError
@@ -241,6 +243,7 @@ func evalAgentV1V2c(req Packet, snap agentSnapshot) agentEvalResult {
 		resp:          resp,
 		action:        action,
 		setValid:      setValid,
+		callbackErr:   callbackErr,
 	}
 }
 
@@ -300,11 +303,12 @@ func evalAgentV3(stats *usmStats, parsed parsedV3Raw, snap agentSnapshot, raw []
 	}
 
 	setValid := false
+	var callbackErr error
 	switch req.PDUType {
 	case PDUGetRequest:
-		resp.VarBinds, resp.ErrorStatus, resp.ErrorIndex = evalGet(snap.entries, Version3, req.VarBinds)
+		resp.VarBinds, resp.ErrorStatus, resp.ErrorIndex, callbackErr = evalGet(snap.entries, Version3, req.VarBinds)
 	case PDUGetNextRequest:
-		resp.VarBinds, resp.ErrorStatus, resp.ErrorIndex = evalGetNext(snap.entries, Version3, req.VarBinds)
+		resp.VarBinds, resp.ErrorStatus, resp.ErrorIndex, callbackErr = evalGetNext(snap.entries, Version3, req.VarBinds)
 	case PDUGetBulkRequest:
 		maxBytes := defaultBulkMaxBytes
 		if req.V3.MaxSize > 0 {
@@ -314,7 +318,7 @@ func evalAgentV3(stats *usmStats, parsed parsedV3Raw, snap agentSnapshot, raw []
 			}
 			maxBytes = min(int(req.V3.MaxSize)-overhead, defaultBulkMaxBytes)
 		}
-		resp.VarBinds = evalGetBulk(snap.entries, req.NonRepeaters, req.MaxRepetitions, maxBytes, req.VarBinds)
+		resp.VarBinds, resp.ErrorStatus, resp.ErrorIndex, callbackErr = evalGetBulk(snap.entries, req.NonRepeaters, req.MaxRepetitions, maxBytes, req.VarBinds)
 	case PDUSetRequest:
 		resp.ErrorStatus, resp.ErrorIndex = validateSet(snap.entries, Version3, req.VarBinds)
 		setValid = resp.ErrorStatus == ErrNoError
@@ -335,6 +339,7 @@ func evalAgentV3(stats *usmStats, parsed parsedV3Raw, snap agentSnapshot, raw []
 		action:        actionReply,
 		respUser:      respUser,
 		setValid:      setValid,
+		callbackErr:   callbackErr,
 	}
 }
 
@@ -398,12 +403,13 @@ func encodeAgentExchange(usm *usmProcessor, ex *Exchange, respUser *V3User) ([]b
 }
 
 type agentStepResult struct {
-	discardErr error
-	recorded   bool
-	wire       []byte
-	delay      time.Duration
-	send       bool
-	encodeErr  error
+	discardErr  error
+	callbackErr error
+	recorded    bool
+	wire        []byte
+	delay       time.Duration
+	send        bool
+	encodeErr   error
 }
 
 func (c *agentCore) step(now time.Time, remoteAP netip.AddrPort, raw []byte) agentStepResult {
@@ -421,14 +427,14 @@ func (c *agentCore) step(now time.Time, remoteAP netip.AddrPort, raw []byte) age
 		seq = c.recordRequest(ev.recordedRequest(now, remoteAP, raw))
 	}
 	if !ev.hasExchange {
-		return agentStepResult{recorded: ev.record}
+		return agentStepResult{recorded: ev.record, callbackErr: ev.callbackErr}
 	}
 	ex := buildAgentExchange(seq, remoteAP, raw, ev)
 	if snap.onPacket != nil {
 		snap.onPacket(ex)
 	}
 	if ex.action == actionDrop {
-		return agentStepResult{recorded: ev.record}
+		return agentStepResult{recorded: ev.record, callbackErr: ev.callbackErr}
 	}
 	if shouldCommitAgentSet(ev, ex) {
 		c.commitSet(ev.req, ex)
@@ -436,10 +442,11 @@ func (c *agentCore) step(now time.Time, remoteAP netip.AddrPort, raw []byte) age
 	delay := snap.delay + max(ex.Delay, 0)
 	wire, err := encodeAgentExchange(snap.usm, ex, ev.respUser)
 	return agentStepResult{
-		recorded:  ev.record,
-		wire:      wire,
-		delay:     delay,
-		send:      err == nil,
-		encodeErr: err,
+		callbackErr: ev.callbackErr,
+		recorded:    ev.record,
+		wire:        wire,
+		delay:       delay,
+		send:        err == nil,
+		encodeErr:   err,
 	}
 }

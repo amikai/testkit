@@ -1,6 +1,8 @@
 package snmptest
 
 import (
+	"errors"
+	"fmt"
 	"slices"
 )
 
@@ -20,6 +22,37 @@ func (e mibEntry) eval() Value {
 		return e.fn().Clone()
 	}
 	return e.value.Clone()
+}
+
+// read is eval for a request from the wire. It returns an error if the callback
+// panics, calls runtime.Goexit, or returns a value that has no encoding. The
+// callback runs on its own goroutine, because Goexit cannot be stopped on the
+// goroutine that calls it.
+func (e mibEntry) read() (Value, error) {
+	if e.fn == nil {
+		return e.eval(), nil
+	}
+	var v Value
+	err := errors.New("exited via runtime.Goexit")
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer func() {
+			if rec := recover(); rec != nil {
+				err = fmt.Errorf("panicked: %v", rec)
+			}
+		}()
+		v = e.eval()
+		err = nil
+	}()
+	<-done
+	if err == nil {
+		_, err = appendBERValue(nil, v)
+	}
+	if err != nil {
+		return Value{}, fmt.Errorf("snmptest: SetFunc callback for %v: %w", e.oid, err)
+	}
+	return v, nil
 }
 
 type mibStore struct {
@@ -152,28 +185,38 @@ func hasAncestorInstance(entries []mibEntry, idx int, reqOID OID) bool {
 	return false
 }
 
-func evalGet(entries []mibEntry, ver Version, reqVars []VarBind) ([]VarBind, ErrorStatus, int32) {
+// evalGet, evalGetNext, and evalGetBulk return the response varbinds,
+// error-status, and error-index. The error is non-nil if a SetFunc callback
+// failed, which they answer with genErr.
+func evalGet(entries []mibEntry, ver Version, reqVars []VarBind) ([]VarBind, ErrorStatus, int32, error) {
 	if ver == Version1 {
 		out := make([]VarBind, len(reqVars))
 		for i, vb := range reqVars {
 			idx, found := searchEntries(entries, vb.OID)
 			if !found {
-				return cloneVarBinds(reqVars), ErrNoSuchName, int32(i + 1)
+				return cloneVarBinds(reqVars), ErrNoSuchName, int32(i + 1), nil
 			}
-			val := entries[idx].eval()
+			val, err := entries[idx].read()
+			if err != nil {
+				return cloneVarBinds(reqVars), ErrGenErr, int32(i + 1), err
+			}
 			if isExceptionValue(val.Type()) {
-				return cloneVarBinds(reqVars), ErrNoSuchName, int32(i + 1)
+				return cloneVarBinds(reqVars), ErrNoSuchName, int32(i + 1), nil
 			}
 			out[i] = VarBind{OID: vb.OID.Clone(), Value: val}
 		}
-		return out, ErrNoError, 0
+		return out, ErrNoError, 0, nil
 	}
 
 	out := make([]VarBind, len(reqVars))
 	for i, vb := range reqVars {
 		idx, found := searchEntries(entries, vb.OID)
 		if found {
-			out[i] = VarBind{OID: vb.OID.Clone(), Value: entries[idx].eval()}
+			val, err := entries[idx].read()
+			if err != nil {
+				return cloneVarBinds(reqVars), ErrGenErr, int32(i + 1), err
+			}
+			out[i] = VarBind{OID: vb.OID.Clone(), Value: val}
 			continue
 		}
 		if isNoSuchInstance(entries, vb.OID) {
@@ -182,24 +225,27 @@ func evalGet(entries []mibEntry, ver Version, reqVars []VarBind) ([]VarBind, Err
 			out[i] = VarBind{OID: vb.OID.Clone(), Value: NoSuchObject()}
 		}
 	}
-	return out, ErrNoError, 0
+	return out, ErrNoError, 0, nil
 }
 
-func evalGetNext(entries []mibEntry, ver Version, reqVars []VarBind) ([]VarBind, ErrorStatus, int32) {
+func evalGetNext(entries []mibEntry, ver Version, reqVars []VarBind) ([]VarBind, ErrorStatus, int32, error) {
 	if ver == Version1 {
 		out := make([]VarBind, len(reqVars))
 		for i, vb := range reqVars {
 			next, ok := nextEntry(entries, vb.OID)
 			if !ok {
-				return cloneVarBinds(reqVars), ErrNoSuchName, int32(i + 1)
+				return cloneVarBinds(reqVars), ErrNoSuchName, int32(i + 1), nil
 			}
-			val := next.eval()
+			val, err := next.read()
+			if err != nil {
+				return cloneVarBinds(reqVars), ErrGenErr, int32(i + 1), err
+			}
 			if isExceptionValue(val.Type()) {
-				return cloneVarBinds(reqVars), ErrNoSuchName, int32(i + 1)
+				return cloneVarBinds(reqVars), ErrNoSuchName, int32(i + 1), nil
 			}
 			out[i] = VarBind{OID: next.oid.Clone(), Value: val}
 		}
-		return out, ErrNoError, 0
+		return out, ErrNoError, 0, nil
 	}
 
 	out := make([]VarBind, len(reqVars))
@@ -209,15 +255,19 @@ func evalGetNext(entries []mibEntry, ver Version, reqVars []VarBind) ([]VarBind,
 			out[i] = VarBind{OID: vb.OID.Clone(), Value: EndOfMibView()}
 			continue
 		}
-		out[i] = VarBind{OID: next.oid.Clone(), Value: next.eval()}
+		val, err := next.read()
+		if err != nil {
+			return cloneVarBinds(reqVars), ErrGenErr, int32(i + 1), err
+		}
+		out[i] = VarBind{OID: next.oid.Clone(), Value: val}
 	}
-	return out, ErrNoError, 0
+	return out, ErrNoError, 0, nil
 }
 
 // evalGetBulk stops before the repetition that would exceed maxBytes. It always
 // returns the non-repeaters and at least one VarBind if the request has any, even
 // if they exceed maxBytes.
-func evalGetBulk(entries []mibEntry, nonRepeaters, maxRepetitions int32, maxBytes int, reqVars []VarBind) []VarBind {
+func evalGetBulk(entries []mibEntry, nonRepeaters, maxRepetitions int32, maxBytes int, reqVars []VarBind) ([]VarBind, ErrorStatus, int32, error) {
 	n := int(max(nonRepeaters, 0))
 	if n > len(reqVars) {
 		n = len(reqVars)
@@ -232,7 +282,11 @@ func evalGetBulk(entries []mibEntry, nonRepeaters, maxRepetitions int32, maxByte
 		next, ok := nextEntry(entries, reqVars[i].OID)
 		var vb VarBind
 		if ok {
-			vb = VarBind{OID: next.oid.Clone(), Value: next.eval()}
+			val, err := next.read()
+			if err != nil {
+				return cloneVarBinds(reqVars), ErrGenErr, int32(i + 1), err
+			}
+			vb = VarBind{OID: next.oid.Clone(), Value: val}
 		} else {
 			vb = VarBind{OID: reqVars[i].OID.Clone(), Value: EndOfMibView()}
 		}
@@ -241,7 +295,7 @@ func evalGetBulk(entries []mibEntry, nonRepeaters, maxRepetitions int32, maxByte
 	}
 
 	if r == 0 || m == 0 {
-		return out
+		return out, ErrNoError, 0, nil
 	}
 
 	cursors := make([]OID, r)
@@ -264,7 +318,11 @@ func evalGetBulk(entries []mibEntry, nonRepeaters, maxRepetitions int32, maxByte
 			next, ok := nextEntry(entries, cursors[j])
 			if ok {
 				cursors[j] = next.oid
-				row[j] = VarBind{OID: next.oid.Clone(), Value: next.eval()}
+				val, err := next.read()
+				if err != nil {
+					return cloneVarBinds(reqVars), ErrGenErr, int32(n + j + 1), err
+				}
+				row[j] = VarBind{OID: next.oid.Clone(), Value: val}
 				allEnded = false
 			} else {
 				ended[j] = true
@@ -284,7 +342,7 @@ func evalGetBulk(entries []mibEntry, nonRepeaters, maxRepetitions int32, maxByte
 		}
 	}
 
-	return out
+	return out, ErrNoError, 0, nil
 }
 
 func validateSet(entries []mibEntry, ver Version, reqVars []VarBind) (ErrorStatus, int32) {
