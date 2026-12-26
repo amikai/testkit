@@ -60,7 +60,10 @@
 //     depth (1..65535 or unbounded), and fields filtering on JSON and XML.
 //   - Event notifications (RFC 8040 §6.2–§6.4): Server-Sent Events (SSE) at
 //     GET {root}/streams/{stream}[/{json|xml}] with start-time/stop-time replay,
-//     filter matching, [Server.AddStream], [Server.Notify], and [Server.NotifyStream].
+//     [Server.AddStream], [Server.Notify], and [Server.NotifyStream]. The filter
+//     parameter is not evaluated as XPath: a notification matches if its
+//     payload contains the filter as plain text, so a real XPath filter is
+//     accepted but usually matches nothing.
 //   - NMDA datastores (RFC 8527): {root}/ds/ietf-datastores:{running|candidate|
 //     intended|operational|startup}[/{path}], enforcing read-only semantics on
 //     operational and intended datastores.

@@ -466,7 +466,9 @@ func (s *Server) SetUser(username, password string) {
 	s.mu.Unlock()
 }
 
-// DeleteUser removes username from HTTP Basic authentication.
+// DeleteUser removes username from HTTP Basic authentication. Once no user,
+// token, or client certificate identity is left, the server stops requiring
+// authentication; keep another credential registered to test revocation.
 func (s *Server) DeleteUser(username string) {
 	s.mu.Lock()
 	delete(s.core.users, username)
@@ -494,7 +496,8 @@ func (s *Server) SetClientCertUser(commonName string) {
 }
 
 // DeleteClientCertUser removes commonName from TLS client certificate
-// authentication.
+// authentication. Like [Server.DeleteUser], removing the last credential turns
+// authentication off.
 func (s *Server) DeleteClientCertUser(commonName string) {
 	s.mu.Lock()
 	s.core.deleteClientCertUser(commonName)
@@ -510,8 +513,14 @@ func (s *Server) SetDelay(d time.Duration) {
 
 // SetOnRequest sets a per-request hook invoked before committing mutations or
 // writing the HTTP response. The hook runs without holding the server lock so
-// it may safely call other [Server] methods; concurrent requests are not
-// serialized across the hook.
+// it may safely call other [Server] methods, except [Server.Close]: Close waits
+// for the hook, so calling it from the hook deadlocks. To simulate a crash, use
+// [Exchange.Drop] or call Close from another goroutine. Concurrent requests are
+// not serialized across the hook.
+//
+// Changing only [Exchange.StatusCode] or the response fields does not cancel a
+// write: it still commits and the response carries its ETag. Use
+// [Exchange.RespondError], [Exchange.SendRaw], or [Exchange.Drop] to fail it.
 func (s *Server) SetOnRequest(fn func(*Exchange)) {
 	s.mu.Lock()
 	s.core.onRequest = fn

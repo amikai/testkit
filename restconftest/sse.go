@@ -39,7 +39,8 @@ func (s *Server) StreamSubscribers(stream string) int {
 
 // Notify publishes an event notification to the default "NETCONF" SSE stream
 // (recording it in the stream's replay buffer) and returns the number of active
-// subscribers to which the notification was queued.
+// subscribers to which the notification was queued. The limits of
+// [Server.NotifyStream] apply.
 func (s *Server) Notify(payload []byte) int {
 	return s.NotifyStream(defaultStreamName, payload)
 }
@@ -48,6 +49,11 @@ func (s *Server) Notify(payload []byte) int {
 // (recording it in the stream's replay buffer if the stream is registered) and
 // returns the number of active subscribers to which the notification was queued.
 // Panics if stream is empty.
+//
+// Each subscriber has a queue of 64 notifications. A notification that finds
+// the queue of a slow client full is dropped for that client, whose
+// subscription stays open. Each stream's replay buffer keeps its
+// last 256 notifications.
 func (s *Server) NotifyStream(stream string, payload []byte) int {
 	if strings.TrimSpace(stream) == "" {
 		panic("restconftest: NotifyStream stream name must not be empty")
