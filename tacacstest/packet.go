@@ -140,12 +140,12 @@ const (
 
 // Sentinel errors returned by packet parsing and session validation.
 var (
-	ErrTruncatedPacket      = errors.New("tacacstest: truncated packet")
-	ErrBodyTooLarge         = errors.New("tacacstest: body exceeds maximum length")
-	ErrBadVersion           = errors.New("tacacstest: bad major version")
-	ErrBadPacketType        = errors.New("tacacstest: bad packet type")
-	ErrInvalidLength        = errors.New("tacacstest: invalid field length")
-	ErrBadSequence          = errors.New("tacacstest: bad sequence number")
+	ErrTruncatedPacket       = errors.New("tacacstest: truncated packet")
+	ErrBodyTooLarge          = errors.New("tacacstest: body exceeds maximum length")
+	ErrBadVersion            = errors.New("tacacstest: bad major version")
+	ErrBadPacketType         = errors.New("tacacstest: bad packet type")
+	ErrInvalidLength         = errors.New("tacacstest: invalid field length")
+	ErrBadSequence           = errors.New("tacacstest: bad sequence number")
 	ErrUnencryptedDisallowed = errors.New("tacacstest: unencrypted flag disallowed")
 	ErrUnencryptedRequired   = errors.New("tacacstest: unencrypted flag required over TLS")
 	ErrSessionNotFound       = errors.New("tacacstest: session not found")

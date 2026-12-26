@@ -1541,10 +1541,10 @@ func TestFormalAgentV3ProtocolBFS(t *testing.T) {
 						t.Fatalf("state=%+v SetError hook mutated MIB or failed to send", st)
 					}
 					respLookup := v3UserLookup(nil)
-				if st.knowsEngine {
-					respLookup = lookup
-				}
-				resp, err := clientUSM.decodeV3Message(res.wire, respLookup)
+					if st.knowsEngine {
+						respLookup = lookup
+					}
+					resp, err := clientUSM.decodeV3Message(res.wire, respLookup)
 					if err != nil || resp.ErrorStatus != ErrGenErr || resp.ErrorIndex != 1 {
 						t.Fatalf("state=%+v SetError decoded=(%+v, %v)", st, resp, err)
 					}
