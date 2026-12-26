@@ -897,6 +897,8 @@ func TestUnknownParametersAreRefused(t *testing.T) {
 		{"commit_misspelled", `<commit><confirmd/></commit>`, "unknown-element", xml.Name{Space: baseNS, Local: "confirmd"}},
 		{"commit_unqualified", `<nc:commit xmlns:nc="` + baseNS + `" xmlns=""><confirmed/></nc:commit>`, "unknown-namespace", xml.Name{Local: "confirmed"}},
 		{"commit_foreign", `<commit><confirmed xmlns="urn:foreign"/></commit>`, "unknown-namespace", xml.Name{Space: "urn:foreign", Local: "confirmed"}},
+		{"commit_base_capability_urn", `<commit><confirmd xmlns="urn:ietf:params:netconf:base:1.0"/></commit>`, "unknown-namespace", xml.Name{Space: "urn:ietf:params:netconf:base:1.0", Local: "confirmd"}},
+		{"commit_confirmed_capability_urn", `<commit><timeout xmlns="urn:ietf:params:netconf:capability:confirmed-commit:1.1">60</timeout></commit>`, "unknown-namespace", xml.Name{Space: "urn:ietf:params:netconf:capability:confirmed-commit:1.1", Local: "timeout"}},
 		{"commit_other_operation_parameter", `<commit><target><running/></target></commit>`, "unknown-element", xml.Name{Space: baseNS, Local: "target"}},
 		{"cancel_commit_other_operation_parameter", `<cancel-commit><session-id>1</session-id></cancel-commit>`, "unknown-element", xml.Name{Space: baseNS, Local: "session-id"}},
 		{"discard_changes", `<discard-changes><target><candidate/></target></discard-changes>`, "unknown-element", xml.Name{Space: baseNS, Local: "target"}},
@@ -934,6 +936,7 @@ func TestKnownParametersAndExtensionsAreAccepted(t *testing.T) {
 	srv := netconftest.NewUnstartedServer(t)
 	srv.Capabilities = append(netconftest.DefaultCapabilities(),
 		"urn:ietf:params:netconf:capability:with-defaults:1.0?basic-mode=explicit",
+		"urn:ietf:params:xml:ns:yang:ietf-netconf-with-defaults?module=ietf-netconf-with-defaults&revision=2011-06-01",
 		// A device also lists the base protocol's own YANG module.
 		baseNS+"?module=ietf-netconf&revision=2011-06-01",
 		"urn:vendor:commit?module=vendor-commit")
@@ -947,6 +950,9 @@ func TestKnownParametersAndExtensionsAreAccepted(t *testing.T) {
 	c.rpc(`<create-subscription xmlns="urn:ietf:params:xml:ns:netconf:notification:1.0"><stream>NETCONF</stream><filter xmlns="` + baseNS + `" type="subtree"/></create-subscription>`).ok(t)
 
 	c.rpc(`<lock><target><running/></target>`+withDefaults+`</lock>`).err(t, "unknown-namespace")
+	c.rpc(`<get><with-default xmlns="urn:ietf:params:xml:ns:yang:ietf-netconf-with-defaults">report-all</with-default></get>`).err(t, "unknown-namespace")
+	c.rpc(`<get><with-defaults xmlns="urn:ietf:params:netconf:capability:with-defaults:1.0">report-all</with-defaults></get>`).err(t, "unknown-namespace")
+	c.rpc(`<lock><target><running/></target><with-defaults xmlns="urn:ietf:params:netconf:capability:with-defaults:1.0">report-all</with-defaults></lock>`).err(t, "unknown-namespace")
 	c.rpc(`<commit><confirmed xmlns="urn:vendor:commit"/></commit>`).err(t, "unknown-namespace")
 	c.rpc(`<commit><confirmed xmlns=""/></commit>`).err(t, "unknown-namespace")
 }

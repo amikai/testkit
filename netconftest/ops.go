@@ -547,11 +547,13 @@ func (s *Server) checkChildrenLocked(p *parsedRPC) *RPCError {
 // capability: with-defaults (RFC 6243 §4.5.1), or a YANG module, whose
 // capability URI is its namespace plus parameters (RFC 6020 §5.6.4).
 func (s *Server) extensionLocked(op, c xml.Name) bool {
-	if c.Space == "" || c.Space == baseNS || c.Space == notifNS {
+	if c.Space == "" || c.Space == baseNS || c.Space == notifNS ||
+		strings.HasPrefix(c.Space, "urn:ietf:params:netconf:") {
 		return false
 	}
-	if c == (xml.Name{Space: withDefaultsNS, Local: "with-defaults"}) && hasCap(s.caps, capWithDefaults) {
-		return op.Local == "get" || op.Local == "get-config" || op.Local == "copy-config"
+	if c.Space == withDefaultsNS {
+		return c.Local == "with-defaults" && hasCap(s.caps, capWithDefaults) &&
+			(op.Local == "get" || op.Local == "get-config" || op.Local == "copy-config")
 	}
 	return hasCap(s.caps, c.Space)
 }
