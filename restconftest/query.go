@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode"
 )
 
 const (
@@ -576,11 +577,15 @@ type xmlTreeNode struct {
 	start    xml.StartElement
 	children []*xmlTreeNode
 	text     string
+	// textPrefixes holds the bindings of the prefixes that text uses, such as
+	// an identityref. They may be declared on an ancestor.
+	textPrefixes xmlPrefixes
 }
 
 type xmlParseFrame struct {
-	node    *xmlTreeNode
-	textBuf strings.Builder
+	node     *xmlTreeNode
+	textBuf  strings.Builder
+	prefixes xmlPrefixes
 }
 
 func parseXMLTree(raw []byte) (*xmlTreeNode, bool) {
@@ -618,13 +623,18 @@ func parseXMLTree(raw []byte) (*xmlTreeNode, bool) {
 				parent := stack[len(stack)-1].node
 				parent.children = append(parent.children, n)
 			}
-			stack = append(stack, &xmlParseFrame{node: n})
+			var prefixes xmlPrefixes
+			if len(stack) > 0 {
+				prefixes = stack[len(stack)-1].prefixes
+			}
+			stack = append(stack, &xmlParseFrame{node: n, prefixes: prefixes.declare(se.Attr)})
 		case xml.EndElement:
 			if len(stack) == 0 {
 				return nil, false
 			}
 			top := stack[len(stack)-1]
 			top.node.text = top.textBuf.String()
+			top.node.textPrefixes = top.prefixes.usedIn(top.node.text)
 			stack = stack[:len(stack)-1]
 		case xml.CharData:
 			if len(stack) > 0 {
@@ -657,6 +667,48 @@ func (p xmlPrefixes) lookup(uri string) string {
 		}
 	}
 	return best
+}
+
+// declare returns p with the prefixes that attrs declare.
+func (p xmlPrefixes) declare(attrs []xml.Attr) xmlPrefixes {
+	out, copied := p, false
+	for _, a := range attrs {
+		if a.Name.Space != "xmlns" {
+			continue
+		}
+		if !copied {
+			out, copied = make(xmlPrefixes, len(p)+1), true
+			maps.Copy(out, p)
+		}
+		out[a.Name.Local] = a.Value
+	}
+	return out
+}
+
+// usedIn returns the bindings in p of each "prefix:" in text. Text is not
+// typed, so a plain string that looks like a prefixed name counts too.
+func (p xmlPrefixes) usedIn(text string) xmlPrefixes {
+	if len(p) == 0 {
+		return nil
+	}
+	var used xmlPrefixes
+	parts := strings.Split(text, ":")
+	for _, part := range parts[:len(parts)-1] {
+		names := strings.FieldsFunc(part, func(r rune) bool {
+			return !unicode.IsLetter(r) && !unicode.IsDigit(r) && !strings.ContainsRune("_-.", r)
+		})
+		if len(names) == 0 || !strings.HasSuffix(part, names[len(names)-1]) {
+			continue
+		}
+		name := names[len(names)-1]
+		if uri, ok := p[name]; ok {
+			if used == nil {
+				used = make(xmlPrefixes)
+			}
+			used[name] = uri
+		}
+	}
+	return used
 }
 
 func writeXMLAttr(buf *bytes.Buffer, name, value string) {
@@ -702,6 +754,16 @@ func writeXMLTreeNode(buf *bytes.Buffer, n *xmlTreeNode, inheritedDefaultNS stri
 				bind(prefix, uri)
 				generated = append(generated, prefix)
 				return prefix
+			}
+		}
+	}
+
+	if len(n.children) == 0 {
+		// Bind these before choosing a prefix for the element itself.
+		for _, prefix := range slices.Sorted(maps.Keys(n.textPrefixes)) {
+			if uri := n.textPrefixes[prefix]; prefixes[prefix] != uri {
+				bind(prefix, uri)
+				generated = append(generated, prefix)
 			}
 		}
 	}

@@ -548,7 +548,7 @@ func (mode patchMode) mergeXMLTreeNodes(c *serverCore, name string, dst, src *xm
 			return
 		}
 		dst.children = nil
-		dst.text = src.text
+		dst.text, dst.textPrefixes = src.text, src.textPrefixes
 		return
 	}
 	dst.text = ""
