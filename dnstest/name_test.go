@@ -1,0 +1,80 @@
+package dnstest
+
+import (
+	"strings"
+	"testing"
+	"time"
+)
+
+func stepQuery(t *testing.T, core *serverCore, q Question) Message {
+	t.Helper()
+	wire, err := (Message{
+		Header:    Header{ID: 7, Opcode: OpcodeQuery},
+		Questions: []Question{q},
+	}).MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply := core.step(time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC), coreQuery{Wire: wire, Network: "tcp"})
+	resp, err := ParseMessage(reply.Wire)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resp
+}
+
+func TestNamesWithSpecialBytesResolve(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct{ stored, asked string }{
+		{"My Printer._ipp._tcp.local", `my\032printer._ipp._tcp.local.`},
+		{"café.local", `caf\195\169.local.`},
+		{`a\.b.example`, `a\046b.example.`},
+		{`\065bc.example`, "abc.example."},
+		{`semi\;colon.example`, "semi;colon.example."},
+	} {
+		t.Run(tc.stored, func(t *testing.T) {
+			t.Parallel()
+			q := Question{Name: tc.asked, Type: TypeA, Class: ClassIN}
+
+			core := newServerCore()
+			core.addRecord(RecordA(tc.stored, "192.0.2.1", 60))
+			core.addRecord(RecordCNAME("alias.test", tc.stored, 60))
+			if resp := stepQuery(t, &core, q); resp.Header.RCode != RCodeNoError || len(resp.Answers) != 1 {
+				t.Errorf("AddRecord(%q): query %q got RCode %d with %d answers", tc.stored, tc.asked, resp.Header.RCode, len(resp.Answers))
+			}
+			if resp := stepQuery(t, &core, Question{Name: "alias.test.", Type: TypeA, Class: ClassIN}); len(resp.Answers) != 2 {
+				t.Errorf("CNAME to %q: got %d answers, want CNAME and A", tc.stored, len(resp.Answers))
+			}
+
+			core.deleteRecords(tc.asked)
+			if resp := stepQuery(t, &core, q); resp.Header.RCode != RCodeNXDomain {
+				t.Errorf("after deleteRecords(%q): RCode %d, want NXDOMAIN", tc.asked, resp.Header.RCode)
+			}
+			core.setRecords(tc.stored, []Record{RecordA(tc.stored, "192.0.2.2", 60)})
+			if resp := stepQuery(t, &core, q); resp.Header.RCode != RCodeNoError || len(resp.Answers) != 1 {
+				t.Errorf("SetRecords(%q): query %q got RCode %d with %d answers", tc.stored, tc.asked, resp.Header.RCode, len(resp.Answers))
+			}
+
+			parsed := stepQuery(t, &core, q).Questions[0].Name
+			if got := NormalizeName(tc.stored); got != strings.ToLower(parsed) || NormalizeName(got) != got {
+				t.Errorf("NormalizeName(%q) = %q, want the parsed name %q", tc.stored, got, parsed)
+			}
+		})
+	}
+}
+
+func TestNormalizeNameKeepsUnencodableNames(t *testing.T) {
+	t.Parallel()
+
+	long := strings.Repeat("É", 32) // 64 bytes in one label
+	for in, want := range map[string]string{
+		"A b..C":      "a b..c.",
+		`Bad\999.x`:   `bad\999.x.`,
+		long + ".Com": long + ".com.",
+	} {
+		if got := NormalizeName(in); got != want {
+			t.Errorf("NormalizeName(%q) = %q, want %q", in, got, want)
+		}
+	}
+}

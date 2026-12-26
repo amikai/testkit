@@ -407,14 +407,14 @@ func TestDNSCodecBoundaryAndPanicGuards(t *testing.T) {
 			compMsg.Answers[0].Data, wantCNAME.Data, compMsg.Answers[1].Data, wantMX.Data)
 	}
 
-	if got := NormalizeName("foo\\ "); got != "foo\\ ." {
-		t.Fatalf("NormalizeName(escaped trailing space) = %q, want %q", got, "foo\\ .")
+	if got := NormalizeName("foo\\ "); got != "foo\\032." {
+		t.Fatalf("NormalizeName(escaped trailing space) = %q, want %q", got, "foo\\032.")
 	}
 	if enc, err := encodeName(NormalizeName("foo\\ ")); err != nil || !bytes.Equal(enc, []byte{4, 'f', 'o', 'o', ' ', 0}) {
 		t.Fatalf("encodeName(NormalizeName(escaped trailing space)) = (%x, %v)", enc, err)
 	}
-	if got := NormalizeName("A\u212ab.EXAMPLE.com"); got != "a\u212ab.example.com." {
-		t.Fatalf("NormalizeName(non-ASCII Kelvin sign) = %q, want %q", got, "a\u212ab.example.com.")
+	if got := NormalizeName("A\u212ab.EXAMPLE.com"); got != "a\\226\\132\\170b.example.com." {
+		t.Fatalf("NormalizeName(non-ASCII Kelvin sign) = %q, want %q", got, "a\\226\\132\\170b.example.com.")
 	}
 
 	emptyTXT := RecordTXT("txt.example.com", 60)

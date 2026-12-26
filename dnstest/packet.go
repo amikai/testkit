@@ -173,7 +173,20 @@ func lowerASCII(s string) string {
 
 // NormalizeName returns the canonical lowercase FQDN with a trailing dot
 // (e.g. "Example.COM" -> "example.com.", "" or "." -> ".").
+//
+// Bytes that need escaping take the form that [ParseMessage] returns: \. and \\
+// for a dot or backslash inside a label, and \DDD for a space, a control byte,
+// or a non-ASCII byte (e.g. "My Printer.local" -> "my\032printer.local."). Only
+// ASCII letters are lowercased. A name that is not a valid domain name keeps its
+// spelling apart from the case and the trailing dot.
 func NormalizeName(name string) string {
+	if needsNameEscape(name) {
+		if enc, err := encodeName(name); err == nil {
+			if canonical, _, err := decodeName(enc, 0); err == nil {
+				return lowerASCII(canonical)
+			}
+		}
+	}
 	name = lowerASCII(trimUnescapedSpace(name))
 	if name == "" || name == "." {
 		return "."
@@ -589,6 +602,17 @@ func mustEncodeName(name string) []byte {
 		panic(fmt.Sprintf("dnstest: invalid domain name %q: %v", name, err))
 	}
 	return b
+}
+
+// needsNameEscape reports whether the canonical spelling of name can differ from
+// name by more than case and the trailing dot.
+func needsNameEscape(name string) bool {
+	for i := 0; i < len(name); i++ {
+		if c := name[i]; c == '\\' || c <= ' ' || c >= 0x7f {
+			return true
+		}
+	}
+	return false
 }
 
 func needsLabelEscape(raw []byte) bool {
