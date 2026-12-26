@@ -543,6 +543,7 @@ func (s *Server) WaitForRequest(ctx context.Context, pred func(RecordedRequest) 
 	scannedIdx := 0
 	var gen uint64
 	haveGen := false
+	var ctxErr error
 
 	for {
 		s.mu.Lock()
@@ -577,10 +578,14 @@ func (s *Server) WaitForRequest(ctx context.Context, pred func(RecordedRequest) 
 		if serveErr != nil {
 			return RecordedRequest{}, fmt.Errorf("restconftest: WaitForRequest aborted: %w", serveErr)
 		}
+		if ctxErr != nil {
+			return RecordedRequest{}, fmt.Errorf("restconftest: WaitForRequest failed: %w", ctxErr)
+		}
 		select {
 		case <-ch:
 		case <-ctx.Done():
-			return RecordedRequest{}, fmt.Errorf("restconftest: WaitForRequest failed: %w", ctx.Err())
+			// Scan once more: a request may have been recorded meanwhile.
+			ctxErr = ctx.Err()
 		}
 	}
 }
@@ -612,6 +617,7 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
+		abortHTTPConn(w) // Returning would send an empty 200.
 		return
 	}
 	s.wg.Add(1)

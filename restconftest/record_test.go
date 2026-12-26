@@ -1,7 +1,9 @@
 package restconftest
 
 import (
+	"context"
 	"errors"
+	"io"
 	"net/http"
 	"strings"
 	"testing"
@@ -94,5 +96,76 @@ func TestOperationErrorMethodPanics(t *testing.T) {
 	srv.Close()
 	if len(tb.errors) != 1 || !strings.Contains(tb.errors[0], "panic in Operation") {
 		t.Errorf("reported errors = %q", tb.errors)
+	}
+}
+
+func TestRequestDuringCloseGetsNoResponse(t *testing.T) {
+	t.Parallel()
+	srv := NewServer(t)
+	client := srv.Client()
+	send := func(method string) (*http.Response, error) {
+		req, err := http.NewRequestWithContext(t.Context(), method, srv.URL+"/restconf/data/example:box", strings.NewReader(`{"v":1}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := client.Do(req)
+		if err == nil {
+			_, _ = io.Copy(io.Discard, resp.Body) // Keep the connection alive.
+			resp.Body.Close()
+		}
+		return resp, err
+	}
+	if _, err := send("PUT"); err != nil {
+		t.Fatal(err)
+	}
+
+	setClosed := func(v bool) {
+		srv.mu.Lock()
+		defer srv.mu.Unlock()
+		srv.closed = v
+	}
+	// The state between Close marking the server and closing its connections.
+	setClosed(true)
+	defer setClosed(false)
+	if resp, err := send("PUT"); err == nil {
+		t.Errorf("got status %d, want a closed connection", resp.StatusCode)
+	}
+}
+
+func TestUnsupportedMethodHasAllow(t *testing.T) {
+	t.Parallel()
+	srv := NewServer(t)
+	for path, want := range map[string]string{
+		"/restconf/data/example:box":                "GET, HEAD, OPTIONS, POST, PUT, PATCH, DELETE",
+		"/restconf/ds/ietf-datastores:operational/": "GET, HEAD, OPTIONS",
+	} {
+		resp, _ := doRequest(t, srv, "TRACE", path, "", "")
+		if resp.StatusCode != 405 || resp.Header.Get("Allow") != want {
+			t.Errorf("TRACE %s = %d, Allow %q, want 405 with %q", path, resp.StatusCode, resp.Header.Get("Allow"), want)
+		}
+	}
+}
+
+func TestWaitForRequestPrefersStoredRecord(t *testing.T) {
+	t.Parallel()
+	srv := NewServer(t)
+	// Recording a request and canceling ctx make both select cases ready, and
+	// select then picks at random. Repeat so that a wrong pick shows up.
+	for range 64 {
+		srv.ResetRequests()
+		doRequest(t, srv, "GET", "/restconf/data/example:first", "", "")
+		ctx, cancel := context.WithCancel(t.Context())
+		_, err := srv.WaitForRequest(ctx, func(r RecordedRequest) bool {
+			if r.Path == "/restconf/data/example:second" {
+				return true
+			}
+			doRequest(t, srv, "GET", "/restconf/data/example:second", "", "")
+			cancel()
+			return false
+		})
+		cancel()
+		if err != nil {
+			t.Fatalf("WaitForRequest = %v, but the request is recorded", err)
+		}
 	}
 }
