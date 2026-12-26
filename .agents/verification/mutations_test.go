@@ -148,7 +148,7 @@ func sweep(t *testing.T, pkg, skill string, cases []mutation) {
 	root := filepath.Join("..", "..")
 	tmp := t.TempDir()
 	skillDir := filepath.Join(".agents", "skills", skill)
-	for _, dir := range []string{pkg, skillDir} {
+	for _, dir := range []string{pkg, filepath.Join("internal", "lock"), skillDir} {
 		dst := filepath.Join(tmp, dir)
 		if err := os.MkdirAll(dst, 0755); err != nil {
 			t.Fatal(err)

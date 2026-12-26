@@ -9,10 +9,10 @@ Checks the concurrent session and datastore protocol of `netconftest` with TLA+ 
 
 ## Coverage and Sync Record
 
-The last confirmed sync commit is `46383a5`.
+The last confirmed sync commit is `1a55bd2`.
 
 - **Pinned covered-file SHA-256 digests (LF-normalized, enforced in CI via `--strict-drift`):**
-  - `netconftest/server.go`: `1aaacb0edab81f88fa04ba0640dc1401246631d5d8c8bcc667dd734958c64e3a` (`(*Server).Close`, `(*Server).SetConfig`, `(*Server).Config`, `(*Server).stopConfirmedLocked`, `(*Server).rollbackConfirmedLocked`, `(*Server).startConfirmTimerLocked`, `(*Server).Notify`, `(*Server).RPCs`, `(*Server).ResetRPCs`, `(*Server).WaitForRPC`)
+  - `netconftest/server.go`: `9092112db3288f8204706af0db72b9d3f72a3833a1111e8b2ae949ca6b5bde28` (`(*Server).Close`, `(*Server).SetConfig`, `(*Server).Config`, `(*Server).stopConfirmedLocked`, `(*Server).rollbackConfirmedLocked`, `(*Server).startConfirmTimerLocked`, `(*Server).Notify`, `(*Server).RPCs`, `(*Server).ResetRPCs`, `(*Server).WaitForRPC`)
   - `netconftest/session.go`: `d000beedc88e9f1061186a4e572f5e74b074816901ab6778aaa5b10ecedc9471` (`type session`, `type chanMutex`, `(*Server).runSession`, `(*Server).endSession`, `(*session).teardownLocked`, `(*Server).releaseLocksLocked`, `(*Server).unlockLocked`, `(*session).handleMessage`, `(*session).handleParseError`, `(*session).respond`, `(*Server).recordLocked`, `(*session).abortWith`, `(*session).queueNotificationLocked`, `(*session).deliverNotifications`, `(*session).sleep`)
   - `netconftest/ops.go`: `33b91821857d14453019d1a815b723c0133976063ce5cd289d7dccc646d5e122` (`(*session).builtinLocked`, `(*Server).parseCommitParamsLocked`, `(*session).commitLocked`, `(*session).cancelCommitLocked`, `(*session).killSessionLocked`, `(*session).writableLocked`, `(*session).notLockedByOtherLocked`)
 
