@@ -124,6 +124,9 @@ type Server struct {
 
 	// MaxPDULength caps accepted Modbus PDU sizes in bytes. Zero defaults to
 	// [MaxPDULength] (253). Values above 65534 clamp to 65534.
+	//
+	// It also sets the page size of Read Device Identification responses, so a
+	// value above 253 can produce responses that a conforming client rejects.
 	MaxPDULength int
 
 	t testing.TB
@@ -488,7 +491,9 @@ func (s *Server) SetDelay(d time.Duration) {
 }
 
 // SetOnRequest registers a per-request hook invoked without holding the server
-// mutex. Pass nil to restore default Modbus execution.
+// mutex. Pass nil to restore default Modbus execution. Hooks must not call
+// [Server.Close], which waits for running hooks and would deadlock; set
+// [Exchange.CloseConn] to drop the client connection.
 func (s *Server) SetOnRequest(fn func(*Exchange)) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
