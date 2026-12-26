@@ -1802,6 +1802,24 @@ func TestNetBlockHidesRefusalFromPendingDial(t *testing.T) {
 		})
 	})
 
+	t.Run("Net.Close wakes a dial waiting for refusal", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			vnet := wiretest.NewNet(1)
+			defer vnet.Close()
+			ln := vnet.MustListen("tcp", "10.0.0.2:80")
+			dialed := startDial(t.Context(), vnet, ln)
+			vnet.Isolate(ln.Addr())
+			_ = ln.Close()
+			synctest.Wait()
+			if err := vnet.Close(); err != nil {
+				t.Fatalf("Net.Close: %v", err)
+			}
+			if got := <-dialed; !errors.Is(got.err, net.ErrClosed) {
+				t.Fatalf("dial err = %v, want net.ErrClosed", got.err)
+			}
+		})
+	})
+
 	t.Run("unrelated rule keeps the dial order", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			vnet := wiretest.NewNet(1)

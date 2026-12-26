@@ -1287,9 +1287,11 @@ func (n *Net) unregisterListenerLocked(ln *StreamListener) {
 // For TCP, a rule applies to a dial until [StreamListener.Accept] claims it, and
 // to both halves of an established stream. There it hides delivered bytes that
 // the application has not read yet, and any EOF, reset, or closed-peer error
-// that no Read or Write has returned yet. Once Read or Write returned such an
-// error, it stays in force. Bytes that a [FaultConn] already read into its
-// inbound delay buffer still drain first.
+// that no Read or Write has returned yet. A one-way rule hides bytes, EOF, and
+// reset only in the blocked direction, while Write reports a peer's Close or
+// CloseRead only while both directions are open. Once Read or Write returned
+// such an error, it stays in force. Bytes that a [FaultConn] already read into
+// its inbound delay buffer still drain first.
 //
 // SetPartition panics if from or to is nil or invalid.
 func (n *Net) SetPartition(from, to net.Addr, blocked bool) {
