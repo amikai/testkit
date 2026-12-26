@@ -1626,3 +1626,95 @@ func TestRequestsResetAndWaitForRequest(t *testing.T) {
 		}
 	})
 }
+
+func TestRequestsOrderedByArrivalWhenHooksFinishOutOfOrder(t *testing.T) {
+	servers := []struct {
+		network string
+		start   func(testing.TB) *Server
+	}{
+		{"udp", func(t testing.TB) *Server { return NewServer(t, DefaultRadSecSecret) }},
+		{"tcp", func(t testing.TB) *Server { return NewTCPServer(t, DefaultRadSecSecret) }},
+		{"tls", func(t testing.TB) *Server { return NewTLSServer(t) }},
+	}
+	for _, tc := range servers {
+		t.Run(tc.network, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+
+			srv := tc.start(t)
+			startEntered := make(chan struct{})
+			releaseStart := make(chan struct{})
+			var releaseOnce sync.Once
+			release := func() { releaseOnce.Do(func() { close(releaseStart) }) }
+			t.Cleanup(release)
+			srv.SetOnPacket(func(ex *Exchange) {
+				if ex.Seq == 1 {
+					close(startEntered)
+					<-releaseStart
+				}
+			})
+
+			conn, err := srv.Dial(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			send := func(id uint8, status uint32) {
+				t.Helper()
+				wire, err := (Packet{
+					Code:       CodeAccountingRequest,
+					Identifier: id,
+					Attributes: []Attribute{Uint32Attr(AttrAcctStatusType, status)},
+				}).SignRequest(DefaultRadSecSecret, false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := conn.Write(wire); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			// The waiter sees Seq 2 first, then Seq 1 inserted before it.
+			seq2Seen := make(chan struct{})
+			waited := make(chan error, 1)
+			go func() {
+				_, err := srv.WaitForRequest(ctx, func(r RecordedRequest) bool {
+					if r.Seq == 2 {
+						close(seq2Seen)
+					}
+					return r.Seq == 1
+				})
+				waited <- err
+			}()
+
+			send(1, 1) // Start
+			select {
+			case <-startEntered:
+			case <-ctx.Done():
+				t.Fatal("hook never saw Seq 1")
+			}
+			send(2, 2) // Stop
+			select {
+			case <-seq2Seen:
+			case <-ctx.Done():
+				t.Fatal("waiter never saw Seq 2")
+			}
+			release()
+			if err := <-waited; err != nil {
+				t.Fatalf("WaitForRequest(Seq 1): %v", err)
+			}
+
+			reqs := srv.Requests()
+			if len(reqs) != 2 || reqs[0].Seq != 1 || reqs[1].Seq != 2 {
+				t.Fatalf("Requests() = %d records, first Seq %d, want Seqs [1 2]", len(reqs), reqs[0].Seq)
+			}
+			if reqs[1].ReceivedAt.Before(reqs[0].ReceivedAt) {
+				t.Fatalf("ReceivedAt goes backwards: %v then %v", reqs[0].ReceivedAt, reqs[1].ReceivedAt)
+			}
+			first, err := srv.WaitForRequest(ctx, func(RecordedRequest) bool { return true })
+			if err != nil || first.Seq != 1 {
+				t.Fatalf("WaitForRequest(any) = (Seq %d, %v), want Seq 1", first.Seq, err)
+			}
+		})
+	}
+}

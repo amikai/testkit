@@ -276,6 +276,7 @@ func (s *Server) serveStreamConn(ctx context.Context, conn net.Conn, secret, net
 			return
 		}
 
+		receivedAt := time.Now()
 		seq := int(s.reqCount.Add(1))
 		parsed, err := parseRadiusDatagram(raw, secret)
 		if err != nil {
@@ -304,6 +305,7 @@ func (s *Server) serveStreamConn(ctx context.Context, conn net.Conn, secret, net
 				secret:   secret,
 				snap:     snap,
 			},
+			receivedAt: receivedAt,
 			writer:     writer,
 			remoteAddr: remoteAddr,
 			tlsState:   tlsState,
@@ -319,6 +321,7 @@ func (s *Server) serveStreamConn(ctx context.Context, conn net.Conn, secret, net
 
 type streamPacketInput struct {
 	radiusInput
+	receivedAt time.Time
 	writer     *chanWriter
 	remoteAddr net.Addr
 	tlsState   *tls.ConnectionState
@@ -327,7 +330,6 @@ type streamPacketInput struct {
 func (s *Server) handleStreamPacket(ctx context.Context, in streamPacketInput) {
 	defer s.wg.Done()
 
-	now := time.Now()
 	origReq := in.parsed.req
 	origRaw := in.raw
 	if in.snap.onPacket != nil {
@@ -344,7 +346,7 @@ func (s *Server) handleStreamPacket(ctx context.Context, in streamPacketInput) {
 	}
 	orig := radiusOrigRequest{
 		seq:           in.seq,
-		receivedAt:    now,
+		receivedAt:    in.receivedAt,
 		remoteAddr:    in.remoteAP,
 		network:       ex.Network,
 		tls:           tlstest.CloneConnectionState(in.tlsState),
