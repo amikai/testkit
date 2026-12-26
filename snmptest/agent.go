@@ -375,6 +375,13 @@ func (a *Agent) SetDelay(d time.Duration) {
 // SetOnPacket sets a per-packet hook invoked concurrently across per-packet
 // goroutines for each decoded request. Pass nil to restore default behavior.
 // Hooks must not block or call [Agent.Close].
+//
+// Without a hook, a SetRequest changes the MIB in arrival order and before
+// [Agent.WaitForRequest] can return it. A hook can veto the change, so with one
+// the MIB changes after the hook returns and before the response is sent:
+// [Agent.WaitForRequest] can return a SetRequest whose change is still pending,
+// and SetRequests sent without waiting for the response can take effect in any
+// order.
 func (a *Agent) SetOnPacket(fn func(*Exchange)) {
 	a.mu.Lock()
 	a.core.onPacket = fn
@@ -400,12 +407,13 @@ func (a *Agent) ResetRequests() {
 
 // WaitForRequest blocks until a recorded request satisfies pred, or until ctx
 // is canceled, the [Agent] is closed, or the receive loop fails.
-// Already-recorded requests are checked first in arrival order. pred is
-// evaluated outside the agent mutex on detached copies. Calling
-// [Agent.ResetRequests] concurrently with WaitForRequest may still return a
-// request snapshotted before the reset; call [Agent.ResetRequests] before
-// starting the next WaitForRequest to separate test phases. Panics if pred is
-// nil.
+// Already-recorded requests are checked first in arrival order. The change made
+// by a returned SetRequest is visible to [Agent.Get], unless a hook is set (see
+// [Agent.SetOnPacket]). pred is evaluated outside the agent mutex on detached
+// copies. Calling [Agent.ResetRequests] concurrently with WaitForRequest may
+// still return a request snapshotted before the reset; call
+// [Agent.ResetRequests] before starting the next WaitForRequest to separate test
+// phases. Panics if pred is nil.
 func (a *Agent) WaitForRequest(ctx context.Context, pred func(RecordedRequest) bool) (RecordedRequest, error) {
 	if pred == nil {
 		panic("snmptest: WaitForRequest predicate is nil")
@@ -486,17 +494,6 @@ func (a *Agent) failServe(err error) {
 	a.mu.Unlock()
 }
 
-func (a *Agent) recordRequest(r RecordedRequest) int {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.closed {
-		return a.core.nextSeq()
-	}
-	seq := a.core.recordRequest(r)
-	a.broadcastLocked()
-	return seq
-}
-
 func (a *Agent) serve(ctx context.Context, conn net.PacketConn) {
 	defer a.wg.Done()
 	buf := make([]byte, readBufferSize)
@@ -516,9 +513,9 @@ func (a *Agent) serve(ctx context.Context, conn net.PacketConn) {
 	}
 }
 
-// handleDatagram records one datagram on the receive loop, so Seq and Requests
-// follow arrival order, and answers it on its own goroutine, so a slow hook or
-// Delay does not hold up later datagrams.
+// handleDatagram evaluates and records one datagram on the receive loop, so Seq,
+// Requests, and SETs without a hook follow arrival order, and answers it on its
+// own goroutine, so a slow hook or Delay does not hold up later datagrams.
 func (a *Agent) handleDatagram(ctx context.Context, conn net.PacketConn, raw []byte, addr net.Addr) {
 	parsed, err := parseAgentDatagram(raw)
 	if err != nil {
@@ -542,16 +539,20 @@ func (a *Agent) handleDatagram(ctx context.Context, conn net.PacketConn, raw []b
 	}
 
 	remoteAP, _ := addrToAddrPort(addr)
-	var seq int
-	if ev.record {
-		seq = a.recordRequest(ev.recordedRequest(time.Now(), remoteAP, raw))
+	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		return
 	}
-	if !ev.hasExchange {
+	ex := a.core.accept(ev, snap.onPacket != nil, time.Now(), remoteAP, raw)
+	a.broadcastLocked()
+	a.mu.Unlock()
+	if ex == nil {
 		return
 	}
 
 	a.wg.Add(1)
-	go a.respond(ctx, conn, addr, snap, ev, buildAgentExchange(seq, remoteAP, raw, ev))
+	go a.respond(ctx, conn, addr, snap, ev, ex)
 }
 
 func (a *Agent) respond(ctx context.Context, conn net.PacketConn, addr net.Addr, snap agentSnapshot, ev agentEvalResult, ex *Exchange) {
@@ -564,7 +565,7 @@ func (a *Agent) respond(ctx context.Context, conn net.PacketConn, addr net.Addr,
 		return
 	}
 
-	if shouldCommitAgentSet(ev, ex) {
+	if snap.onPacket != nil && shouldCommitAgentSet(ev, ex) {
 		a.mu.Lock()
 		a.core.commitSet(ev.req, ex)
 		a.mu.Unlock()

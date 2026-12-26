@@ -83,6 +83,25 @@ func (c *agentCore) nextSeq() int {
 	return c.seq
 }
 
+// accept records the evaluated datagram and returns the exchange to answer, or
+// nil if there is none. Without a hook it also commits a SET, so the change is
+// visible as soon as the request is, and before the next datagram is evaluated.
+// A hook can still veto the SET, so with one the caller commits afterwards.
+func (c *agentCore) accept(ev agentEvalResult, hooked bool, now time.Time, remoteAP netip.AddrPort, raw []byte) *Exchange {
+	var seq int
+	if ev.record {
+		seq = c.recordRequest(ev.recordedRequest(now, remoteAP, raw))
+	}
+	if !ev.hasExchange {
+		return nil
+	}
+	ex := buildAgentExchange(seq, remoteAP, raw, ev)
+	if !hooked && shouldCommitAgentSet(ev, ex) {
+		c.commitSet(ev.req, ex)
+	}
+	return ex
+}
+
 func (c *agentCore) commitSet(req Packet, ex *Exchange) {
 	status, idx := validateSet(c.mib.entries, req.Version, req.VarBinds)
 	if status == ErrNoError {
@@ -484,21 +503,18 @@ func (c *agentCore) step(now time.Time, remoteAP netip.AddrPort, raw []byte) age
 	if ev.discardErr != nil {
 		return agentStepResult{discardErr: ev.discardErr}
 	}
-	var seq int
-	if ev.record {
-		seq = c.recordRequest(ev.recordedRequest(now, remoteAP, raw))
-	}
-	if !ev.hasExchange {
+	hooked := snap.onPacket != nil
+	ex := c.accept(ev, hooked, now, remoteAP, raw)
+	if ex == nil {
 		return agentStepResult{recorded: ev.record, callbackErr: ev.callbackErr}
 	}
-	ex := buildAgentExchange(seq, remoteAP, raw, ev)
-	if snap.onPacket != nil {
+	if hooked {
 		snap.onPacket(ex)
 	}
 	if ex.action == actionDrop {
 		return agentStepResult{recorded: ev.record, callbackErr: ev.callbackErr}
 	}
-	if shouldCommitAgentSet(ev, ex) {
+	if hooked && shouldCommitAgentSet(ev, ex) {
 		c.commitSet(ev.req, ex)
 	}
 	delay := snap.delay + max(ex.Delay, 0)
