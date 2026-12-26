@@ -14,12 +14,19 @@ func TestLockDefaultDisabled(t *testing.T) {
 	}
 
 	var mu lock.Mutex
+	n := 0
 	mu.Lock()
+	n++
 	mu.Unlock()
 
 	var rw lock.RWMutex
-	rw.RLock()
-	rw.RUnlock()
 	rw.Lock()
+	n++
 	rw.Unlock()
+	rw.RLock()
+	got := n
+	rw.RUnlock()
+	if got != 2 {
+		t.Fatalf("n = %d, want 2", got)
+	}
 }
