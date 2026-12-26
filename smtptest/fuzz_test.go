@@ -131,6 +131,7 @@ func FuzzParsePathAndCommandLimit(f *testing.F) {
 	f.Add("MAIL", "FROM:<@relay.only:>", "SIZE=9")
 	f.Add("RCPT", "TO:<Postmaster>", "AUTH=smuggled")
 	f.Add("RCPT", `TO:<"weird>local"@example.com> SIZE=10`, "SIZE=10")
+	f.Add("MAIL", `FROM:<"John \"J\" Doe"@example.com>`, "a b")
 	f.Add("BDAT", "128 LAST", "")
 
 	f.Fuzz(func(t *testing.T, verb, arg, localRaw string) {

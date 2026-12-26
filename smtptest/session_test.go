@@ -985,3 +985,38 @@ func TestBDATOverlongLineAndRequireTLS(t *testing.T) {
 		t.Fatalf("Data len = %d, want %d", len(msgs[0].Data), len(longLine))
 	}
 }
+
+func TestQuotedLocalPartSpaces(t *testing.T) {
+	srv := smtptest.NewServer(t)
+	w := greet(t, srv)
+
+	// RFC 5321 §4.1.2 permits spaces only inside a Quoted-string local part.
+	for _, addr := range []string{
+		`"a@b c`,
+		`"a b"`,
+		`"a @ b"`,
+		`a b@example.com`,
+		`"a b"c@example.com`,
+		`x"a b"@example.com`,
+		`"a b"@exam ple.com`,
+		`a@"b c"`,
+		`"a b\"@example.com`,
+		"\"a\tb\"@example.com",
+	} {
+		w.cmd("MAIL FROM:<"+addr+">", 501)
+	}
+
+	const from, to = `"John Doe"@example.com`, `"a \" > \ b"@example.com`
+	w.cmd("MAIL FROM:<"+from+"> SIZE=10", 250)
+	w.cmd("RCPT TO:<a b@example.com>", 501)
+	w.cmd("RCPT TO:<"+to+">", 250)
+	w.cmd("DATA", 354)
+	w.send("hi\r\n.\r\n")
+	w.expect(250)
+	w.cmd(`MAIL FROM:<"張 三"@example.com> SMTPUTF8`, 250)
+
+	msgs := srv.Messages()
+	if len(msgs) != 1 || msgs[0].From != from || strings.Join(msgs[0].To, ",") != to {
+		t.Fatalf("messages = %+v, want one from %s to %s", msgs, from, to)
+	}
+}
