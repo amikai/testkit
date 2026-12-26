@@ -258,6 +258,8 @@ func (s *Server) SetOffset(d time.Duration) {
 
 // SetTime sets the server clock to read t now and continue ticking with
 // [time.Now], overwriting any previous [Server.SetOffset] or SetTime value.
+// The clock is stored as a [time.Duration] offset, so a t more than about 292
+// years from now is silently limited to that distance.
 func (s *Server) SetTime(t time.Time) {
 	d := time.Until(t)
 	s.mu.Lock()
