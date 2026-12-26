@@ -1135,3 +1135,72 @@ func TestRecordedAuthenticatedFollowsFinalReply(t *testing.T) {
 		})
 	}
 }
+
+func TestRequestWithoutEncodableReplyIsRecorded(t *testing.T) {
+	t.Parallel()
+	author, _ := (tacacstest.AuthorRequest{User: "alice", Args: []string{"service=shell"}}).MarshalBinary()
+	pap, _ := (tacacstest.AuthenStart{
+		Action:  tacacstest.AuthenActionLogin,
+		Type:    tacacstest.AuthenTypePAP,
+		Service: tacacstest.AuthenServiceLogin,
+		User:    "alice",
+		Data:    []byte("pw"),
+	}).MarshalBinary()
+
+	for _, tc := range []struct {
+		name string
+		typ  tacacstest.PacketType
+		body []byte
+		args []string
+		hook func(*tacacstest.Exchange)
+		want string // reported error
+	}{
+		{"OversizedAVPair", tacacstest.TypeAuthorization, author, []string{strings.Repeat("a", 256)}, nil, "encode reply failed"},
+		{"OversizedPassMessage", tacacstest.TypeAuthentication, pap, nil, func(ex *tacacstest.Exchange) {
+			ex.Pass(strings.Repeat("m", 1<<16))
+		}, "encode reply failed"},
+		{"HookPanic", tacacstest.TypeAuthentication, pap, nil, func(*tacacstest.Exchange) { panic("boom") }, "panic in OnRequest"},
+		{"HookGoexit", tacacstest.TypeAuthentication, pap, nil, func(*tacacstest.Exchange) { runtime.Goexit() }, "runtime.Goexit"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ft := &tacacsFakeTB{TB: t}
+			srv := tacacstest.NewServer(ft, "k")
+			srv.SetUser("alice", "pw", tc.args...)
+			srv.SetOnRequest(tc.hook)
+			wire, err := tacacstest.MarshalPacket(tacacstest.Header{
+				Version:   tacacstest.VersionByte(tacacstest.MajorVersion, tacacstest.MinorVersionDefault),
+				Type:      tc.typ,
+				SeqNo:     1,
+				SessionID: 72,
+			}, "k", tc.body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			conn, err := net.DialTimeout("tcp", srv.Addr, time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+			if _, err := conn.Write(wire); err != nil {
+				t.Fatal(err)
+			}
+			if n, err := conn.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+				t.Fatalf("Read = (%d, %v), want EOF", n, err)
+			}
+			reqs := srv.Requests()
+			if len(reqs) != 1 {
+				t.Fatalf("recorded %d requests, want 1", len(reqs))
+			}
+			if r := reqs[0]; r.User != "alice" || r.Status != 0 {
+				t.Fatalf("request = %+v, want user alice with status 0", r)
+			}
+			if tc.typ == tacacstest.TypeAuthentication && reqs[0].Authenticated {
+				t.Fatal("Authenticated = true, but the client got no reply")
+			}
+			if !ft.hasError(tc.want) {
+				t.Fatalf("errors = %q, want %q", ft.errors, tc.want)
+			}
+		})
+	}
+}

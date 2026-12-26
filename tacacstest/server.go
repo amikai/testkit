@@ -557,19 +557,18 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn, isTLS bool, maxB
 		}
 
 		defaultClose := plan.exchange.CloseConn
-		if cfg.onRequest != nil && !s.invokeOnRequest(cfg.onRequest, plan.exchange) {
+		if cfg.onRequest != nil && !s.invokeOnRequest(cfg.onRequest, plan.exchange, plan.request) {
 			return
 		}
 
 		replyWire, rec, closeConn, err := cfg.commitPlan(state, plan, defaultClose)
+		s.recordRequest(rec)
 		if err != nil {
 			if ctx.Err() == nil {
 				s.reportError("tacacstest: encode reply failed: %v", err)
 			}
 			return
 		}
-
-		s.recordRequest(rec)
 
 		if plan.exchange.action != actionDrop && plan.exchange.action != actionAbort {
 			delay := responseDelay(cfg.delay, plan.exchange.Delay)
@@ -589,11 +588,16 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn, isTLS bool, maxB
 	}
 }
 
-func (s *Server) invokeOnRequest(fn func(*Exchange), ex *Exchange) (ok bool) {
+// invokeOnRequest records rec itself when fn does not return, because after
+// runtime.Goexit only deferred calls run.
+func (s *Server) invokeOnRequest(fn func(*Exchange), ex *Exchange, rec RecordedRequest) (ok bool) {
 	normalReturn := false
 	defer func() {
-		if rec := recover(); rec != nil {
-			s.reportError("tacacstest: panic in OnRequest: %v", rec)
+		if !normalReturn {
+			s.recordRequest(rec)
+		}
+		if p := recover(); p != nil {
+			s.reportError("tacacstest: panic in OnRequest: %v", p)
 			ok = false
 		} else if !normalReturn {
 			s.reportError("tacacstest: OnRequest exited via runtime.Goexit")

@@ -279,8 +279,8 @@ type RecordedRequest struct {
 	// [Exchange.Drop], [Exchange.SendRaw], authorization (where the default is
 	// whether the user is registered), and accounting.
 	Authenticated bool
-	Status        uint8
-	Dropped       bool // true if [Exchange.Drop] suppressed the reply
+	Status        uint8 // status of the structured reply; zero if none was sent
+	Dropped       bool  // true if [Exchange.Drop] suppressed the reply
 }
 
 func cloneRecordedRequest(r RecordedRequest) RecordedRequest {
@@ -759,6 +759,10 @@ func (c *coreConfig) commitPlan(conn *connState, plan packetPlan, defaultClose b
 		return bytes.Clone(ex.rawResp), rec, closeConn, nil
 	}
 
+	// A reply that cannot be encoded never reaches the client.
+	unsent := rec
+	unsent.Authenticated = rec.Authenticated && ex.authenResp == nil
+
 	var body []byte
 	var err error
 	switch {
@@ -776,12 +780,12 @@ func (c *coreConfig) commitPlan(conn *connState, plan packetPlan, defaultClose b
 		return nil, rec, closeConn, errors.New("tacacstest: no response body configured")
 	}
 	if err != nil {
-		return nil, rec, closeConn, err
+		return nil, unsent, closeConn, err
 	}
 
 	wire, err := MarshalPacket(ex.ResponseHeader, ex.ResponseSecret, body)
 	if err != nil {
-		return nil, rec, closeConn, err
+		return nil, unsent, closeConn, err
 	}
 	return wire, rec, closeConn, nil
 }
