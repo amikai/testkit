@@ -1472,3 +1472,22 @@ func TestAgentV3GetBulkRespectsSmallMaxSize(t *testing.T) {
 		})
 	}
 }
+
+func TestAgentSetRejectsNull(t *testing.T) {
+	const oid = "1.3.6.1.4.1.8072.1.0"
+	agent := NewAgent(t)
+	agent.Set(oid, Integer(1))
+	conn := dialUDP(t, agent.Addr)
+	for version, want := range map[Version]ErrorStatus{Version1: ErrBadValue, Version2c: ErrWrongType} {
+		resp := roundTripPacket(t, conn, Packet{
+			Version: version, Community: "private", PDUType: PDUSetRequest, RequestID: 1,
+			VarBinds: []VarBind{{OID: MustParseOID(oid), Value: Null()}},
+		})
+		if resp.ErrorStatus != want || resp.ErrorIndex != 1 {
+			t.Errorf("%v SET of Null = (%v, %d), want (%v, 1)", version, resp.ErrorStatus, resp.ErrorIndex, want)
+		}
+	}
+	if v, _ := agent.Get(oid); !v.Equal(Integer(1)) {
+		t.Errorf("value = %v (%v), want 1", v, v.Type())
+	}
+}

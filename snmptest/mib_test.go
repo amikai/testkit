@@ -183,7 +183,7 @@ func TestMIBGetBulkTruncationAndUnequalRepeaters(t *testing.T) {
 }
 
 func TestMIBValidateSetRejectsExceptionsAndZeroValue(t *testing.T) {
-	badVals := []Value{NoSuchObject(), NoSuchInstance(), EndOfMibView(), {}}
+	badVals := []Value{NoSuchObject(), NoSuchInstance(), EndOfMibView(), Null(), {}}
 	for i, bad := range badVals {
 		vbs := []VarBind{
 			{OID: MustParseOID("1.3.6.1.2.1.1.4.0"), Value: OctetString("valid")},
