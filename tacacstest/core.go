@@ -69,6 +69,11 @@ const (
 // Exchange describes a received TACACS+ request and its mutable reply plan
 // passed to the hook registered with [Server.SetOnRequest].
 //
+// AuthenStart, AuthenContinue, AuthorRequest, and AcctRequest are nil unless
+// the body was decoded as that type. All four are nil when the server rejects
+// the packet before decoding its body or cannot decode it, for example because
+// the client used a different secret.
+//
 // Hooks must not block, must not call [Server.Close], and must not retain
 // [*Exchange] after returning.
 type Exchange struct {
@@ -82,14 +87,21 @@ type Exchange struct {
 	AuthorRequest  *AuthorRequest
 	AcctRequest    *AcctRequest
 	User           string
-	Authenticated  bool
-	TLS            *tls.ConnectionState // non-nil on TLS connections
+	// Authenticated is the server's own verdict on the request. Changing the
+	// reply does not update it. See [RecordedRequest.Authenticated].
+	Authenticated bool
+	TLS           *tls.ConnectionState // non-nil on TLS connections
 
 	ResponseHeader Header
 	ResponseSecret string
 	Delay          time.Duration
-	CloseConn      bool
+	// CloseConn starts as whether the planned reply ends the connection. If the
+	// hook leaves it at that value, the server decides again from the final
+	// reply, so assigning the same value has no effect. Use
+	// [Exchange.SetCloseConn] to force either outcome.
+	CloseConn bool
 
+	closeSet   bool
 	action     exchangeAction
 	authenResp *AuthenReply
 	authorResp *AuthorResponse
@@ -237,12 +249,21 @@ func (e *Exchange) SetAcctReply(r AcctReply) {
 	e.action = actionReply
 }
 
+// SetCloseConn sets CloseConn and makes it final: the connection is closed
+// after the reply, or kept open, whatever reply the hook chooses.
+func (e *Exchange) SetCloseConn(closeConn bool) {
+	e.CloseConn = closeConn
+	e.closeSet = true
+}
+
 // Drop silently discards the packet without replying and skips delays.
-// It leaves the connection open unless the hook explicitly sets CloseConn = true.
+// It leaves the connection open unless the hook sets CloseConn = true or calls
+// SetCloseConn(true) after Drop.
 func (e *Exchange) Drop() {
 	e.clearReplies()
 	e.action = actionDrop
 	e.CloseConn = false
+	e.closeSet = false
 }
 
 // SendRaw transmits a copy of b verbatim instead of encoding a structured reply.
@@ -267,9 +288,14 @@ type RecordedRequest struct {
 	AcctFlags     AcctFlags
 	AuthenType    AuthenType
 	AuthenService AuthenService
+	// Authenticated reports whether a structured authentication reply had
+	// status PASS. The reply wins over a value the hook assigns to
+	// [Exchange.Authenticated]. That field is copied unchanged for
+	// [Exchange.Drop], [Exchange.SendRaw], authorization (where the default is
+	// whether the user is registered), and accounting.
 	Authenticated bool
-	Status        uint8
-	Dropped       bool // true if [Exchange.Drop] suppressed the reply
+	Status        uint8 // status of the structured reply; zero if none was sent
+	Dropped       bool  // true if [Exchange.Drop] suppressed the reply
 }
 
 func cloneRecordedRequest(r RecordedRequest) RecordedRequest {
@@ -446,7 +472,7 @@ func (c *coreConfig) processPacket(
 		if hdr.SeqNo == 1 {
 			start, err := ParseAuthenStart(bodyRaw)
 			if err != nil {
-				return packetPlan{request: rec, err: err}
+				return rejectBody(ex, rec, err)
 			}
 			ex.AuthenStart = &start
 			ex.User = start.User
@@ -466,7 +492,7 @@ func (c *coreConfig) processPacket(
 		} else {
 			cont, err := ParseAuthenContinue(bodyRaw)
 			if err != nil {
-				return packetPlan{request: rec, err: err}
+				return rejectBody(ex, rec, err)
 			}
 			ex.AuthenContinue = &cont
 			ex.User = sess.user
@@ -486,7 +512,7 @@ func (c *coreConfig) processPacket(
 		}
 		req, err := ParseAuthorRequest(bodyRaw)
 		if err != nil {
-			return packetPlan{request: rec, err: err}
+			return rejectBody(ex, rec, err)
 		}
 		ex.AuthorRequest = &req
 		ex.User = req.User
@@ -517,7 +543,7 @@ func (c *coreConfig) processPacket(
 		}
 		req, err := ParseAcctRequest(bodyRaw)
 		if err != nil {
-			return packetPlan{request: rec, err: err}
+			return rejectBody(ex, rec, err)
 		}
 		ex.AcctRequest = &req
 		ex.User = req.User
@@ -553,6 +579,15 @@ func (c *coreConfig) processPacket(
 	}
 }
 
+// rejectBody answers a body that does not parse, which usually means the client
+// uses a different secret, with ERROR and closes the connection (RFC 8907 §4.5
+// and §10.5.1).
+func rejectBody(ex *Exchange, rec RecordedRequest, err error) packetPlan {
+	setProtocolError(ex, ex.Header.Type, err.Error())
+	ex.CloseConn = true
+	return packetPlan{exchange: ex, request: rec, err: err}
+}
+
 func setProtocolError(ex *Exchange, typ PacketType, msg string) {
 	switch typ {
 	case TypeAuthentication:
@@ -565,6 +600,12 @@ func setProtocolError(ex *Exchange, typ PacketType, msg string) {
 }
 
 func (c *coreConfig) handleAuthenStart(ex *Exchange, sess *sessionState, start AuthenStart) {
+	if start.Action != AuthenActionLogin {
+		// RFC 8907 §5.4.2: an option the server does not implement gets FAIL.
+		sess.phase = phaseDone
+		ex.Fail(fmt.Sprintf("unsupported authentication action %d", start.Action))
+		return
+	}
 	switch start.Type {
 	case AuthenTypeASCII:
 		if start.Service == AuthenServiceEnable {
@@ -724,7 +765,7 @@ func (c *coreConfig) commitPlan(conn *connState, plan packetPlan, defaultClose b
 		}
 
 		// Both structured and raw replies may change the negotiated flag.
-		if closeConn == defaultClose {
+		if !ex.closeSet && closeConn == defaultClose {
 			closeConn = seqExhausted || (sess.phase == phaseDone && !conn.singleConnect)
 		}
 	}
@@ -733,11 +774,16 @@ func (c *coreConfig) commitPlan(conn *connState, plan packetPlan, defaultClose b
 		return bytes.Clone(ex.rawResp), rec, closeConn, nil
 	}
 
+	// A reply that cannot be encoded never reaches the client.
+	unsent := rec
+	unsent.Authenticated = rec.Authenticated && ex.authenResp == nil
+
 	var body []byte
 	var err error
 	switch {
 	case ex.authenResp != nil:
 		rec.Status = uint8(ex.authenResp.Status)
+		rec.Authenticated = ex.authenResp.Status == AuthenStatusPass
 		body, err = ex.authenResp.MarshalBinary()
 	case ex.authorResp != nil:
 		rec.Status = uint8(ex.authorResp.Status)
@@ -749,12 +795,12 @@ func (c *coreConfig) commitPlan(conn *connState, plan packetPlan, defaultClose b
 		return nil, rec, closeConn, errors.New("tacacstest: no response body configured")
 	}
 	if err != nil {
-		return nil, rec, closeConn, err
+		return nil, unsent, closeConn, err
 	}
 
 	wire, err := MarshalPacket(ex.ResponseHeader, ex.ResponseSecret, body)
 	if err != nil {
-		return nil, rec, closeConn, err
+		return nil, unsent, closeConn, err
 	}
 	return wire, rec, closeConn, nil
 }

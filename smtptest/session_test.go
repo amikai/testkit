@@ -1,7 +1,9 @@
 package smtptest_test
 
 import (
+	"bytes"
 	"crypto/tls"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
@@ -983,5 +985,113 @@ func TestBDATOverlongLineAndRequireTLS(t *testing.T) {
 	}
 	if string(msgs[0].Data) != longLine {
 		t.Fatalf("Data len = %d, want %d", len(msgs[0].Data), len(longLine))
+	}
+}
+
+func TestQuotedLocalPartSpaces(t *testing.T) {
+	srv := smtptest.NewServer(t)
+	w := greet(t, srv)
+
+	// RFC 5321 §4.1.2 permits spaces only inside a Quoted-string local part.
+	for _, addr := range []string{
+		`"a@b c`,
+		`"a b"`,
+		`"a @ b"`,
+		`a b@example.com`,
+		`"a b"c@example.com`,
+		`x"a b"@example.com`,
+		`"a b"@exam ple.com`,
+		`a@"b c"`,
+		`"a b\"@example.com`,
+		"\"a\tb\"@example.com",
+	} {
+		w.cmd("MAIL FROM:<"+addr+">", 501)
+	}
+
+	const from, to = `"John Doe"@example.com`, `"a \" > \ b"@example.com`
+	w.cmd("MAIL FROM:<"+from+"> SIZE=10", 250)
+	w.cmd("RCPT TO:<a b@example.com>", 501)
+	w.cmd("RCPT TO:<"+to+">", 250)
+	w.cmd("DATA", 354)
+	w.send("hi\r\n.\r\n")
+	w.expect(250)
+	w.cmd(`MAIL FROM:<"張 三"@example.com> SMTPUTF8`, 250)
+
+	msgs := srv.Messages()
+	if len(msgs) != 1 || msgs[0].From != from || strings.Join(msgs[0].To, ",") != to {
+		t.Fatalf("messages = %+v, want one from %s to %s", msgs, from, to)
+	}
+}
+
+// recordingConn keeps every byte read from the wire.
+type recordingConn struct {
+	net.Conn
+	read bytes.Buffer
+}
+
+func (c *recordingConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	c.read.Write(p[:n])
+	return n, err
+}
+
+func TestTLSCloseNotifyAfterFinalReply(t *testing.T) {
+	const alertRecord = 21
+	respond := func(code int) func(*smtptest.Exchange) {
+		return func(ex *smtptest.Exchange) { ex.Respond(code) }
+	}
+	for _, tc := range []struct {
+		name  string
+		hook  func(*smtptest.Exchange)
+		setup func(*wire)
+		send  string
+		reply int
+		want  bool
+	}{
+		{"Hook421", respond(421), nil, "NOOP\r\n", 421, true},
+		{"HookUnexpectedPositive", respond(354), nil, "NOOP\r\n", 354, true},
+		{"BareNewlineInCommand", nil, nil, "NOOP\n", 500, true},
+		{"BareNewlineInAuth", nil, func(w *wire) { w.cmd("AUTH LOGIN", 334) }, "x\n", 500, true},
+		{"BareNewlineInData", nil, func(w *wire) {
+			w.cmd("AUTH PLAIN AHUAcA==", 235) // "\x00u\x00p"
+			w.cmd("MAIL FROM:<a@example.com>", 250)
+			w.cmd("RCPT TO:<b@example.com>", 250)
+			w.cmd("DATA", 354)
+		}, "x\n", 554, true},
+		{"HookDisconnect", (*smtptest.Exchange).Disconnect, nil, "NOOP\r\n", 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := smtptest.NewTLSServer(t)
+			srv.SetUser("u", "p")
+			raw, err := net.Dial("tcp", srv.Addr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// TLS 1.3 hides the record type of an alert.
+			cfg := srv.ClientTLSConfig()
+			cfg.MaxVersion = tls.VersionTLS12
+			rec := &recordingConn{Conn: raw}
+			w := newWire(t, tls.Client(rec, cfg))
+			w.expect(220)
+			w.cmd("EHLO client.test", 250)
+			if tc.setup != nil {
+				tc.setup(w)
+			}
+			srv.SetOnExchange(tc.hook)
+			w.send(tc.send)
+			if tc.reply != 0 {
+				w.expect(tc.reply)
+			}
+			w.expectClosed()
+
+			var last byte
+			for b := rec.read.Bytes(); len(b) >= 5; {
+				last = b[0]
+				b = b[min(len(b), 5+int(binary.BigEndian.Uint16(b[3:5]))):]
+			}
+			if got := last == alertRecord; got != tc.want {
+				t.Fatalf("last TLS record type = %d, want an alert: %v", last, tc.want)
+			}
+		})
 	}
 }

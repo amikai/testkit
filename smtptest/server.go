@@ -488,6 +488,7 @@ func (s *Server) WaitFor(ctx context.Context, match func(Message) bool) (Message
 	scannedIdx := 0
 	var gen uint64
 	haveGen := false
+	var ctxErr error
 
 	for {
 		s.mu.Lock()
@@ -518,6 +519,9 @@ func (s *Server) WaitFor(ctx context.Context, match func(Message) bool) (Message
 			}
 		}
 
+		if ctxErr != nil {
+			return Message{}, fmt.Errorf("smtptest: WaitFor failed: %w", ctxErr)
+		}
 		if closed {
 			return Message{}, fmt.Errorf("smtptest: WaitFor aborted: %w", net.ErrClosed)
 		}
@@ -528,7 +532,8 @@ func (s *Server) WaitFor(ctx context.Context, match func(Message) bool) (Message
 		select {
 		case <-ch:
 		case <-ctx.Done():
-			return Message{}, fmt.Errorf("smtptest: WaitFor failed: %w", ctx.Err())
+			// Scan once more: a message captured by now must win over ctx.
+			ctxErr = ctx.Err()
 		}
 	}
 }

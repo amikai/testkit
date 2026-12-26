@@ -23,7 +23,8 @@
 //     [Server.ClientTLSConfig], [Server.IssueClientCert], [Server.SetDelay],
 //     [Server.SetOnRequest] ([Exchange.Drop],
 //     [Exchange.SendRaw], typed reply helpers, [Exchange.Delay],
-//     [Exchange.CloseConn]), [Server.RequestCount], [Server.Requests],
+//     [Exchange.CloseConn], [Exchange.SetCloseConn]), [Server.RequestCount],
+//     [Server.Requests],
 //     [Server.ResetRequests], and [Server.WaitForRequest].
 //
 // # Out of Scope
@@ -31,6 +32,9 @@
 //   - Legacy RFC 1492 TACACS.
 //   - Vendor-specific AV pair semantics.
 //   - MS-CHAP / MS-CHAPv2 / ARAP authentication exchanges.
+//   - Authentication actions other than [AuthenActionLogin]. A START with
+//     [AuthenActionChPass], [AuthenActionSendAuth], or an undefined action gets
+//     [AuthenStatusFail] (RFC 8907 §5.4.2).
 //   - Built-in RBAC policy engine.
 //
 // # testing/synctest

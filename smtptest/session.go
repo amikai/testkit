@@ -163,6 +163,7 @@ func (c *session) serve() {
 			c.note("C: [bare CR or LF]")
 			c.srv.logInfo("closing connection %d from %s: bare CR or LF in command", c.id, c.remote)
 			c.write(reply(500, "5.5.2 Bare CR or LF not allowed"))
+			c.closeNotify()
 			return
 		case err != nil:
 			return
@@ -357,6 +358,7 @@ func (c *session) finish(ex *Exchange, st step, quarantine string) (open bool) {
 	case accepted:
 		return st.then == nil || st.then()
 	case code == 421, code < 400, ex.Stage == StageGreeting:
+		c.closeNotify()
 		return false
 	}
 	return true
@@ -758,6 +760,7 @@ func (c *session) receiveData() bool {
 			c.notef("C: [message data: %d lines, %d bytes, then a bare CR or LF]", lines, size+n)
 			c.srv.logInfo("closing connection %d from %s: bare CR or LF in message", c.id, c.remote)
 			c.write(reply(554, "5.6.0 Bare CR or LF in message"))
+			c.closeNotify()
 			return false
 		case err != nil:
 			c.notef("C: [message data aborted: %d lines, %d bytes]", lines, size+n)
@@ -857,6 +860,14 @@ func (c *session) cmdQUIT(string) step {
 	}
 }
 
+// closeNotify marks a server-side close as orderly on a TLS connection
+// (RFC 8446 §6.1). Hook faults skip it, so they look like a truncation.
+func (c *session) closeNotify() {
+	if c.tls != nil {
+		_ = c.tls.CloseWrite()
+	}
+}
+
 // closeTLS sends close_notify and, when the transport supports read deadlines,
 // drains until the client's close_notify (up to tlsQuitLinger) so clients such
 // as net/smtp.Client.Quit can write their own close_notify before the server
@@ -865,7 +876,7 @@ func (c *session) closeTLS() (open bool) {
 	if c.tls == nil {
 		return false
 	}
-	_ = c.tls.CloseWrite()
+	c.closeNotify()
 	if err := c.raw.SetReadDeadline(time.Now().Add(tlsQuitLinger)); err == nil {
 		_, _ = io.Copy(io.Discard, c.br)
 	}
@@ -970,6 +981,7 @@ func (c *session) authContinue(mech saslMechanism) bool {
 		c.note("C: [bare CR or LF]")
 		c.srv.logInfo("closing connection %d from %s: bare CR or LF in AUTH response", c.id, c.remote)
 		c.write(reply(500, "5.5.2 Bare CR or LF not allowed"))
+		c.closeNotify()
 		return false
 	case err != nil:
 		return false

@@ -56,21 +56,44 @@ func closingBracket(s string) int {
 	return -1
 }
 
+// quotedLocalPart returns the length of the leading Quoted-string local part of
+// s (RFC 5321 §4.1.2), or 0 if s does not start with one followed by '@'.
+func quotedLocalPart(s string) int {
+	if s == "" || s[0] != '"' {
+		return 0
+	}
+	for i := 1; i < len(s); i++ {
+		switch s[i] {
+		case '\\':
+			i++
+		case '"':
+			if strings.HasPrefix(s[i+1:], "@") {
+				return i + 1
+			}
+			return 0
+		}
+	}
+	return 0
+}
+
 func looksLikeMailbox(s string) bool {
-	return printableToken(s) && strings.Contains(s, "@")
+	n := quotedLocalPart(s)
+	return printableToken(strings.ReplaceAll(s[:n], " ", "")+s[n:]) && strings.Contains(s, "@")
 }
 
 // looksLikeUTF8Mailbox reports whether s is a syntactically plausible mailbox
 // under RFC 6531 (valid UTF-8 containing '@', with printable ASCII and
-// non-control, non-whitespace UTF-8 non-ASCII runes) and whether it contains
-// any non-ASCII rune requiring the SMTPUTF8 MAIL parameter.
+// non-control, non-whitespace UTF-8 non-ASCII runes, plus ASCII spaces inside a
+// quoted local part) and whether it contains any non-ASCII rune requiring the
+// SMTPUTF8 MAIL parameter.
 func looksLikeUTF8Mailbox(s string) (ok, hasNonASCII bool) {
 	if s == "" || !utf8.ValidString(s) || !strings.Contains(s, "@") {
 		return false, false
 	}
-	for _, r := range s {
+	quoted := quotedLocalPart(s)
+	for i, r := range s {
 		if r < 0x80 {
-			if r <= ' ' || r == 0x7f {
+			if r < ' ' || r == ' ' && i >= quoted || r == 0x7f {
 				return false, false
 			}
 			continue

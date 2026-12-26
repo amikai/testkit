@@ -336,6 +336,16 @@ func TestHookConnectionFaults(t *testing.T) {
 			line:  "DATA",
 			reply: 250,
 		},
+		"ExpectedCodeOnFailedValidation": {
+			hook:  func(ex *smtptest.Exchange) { ex.Respond(250) },
+			line:  "VRFY",
+			reply: 250,
+		},
+		"PositiveOnUnknownVerb": {
+			hook:  func(ex *smtptest.Exchange) { ex.Respond(250) },
+			line:  "XCLIENT NAME=a",
+			reply: 250,
+		},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {

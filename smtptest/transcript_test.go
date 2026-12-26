@@ -467,7 +467,7 @@ func TestTranscriptMasksMailAuthValues(t *testing.T) {
 	ft := newFakeTB(t)
 	srv := smtptest.NewServer(ft)
 	w := greet(t, srv)
-	w.cmd(`MAIL FROM:<"x  AUTH=quoted-sentinel"@example.com> auth=alice+40example.com`, 501)
+	w.cmd(`MAIL FROM:<"x  AUTH=quoted-sentinel"@example.com> auth=alice+40example.com`, 555)
 	w.cmd("MAIL FROM:<a@example.com>\tAUTH=review-sentinel", 501)
 	w.cmd("MAIL FROM:<a@example.com>\tx=y,aUtH=other-sentinel z", 501)
 	w.cmd("MAIL FROM:<a@example.com AUTH=bracket-sentinel>", 501)

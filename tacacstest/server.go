@@ -232,6 +232,11 @@ func (s *Server) Close() {
 		_ = ln.Close()
 	}
 	for _, c := range activeConns {
+		if tc, ok := c.(*tls.Conn); ok {
+			// tls.Conn.Close can block for 5 s sending close_notify to a peer
+			// that does not read.
+			c = tc.NetConn()
+		}
 		_ = c.Close()
 	}
 	if wasStarted {
@@ -372,6 +377,7 @@ func (s *Server) WaitForRequest(ctx context.Context, pred func(RecordedRequest) 
 	scanned := 0
 	var gen uint64
 	haveGen := false
+	var ctxErr error
 
 	for {
 		s.mu.Lock()
@@ -400,6 +406,9 @@ func (s *Server) WaitForRequest(ctx context.Context, pred func(RecordedRequest) 
 				return r, nil
 			}
 		}
+		if ctxErr != nil {
+			return RecordedRequest{}, fmt.Errorf("tacacstest: WaitForRequest failed: %w", ctxErr)
+		}
 		if closed {
 			return RecordedRequest{}, fmt.Errorf("tacacstest: WaitForRequest aborted: %w", net.ErrClosed)
 		}
@@ -409,7 +418,8 @@ func (s *Server) WaitForRequest(ctx context.Context, pred func(RecordedRequest) 
 		select {
 		case <-ch:
 		case <-ctx.Done():
-			return RecordedRequest{}, fmt.Errorf("tacacstest: WaitForRequest failed: %w", ctx.Err())
+			// Scan once more: a request recorded by now must win over ctx.
+			ctxErr = ctx.Err()
 		}
 	}
 }
@@ -557,19 +567,18 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn, isTLS bool, maxB
 		}
 
 		defaultClose := plan.exchange.CloseConn
-		if cfg.onRequest != nil && !s.invokeOnRequest(cfg.onRequest, plan.exchange) {
+		if cfg.onRequest != nil && !s.invokeOnRequest(cfg.onRequest, plan.exchange, plan.request) {
 			return
 		}
 
 		replyWire, rec, closeConn, err := cfg.commitPlan(state, plan, defaultClose)
+		s.recordRequest(rec)
 		if err != nil {
 			if ctx.Err() == nil {
 				s.reportError("tacacstest: encode reply failed: %v", err)
 			}
 			return
 		}
-
-		s.recordRequest(rec)
 
 		if plan.exchange.action != actionDrop && plan.exchange.action != actionAbort {
 			delay := responseDelay(cfg.delay, plan.exchange.Delay)
@@ -589,11 +598,16 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn, isTLS bool, maxB
 	}
 }
 
-func (s *Server) invokeOnRequest(fn func(*Exchange), ex *Exchange) (ok bool) {
+// invokeOnRequest records rec itself when fn does not return, because after
+// runtime.Goexit only deferred calls run.
+func (s *Server) invokeOnRequest(fn func(*Exchange), ex *Exchange, rec RecordedRequest) (ok bool) {
 	normalReturn := false
 	defer func() {
-		if rec := recover(); rec != nil {
-			s.reportError("tacacstest: panic in OnRequest: %v", rec)
+		if !normalReturn {
+			s.recordRequest(rec)
+		}
+		if p := recover(); p != nil {
+			s.reportError("tacacstest: panic in OnRequest: %v", p)
 			ok = false
 		} else if !normalReturn {
 			s.reportError("tacacstest: OnRequest exited via runtime.Goexit")
