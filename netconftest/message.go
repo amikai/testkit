@@ -16,6 +16,9 @@ import (
 const (
 	baseNS  = "urn:ietf:params:xml:ns:netconf:base:1.0"
 	notifNS = "urn:ietf:params:xml:ns:netconf:notification:1.0"
+
+	withDefaultsNS  = "urn:ietf:params:xml:ns:yang:ietf-netconf-with-defaults"
+	capWithDefaults = "urn:ietf:params:netconf:capability:with-defaults:1.0"
 )
 
 // ErrorType is the error-type of an rpc-error (RFC 6241 §4.3).
@@ -266,15 +269,17 @@ type parsedRPC struct {
 	op        xml.Name
 	body      []byte // the raw operation element
 	params    opParams
+	children  []xml.Name // the direct children of the operation element
 }
 
-// opParams collects the parameters of the built-in operations. Names match
-// by namespace URI, so prefixed and default-namespace clients both work and
-// look-alike elements from other namespaces are ignored.
 type emptyElem struct {
 	Inner []byte `xml:",innerxml"`
 }
 
+// opParams collects the parameters of the built-in operations. Names match
+// by namespace URI, so prefixed and default-namespace clients both work.
+// Look-alike elements from other namespaces are not decoded here;
+// checkChildrenLocked refuses them.
 type opParams struct {
 	Source         []datastoreRef `xml:"urn:ietf:params:xml:ns:netconf:base:1.0 source"`
 	Target         []datastoreRef `xml:"urn:ietf:params:xml:ns:netconf:base:1.0 target"`
@@ -502,6 +507,9 @@ func parseRPC(raw []byte) (*parsedRPC, error) {
 		return nil, fail(malformed("%v", err).rpcErr)
 	}
 	p.body = raw[opOff:d.InputOffset()]
+	if p.children, err = operationChildren(raw); err != nil {
+		return nil, fail(malformed("%v", err).rpcErr)
+	}
 
 	// The rest must be </rpc> and then nothing but whitespace, so a request
 	// with a second operation or broken trailing XML changes no state.
@@ -517,6 +525,31 @@ func parseRPC(raw []byte) (*parsedRPC, error) {
 		return nil, fail(malformed("%v", err).rpcErr)
 	}
 	return p, nil
+}
+
+// operationChildren returns the expanded names of the operation element's
+// direct children. opParams cannot report them: it drops elements it has no
+// field for and merges the parameters of every operation.
+func operationChildren(raw []byte) ([]xml.Name, error) {
+	d := xml.NewDecoder(bytes.NewReader(raw))
+	if _, _, _, err := nextStart(d, raw); err != nil {
+		return nil, err
+	}
+	op, _, _, err := nextStart(d, raw)
+	if err != nil {
+		return nil, err
+	}
+	var v struct {
+		Children []struct{ XMLName xml.Name } `xml:",any"`
+	}
+	if err := d.DecodeElement(&v, &op); err != nil {
+		return nil, err
+	}
+	var names []xml.Name
+	for _, c := range v.Children {
+		names = append(names, c.XMLName)
+	}
+	return names, nil
 }
 
 // badElementInfo renders error-info naming element n. bad-element is an

@@ -176,7 +176,7 @@ func (s *Server) Start() {
 	if caps == nil {
 		caps = DefaultCapabilities()
 	}
-	if !hasBase(caps, CapBase10) && !hasBase(caps, CapBase11) {
+	if !hasCap(caps, CapBase10) && !hasCap(caps, CapBase11) {
 		panic("netconftest: Server.Capabilities must contain CapBase10 or CapBase11")
 	}
 	s.caps = slices.Clone(caps)
@@ -454,7 +454,8 @@ func (s *Server) Sessions() []Session {
 // has the reply also finds it here. RPCs interrupted by kill-session,
 // disconnect, or [Server.Close] change nothing and are not recorded, nor are
 // messages rejected before parsing finished (malformed-message,
-// missing-attribute, missing-element, unknown-element). The guarantee covers
+// missing-attribute, no operation element, or more than one). An operation
+// refused for one of its parameters is recorded. The guarantee covers
 // the built-in operations; changes a handler makes by calling [Server]
 // methods directly take effect when made and are not undone if its
 // session is interrupted.

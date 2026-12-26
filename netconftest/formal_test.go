@@ -522,7 +522,7 @@ func openFormalSession(srv *Server, sess *[2]*session, slot int) error {
 	if err != nil {
 		return fmt.Errorf("parseClientHello: %w", err)
 	}
-	chunked := hasBase(caps, CapBase11) && hasBase(clientCaps, CapBase11)
+	chunked := hasCap(caps, CapBase11) && hasCap(clientCaps, CapBase11)
 	se.fr.chunked = chunked
 	ch.mu.Lock()
 	ch.chunked = chunked
@@ -557,7 +557,7 @@ func hydrateFormalState(caps []string, st netconfModelState) (*Server, [2]*sessi
 	}
 
 	var sess [2]*session
-	chunked := hasBase(caps, CapBase11)
+	chunked := hasCap(caps, CapBase11)
 	for slot := range 2 {
 		sn := st.sess[slot]
 		if sn.phase == phaseUnopened {

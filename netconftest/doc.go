@@ -29,7 +29,14 @@
 // commits with confirm-timeout, persist, and persist-id), cancel-commit,
 // discard-changes, validate, close-session, kill-session, and
 // create-subscription (RFC 5277), gated by [Server.Capabilities]. Unknown
-// operations return operation-not-supported. Locks follow RFC 6241 §7.5 and
+// operations return operation-not-supported. A child element that the operation
+// does not define returns unknown-element, and one in another namespace or in
+// none returns unknown-namespace, so a misspelled or unqualified parameter
+// never passes as if it were absent. Two kinds of extension are accepted and
+// ignored: elements in a YANG module namespace listed in
+// [Server.Capabilities], and with-defaults (RFC 6243) when that capability is
+// listed. The content of <config> and <filter> is not checked. A handler set
+// with [Server.SetOnRPC] sees the request first and may answer it. Locks follow RFC 6241 §7.5 and
 // release when the holding session ends or is killed. Locking running fails with
 // lock-denied while another session has an ongoing confirmed commit; the session
 // that issued the commit may still lock it. Unconfirmed commits roll

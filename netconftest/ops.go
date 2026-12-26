@@ -24,6 +24,9 @@ func (se *session) builtinLocked(p *parsedRPC) (reply, builtinEffect) {
 	if rerr := s.supportedLocked(p.op); rerr != nil {
 		return errorReply(*rerr), effectNone
 	}
+	if rerr := s.checkChildrenLocked(p); rerr != nil {
+		return errorReply(*rerr), effectNone
+	}
 	if p.op.Space == notifNS {
 		return se.createSubscriptionLocked(p.params)
 	}
@@ -421,15 +424,6 @@ func (se *session) commitLocked(cp commitParams) reply {
 }
 
 func parseCancelCommitParams(params opParams) (persistID string, hasPersistID bool, rerr *RPCError) {
-	if len(params.Confirmed) > 0 {
-		return "", false, unknownElemError("confirmed")
-	}
-	if len(params.ConfirmTimeout) > 0 {
-		return "", false, unknownElemError("confirm-timeout")
-	}
-	if len(params.Persist) > 0 {
-		return "", false, unknownElemError("persist")
-	}
 	if len(params.PersistID) > 1 {
 		return "", false, duplicateElemError("persist-id")
 	}
@@ -496,12 +490,68 @@ func duplicateElemError(elem string) *RPCError {
 	}
 }
 
-func unknownElemError(elem string) *RPCError {
-	return &RPCError{
-		Type: ErrorTypeProtocol, Tag: ErrorTagUnknownElement,
-		Message: "unexpected " + elem + " element",
-		Info:    "<bad-element>" + elem + "</bad-element>",
+// operationParams lists the parameters each built-in operation accepts, in
+// the operation's own namespace (RFC 6241 Appendix C, RFC 5277 §4).
+var operationParams = map[string][]string{
+	"get":                 {"filter"},
+	"get-config":          {"source", "filter"},
+	"edit-config":         {"target", "default-operation", "test-option", "error-option", "config", "url"},
+	"copy-config":         {"target", "source"},
+	"delete-config":       {"target"},
+	"lock":                {"target"},
+	"unlock":              {"target"},
+	"commit":              {"confirmed", "confirm-timeout", "persist", "persist-id"},
+	"cancel-commit":       {"persist-id"},
+	"validate":            {"source"},
+	"kill-session":        {"session-id"},
+	"create-subscription": {"stream", "filter", "startTime", "stopTime"},
+}
+
+// checkChildrenLocked refuses an operation with a child element the server
+// does not know, so that a misspelled or wrongly qualified parameter cannot
+// turn, for example, a confirmed commit into a permanent one.
+func (s *Server) checkChildrenLocked(p *parsedRPC) *RPCError {
+	params := operationParams[p.op.Local]
+	for _, c := range p.children {
+		isParam := slices.Contains(params, c.Local)
+		if c.Space == p.op.Space {
+			if isParam {
+				continue
+			}
+			return &RPCError{
+				Type: ErrorTypeProtocol, Tag: ErrorTagUnknownElement,
+				Message: "unexpected " + c.Local + " element in " + p.op.Local,
+				Info:    badElementInfo(c),
+			}
+		}
+		// Clients such as ncclient qualify the create-subscription filter with
+		// the base namespace. The server ignores the filter either way.
+		if p.op.Space == notifNS && c == (xml.Name{Space: baseNS, Local: "filter"}) {
+			continue
+		}
+		if !isParam && s.extensionLocked(p.op, c) {
+			continue
+		}
+		return &RPCError{
+			Type: ErrorTypeProtocol, Tag: ErrorTagUnknownNamespace,
+			Message: "unexpected namespace " + strconv.Quote(c.Space) + " on " + c.Local + " element in " + p.op.Local,
+			Info:    badElementInfo(c) + "<bad-namespace>" + escapeString(c.Space) + "</bad-namespace>",
+		}
 	}
+	return nil
+}
+
+// extensionLocked reports whether child c extends op through an advertised
+// capability: with-defaults (RFC 6243 §4.5.1), or a YANG module, whose
+// capability URI is its namespace plus parameters (RFC 6020 §5.6.4).
+func (s *Server) extensionLocked(op, c xml.Name) bool {
+	if c.Space == "" || c.Space == baseNS || c.Space == notifNS {
+		return false
+	}
+	if c == (xml.Name{Space: withDefaultsNS, Local: "with-defaults"}) && hasCap(s.caps, capWithDefaults) {
+		return op.Local == "get" || op.Local == "get-config" || op.Local == "copy-config"
+	}
+	return hasCap(s.caps, c.Space)
 }
 
 func (se *session) createSubscriptionLocked(params opParams) (reply, builtinEffect) {

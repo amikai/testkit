@@ -148,7 +148,7 @@ func TestParametersMatchByNamespace(t *testing.T) {
 	srv := netconftest.NewServer(t)
 	c := open(t, srv)
 	c.rpc(`<copy-config xmlns:f="urn:foreign"><f:target><candidate/></f:target><source><running/></source></copy-config>`).
-		err(t, "missing-element")
+		err(t, "unknown-namespace")
 	c.rpc(`<copy-config xmlns:f="urn:foreign"><target><f:candidate/></target><source><running/></source></copy-config>`).
 		err(t, "invalid-value")
 	if got := srv.Config(netconftest.Candidate); got != "" {
@@ -366,10 +366,12 @@ func TestSynctestUnframableNotificationIsDroppedAlone(t *testing.T) {
 }
 
 func TestInlineConfigScopeComesFromBaseSource(t *testing.T) {
-	srv := netconftest.NewServer(t)
+	srv := netconftest.NewUnstartedServer(t)
+	srv.Capabilities = append(netconftest.DefaultCapabilities(), "urn:foreign?module=foreign")
+	srv.Start()
 	c := open(t, srv)
 	c.rpc(`<copy-config xmlns:f="urn:foreign"><target><candidate/></target>` +
-		`<f:source xmlns:p="urn:wrong"><f:config/></f:source>` +
+		`<f:extension xmlns:p="urn:wrong"><source><config/></source></f:extension>` +
 		`<source xmlns:p="urn:right"><config><p:sample/></config></source></copy-config>`).ok(t)
 	got := c.rpc(`<get-config><source><candidate/></source></get-config>`).data(t)
 	var doc struct{ XMLName xml.Name }
@@ -815,7 +817,9 @@ func TestUnspecifiedIPv6ListenerRewritesToIPv6Loopback(t *testing.T) {
 }
 
 func TestReplyErrorValidationAndProtocolEdgeCases(t *testing.T) {
-	srv := netconftest.NewServer(t)
+	srv := netconftest.NewUnstartedServer(t)
+	srv.Capabilities = append(netconftest.DefaultCapabilities(), "urn:f?module=decoy")
+	srv.Start()
 
 	badHello := dial(t, srv)
 	_ = badHello.recv()
@@ -878,4 +882,71 @@ func TestReplyErrorValidationAndProtocolEdgeCases(t *testing.T) {
 			t.Fatalf("ReplyError(%+v) did not panic", badErr)
 		}
 	}
+}
+
+func TestUnknownParametersAreRefused(t *testing.T) {
+	const notif = "urn:ietf:params:xml:ns:netconf:notification:1.0"
+	srv := netconftest.NewServer(t)
+	srv.SetConfig(netconftest.Running, runningCfg)
+	srv.SetConfig(netconftest.Candidate, otherCfg)
+	c := open(t, srv)
+	for _, tc := range []struct {
+		name, op, tag string
+		bad           xml.Name
+	}{
+		{"commit_misspelled", `<commit><confirmd/></commit>`, "unknown-element", xml.Name{Space: baseNS, Local: "confirmd"}},
+		{"commit_unqualified", `<nc:commit xmlns:nc="` + baseNS + `" xmlns=""><confirmed/></nc:commit>`, "unknown-namespace", xml.Name{Local: "confirmed"}},
+		{"commit_foreign", `<commit><confirmed xmlns="urn:foreign"/></commit>`, "unknown-namespace", xml.Name{Space: "urn:foreign", Local: "confirmed"}},
+		{"commit_other_operation_parameter", `<commit><target><running/></target></commit>`, "unknown-element", xml.Name{Space: baseNS, Local: "target"}},
+		{"cancel_commit_other_operation_parameter", `<cancel-commit><session-id>1</session-id></cancel-commit>`, "unknown-element", xml.Name{Space: baseNS, Local: "session-id"}},
+		{"discard_changes", `<discard-changes><target><candidate/></target></discard-changes>`, "unknown-element", xml.Name{Space: baseNS, Local: "target"}},
+		{"edit_config", `<edit-config><target><candidate/></target><default-op>none</default-op><config/></edit-config>`, "unknown-element", xml.Name{Space: baseNS, Local: "default-op"}},
+		{"close_session", `<close-session><force/></close-session>`, "unknown-element", xml.Name{Space: baseNS, Local: "force"}},
+		{"with_defaults_not_advertised", `<get><with-defaults xmlns="urn:ietf:params:xml:ns:yang:ietf-netconf-with-defaults">trim</with-defaults></get>`, "unknown-namespace", xml.Name{Space: "urn:ietf:params:xml:ns:yang:ietf-netconf-with-defaults", Local: "with-defaults"}},
+		{"create_subscription", `<create-subscription xmlns="` + notif + `"><startTim>2030-01-01T00:00:00Z</startTim></create-subscription>`, "unknown-element", xml.Name{Space: notif, Local: "startTim"}},
+		{"create_subscription_base_namespace", `<create-subscription xmlns="` + notif + `"><stream xmlns="` + baseNS + `">NETCONF</stream></create-subscription>`, "unknown-namespace", xml.Name{Space: baseNS, Local: "stream"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := len(srv.RPCs())
+			r := c.rpc(tc.op)
+			r.err(t, tc.tag)
+			if got := badElementQName(t, r.raw); got != tc.bad {
+				t.Errorf("bad-element = %v, want %v", got, tc.bad)
+			}
+			if want := "<bad-namespace>" + tc.bad.Space + "</bad-namespace>"; strings.Contains(r.raw, want) != (tc.tag == "unknown-namespace") {
+				t.Errorf("error-info for %s = %s", tc.tag, r.raw)
+			}
+			if got := srv.Config(netconftest.Running); got != runningCfg {
+				t.Fatalf("refused operation changed running to %q", got)
+			}
+			if got := len(srv.RPCs()); got != before+1 {
+				t.Errorf("recorded %d RPCs, want 1", got-before)
+			}
+		})
+	}
+	if n := srv.Notify(`<x xmlns="urn:example"/>`); n != 0 {
+		t.Errorf("refused create-subscription subscribed %d sessions", n)
+	}
+}
+
+func TestKnownParametersAndExtensionsAreAccepted(t *testing.T) {
+	const withDefaults = `<with-defaults xmlns="urn:ietf:params:xml:ns:yang:ietf-netconf-with-defaults">report-all</with-defaults>`
+	srv := netconftest.NewUnstartedServer(t)
+	srv.Capabilities = append(netconftest.DefaultCapabilities(),
+		"urn:ietf:params:netconf:capability:with-defaults:1.0?basic-mode=explicit",
+		// A device also lists the base protocol's own YANG module.
+		baseNS+"?module=ietf-netconf&revision=2011-06-01",
+		"urn:vendor:commit?module=vendor-commit")
+	srv.Start()
+	c := open(t, srv)
+	c.rpc(`<get><filter type="subtree"><anything xmlns="urn:x"/></filter>` + withDefaults + `</get>`).data(t)
+	c.rpc(`<get-config><source><running/></source><filter type="subtree"/>` + withDefaults + `</get-config>`).data(t)
+	c.rpc(`<edit-config><target><candidate/></target><default-operation>merge</default-operation><test-option>set</test-option>` +
+		`<error-option>stop-on-error</error-option><config><confirmd xmlns=""/></config></edit-config>`).ok(t)
+	c.rpc(`<commit><comment xmlns="urn:vendor:commit">x</comment></commit>`).ok(t)
+	c.rpc(`<create-subscription xmlns="urn:ietf:params:xml:ns:netconf:notification:1.0"><stream>NETCONF</stream><filter xmlns="` + baseNS + `" type="subtree"/></create-subscription>`).ok(t)
+
+	c.rpc(`<lock><target><running/></target>`+withDefaults+`</lock>`).err(t, "unknown-namespace")
+	c.rpc(`<commit><confirmed xmlns="urn:vendor:commit"/></commit>`).err(t, "unknown-namespace")
+	c.rpc(`<commit><confirmed xmlns=""/></commit>`).err(t, "unknown-namespace")
 }
