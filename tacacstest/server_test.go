@@ -1204,3 +1204,61 @@ func TestRequestWithoutEncodableReplyIsRecorded(t *testing.T) {
 		})
 	}
 }
+
+// unbufferedListener serves net.Pipe connections, whose writes block until the
+// peer reads.
+type unbufferedListener struct {
+	conns chan net.Conn
+	done  chan struct{}
+	once  sync.Once
+}
+
+func (l *unbufferedListener) Accept() (net.Conn, error) {
+	select {
+	case c := <-l.conns:
+		return c, nil
+	case <-l.done:
+		return nil, net.ErrClosed
+	}
+}
+
+func (l *unbufferedListener) Close() error {
+	l.once.Do(func() { close(l.done) })
+	return nil
+}
+
+func (*unbufferedListener) Addr() net.Addr { return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 49} }
+
+func TestSynctestCloseDoesNotWaitForIdleTLSPeers(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ln := &unbufferedListener{conns: make(chan net.Conn), done: make(chan struct{})}
+		srv := tacacstest.NewUnstartedServer(t)
+		srv.Listener = ln
+		srv.TLS = &tls.Config{MinVersion: tls.VersionTLS13}
+		srv.SetUser("alice", "pw")
+		srv.Start()
+
+		body, _ := (tacacstest.AuthorRequest{User: "alice"}).MarshalBinary()
+		for i := range 2 {
+			client, server := net.Pipe()
+			defer client.Close()
+			ln.conns <- server
+			// The exchange also reads the session tickets, so the server ends
+			// up idle in a read.
+			exchangeFrame(t, tls.Client(client, srv.ClientTLSConfig()), "", tacacstest.Header{
+				Version:   tacacstest.VersionByte(tacacstest.MajorVersion, tacacstest.MinorVersionDefault),
+				Type:      tacacstest.TypeAuthorization,
+				SeqNo:     1,
+				Flags:     tacacstest.FlagUnencrypted | tacacstest.FlagSingleConnect,
+				SessionID: uint32(i + 1),
+			}, body)
+		}
+		synctest.Wait()
+
+		start := time.Now()
+		srv.Close()
+		if d := time.Since(start); d != 0 {
+			t.Fatalf("Close took %v with idle TLS peers, want no wait", d)
+		}
+	})
+}

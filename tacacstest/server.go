@@ -232,6 +232,11 @@ func (s *Server) Close() {
 		_ = ln.Close()
 	}
 	for _, c := range activeConns {
+		if tc, ok := c.(*tls.Conn); ok {
+			// tls.Conn.Close can block for 5 s sending close_notify to a peer
+			// that does not read.
+			c = tc.NetConn()
+		}
 		_ = c.Close()
 	}
 	if wasStarted {
