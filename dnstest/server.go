@@ -1,7 +1,6 @@
 package dnstest
 
 import (
-	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -586,7 +585,9 @@ func (s *Server) SetOnQuery(fn func(*Exchange)) {
 	s.mu.Unlock()
 }
 
-// Queries returns a deep-copied snapshot of all recorded DNS queries.
+// Queries returns a deep-copied snapshot of all recorded DNS queries in arrival
+// order ([RecordedQuery.Seq]). A query is recorded when its [Server.SetOnQuery]
+// hook finishes, so a later query can appear before an earlier one does.
 func (s *Server) Queries() []RecordedQuery {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -604,7 +605,8 @@ func (s *Server) ResetQueries() {
 
 // WaitForQuery blocks until a recorded query satisfies pred, or until ctx is
 // canceled, the server is closed, or the server fails. Already-recorded queries
-// are checked first in arrival order. Calling [Server.ResetQueries]
+// are checked first in arrival order; queries whose [Server.SetOnQuery] hook
+// finishes while WaitForQuery is waiting are checked as they are recorded. Calling [Server.ResetQueries]
 // concurrently with WaitForQuery may still return a query snapshotted before
 // the reset; call [Server.ResetQueries] before starting the next WaitForQuery
 // to separate test phases.
@@ -612,9 +614,12 @@ func (s *Server) WaitForQuery(ctx context.Context, pred func(RecordedQuery) bool
 	if pred == nil {
 		panic("dnstest: WaitForQuery predicate is nil")
 	}
-	scannedIdx := 0
+	// Queries are inserted by Seq, so one can appear below those already
+	// examined; an index into the slice would skip it.
+	var seen map[int]struct{}
 	var gen uint64
 	haveGen := false
+	var ctxErr error
 
 	for {
 		s.mu.Lock()
@@ -623,15 +628,18 @@ func (s *Server) WaitForQuery(ctx context.Context, pred func(RecordedQuery) bool
 			haveGen = true
 		} else if s.core.reqGen != gen {
 			gen = s.core.reqGen
-			scannedIdx = 0
+			clear(seen)
 		}
 		var batch []RecordedQuery
-		if scannedIdx < len(s.core.queries) {
-			batch = make([]RecordedQuery, len(s.core.queries)-scannedIdx)
-			for i, q := range s.core.queries[scannedIdx:] {
-				batch[i] = cloneRecordedQuery(q)
+		for _, q := range s.core.queries {
+			if _, ok := seen[q.Seq]; ok {
+				continue
 			}
-			scannedIdx = len(s.core.queries)
+			if seen == nil {
+				seen = make(map[int]struct{})
+			}
+			seen[q.Seq] = struct{}{}
+			batch = append(batch, cloneRecordedQuery(q))
 		}
 		closed := s.closed
 		serveErr := s.serveErr
@@ -643,6 +651,9 @@ func (s *Server) WaitForQuery(ctx context.Context, pred func(RecordedQuery) bool
 				return q, nil
 			}
 		}
+		if ctxErr != nil {
+			return RecordedQuery{}, fmt.Errorf("dnstest: WaitForQuery failed: %w", ctxErr)
+		}
 		if closed {
 			return RecordedQuery{}, fmt.Errorf("dnstest: WaitForQuery aborted: %w", net.ErrClosed)
 		}
@@ -652,7 +663,8 @@ func (s *Server) WaitForQuery(ctx context.Context, pred func(RecordedQuery) bool
 		select {
 		case <-ch:
 		case <-ctx.Done():
-			return RecordedQuery{}, fmt.Errorf("dnstest: WaitForQuery failed: %w", ctx.Err())
+			// select picks at random when ch is ready too, so scan once more.
+			ctxErr = ctx.Err()
 		}
 	}
 }
@@ -696,25 +708,26 @@ func (s *Server) serveUDP(ctx context.Context, pc net.PacketConn) {
 		if shouldIgnoreWire(buf[:n]) {
 			continue
 		}
-		pkt := bytes.Clone(buf[:n])
+		remote := ""
+		if peer != nil {
+			remote = peer.String()
+		}
+		// Assign Seq here, not in the goroutine, so that it follows arrival order.
+		prep := s.beginQuery(coreQuery{
+			Wire:       buf[:n],
+			RemoteAddr: remote,
+			Network:    "udp",
+		})
 		s.wg.Add(1)
 		go func() {
 			defer s.wg.Done()
-			s.handleUDPDatagram(ctx, pc, peer, pkt)
+			s.finishUDPQuery(ctx, pc, peer, prep)
 		}()
 	}
 }
 
-func (s *Server) handleUDPDatagram(ctx context.Context, pc net.PacketConn, peer net.Addr, wire []byte) {
-	remote := ""
-	if peer != nil {
-		remote = peer.String()
-	}
-	reply, ok := s.processQuery(ctx, coreQuery{
-		Wire:       wire,
-		RemoteAddr: remote,
-		Network:    "udp",
-	})
+func (s *Server) finishUDPQuery(ctx context.Context, pc net.PacketConn, peer net.Addr, prep preparedDNS) {
+	reply, ok := s.finishQuery(ctx, prep)
 	if !ok || reply.Drop || len(reply.Wire) == 0 {
 		return
 	}
@@ -804,11 +817,17 @@ func (s *Server) processQuery(ctx context.Context, req coreQuery) (coreReply, bo
 	if shouldIgnoreWire(req.Wire) {
 		return coreReply{Drop: true}, ctx.Err() == nil
 	}
+	return s.finishQuery(ctx, s.beginQuery(req))
+}
+
+func (s *Server) beginQuery(req coreQuery) preparedDNS {
 	now := time.Now()
 	s.mu.Lock()
-	prep := s.core.prepare(req)
-	s.mu.Unlock()
+	defer s.mu.Unlock()
+	return s.core.prepare(now, req)
+}
 
+func (s *Server) finishQuery(ctx context.Context, prep preparedDNS) (coreReply, bool) {
 	if prep.onQuery != nil && !prep.malformed {
 		if !s.invokeOnQuery(prep.onQuery, prep.ex) {
 			return coreReply{Drop: true}, false
@@ -822,7 +841,7 @@ func (s *Server) processQuery(ctx context.Context, req coreQuery) (coreReply, bo
 
 	s.mu.Lock()
 	if !s.closed {
-		s.core.recordQuery(now, prep, reply)
+		s.core.recordQuery(prep, reply)
 		s.broadcastLocked()
 	}
 	s.mu.Unlock()

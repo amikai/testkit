@@ -2,6 +2,7 @@ package dnstest
 
 import (
 	"bytes"
+	"cmp"
 	"crypto/tls"
 	"encoding/binary"
 	"math"
@@ -164,6 +165,8 @@ func (c *serverCore) resetQueries() {
 }
 
 type preparedDNS struct {
+	seq         int
+	receivedAt  time.Time
 	ex          *Exchange
 	reqTLS      *tls.ConnectionState
 	serverDelay time.Duration
@@ -176,7 +179,9 @@ func shouldIgnoreWire(wire []byte) bool {
 	return len(wire) < dnsHeaderSize || wire[2]&0x80 != 0
 }
 
-func (c *serverCore) prepare(req coreQuery) preparedDNS {
+// prepare assigns the next Seq and builds the default response, so callers must
+// invoke it in arrival order. It does not retain req.Wire.
+func (c *serverCore) prepare(now time.Time, req coreQuery) preparedDNS {
 	c.seq++
 	var exTLS *tls.ConnectionState
 	if c.onQuery != nil {
@@ -189,6 +194,8 @@ func (c *serverCore) prepare(req coreQuery) preparedDNS {
 		TLS:        exTLS,
 	}
 	prep := preparedDNS{
+		seq:         c.seq,
+		receivedAt:  now,
 		ex:          ex,
 		reqTLS:      tlstest.CloneConnectionState(req.TLS),
 		serverDelay: c.delay,
@@ -360,30 +367,36 @@ func encodeDNSReply(prep preparedDNS) (coreReply, error) {
 	}, nil
 }
 
-func (c *serverCore) recordQuery(now time.Time, prep preparedDNS, reply coreReply) {
+// recordQuery inserts the completed query by Seq, because concurrent queries can
+// complete in a different order than they arrived.
+func (c *serverCore) recordQuery(prep preparedDNS, reply coreReply) {
 	ex := prep.ex
-	c.queries = append(c.queries, RecordedQuery{
-		Seq:           ex.Seq,
-		ReceivedAt:    now.UTC(),
+	rec := RecordedQuery{
+		Seq:           prep.seq,
+		ReceivedAt:    prep.receivedAt.UTC(),
 		RemoteAddr:    ex.RemoteAddr,
 		Network:       ex.Network,
 		TLS:           prep.reqTLS,
 		Message:       cloneMessage(ex.Query),
 		ResponseRCode: reply.RCode,
 		Truncated:     reply.Truncated,
+	}
+	idx, _ := slices.BinarySearchFunc(c.queries, rec.Seq, func(q RecordedQuery, seq int) int {
+		return cmp.Compare(q.Seq, seq)
 	})
+	c.queries = slices.Insert(c.queries, idx, rec)
 }
 
 func (c *serverCore) step(now time.Time, req coreQuery) coreReply {
 	if shouldIgnoreWire(req.Wire) {
 		return coreReply{Drop: true}
 	}
-	prep := c.prepare(req)
+	prep := c.prepare(now, req)
 	if prep.onQuery != nil && !prep.malformed {
 		prep.onQuery(prep.ex)
 	}
 	reply, _ := encodeDNSReply(prep) // on error reply.Drop is set
-	c.recordQuery(now, prep, reply)
+	c.recordQuery(prep, reply)
 	return reply
 }
 
