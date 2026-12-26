@@ -369,6 +369,9 @@ func (c *PipeConn) SetReadBufferSize(size int) error {
 	return nil
 }
 
+// pipeHalf carries bytes, EOF, and RST from its writer to its reader. blocked
+// says that the network stops that direction. revBlocked says that it stops the
+// opposite direction, which carries the reader's close and RST to the writer.
 type pipeHalf struct {
 	order         uint8
 	tracker       *pairCloseTracker
@@ -377,6 +380,7 @@ type pipeHalf struct {
 	bufMax        int
 	deadBytes     int
 	blocked       bool
+	revBlocked    bool
 	readClosed    bool
 	writeClosed   bool
 	readReset     bool
@@ -408,13 +412,15 @@ func newPipeHalf(bufMax int, order uint8, tracker *pairCloseTracker) *pipeHalf {
 	}
 }
 
-func (h *pipeHalf) setBlocked(v bool) {
+func (h *pipeHalf) setBlocked(v, rev bool) {
 	h.mu.Lock()
-	h.blocked = v
-	if !v {
-		h.deadBytes = 0
+	h.blocked, h.revBlocked = v, rev
+	if !v || !rev {
 		notifyChan(&h.readWake)
 		notifyChan(&h.writeWake)
+	}
+	if !v && !rev {
+		h.deadBytes = 0
 	}
 	h.mu.Unlock()
 }
@@ -433,10 +439,12 @@ func (h *pipeHalf) writeErrLocked() error {
 	if h.writeClosed {
 		return net.ErrClosed
 	}
-	if !h.blocked && h.readClosed {
-		if h.readReset {
-			return syscall.ECONNRESET
-		}
+	if !h.revBlocked && h.readReset {
+		return syscall.ECONNRESET
+	}
+	// A plain close shows up only as the answer to data that reached the peer,
+	// so it needs both directions.
+	if !h.blocked && !h.revBlocked && h.readClosed {
 		return io.ErrClosedPipe
 	}
 	if !h.writeDeadline.IsZero() && !time.Now().Before(h.writeDeadline) {
@@ -459,7 +467,7 @@ func (h *pipeHalf) acquireWrite() error {
 		}
 		dl, free, wake := h.writeDeadline, h.writeFree, h.writeWake
 		readClosedCh := h.readClosedCh
-		if h.blocked {
+		if h.revBlocked || h.readClosed {
 			readClosedCh = nil
 		}
 		h.mu.Unlock()
@@ -547,7 +555,7 @@ func (h *pipeHalf) write(p []byte) (int, error) {
 		}
 		dl, writable, wake := h.writeDeadline, h.writable, h.writeWake
 		readClosedCh := h.readClosedCh
-		if h.blocked {
+		if h.revBlocked || h.readClosed {
 			readClosedCh = nil
 		}
 		h.mu.Unlock()
@@ -561,7 +569,7 @@ func (h *pipeHalf) closeRead() {
 	h.mu.Lock()
 	if !h.readClosed {
 		h.readClosed = true
-		if h.blocked {
+		if h.blocked || h.revBlocked {
 			h.deadBytes += h.buf.Len()
 		}
 		h.buf = bytes.Buffer{}
@@ -590,7 +598,7 @@ func (h *pipeHalf) closeWrite() {
 
 func (h *pipeHalf) resetReadLocked() bool {
 	h.readReset = true
-	if h.blocked {
+	if h.blocked || h.revBlocked {
 		h.deadBytes += h.buf.Len()
 	}
 	h.buf = bytes.Buffer{}
@@ -599,6 +607,8 @@ func (h *pipeHalf) resetReadLocked() bool {
 		close(h.readClosedCh)
 		return h.tracker.dec()
 	}
+	// Writers no longer watch readClosedCh after an earlier close.
+	notifyChan(&h.writeWake)
 	return false
 }
 

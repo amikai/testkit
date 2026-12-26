@@ -1512,3 +1512,140 @@ func TestNetDialTCPDeadlineBeforeNetClose(t *testing.T) {
 		}
 	}
 }
+
+// dialNetPair returns the two ends of one TCP connection between 10.0.0.1 and
+// 10.0.0.2 on a new Net.
+func dialNetPair(t *testing.T, cfg wiretest.StreamConfig) (vnet *wiretest.Net, srv, cli *wiretest.PipeConn) {
+	t.Helper()
+	vnet = wiretest.NewNet(1)
+	t.Cleanup(func() { _ = vnet.Close() })
+	vnet.SetStreamConfig(cfg)
+	ln := vnet.MustListen("tcp", "10.0.0.2:80")
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			t.Errorf("Accept: %v", err)
+		}
+		accepted <- c
+	}()
+	c, err := vnet.DialFromContext(t.Context(), "tcp", "10.0.0.1:0", "10.0.0.2:80")
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	return vnet, (<-accepted).(*wiretest.PipeConn), c.(*wiretest.PipeConn)
+}
+
+// checkConnErrs sets a deadline a second ahead and checks what a one-byte Read
+// and Write on c report. A nil wantWrite means that Write only buffers.
+func checkConnErrs(t *testing.T, step string, c net.Conn, wantRead, wantWrite error) {
+	t.Helper()
+	_ = c.SetDeadline(time.Now().Add(time.Second))
+	if _, err := c.Write([]byte("x")); !errors.Is(err, wantWrite) {
+		t.Errorf("%s: Write err = %v, want %v", step, err, wantWrite)
+	}
+	if _, err := c.Read(make([]byte, 1)); !errors.Is(err, wantRead) {
+		t.Errorf("%s: Read err = %v, want %v", step, err, wantRead)
+	}
+}
+
+func TestNetOneWayBlockGatesPeerSignalsByDirection(t *testing.T) {
+	timeout := os.ErrDeadlineExceeded
+	type outcome struct{ read, write error }
+	for _, tc := range []struct {
+		name            string
+		fromPeer, reset bool
+		blocked, opened outcome
+	}{
+		{"peer Reset cannot arrive", true, true, outcome{timeout, nil}, outcome{syscall.ECONNRESET, syscall.ECONNRESET}},
+		{"peer Close cannot arrive", true, false, outcome{timeout, nil}, outcome{io.EOF, io.ErrClosedPipe}},
+		{"peer Reset arrives", false, true, outcome{syscall.ECONNRESET, syscall.ECONNRESET}, outcome{syscall.ECONNRESET, syscall.ECONNRESET}},
+		{"peer Close arrives", false, false, outcome{io.EOF, nil}, outcome{io.EOF, io.ErrClosedPipe}},
+	} {
+		for _, rule := range []string{"Hold", "SetPartition"} {
+			t.Run(tc.name+"/"+rule, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					vnet, srv, cli := dialNetPair(t, wiretest.StreamConfig{})
+					from, to := cli.LocalAddr(), srv.LocalAddr()
+					if tc.fromPeer {
+						from, to = to, from
+					}
+					if rule == "Hold" {
+						vnet.Hold(from, to)
+					} else {
+						vnet.SetPartition(from, to, true)
+					}
+					if tc.reset {
+						_ = srv.Reset()
+					} else {
+						_ = srv.Close()
+					}
+					checkConnErrs(t, "blocked", cli, tc.blocked.read, tc.blocked.write)
+					vnet.ReleaseAll()
+					vnet.HealAll()
+					checkConnErrs(t, "opened", cli, tc.opened.read, tc.opened.write)
+				})
+			})
+		}
+	}
+}
+
+func TestNetOneWayHoldWakesFullWriter(t *testing.T) {
+	startFullWrite := func(cli net.Conn) <-chan error {
+		done := make(chan error, 1)
+		go func() {
+			_, err := cli.Write([]byte("12345678"))
+			done <- err
+		}()
+		synctest.Wait()
+		return done
+	}
+	stillBlocked := func(t *testing.T, step string, done <-chan error) {
+		t.Helper()
+		// The sleep returns only if the writer waits without spinning.
+		time.Sleep(time.Second)
+		select {
+		case err := <-done:
+			t.Fatalf("%s: Write returned early: %v", step, err)
+		default:
+		}
+	}
+	cfg := wiretest.StreamConfig{ReadBufferSize: 4}
+
+	t.Run("reset after a hidden CloseRead", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			vnet, srv, cli := dialNetPair(t, cfg)
+			vnet.Hold(cli.LocalAddr(), srv.LocalAddr())
+			done := startFullWrite(cli)
+			_ = srv.CloseRead()
+			stillBlocked(t, "after CloseRead", done)
+			_ = srv.Reset()
+			synctest.Wait()
+			select {
+			case err := <-done:
+				if !errors.Is(err, syscall.ECONNRESET) {
+					t.Fatalf("Write err = %v, want ECONNRESET", err)
+				}
+			default:
+				t.Fatal("Reset did not wake the writer")
+			}
+		})
+	})
+
+	t.Run("close hidden until release", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			vnet, srv, cli := dialNetPair(t, cfg)
+			vnet.Hold(srv.LocalAddr(), cli.LocalAddr())
+			done := startFullWrite(cli)
+			_ = srv.Close()
+			stillBlocked(t, "after Close", done)
+			// A rule for another host must not free buffer space.
+			vnet.Isolate(&net.IPAddr{IP: net.IPv4(10, 9, 9, 9)})
+			stillBlocked(t, "after an unrelated rule", done)
+			vnet.ReleaseAll()
+			if err := <-done; !errors.Is(err, io.ErrClosedPipe) {
+				t.Fatalf("Write err = %v, want io.ErrClosedPipe", err)
+			}
+		})
+	})
+}

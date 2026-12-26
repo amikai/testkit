@@ -972,8 +972,10 @@ func (n *Net) dialTCP(ctx, blockedCtx context.Context, fam addrFamily, localAddr
 		cliConn:  cliConn,
 	}
 	n.streams[srvConn] = st
-	st.cliToSrv.setBlocked(n.isBlockedLocked(localAP, remoteAP))
-	st.srvToCli.setBlocked(n.isBlockedLocked(remoteAP, localAP))
+	toSrv := n.isBlockedLocked(localAP, remoteAP)
+	toCli := n.isBlockedLocked(remoteAP, localAP)
+	st.cliToSrv.setBlocked(toSrv, toCli)
+	st.srvToCli.setBlocked(toCli, toSrv)
 
 	pd.ln = ln
 	pd.srvConn = srvConn
@@ -1256,7 +1258,10 @@ func mustAddrSelector(method string, addr net.Addr) netip.AddrPort {
 // hold buffer (counted in [PacketStats.Held] and [Net.HeldPackets]), pending
 // TCP dials wait (recording [StreamStats.Held] if ctx expires while stalled
 // solely by Hold), and active TCP streams buffer writes locally without
-// delivering bytes, EOF, or reset signals to the peer. Call [Net.Release] or
+// delivering bytes, EOF, or reset signals to the peer. A Reset travels from the
+// endpoint that calls it, so only a hold on that direction hides it, and once
+// it arrives both Read and Write fail. Write reports a peer that called Close
+// or CloseRead only while both directions are open. Call [Net.Release] or
 // [Net.ReleaseAll] to flush held traffic in a burst; [Net.Heal] and
 // [Net.HealAll] do not clear Hold rules. An active [Net.SetPartition] or
 // [Net.Isolate] rule takes precedence over Hold and drops UDP datagrams. Hold
@@ -1453,8 +1458,10 @@ func (n *Net) scheduleReleasedLocked(now time.Time, pkts []heldPacket) int {
 
 func (n *Net) syncActiveStreamsLocked() {
 	for _, st := range n.streams {
-		st.cliToSrv.setBlocked(n.isBlockedLocked(st.cliAP, st.srvAP))
-		st.srvToCli.setBlocked(n.isBlockedLocked(st.srvAP, st.cliAP))
+		toSrv := n.isBlockedLocked(st.cliAP, st.srvAP)
+		toCli := n.isBlockedLocked(st.srvAP, st.cliAP)
+		st.cliToSrv.setBlocked(toSrv, toCli)
+		st.srvToCli.setBlocked(toCli, toSrv)
 	}
 	n.syncPendingDialsLocked(n.blockedDials)
 	for _, ln := range n.tcpListeners {
