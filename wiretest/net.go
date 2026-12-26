@@ -217,6 +217,14 @@ type activeStream struct {
 	srvWrapped net.Conn
 }
 
+type pendingTCPDial struct {
+	cliAP    netip.AddrPort
+	srvAP    netip.AddrPort
+	srvConn  *PipeConn
+	accepted chan struct{}
+	claimed  bool
+}
+
 // Net is a deterministic in-memory virtual IPv4 and IPv6 switch for TCP and UDP
 // endpoints, backed by bubble-local channels and timers for [testing/synctest].
 // When used inside a [testing/synctest] bubble, create Net inside that bubble
@@ -235,6 +243,8 @@ type Net struct {
 	pktCfg       PacketConfig
 	streamCfg    StreamConfig
 	resolver     *net.Resolver
+	closeCtx     context.Context
+	closeCancel  context.CancelFunc
 	closed       bool
 	closedCh     chan struct{}
 	schedWake    chan struct{}
@@ -271,8 +281,11 @@ type Net struct {
 // NewNet returns an open [Net] seeded with seed and zero-fault default packet
 // and stream configurations.
 func NewNet(seed uint64) *Net {
+	closeCtx, closeCancel := context.WithCancel(context.Background())
 	return &Net{
 		seed:           seed,
+		closeCtx:       closeCtx,
+		closeCancel:    closeCancel,
 		closedCh:       make(chan struct{}),
 		schedWake:      make(chan struct{}),
 		partWake:       make(chan struct{}),
@@ -647,9 +660,28 @@ func (n *Net) resolveDialTargets(ctx context.Context, proto string, fam addrFami
 		lookupNet = "ip6"
 	}
 
-	ips, err := res.LookupNetIP(ctx, lookupNet, host)
+	lookupCtx, cancelLookup := context.WithCancel(ctx)
+	defer cancelLookup()
+	done := make(chan struct{})
+	stop := context.AfterFunc(n.closeCtx, func() {
+		defer close(done)
+		cancelLookup()
+	})
+	defer func() {
+		if !stop() {
+			<-done
+		}
+	}()
+
+	ips, err := res.LookupNetIP(lookupCtx, lookupNet, host)
 	if err != nil {
+		if ctx.Err() == nil && n.closeCtx.Err() != nil {
+			return nil, false, &net.OpError{Op: "dial", Net: proto, Err: net.ErrClosed}
+		}
 		return nil, false, &net.OpError{Op: "dial", Net: proto, Err: err}
+	}
+	if n.closeCtx.Err() != nil {
+		return nil, false, &net.OpError{Op: "dial", Net: proto, Err: net.ErrClosed}
 	}
 	portText := strconv.Itoa(port)
 	targets := make([]string, 0, len(ips))
@@ -712,7 +744,11 @@ func (n *Net) dialUDP(ctx context.Context, fam addrFamily, localAddr, remoteAddr
 	if n.closed {
 		return nil, &net.OpError{Op: "dial", Net: "udp", Addr: cloneUDPAddr(remoteUDP), Err: net.ErrClosed}
 	}
-	return n.bindUDPLocked("dial", locIP, locPort, remoteAP, true)
+	ep, err := n.bindUDPLocked("dial", locIP, locPort, remoteAP, true)
+	if err != nil {
+		return nil, err
+	}
+	return ep, nil
 }
 
 func (n *Net) dialTCP(ctx context.Context, fam addrFamily, localAddr, remoteAddr string) (net.Conn, error) {
@@ -891,15 +927,21 @@ func (n *Net) dialTCP(ctx context.Context, fam addrFamily, localAddr, remoteAddr
 	st.cliToSrv.setBlocked(n.isBlockedLocked(localAP, remoteAP))
 	st.srvToCli.setBlocked(n.isBlockedLocked(remoteAP, localAP))
 
-	acceptCh := ln.pipe.accept
+	pd := &pendingTCPDial{
+		cliAP:    localAP,
+		srvAP:    remoteAP,
+		srvConn:  srvConn,
+		accepted: make(chan struct{}),
+	}
+	ln.pending = append(ln.pending, pd)
+	notifyChan(&ln.acceptWake)
 	lnClosed := ln.pipe.closed
 	netClosed := n.closedCh
 	n.mu.Unlock()
 
 	var dialErr error
 	select {
-	case acceptCh <- srvConn:
-		n.recordTCPDialed(ln)
+	case <-pd.accepted:
 		return cliConn, nil
 	case <-lnClosed:
 		dialErr = syscall.ECONNREFUSED
@@ -908,6 +950,27 @@ func (n *Net) dialTCP(ctx context.Context, fam addrFamily, localAddr, remoteAddr
 	case <-ctx.Done():
 		dialErr = ctx.Err()
 	}
+
+	n.mu.Lock()
+	if n.closed {
+		dialErr = net.ErrClosed
+	}
+	if pd.claimed && dialErr != net.ErrClosed {
+		n.mu.Unlock()
+		return cliConn, nil
+	}
+	if !pd.claimed {
+		ln.removePendingLocked(pd)
+		if dialErr == context.DeadlineExceeded {
+			nowPart := n.isPartitionedLocked(localAP, remoteAP) || n.isPartitionedLocked(remoteAP, localAP)
+			nowHeld := n.isHeldLocked(localAP, remoteAP) || n.isHeldLocked(remoteAP, localAP)
+			if nowPart || nowHeld {
+				n.recordTCPBlockedTimeoutLocked(remoteAP, nowPart)
+			}
+		}
+	}
+	n.mu.Unlock()
+
 	_ = srvConn.Close()
 	_ = cliConn.Close()
 	return nil, &net.OpError{
@@ -1014,15 +1077,6 @@ func (n *Net) recordTCPBlockedTimeoutLocked(remoteAP netip.AddrPort, partitioned
 	}
 }
 
-func (n *Net) recordTCPDialed(ln *StreamListener) {
-	n.mu.Lock()
-	n.streamStats.Dialed++
-	ln.mu.Lock()
-	ln.stats.Dialed++
-	ln.mu.Unlock()
-	n.mu.Unlock()
-}
-
 func (n *Net) registerAcceptedStream(raw net.Conn, wrapped *FaultConn, fault StreamFault) bool {
 	n.mu.Lock()
 	if n.closed {
@@ -1058,6 +1112,7 @@ func (n *Net) unregisterListener(ln *StreamListener) {
 	if n.tcpListeners[ln.ap] == ln {
 		delete(n.tcpListeners, ln.ap)
 	}
+	ln.pending = nil
 	n.mu.Unlock()
 }
 
@@ -1065,7 +1120,15 @@ func (n *Net) unregisterListener(ln *StreamListener) {
 // endpoint or host to another without changing the reverse direction. Pass a
 // [*net.UDPAddr], [*net.TCPAddr], or host:port [net.Addr] to match one ip:port.
 // Pass port 0 or a [*net.IPAddr] to match all ports on that virtual IP.
-// SetPartition panics if from or to is nil or invalid.
+//
+// For UDP, partition rules apply when datagrams are sent via
+// [PacketEndpoint.WriteTo] or released via [Net.Release] and [Net.ReleaseAll];
+// datagrams already scheduled in flight or queued at the destination deliver
+// normally. For TCP, partition rules apply to pending dials until
+// [StreamListener.Accept] claims them and to underlying [PipeConn] halves;
+// bytes already read from the underlying connection into a [FaultConn] inbound
+// delay staging buffer drain before isolation takes effect on the next
+// underlying read. SetPartition panics if from or to is nil or invalid.
 func (n *Net) SetPartition(from, to net.Addr, blocked bool) {
 	lk := mustLinkKey("SetPartition", from, to)
 	n.mu.Lock()
@@ -1083,8 +1146,16 @@ func (n *Net) SetPartition(from, to net.Addr, blocked bool) {
 
 // Isolate blocks all inbound and outbound UDP and TCP traffic involving addr.
 // Passing port 0 or [*net.IPAddr] isolates the entire virtual host IP. Call
-// [Net.Rejoin] with the same address to undo it. Isolate panics if addr is nil
-// or invalid.
+// [Net.Rejoin] with the same address to undo it.
+//
+// Isolation follows the same timing boundary as [Net.SetPartition]: UDP
+// isolation applies at [PacketEndpoint.WriteTo], [Net.Release], and
+// [Net.ReleaseAll] (datagrams already in flight or queued at the destination
+// still deliver), while TCP isolation applies to pending dials until
+// [StreamListener.Accept] claims them and to underlying [PipeConn] halves
+// (bytes already staged in a [FaultConn] inbound delay buffer drain before
+// isolation takes effect on the next underlying read). Isolate panics if addr
+// is nil or invalid.
 func (n *Net) Isolate(addr net.Addr) {
 	sel := mustAddrSelector("Isolate", addr)
 	n.mu.Lock()
@@ -1406,6 +1477,7 @@ func (n *Net) Close() error {
 		}
 		lns = make([]*StreamListener, 0, len(n.tcpListeners))
 		for _, ln := range n.tcpListeners {
+			ln.pending = nil
 			lns = append(lns, ln)
 		}
 		clear(n.tcpListeners)
@@ -1417,6 +1489,7 @@ func (n *Net) Close() error {
 		clear(n.tcpClientPorts)
 	}
 	n.mu.Unlock()
+	n.closeCancel()
 
 	for _, ln := range lns {
 		_ = ln.pipe.Close()
@@ -1697,6 +1770,7 @@ func (e *PacketEndpoint) ReadFrom(p []byte) (int, net.Addr, error) {
 // WriteTo schedules p for delivery to addr across the [Net] without blocking
 // for link flight delay.
 func (e *PacketEndpoint) WriteTo(p []byte, addr net.Addr) (int, error) {
+	dstAP, ok := resolvePacketDestAddrPort(addr, e.ap.Addr().Is6())
 	vn := e.net
 	vn.mu.Lock()
 	if e.closed || vn.closed {
@@ -1718,7 +1792,6 @@ func (e *PacketEndpoint) WriteTo(p []byte, addr net.Addr) (int, error) {
 			Err:    os.ErrDeadlineExceeded,
 		}
 	}
-	dstAP, ok := resolvePacketDestAddrPort(addr, e.ap.Addr().Is6())
 	if !ok {
 		vn.mu.Unlock()
 		return 0, &net.OpError{
@@ -1899,6 +1972,9 @@ type StreamListener struct {
 	tcpAddr *net.TCPAddr
 	seed    uint64
 
+	pending    []*pendingTCPDial
+	acceptWake chan struct{}
+
 	mu               sync.Mutex
 	cfg              StreamConfig
 	acceptedByClient map[netip.AddrPort]uint64
@@ -1917,14 +1993,70 @@ func NewStreamListener(seed uint64, cfg StreamConfig) *StreamListener {
 func newStreamListener(seed uint64, cfg StreamConfig, vn *Net, ap netip.AddrPort, tcpAddr *net.TCPAddr) *StreamListener {
 	pipe := NewPipeListener()
 	applyStreamBufferSize(pipe, cfg.ReadBufferSize)
+	var acceptWake chan struct{}
+	if vn != nil {
+		acceptWake = make(chan struct{})
+	}
 	return &StreamListener{
 		pipe:             pipe,
 		net:              vn,
 		ap:               ap,
 		tcpAddr:          cloneTCPAddr(tcpAddr),
 		seed:             seed,
+		acceptWake:       acceptWake,
 		cfg:              cfg,
 		acceptedByClient: make(map[netip.AddrPort]uint64),
+	}
+}
+
+func (l *StreamListener) removePendingLocked(pd *pendingTCPDial) {
+	for i, cur := range l.pending {
+		if cur == pd {
+			copy(l.pending[i:], l.pending[i+1:])
+			l.pending[len(l.pending)-1] = nil
+			l.pending = l.pending[:len(l.pending)-1]
+			return
+		}
+	}
+}
+
+func (l *StreamListener) acceptFromNet() (net.Conn, error) {
+	n := l.net
+	for {
+		n.mu.Lock()
+		if n.closed || l.isClosed() {
+			n.mu.Unlock()
+			return nil, net.ErrClosed
+		}
+		for i, pd := range l.pending {
+			if !n.isBlockedLocked(pd.cliAP, pd.srvAP) && !n.isBlockedLocked(pd.srvAP, pd.cliAP) {
+				copy(l.pending[i:], l.pending[i+1:])
+				l.pending[len(l.pending)-1] = nil
+				l.pending = l.pending[:len(l.pending)-1]
+				pd.claimed = true
+				n.streamStats.Dialed++
+				l.mu.Lock()
+				l.stats.Dialed++
+				l.mu.Unlock()
+				close(pd.accepted)
+				n.mu.Unlock()
+				return pd.srvConn, nil
+			}
+		}
+		acceptWake := l.acceptWake
+		partWake := n.partWake
+		lnClosed := l.pipe.closed
+		netClosed := n.closedCh
+		n.mu.Unlock()
+
+		select {
+		case <-acceptWake:
+		case <-partWake:
+		case <-lnClosed:
+			return nil, net.ErrClosed
+		case <-netClosed:
+			return nil, net.ErrClosed
+		}
 	}
 }
 
@@ -2032,7 +2164,15 @@ func (l *StreamListener) DialContext(ctx context.Context, network, address strin
 // Accept wraps the server connection with [WrapConn]. Otherwise Accept returns
 // the underlying [*PipeConn] directly.
 func (l *StreamListener) Accept() (net.Conn, error) {
-	c, err := l.pipe.Accept()
+	var (
+		c   net.Conn
+		err error
+	)
+	if l.net != nil {
+		c, err = l.acceptFromNet()
+	} else {
+		c, err = l.pipe.Accept()
+	}
 	if err != nil {
 		return nil, err
 	}

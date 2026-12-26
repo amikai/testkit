@@ -449,6 +449,29 @@ func (g *faultGate) waitUntil(target time.Time, isRead bool) error {
 	}
 }
 
+type closeOnce struct {
+	mu   sync.Mutex
+	done chan struct{}
+	err  error
+}
+
+func (c *closeOnce) do(fn func() error) error {
+	c.mu.Lock()
+	if c.done != nil {
+		done := c.done
+		c.mu.Unlock()
+		<-done
+		return c.err
+	}
+	done := make(chan struct{})
+	c.done = done
+	c.mu.Unlock()
+
+	defer close(done)
+	c.err = fn()
+	return c.err
+}
+
 // FaultPacketConn wraps a net.PacketConn with deterministic packet faults.
 type FaultPacketConn struct {
 	faultGate
@@ -459,8 +482,7 @@ type FaultPacketConn struct {
 	inDropped  int
 	outDropped int
 	delivered  int
-	closeOnce  sync.Once
-	closeErr   error
+	closeOnce  closeOnce
 
 	hasPending  bool
 	pendingData []byte
@@ -517,8 +539,7 @@ func (f *FaultPacketConn) shouldDropLocked(inbound bool) bool {
 }
 
 func (f *FaultPacketConn) closeUnderlying() error {
-	f.closeOnce.Do(func() { f.closeErr = f.pc.Close() })
-	return f.closeErr
+	return f.closeOnce.do(f.pc.Close)
 }
 
 func (f *FaultPacketConn) recordDelivered(inbound bool) {
@@ -683,9 +704,7 @@ func (f *FaultPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 		return n, err
 	}
 
-	if enabled {
-		f.recordDelivered(false)
-	}
+	f.recordDelivered(false)
 	if truncated {
 		return len(p), nil
 	}
@@ -754,6 +773,7 @@ type FaultConn struct {
 	transferred      int64
 	disconnectReset  bool
 	closeMu          sync.Mutex
+	closeInFlight    chan struct{}
 	closedUnderlying bool
 	closeErr         error
 
@@ -814,29 +834,52 @@ func (f *FaultConn) clampLenLocked(bufLen int) int {
 }
 
 func (f *FaultConn) teardownUnderlying(useReset, allowFallback bool) (bool, error) {
-	f.closeMu.Lock()
-	defer f.closeMu.Unlock()
-	if f.closedUnderlying {
-		return true, f.closeErr
-	}
-	if useReset {
-		if rc, ok := f.c.(resetterConn); ok {
-			err := rc.Reset()
-			if !errors.Is(err, errors.ErrUnsupported) {
-				f.closedUnderlying = true
-				f.closeErr = err
-				return true, err
-			}
-			if !allowFallback {
-				return false, err
-			}
-		} else if !allowFallback {
+	for {
+		f.closeMu.Lock()
+		if f.closedUnderlying {
+			err := f.closeErr
+			f.closeMu.Unlock()
+			return true, err
+		}
+		if wait := f.closeInFlight; wait != nil {
+			f.closeMu.Unlock()
+			<-wait
+			continue
+		}
+		rc, hasReset := f.c.(resetterConn)
+		if useReset && !hasReset && !allowFallback {
+			f.closeMu.Unlock()
 			return false, fmt.Errorf("wiretest: underlying conn does not support Reset: %w", errors.ErrUnsupported)
 		}
+		inFlight := make(chan struct{})
+		f.closeInFlight = inFlight
+		f.closeMu.Unlock()
+
+		return f.runTeardown(inFlight, useReset, allowFallback, rc, hasReset)
 	}
-	f.closedUnderlying = true
-	f.closeErr = f.c.Close()
-	return true, f.closeErr
+}
+
+func (f *FaultConn) runTeardown(inFlight chan struct{}, useReset, allowFallback bool, rc resetterConn, hasReset bool) (closed bool, err error) {
+	defer func() {
+		f.closeMu.Lock()
+		if closed {
+			f.closedUnderlying = true
+			f.closeErr = err
+		}
+		f.closeInFlight = nil
+		close(inFlight)
+		f.closeMu.Unlock()
+	}()
+	if useReset && hasReset {
+		err = rc.Reset()
+		if !errors.Is(err, errors.ErrUnsupported) {
+			return true, err
+		}
+		if !allowFallback {
+			return false, err
+		}
+	}
+	return true, f.c.Close()
 }
 
 func (f *FaultConn) recordTransferred(inbound bool, n int) {
@@ -870,11 +913,7 @@ func (f *FaultConn) drainPending(b []byte) (int, error) {
 		return 0, err
 	}
 	f.deliverAt = time.Time{}
-	maxCopy := len(b)
-	if f.fault.Direction.inbound() && maxCopy > 0 {
-		maxCopy = f.clampLenLocked(maxCopy)
-	}
-	k := copy(b[:maxCopy], f.pending)
+	k := copy(b, f.pending)
 	f.pending = f.pending[k:]
 	var err error
 	if len(f.pending) == 0 {
@@ -895,6 +934,12 @@ func (f *FaultConn) drainPending(b []byte) (int, error) {
 // delay is interrupted by a read deadline, the buffered bytes (and any
 // trailing [io.EOF]) are retained with their original delivery time for a later
 // Read.
+//
+// Bytes already read from the underlying connection into the inbound delay
+// staging buffer drain before a subsequent peer Reset or network isolation
+// takes effect on the next underlying read. Local [FaultConn.Close],
+// [FaultConn.Reset], [FaultConn.CloseRead], or an injected disconnect discards
+// staged bytes immediately.
 func (f *FaultConn) Read(b []byte) (int, error) {
 	if err := f.acquireDir(true); err != nil {
 		return 0, err
@@ -948,7 +993,7 @@ func (f *FaultConn) Read(b []byte) (int, error) {
 		}
 		f.mu.Unlock()
 
-		if enabled && n > 0 {
+		if n > 0 {
 			f.recordTransferred(true, n)
 		}
 		return n, err
@@ -990,7 +1035,7 @@ func (f *FaultConn) Write(p []byte) (int, error) {
 
 		n, err := f.c.Write(p[totalWritten : totalWritten+chunkLen])
 		totalWritten += n
-		if enabled && n > 0 {
+		if n > 0 {
 			f.recordTransferred(false, n)
 		}
 		if err != nil {
@@ -1144,8 +1189,7 @@ type FaultListener struct {
 	mu        sync.Mutex
 	fault     StreamFault
 	connSeq   uint64
-	closeOnce sync.Once
-	closeErr  error
+	closeOnce closeOnce
 }
 
 // WrapListener returns a FaultListener that applies fault to connections
@@ -1196,7 +1240,6 @@ func (l *FaultListener) Accept() (net.Conn, error) {
 // Close closes the underlying Listener at most once. Close is safe to call
 // concurrently and returns the cached result of the underlying Close call.
 func (l *FaultListener) Close() error {
-	l.closeOnce.Do(func() { l.closeErr = l.ln.Close() })
-	return l.closeErr
+	return l.closeOnce.do(l.ln.Close)
 }
 func (l *FaultListener) Addr() net.Addr { return l.ln.Addr() }

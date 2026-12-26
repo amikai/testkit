@@ -1223,11 +1223,7 @@ func (m *fconnModel) recordTransferred(inbound bool, n int) {
 
 func (m *fconnModel) drainPending(bufLen int) []byte {
 	m.deliverAt = time.Time{}
-	maxCopy := bufLen
-	if dirInbound(m.fault.Direction) && maxCopy > 0 {
-		maxCopy = m.clampLen(maxCopy)
-	}
-	k := min(maxCopy, len(m.pending))
+	k := min(bufLen, len(m.pending))
 	out := slices.Clone(m.pending[:k])
 	m.pending = m.pending[k:]
 	if len(m.pending) == 0 {
