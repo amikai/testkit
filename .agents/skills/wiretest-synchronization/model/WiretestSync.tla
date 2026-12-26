@@ -226,13 +226,11 @@ NextWriteSeen(h) ==
 \* PipeConn.Read and Write unlock their half before they carry an RST to the
 \* other half, so other goroutines can run in between.
 ReadNoteNeeded(h) ==
-    /\ ObservedPeerSignalsStick
-    /\ Rev(h) \in DataHalves
+    /\ ResetCarriedToOtherHalf
     /\ ~writeClosed[Rev(h)]
     /\ writeSeen[Rev(h)] # "reset"
 WriteNoteNeeded(h) ==
-    /\ ObservedPeerSignalsStick
-    /\ Rev(h) \in DataHalves
+    /\ ResetCarriedToOtherHalf
     /\ ~readClosed[Rev(h)]
     /\ readSeen[Rev(h)] # "reset"
 AfterWriteErr(h) ==
@@ -651,7 +649,7 @@ CloseWriteHalf(h) ==
 CloseNonDataHalf(h) ==
     /\ h \in (Halves \ DataHalves)
     /\ dialPC = "connected"
-    /\ (\A dh \in DataHalves : readClosed[dh] /\ writeClosed[dh])
+    /\ (\A dh \in DataHalves : writeClosed[dh])
     /\ halfMu[h] = "free"
     /\ (~readClosed[h] \/ ~writeClosed[h])
     /\ LET decR == IF ~readClosed[h] /\ trackerRem > 0 THEN 1 ELSE 0
@@ -714,11 +712,11 @@ DualOpAcquireSecondAndApply(e) ==
     /\ halfMu[SecondHalf(e)] = "free"
     /\ LET rh == ReadHalf(e)
            wh == WriteHalf(e)
-       IN IF dualKind[e] = "reset" /\ readClosed[rh] /\ writeClosed[wh] /\ HalfClosePreservesAndResetDiscards
+       IN IF dualKind[e] = "reset" /\ readClosed[rh] /\ writeClosed[wh] /\ ResetAfterCloseIsNoOp
           THEN /\ halfMu' = [halfMu EXCEPT ![0] = "free", ![1] = "free"]
                /\ dualPC' = [dualPC EXCEPT ![e] = "idle"]
                /\ dualKind' = [dualKind EXCEPT ![e] = "none"]
-               /\ UNCHANGED <<regVars, halfStateVars, readWoken, writeWoken, write2Woken>>
+               /\ UNCHANGED <<regVars, halfStateVars, readWoken, writeWoken, write2Woken, readSemViolation>>
           ELSE IF dualKind[e] = "deadline"
           THEN /\ readDeadlineExpired' = [readDeadlineExpired EXCEPT ![rh] = IF rh \in DataHalves THEN TRUE ELSE @]
                /\ writeDeadlineExpired' = [writeDeadlineExpired EXCEPT ![wh] = IF wh \in DataHalves THEN TRUE ELSE @]
@@ -730,7 +728,7 @@ DualOpAcquireSecondAndApply(e) ==
                /\ dualKind' = [dualKind EXCEPT ![e] = "none"]
                /\ UNCHANGED <<
                        regVars, halfBlocked, halfRevBlocked, readSeen, writeSeen, buf, deadBytes, nextToken, delivered, sentBeforeFin,
-                       readClosed, writeClosed, readReset, writeReset, writeBusy
+                       readClosed, writeClosed, readReset, writeReset, writeBusy, readSemViolation
                   >>
           ELSE LET decR == IF ~readClosed[rh] /\ trackerRem > 0 THEN 1 ELSE 0
                    decW == IF ~writeClosed[wh] /\ (trackerRem - decR) > 0 THEN 1 ELSE 0
@@ -738,6 +736,8 @@ DualOpAcquireSecondAndApply(e) ==
                    hitZero == ((decR + decW) > 0 /\ newRem = 0)
                IN /\ readReset' = [readReset EXCEPT ![rh] = TRUE]
                   /\ writeReset' = [writeReset EXCEPT ![wh] = TRUE]
+                  /\ readSemViolation' = (readSemViolation \/
+                        (readClosed[rh] /\ writeClosed[wh] /\ ~readReset[rh] /\ ~writeReset[wh] /\ ~readClosed[wh]))
                   /\ deadBytes' = [deadBytes EXCEPT ![rh] = IF halfBlocked[rh] \/ halfRevBlocked[rh] THEN @ + Len(buf[rh]) ELSE @]
                   /\ buf' = [buf EXCEPT
                         ![rh] = << >>,
@@ -787,7 +787,7 @@ DualOpAcquireSecondAndApply(e) ==
             readPC, readEnteredBlocked, readWatchesPeer, peerReadablePulse,
             writePC, writeRem, writeEnteredClosed, writeWatchesPeer,
             write2PC, write2EnteredClosed, write2WatchesPeer, usedSecondWriter, writeCount, deadlineCount,
-            faultVars, obsVars
+            faultVars, partitionLeak, signalLost
        >>
 
 TrackerRemoveStream ==
@@ -1601,7 +1601,7 @@ HalfCloseAndResetSemantics ==
 \* An RST returned by one of them also ends the other half of the endpoint.
 ObservedSignalPersists ==
     /\ ~signalLost
-    /\ \A h \in DataHalves : Rev(h) \in DataHalves =>
+    /\ \A h \in DataHalves :
         /\ ((readSeen[h] = "reset" /\ readPC[h] # "note_reset" /\ ~writeClosed[Rev(h)])
             => writeSeen[Rev(h)] = "reset")
         /\ ((writeSeen[h] = "reset" /\ writePC[h] # "note_reset" /\ write2PC[h] # "note_reset"

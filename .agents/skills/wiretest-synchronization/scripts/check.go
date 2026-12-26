@@ -39,7 +39,7 @@ var coveredFiles = []coveredFile{
 	{path: "wiretest/packet.go", sha256: "01effbb2d3a3c535bd27fcaae98644f080ace0ddedee9ee1821a5ab6bf0a1fdc"},
 	{path: "wiretest/pipe.go", sha256: "80d939f3d10405410ce26cad8cab25031ca3d1a37b10a187e53bb59728d3ab6a"},
 	{path: "wiretest/fault.go", sha256: "9f385dff7dcdaa69de98665050ced0ea9d72af321d4c654328494c9ab72647c8"},
-	{path: "wiretest/net.go", sha256: "67e7c4411de1123ebb40dd2a9af84810a93dcf632979dc3397ca5cca5111950b"},
+	{path: "wiretest/net.go", sha256: "7dacbcf93bf4ce756c02714fc642e7f9e625b16991d79345db0bf5ea321eed89"},
 }
 
 type extractedFacts struct {
@@ -50,9 +50,11 @@ type extractedFacts struct {
 	BlockedWaitOmitsPeerCloseAndReadable        bool
 	UnblockNotifiesReadAndWriteWake             bool
 	HalfClosePreservesAndResetDiscards          bool
+	ResetAfterCloseIsNoOp                       bool
 	FaultCloseClosesGateChannels                bool
 	PartitionGatesPeerObservations              bool
 	ObservedPeerSignalsStick                    bool
+	ResetCarriedToOtherHalf                     bool
 	BlockWakesPendingDial                       bool
 	QueuedDialWakesAccept                       bool
 	AcceptSkipsEndedDials                       bool
@@ -87,9 +89,11 @@ CloseTrackerFiresOutsideHalfMu == %s
 BlockedWaitOmitsPeerCloseAndReadable == %s
 UnblockNotifiesReadAndWriteWake == %s
 HalfClosePreservesAndResetDiscards == %s
+ResetAfterCloseIsNoOp == %s
 FaultCloseClosesGateChannels == %s
 PartitionGatesPeerObservations == %s
 ObservedPeerSignalsStick == %s
+ResetCarriedToOtherHalf == %s
 BlockWakesPendingDial == %s
 QueuedDialWakesAccept == %s
 AcceptSkipsEndedDials == %s
@@ -116,9 +120,11 @@ PacketReadFromSnapshotsUnderMuAndFlushesDue == %s
 		b(f.BlockedWaitOmitsPeerCloseAndReadable),
 		b(f.UnblockNotifiesReadAndWriteWake),
 		b(f.HalfClosePreservesAndResetDiscards),
+		b(f.ResetAfterCloseIsNoOp),
 		b(f.FaultCloseClosesGateChannels),
 		b(f.PartitionGatesPeerObservations),
 		b(f.ObservedPeerSignalsStick),
+		b(f.ResetCarriedToOtherHalf),
 		b(f.BlockWakesPendingDial),
 		b(f.QueuedDialWakesAccept),
 		b(f.AcceptSkipsEndedDials),
@@ -170,9 +176,11 @@ func run() int {
 	fmt.Printf("  BlockedWaitOmitsPeerCloseAndReadable          = %v\n", facts.BlockedWaitOmitsPeerCloseAndReadable)
 	fmt.Printf("  UnblockNotifiesReadAndWriteWake               = %v\n", facts.UnblockNotifiesReadAndWriteWake)
 	fmt.Printf("  HalfClosePreservesAndResetDiscards            = %v\n", facts.HalfClosePreservesAndResetDiscards)
+	fmt.Printf("  ResetAfterCloseIsNoOp                         = %v\n", facts.ResetAfterCloseIsNoOp)
 	fmt.Printf("  FaultCloseClosesGateChannels                  = %v\n", facts.FaultCloseClosesGateChannels)
 	fmt.Printf("  PartitionGatesPeerObservations                = %v\n", facts.PartitionGatesPeerObservations)
 	fmt.Printf("  ObservedPeerSignalsStick                      = %v\n", facts.ObservedPeerSignalsStick)
+	fmt.Printf("  ResetCarriedToOtherHalf                       = %v\n", facts.ResetCarriedToOtherHalf)
 	fmt.Printf("  BlockWakesPendingDial                         = %v\n", facts.BlockWakesPendingDial)
 	fmt.Printf("  QueuedDialWakesAccept                         = %v\n", facts.QueuedDialWakesAccept)
 	fmt.Printf("  AcceptSkipsEndedDials                         = %v\n", facts.AcceptSkipsEndedDials)
@@ -520,9 +528,11 @@ func extractCodeFacts(repoRoot string) (extractedFacts, error) {
 		BlockedWaitOmitsPeerCloseAndReadable:        checkBlockedWaitOmitsPeerChans(pipeFile),
 		UnblockNotifiesReadAndWriteWake:             checkUnblockNotifiesWakes(pipeFile, netFile),
 		HalfClosePreservesAndResetDiscards:          checkHalfCloseAndReset(pipeFile),
+		ResetAfterCloseIsNoOp:                       checkResetAfterCloseIsNoOp(pipeFile),
 		FaultCloseClosesGateChannels:                checkFaultCloseGateChans(faultFile),
 		PartitionGatesPeerObservations:              checkPartitionGatesPeerObs(pipeFile, netFile),
 		ObservedPeerSignalsStick:                    checkObservedSignalsStick(pipeFile),
+		ResetCarriedToOtherHalf:                     checkResetCarriedToOtherHalf(pipeFile),
 		BlockWakesPendingDial:                       checkBlockWakesPendingDial(netFile),
 		QueuedDialWakesAccept:                       checkQueuedDialWakesAccept(netFile),
 		AcceptSkipsEndedDials:                       checkAcceptSkipsEndedDials(netFile),
@@ -1006,15 +1016,16 @@ func checkHalfCloseAndReset(pipeFile *ast.File) bool {
 		!blockClosesChanField(resetWriteFn.Body, "writeClosedCh") {
 		return false
 	}
-	// Reset after a full local close must not discard what the peer can drain.
-	if !methodHasStmts(pipeFile, "PipeConn", "Reset",
-		"if !c.r.readClosed || !c.w.writeClosed {\n\tf1 := c.r.resetReadLocked()\n\tf2 := c.w.resetWriteLocked()\n\tfire = f1 || f2\n}") {
-		return false
-	}
 	if !checkLocalReadErrPrecedence(localErrFn) {
 		return false
 	}
 	return checkReadLoopPrecedence(readFn)
+}
+
+func checkResetAfterCloseIsNoOp(pipeFile *ast.File) bool {
+	// Reset after a full local close must not discard what the peer can drain.
+	return methodHasStmts(pipeFile, "PipeConn", "Reset",
+		"if !c.r.readClosed || !c.w.writeClosed {\n\tf1 := c.r.resetReadLocked()\n\tf2 := c.w.resetWriteLocked()\n\tfire = f1 || f2\n}")
 }
 
 func checkLocalReadErrPrecedence(fn *ast.FuncDecl) bool {
@@ -1215,14 +1226,9 @@ func checkNoteReset(pipeFile *ast.File, method, errField, wake string) bool {
 }
 
 // checkObservedSignalsStick matches the code that remembers a returned peer
-// signal, returns it again behind a partition, and carries an RST to the other
-// half of the endpoint.
+// signal and returns it again behind a partition.
 func checkObservedSignalsStick(pipeFile *ast.File) bool {
-	if !methodHasStmts(pipeFile, "pipeHalf", "writeErrLocked", "if h.writeErr != nil {\n\treturn h.writeErr\n}") ||
-		!methodHasStmts(pipeFile, "PipeConn", "Read",
-			"n, err := c.r.read(b)", "if err == syscall.ECONNRESET {\n\tc.w.noteWriteReset()\n}") ||
-		!methodHasStmts(pipeFile, "PipeConn", "Write",
-			"n, err := c.w.write(p)", "if err == syscall.ECONNRESET {\n\tc.r.noteReadReset()\n}") {
+	if !methodHasStmts(pipeFile, "pipeHalf", "writeErrLocked", "if h.writeErr != nil {\n\treturn h.writeErr\n}") {
 		return false
 	}
 	loop := findFirstForLoop(findMethod(pipeFile, "pipeHalf", "read"))
@@ -1241,6 +1247,17 @@ func checkObservedSignalsStick(pipeFile *ast.File) bool {
 				"if h.writeClosed {\n\th.readErr = io.EOF\n\th.mu.Unlock()\n\treturn 0, io.EOF\n}")
 	}
 	return false
+}
+
+// checkResetCarriedToOtherHalf matches the code that carries an observed
+// ECONNRESET from Read or Write to the other half of the endpoint.
+func checkResetCarriedToOtherHalf(pipeFile *ast.File) bool {
+	return methodHasStmts(pipeFile, "PipeConn", "Read",
+		"n, err := c.r.read(b)", "if err == syscall.ECONNRESET {\n\tc.w.noteWriteReset()\n}") &&
+		methodHasStmts(pipeFile, "PipeConn", "Write",
+			"n, err := c.w.write(p)", "if err == syscall.ECONNRESET {\n\tc.r.noteReadReset()\n}") &&
+		checkNoteReset(pipeFile, "noteReadReset", "readErr", "readWake") &&
+		checkNoteReset(pipeFile, "noteWriteReset", "writeErr", "writeWake")
 }
 
 // dialBlockedLoop returns the body of the dialTCP loop that waits for the path
@@ -1378,16 +1395,78 @@ func checkAcceptSkipsEndedDials(netFile *ast.File) bool {
 }
 
 // checkRulesReachOrphanedDials matches the queue of Net that keeps a blocked
-// dial after its listener closed, until a rule opens the path.
+// dial after its listener closed, until a rule opens the path or Net closes.
 func checkRulesReachOrphanedDials(netFile *ast.File) bool {
+	dial := findMethod(netFile, "Net", "dialTCP")
+	if dial == nil || !checkDialOfferSelect(dialOfferLoop(dial)) ||
+		!methodHasStmts(netFile, "Net", "dialTCP",
+			"ln.pending.removeLocked(pd)", "n.refusedDials.removeLocked(pd)") ||
+		!checkNetCloseClosesRefusedDials(netFile) {
+		return false
+	}
 	return methodHasStmts(netFile, "Net", "unregisterListenerLocked",
 		"n.refusedDials = append(n.refusedDials, ln.pending.refuseLocked()...)", "ln.pending = nil") &&
 		methodHasStmts(netFile, "Net", "syncActiveStreamsLocked",
 			"n.syncPendingDialsLocked(n.refusedDials)", "n.refusedDials = n.refusedDials.refuseLocked()")
 }
 
+func checkDialOfferSelect(body *ast.BlockStmt) bool {
+	if body == nil {
+		return false
+	}
+	for _, stmt := range body.List {
+		sel, ok := stmt.(*ast.SelectStmt)
+		if !ok || sel.Body == nil {
+			continue
+		}
+		want := map[string]bool{
+			"<-pd.accepted": false,
+			"<-blockWake":   false,
+			"<-partWake":    false,
+			"<-lnClosed":    false,
+			"<-n.closedCh":  false,
+			"<-ctxDone":     false,
+			"<-shareDone":   false,
+		}
+		for _, arm := range sel.Body.List {
+			cc, ok := arm.(*ast.CommClause)
+			if !ok || cc.Comm == nil {
+				return false
+			}
+			for key := range want {
+				if matchesNode(cc.Comm, key) {
+					want[key] = true
+				}
+			}
+		}
+		for _, found := range want {
+			if !found {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func checkNetCloseClosesRefusedDials(netFile *ast.File) bool {
+	lockedRegion, _, _ := netCloseLockedRegion(findMethod(netFile, "Net", "Close"))
+	if lockedRegion == nil {
+		return false
+	}
+	for _, stmt := range lockedRegion.List {
+		ifs, ok := stmt.(*ast.IfStmt)
+		if ok && matchesNode(ifs.Cond, "!n.closed") {
+			return hasStmts(ifs.Body,
+				"n.refusedDials.closeLocked(net.ErrClosed)",
+				"close(n.closedCh)")
+		}
+	}
+	return false
+}
+
 // checkContextsOutsideNetMu reports whether net.go leaves every caller Context
-// alone while Net.mu is held, because a Context can call back into Net. Only
+// alone while a mutex is held, because a Context can call back into Net. Only
 // Net may store a Context, its own closeCtx, since other goroutines reach the
 // remaining structs under the lock.
 func checkContextsOutsideNetMu(netFile *ast.File) bool {
@@ -1409,7 +1488,7 @@ func checkContextsOutsideNetMu(netFile *ast.File) bool {
 		}
 		if names := contextNames(fn.Type.Params); len(names) > 0 {
 			w := netMuWalk{names: names}
-			w.block(fn.Body, false)
+			w.block(fn.Body, 0)
 			ok = ok && !w.used
 		}
 	}
@@ -1432,39 +1511,39 @@ func contextNames(fields *ast.FieldList) []string {
 	return names
 }
 
-// netMuWalk follows n.mu through the statements of one function and records
-// whether any of names appears while the lock may be held.
+// netMuWalk follows mu.Lock/Unlock depth through the statements of one function
+// and records whether any of names appears while a lock may be held.
 type netMuWalk struct {
 	names []string
 	used  bool
 }
 
-func (w *netMuWalk) note(node ast.Node, held bool) {
-	if held && usesNames(node, w.names...) {
+func (w *netMuWalk) note(node ast.Node, held int) {
+	if held > 0 && usesNames(node, w.names...) {
 		w.used = true
 	}
 }
 
-func (w *netMuWalk) block(b *ast.BlockStmt, held bool) bool {
+func (w *netMuWalk) block(b *ast.BlockStmt, held int) int {
 	return w.stmts(b.List, held)
 }
 
-func (w *netMuWalk) stmts(list []ast.Stmt, held bool) bool {
+func (w *netMuWalk) stmts(list []ast.Stmt, held int) int {
 	for _, stmt := range list {
 		held = w.stmt(stmt, held)
 	}
 	return held
 }
 
-// stmt returns whether the lock may be held after s.
-func (w *netMuWalk) stmt(s ast.Stmt, held bool) bool {
+// stmt returns the upper-bound lock depth that may be held after s.
+func (w *netMuWalk) stmt(s ast.Stmt, held int) int {
 	switch s := s.(type) {
 	case *ast.ExprStmt:
-		if matchesNode(s.X, "n.mu.Lock()") {
-			return true
+		if isTopLevelSelectorCall(s, "mu", "Lock") {
+			return held + 1
 		}
-		if matchesNode(s.X, "n.mu.Unlock()") {
-			return false
+		if isTopLevelSelectorCall(s, "mu", "Unlock") {
+			return max(0, held-1)
 		}
 		w.note(s, held)
 		return held
@@ -1472,29 +1551,48 @@ func (w *netMuWalk) stmt(s ast.Stmt, held bool) bool {
 		return w.block(s, held)
 	case *ast.IfStmt:
 		if s.Init != nil {
-			w.note(s.Init, held)
+			held = w.stmt(s.Init, held)
 		}
 		w.note(s.Cond, held)
-		after := w.block(s.Body, held) && !terminates(s.Body)
+		thenEnd := w.block(s.Body, held)
+		if terminates(s.Body) {
+			thenEnd = 0
+		}
 		if s.Else == nil {
-			return after || held
+			return max(thenEnd, held)
 		}
 		els, isBlock := s.Else.(*ast.BlockStmt)
-		elseHeld := w.stmt(s.Else, held)
-		return after || elseHeld && !(isBlock && terminates(els))
+		elseEnd := w.stmt(s.Else, held)
+		if isBlock && terminates(els) {
+			elseEnd = 0
+		}
+		return max(thenEnd, elseEnd)
 	case *ast.ForStmt:
-		for _, node := range []ast.Stmt{s.Init, s.Post} {
-			if node != nil {
-				w.note(node, held)
-			}
+		if s.Init != nil {
+			held = w.stmt(s.Init, held)
 		}
 		if s.Cond != nil {
 			w.note(s.Cond, held)
 		}
-		return w.block(s.Body, held) || held
+		after := w.block(s.Body, held)
+		loopHeld := max(after, held)
+		if s.Post != nil {
+			w.note(s.Post, loopHeld)
+		}
+		if after > held {
+			if s.Cond != nil {
+				w.note(s.Cond, after)
+			}
+			w.block(s.Body, after)
+		}
+		return loopHeld
 	case *ast.RangeStmt:
 		w.note(s.X, held)
-		return w.block(s.Body, held) || held
+		after := w.block(s.Body, held)
+		if after > held {
+			w.block(s.Body, after)
+		}
+		return max(after, held)
 	case *ast.SelectStmt:
 		return w.clauses(s.Body, held, false)
 	case *ast.SwitchStmt:
@@ -1508,8 +1606,11 @@ func (w *netMuWalk) stmt(s ast.Stmt, held bool) bool {
 	}
 }
 
-func (w *netMuWalk) clauses(body *ast.BlockStmt, held, canSkip bool) bool {
-	after := held && canSkip
+func (w *netMuWalk) clauses(body *ast.BlockStmt, held int, canSkip bool) int {
+	after := 0
+	if canSkip {
+		after = held
+	}
 	for _, clause := range body.List {
 		var list []ast.Stmt
 		switch c := clause.(type) {
@@ -1525,7 +1626,9 @@ func (w *netMuWalk) clauses(body *ast.BlockStmt, held, canSkip bool) bool {
 			list = c.Body
 		}
 		end := w.stmts(list, held)
-		after = after || end && !terminates(&ast.BlockStmt{List: list})
+		if !terminates(&ast.BlockStmt{List: list}) {
+			after = max(after, end)
+		}
 	}
 	return after
 }
