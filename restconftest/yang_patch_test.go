@@ -123,3 +123,37 @@ func TestChildNamedLikeItsResource(t *testing.T) {
 		}
 	})
 }
+
+func TestYANGPatchRemove(t *testing.T) {
+	t.Parallel()
+	const url = "/restconf/data/example:box"
+	const seed = `{"example:box":{"item":[{"name":"a"}],"v":1}}`
+	for _, tc := range []struct {
+		op, target string
+		status     int
+		want       string
+	}{
+		{"remove", "/nope/x", 200, seed},
+		{"remove", "/item=nope/x", 200, seed},
+		{"delete", "/nope/x", 404, seed},
+		{"delete", "/item=nope/x", 404, seed},
+		{"remove", "/item=a", 200, `{"example:box":{"v":1}}`},
+		{"delete", "/item=a", 200, `{"example:box":{"v":1}}`},
+	} {
+		t.Run(tc.op+" "+tc.target, func(t *testing.T) {
+			srv := NewServer(t)
+			before := srv.SetResource("example:box", []byte(seed))
+			resp, body := doRequest(t, srv, "PATCH", url, MediaTypeYANGPatchJSON, yangPatchJSON(tc.op, tc.target, ""))
+			if resp.StatusCode != tc.status {
+				t.Fatalf("PATCH = %d %s, want %d", resp.StatusCode, body, tc.status)
+			}
+			if got, _ := srv.Resource("example:box"); string(got) != tc.want {
+				t.Errorf("stored %s, want %s", got, tc.want)
+			}
+			get, _ := doRequest(t, srv, "GET", url, "", "")
+			if changed := get.Header.Get("ETag") != before; changed != (tc.want != seed) {
+				t.Errorf("ETag changed = %v", changed)
+			}
+		})
+	}
+}

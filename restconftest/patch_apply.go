@@ -759,6 +759,9 @@ func (c *serverCore) applyIntraJSONEdit(
 		st := steps[i]
 		_, child, exists := lookupJSONMember(parentObj, st, parentMod)
 		if !exists {
+			if ed.Operation == "remove" {
+				return nil
+			}
 			return &Error{
 				ErrorType:    "application",
 				ErrorTag:     "data-missing",
@@ -778,6 +781,9 @@ func (c *serverCore) applyIntraJSONEdit(
 			}
 			idx := c.matchListEntry(arr, st.qualifiedName(), st.keys, true)
 			if idx < 0 {
+				if ed.Operation == "remove" {
+					return nil
+				}
 				return &Error{
 					ErrorType:    "application",
 					ErrorTag:     "data-missing",
@@ -997,12 +1003,12 @@ func (c *serverCore) applyListEntryEdit(
 				ErrorMessage: "list entry does not exist",
 			}
 		}
-		parent[actualKey] = slices.Delete(arr, idx, idx+1)
+		deleteListEntry(parent, actualKey, arr, idx)
 		return nil
 
 	case "remove":
 		if idx >= 0 {
-			parent[actualKey] = slices.Delete(arr, idx, idx+1)
+			deleteListEntry(parent, actualKey, arr, idx)
 		}
 		return nil
 

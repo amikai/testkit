@@ -220,11 +220,7 @@ func (c *serverCore) accessChild(parent any, path, segment, op string, value any
 			case "create":
 				return nil, false
 			case "delete":
-				if len(list) == 1 {
-					delete(node, key)
-				} else {
-					node[key] = slices.Delete(list, idx, idx+1)
-				}
+				deleteListEntry(node, key, list, idx)
 			case "put":
 				list[idx] = value
 			}
@@ -236,6 +232,16 @@ func (c *serverCore) accessChild(parent any, path, segment, op string, value any
 		}
 	}
 	return nil, false
+}
+
+// deleteListEntry removes list[idx], which is stored in parent[key]. A list
+// without entries does not exist in YANG, so the last one takes key with it.
+func deleteListEntry(parent map[string]any, key string, list []any, idx int) {
+	if len(list) == 1 {
+		delete(parent, key)
+		return
+	}
+	parent[key] = slices.Delete(list, idx, idx+1)
 }
 
 func (d resourceDocument) mutation(ds Datastore) *pendingMutation {
