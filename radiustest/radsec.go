@@ -249,6 +249,9 @@ func (s *Server) serveStreamConn(ctx context.Context, conn net.Conn, secret, net
 	var tlsState *tls.ConnectionState
 	if tc, ok := conn.(*tls.Conn); ok {
 		if err := tc.HandshakeContext(connCtx); err != nil {
+			if s.t != nil && ctx.Err() == nil && !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
+				s.t.Logf("radiustest: TLS handshake from %v failed: %v", conn.RemoteAddr(), err)
+			}
 			return
 		}
 		st := tc.ConnectionState()

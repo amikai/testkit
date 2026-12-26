@@ -6,11 +6,14 @@ import (
 	"errors"
 	"net"
 	"os"
+	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/amikai/testkit/internal/tlstest"
+	"github.com/amikai/testkit/wiretest"
 )
 
 func assertRadSecHandshakeRejected(t *testing.T, addr string, cfg *tls.Config) {
@@ -202,4 +205,48 @@ func TestRadSecIssueClientCertCustomServerCertAndPanicGuards(t *testing.T) {
 	}
 	customCA.Start()
 	assertPanics("custom_client_cas", func() { _ = customCA.IssueClientCert("x") })
+}
+
+func TestRadSecHandshakeFailureIsLogged(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		recTB := &recordingTB{TB: t}
+		ln := wiretest.NewPipeListener()
+		srv := NewUnstartedServer(t)
+		srv.t = recTB
+		srv.Listener = ln
+		srv.TLS = &tls.Config{ClientAuth: tls.RequireAndVerifyClientCert}
+		srv.Start()
+		defer srv.Close()
+
+		// A client that connects and leaves without a handshake is not logged.
+		probe, err := ln.DialContext(t.Context(), "tcp", srv.Addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = probe.Close()
+		synctest.Wait()
+
+		raw, err := ln.DialContext(t.Context(), "tcp", srv.Addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer raw.Close()
+		cfg := srv.ClientTLSConfig()
+		cfg.Certificates = nil
+		conn := tls.Client(raw, cfg)
+		_ = conn.HandshakeContext(t.Context())
+		if _, err := conn.Read(make([]byte, 1)); err == nil {
+			t.Fatal("server accepted a client without a certificate")
+		}
+		synctest.Wait()
+
+		recTB.mu.Lock()
+		defer recTB.mu.Unlock()
+		if len(recTB.logs) != 1 || !strings.Contains(recTB.logs[0], "TLS handshake from") {
+			t.Fatalf("server logs = %q, want one TLS handshake failure", recTB.logs)
+		}
+		if len(recTB.errors) != 0 {
+			t.Fatalf("handshake failure reported as test error: %q", recTB.errors)
+		}
+	})
 }
