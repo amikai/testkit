@@ -2,6 +2,7 @@ package restconftest
 
 import (
 	"bytes"
+	"context"
 	"crypto/tls"
 	"fmt"
 	"math"
@@ -123,6 +124,17 @@ func firstHeader(headers map[string][]string, name string) string {
 	return ""
 }
 
+func headerValuesCaseInsensitive(h map[string][]string, name string) []string {
+	var out []string
+	for k, vals := range h {
+		if strings.EqualFold(k, name) {
+			out = append(out, vals...)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
 func deleteHeaderCaseInsensitive(h map[string][]string, name string) {
 	for k := range h {
 		if strings.EqualFold(k, name) {
@@ -166,13 +178,14 @@ func responseDelay(serverDelay, exDelay time.Duration) time.Duration {
 }
 
 type responseCapture struct {
-	srv   *Server
-	raw   http.ResponseWriter
-	req   *http.Request
-	ex    *Exchange
-	now   time.Time
-	onReq func(*Exchange)
-	delay time.Duration
+	srv    *Server
+	raw    http.ResponseWriter
+	req    *http.Request
+	cancel context.CancelFunc
+	ex     *Exchange
+	now    time.Time
+	onReq  func(*Exchange)
+	delay  time.Duration
 
 	hdr         http.Header
 	snapHdr     http.Header
@@ -181,6 +194,7 @@ type responseCapture struct {
 	wroteHeader bool
 	streaming   bool
 	aborted     bool
+	inOnReq     bool
 }
 
 func (c *responseCapture) Header() http.Header {
@@ -254,26 +268,31 @@ func (c *responseCapture) Flush() {
 		c.populateExchange()
 		origStatus := c.ex.StatusCode
 		origBody := bytes.Clone(c.ex.ResponseBody)
-		if c.onReq != nil && !c.srv.invokeOnRequest(c.onReq, c.ex) {
-			c.aborted = true
-			abortHTTPConn(c.raw)
-			return
+		if c.onReq != nil {
+			c.inOnReq = true
+			ok := c.srv.invokeOnRequest(c.onReq, c.ex)
+			c.inOnReq = false
+			if !ok {
+				c.abortStream()
+				abortHTTPConn(c.raw)
+				return
+			}
 		}
 		c.srv.recordExchange(c.now, c.ex)
 		if c.ex.dropConn {
-			c.aborted = true
+			c.abortStream()
 			abortHTTPConn(c.raw)
 			return
 		}
 		if !sleepContext(c.req.Context(), responseDelay(c.delay, c.ex.Delay)) {
-			c.aborted = true
+			c.abortStream()
 			abortHTTPConn(c.raw)
 			return
 		}
 		writeExchangeResponse(c.raw, c.req.Method, c.ex)
 		c.buf.Reset()
 		if c.ex.overridden || c.ex.StatusCode != origStatus || !bytes.Equal(c.ex.ResponseBody, origBody) {
-			c.aborted = true
+			c.abortStream()
 			if fl, ok := c.raw.(http.Flusher); ok {
 				fl.Flush()
 			}
@@ -283,5 +302,12 @@ func (c *responseCapture) Flush() {
 	}
 	if fl, ok := c.raw.(http.Flusher); ok {
 		fl.Flush()
+	}
+}
+
+func (c *responseCapture) abortStream() {
+	c.aborted = true
+	if c.cancel != nil {
+		c.cancel()
 	}
 }

@@ -18,15 +18,23 @@ import (
 func TestGoSSEAndEventsourceInteropViaFlush(t *testing.T) {
 	t.Parallel()
 
-	eventCh := make(chan string, 4)
+	channels := map[string]chan string{
+		"/restconf/streams/alarms":      make(chan string, 4),
+		"/restconf/streams/eventsource": make(chan string, 4),
+	}
 	srv := restconftest.NewTLSServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ch, ok := channels[r.URL.Path]
+		if !ok {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
 		w.Header().Set("Content-Type", restconftest.MediaTypeEventStream)
 		w.WriteHeader(http.StatusOK)
 		fl := w.(http.Flusher)
 		fl.Flush()
 		for {
 			select {
-			case payload := <-eventCh:
+			case payload := <-ch:
 				_, _ = w.Write([]byte("data: " + payload + "\n\n"))
 				fl.Flush()
 			case <-r.Context().Done():
@@ -57,8 +65,8 @@ func TestGoSSEAndEventsourceInteropViaFlush(t *testing.T) {
 		})
 		require.NoError(t, err)
 
-		eventCh <- `{"ietf-restconf:notification":{"example:alarm":{"id":"fan-1","state":"degraded"}}}`
-		eventCh <- `{"ietf-restconf:notification":{"example:alarm":{"id":"fan-1","state":"ok"}}}`
+		channels["/restconf/streams/alarms"] <- `{"ietf-restconf:notification":{"example:alarm":{"id":"fan-1","state":"degraded"}}}`
+		channels["/restconf/streams/alarms"] <- `{"ietf-restconf:notification":{"example:alarm":{"id":"fan-1","state":"ok"}}}`
 
 		for _, want := range []string{"degraded", "ok"} {
 			select {
@@ -100,7 +108,7 @@ func TestGoSSEAndEventsourceInteropViaFlush(t *testing.T) {
 		})
 		require.NoError(t, err)
 
-		eventCh <- `{"example:link":"up"}`
+		channels["/restconf/streams/eventsource"] <- `{"example:link":"up"}`
 		select {
 		case ev := <-stream.Events:
 			assert.JSONEq(t, `{"example:link":"up"}`, ev.Data())

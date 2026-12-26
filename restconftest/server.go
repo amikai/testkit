@@ -13,6 +13,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -674,17 +675,21 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	handlerCtx, cancelHandler := context.WithCancel(r.Context())
+	defer cancelHandler()
+
 	capW := &responseCapture{
-		srv:   s,
-		raw:   w,
-		req:   r,
-		ex:    ex,
-		now:   now,
-		onReq: onReq,
-		delay: srvDelay,
-		hdr:   make(http.Header),
+		srv:    s,
+		raw:    w,
+		req:    r,
+		cancel: cancelHandler,
+		ex:     ex,
+		now:    now,
+		onReq:  onReq,
+		delay:  srvDelay,
+		hdr:    make(http.Header),
 	}
-	reqCopy := r.Clone(r.Context())
+	reqCopy := r.Clone(handlerCtx)
 	reqCopy.Body = io.NopCloser(bytes.NewReader(body))
 	reqCopy.ContentLength = int64(len(body))
 
@@ -787,7 +792,7 @@ func abortHTTPConn(w http.ResponseWriter) {
 	panic(http.ErrAbortHandler)
 }
 
-func (s *Server) invokeHandler(h http.Handler, w http.ResponseWriter, r *http.Request) (ok bool) {
+func (s *Server) invokeHandler(h http.Handler, w *responseCapture, r *http.Request) (ok bool) {
 	normalReturn := false
 	defer func() {
 		if rec := recover(); rec != nil {
@@ -796,7 +801,9 @@ func (s *Server) invokeHandler(h http.Handler, w http.ResponseWriter, r *http.Re
 			}
 			ok = false
 		} else if !normalReturn {
-			s.reportError("restconftest: Handler exited via runtime.Goexit")
+			if !w.inOnReq {
+				s.reportError("restconftest: Handler exited via runtime.Goexit")
+			}
 			ok = false
 		}
 	}()
@@ -806,6 +813,8 @@ func (s *Server) invokeHandler(h http.Handler, w http.ResponseWriter, r *http.Re
 }
 
 func (s *Server) invokeOnRequest(fn func(*Exchange), ex *Exchange) (ok bool) {
+	origBodyLen := len(ex.ResponseBody)
+	origCL := headerValuesCaseInsensitive(ex.ResponseHeaders, "Content-Length")
 	normalReturn := false
 	defer func() {
 		if rec := recover(); rec != nil {
@@ -817,6 +826,10 @@ func (s *Server) invokeOnRequest(fn func(*Exchange), ex *Exchange) (ok bool) {
 		}
 	}()
 	fn(ex)
+	if len(ex.ResponseBody) != origBodyLen && len(origCL) > 0 &&
+		slices.Equal(origCL, headerValuesCaseInsensitive(ex.ResponseHeaders, "Content-Length")) {
+		deleteHeaderCaseInsensitive(ex.ResponseHeaders, "Content-Length")
+	}
 	normalReturn = true
 	return true
 }

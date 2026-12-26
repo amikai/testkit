@@ -173,7 +173,11 @@ func TestHandlerFaultInjectionAndStreamingFlush(t *testing.T) {
 			_, _ = w.Write([]byte("data: first\n\n"))
 			w.(http.Flusher).Flush()
 			close(streamReady)
-			<-streamRelease
+			select {
+			case <-streamRelease:
+			case <-r.Context().Done():
+				return
+			}
 			_, _ = w.Write([]byte("data: second\n\n"))
 			w.(http.Flusher).Flush()
 			return
@@ -312,6 +316,9 @@ func TestHandlerContentLengthOverrideByOnRequest(t *testing.T) {
 			})
 		case "/long":
 			ex.SendRaw(http.StatusTeapot, restconftest.MediaTypeJSON, []byte(`{"x":1}`))
+		case "/direct-body":
+			// Direct ResponseBody mutation must also strip stale handler Content-Length.
+			ex.ResponseBody = []byte(`{"replaced":"direct mutation much longer than eleven bytes"}`)
 		}
 	})
 
@@ -341,6 +348,19 @@ func TestHandlerContentLengthOverrideByOnRequest(t *testing.T) {
 	}
 	if resp.StatusCode != http.StatusTeapot || string(body) != `{"x":1}` {
 		t.Fatalf("/long: status=%d body=%q", resp.StatusCode, string(body))
+	}
+
+	resp, err = cli.Get(srv.URL + "/direct-body")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		t.Fatalf("read /direct-body: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), "direct mutation much longer than eleven bytes") {
+		t.Fatalf("/direct-body: status=%d body=%q", resp.StatusCode, string(body))
 	}
 }
 
@@ -431,6 +451,105 @@ func TestHandlerHeadAndFlushOverrides(t *testing.T) {
 	}
 	if !<-secondWriteFailed {
 		t.Fatal("expected subsequent Write after Drop during Flush to fail")
+	}
+}
+
+func TestHandlerBlockingStreamOverrideCancelsContextAndExitsPromptly(t *testing.T) {
+	t.Parallel()
+
+	handlerExited := make(chan string, 4)
+	srv := restconftest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() { handlerExited <- r.URL.Path }()
+		w.Header().Set("Content-Type", restconftest.MediaTypeEventStream)
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+
+	srv.SetOnRequest(func(ex *restconftest.Exchange) {
+		switch ex.Path {
+		case "/stream-error":
+			ex.RespondError(http.StatusServiceUnavailable, restconftest.Error{
+				ErrorType:    "application",
+				ErrorTag:     "resource-denied",
+				ErrorMessage: "blocked stream",
+			})
+		case "/stream-raw":
+			ex.SendRaw(http.StatusTooManyRequests, "text/plain", []byte("slow down"))
+		case "/stream-status":
+			ex.StatusCode = http.StatusForbidden
+			ex.ResponseBody = []byte(`{"forbidden":true}`)
+		case "/stream-drop":
+			ex.Drop()
+		}
+	})
+
+	cli := srv.Client()
+	assertHandlerExited := func(wantPath string) {
+		t.Helper()
+		select {
+		case got := <-handlerExited:
+			if got != wantPath {
+				t.Fatalf("handler exited for %q, want %q", got, wantPath)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("streaming handler for %s stayed blocked on r.Context().Done()", wantPath)
+		}
+	}
+
+	for _, tc := range []struct {
+		path       string
+		wantStatus int
+		wantSub    string
+	}{
+		{"/stream-error", http.StatusServiceUnavailable, "blocked stream"},
+		{"/stream-raw", http.StatusTooManyRequests, "slow down"},
+		{"/stream-status", http.StatusForbidden, "forbidden"},
+	} {
+		resp, err := cli.Get(srv.URL + tc.path)
+		if err != nil {
+			t.Fatalf("GET %s: %v", tc.path, err)
+		}
+		body, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil {
+			t.Fatalf("ReadAll %s: %v", tc.path, err)
+		}
+		if resp.StatusCode != tc.wantStatus || !strings.Contains(string(body), tc.wantSub) {
+			t.Fatalf("%s: status=%d body=%q", tc.path, resp.StatusCode, string(body))
+		}
+		assertHandlerExited(tc.path)
+	}
+
+	if _, err := cli.Get(srv.URL + "/stream-drop"); err == nil {
+		t.Fatal("expected connection error on /stream-drop")
+	}
+	assertHandlerExited("/stream-drop")
+}
+
+func TestHandlerOnRequestGoexitDuringFlushReportsOnce(t *testing.T) {
+	t.Parallel()
+
+	spy := &spyTB{TB: t}
+	srv := restconftest.NewServer(spy, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", restconftest.MediaTypeEventStream)
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	srv.SetOnRequest(func(_ *restconftest.Exchange) {
+		runtime.Goexit()
+	})
+
+	if _, err := srv.Client().Get(srv.URL + "/restconf/streams/NETCONF"); err == nil {
+		t.Fatal("expected connection error when OnRequest calls runtime.Goexit during Flush")
+	}
+
+	spy.mu.Lock()
+	errs := append([]string(nil), spy.errors...)
+	spy.mu.Unlock()
+	if len(errs) != 1 || !strings.Contains(errs[0], "OnRequest exited via runtime.Goexit") {
+		t.Fatalf("reported errors = %q, want single OnRequest runtime.Goexit error", errs)
 	}
 }
 
