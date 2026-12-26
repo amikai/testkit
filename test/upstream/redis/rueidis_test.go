@@ -326,10 +326,10 @@ func TestRueidisLockWaitHealthy(t *testing.T) {
 }
 
 // Locker documents that WithContext "acquires a distributed redis lock by name
-// by waiting for it". An attempt that fails because Redis cannot be reached is
-// followed by a wait for a client-side caching notification, as if somebody
-// held the lock. Nobody does, so no notification comes, and WithContext waits
-// forever for a free lock.
+// by waiting for it", and the README of rueidislock that after an unsuccessful
+// attempt "it will wait for client-side caching notifications to retry again".
+// Neither says what happens after a network error. The lock is free then, so no
+// notification comes, and WithContext waits forever.
 func TestRueidisLockWaitDuringRestart(t *testing.T) {
 	if os.Getenv("TESTKIT_UPSTREAM_BUGS") == "" {
 		t.Skip("upstream bug in redis/rueidis v1.0.81, https://github.com/redis/rueidis/issues/1111: rueidislock WithContext called during a short Redis outage waits forever for a free lock")
