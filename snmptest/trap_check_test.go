@@ -2,6 +2,7 @@ package snmptest
 
 import (
 	"context"
+	"errors"
 	"net/netip"
 	"testing"
 	"time"
@@ -42,6 +43,54 @@ func TestTrapReceiverFlagsPDUThatIsNoTrap(t *testing.T) {
 			tr := waitTrap(t, recv, 1)
 			if tr.ParseErr == nil || tr.PDUType != pkt.PDUType {
 				t.Errorf("recorded %v with ParseErr = %v, want an error", tr.PDUType, tr.ParseErr)
+			}
+		})
+	}
+}
+
+// RFC 3412 section 6.4: the reportable flag of a trap counts as zero, so the
+// receiver checks it as a trap from the sender's engine and sends no Report.
+func TestTrapReceiverIgnoresReportableFlagOfTrap(t *testing.T) {
+	senderEngine := []byte{0x80, 0x00, 0x1f, 0x88, 0x04, 'd', 'e', 'v'}
+	for _, user := range []V3User{
+		{Name: "plain"},
+		{Name: "auth", AuthProtocol: AuthSHA1, AuthPass: "authpass123"},
+		{Name: "priv", AuthProtocol: AuthSHA1, AuthPass: "authpass123", PrivProtocol: PrivAES128, PrivPass: "privpass123"},
+	} {
+		t.Run(user.Name, func(t *testing.T) {
+			recv := NewTrapReceiver(t)
+			pinned := user
+			pinned.EngineID = senderEngine
+			recv.SetUser(pinned)
+			conn := dialUDP(t, recv.Addr)
+			trap := func(user V3User) []byte {
+				wire, err := encodeV3Message(Packet{
+					Version: Version3, PDUType: PDUTrapV2, RequestID: 1,
+					VarBinds: []VarBind{{OID: oidSnmpTrap, Value: ObjectID("1.3.6.1.6.3.1.1.5.3")}},
+					V3: &V3Header{
+						MsgID: 1, Flags: byte(user.SecurityLevel()) | v3FlagReportable,
+						EngineID: senderEngine, EngineBoots: 4, EngineTime: 1000, UserName: user.Name,
+					},
+				}, &user)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return wire
+			}
+
+			expectNoReply(t, conn, trap(user))
+			if tr := waitTrap(t, recv, 1); tr.ParseErr != nil || tr.TrapOID.String() != "1.3.6.1.6.3.1.1.5.3" {
+				t.Errorf("trap = %+v, want a valid linkDown", tr)
+			}
+
+			if user.SecurityLevel() != SecAuthNoPriv {
+				return
+			}
+			wrong := user
+			wrong.AuthPass = "wrongpass123"
+			expectNoReply(t, conn, trap(wrong))
+			if tr := waitTrap(t, recv, 2); !errors.Is(tr.ParseErr, ErrAuthenticationFailure) {
+				t.Errorf("ParseErr = %v, want ErrAuthenticationFailure", tr.ParseErr)
 			}
 		})
 	}

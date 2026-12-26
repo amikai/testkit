@@ -171,15 +171,35 @@ func (c *trapCore) snapshotFor(now time.Time, p trapParsedDatagram) trapSnapshot
 			boots: c.engineBoots,
 			time:  elapsedEngineTime(c.startTime, now),
 		}
-		if u, ok := c.lookupUser(p.v3.header.UserName, snap.engine.id); ok {
-			snap.user = &u
-		}
+		fallthrough
 	case trapKindV3NonReportable:
+		// If the engine in the message is not the receiver, only a trap gets as
+		// far as the user check, and its user belongs to the sender's engine.
 		if u, ok := c.lookupUser(p.v3.header.UserName, p.v3.header.EngineID); ok {
 			snap.user = &u
 		}
 	}
 	return snap
+}
+
+func (s trapSnapshot) lookup(string, []byte) (V3User, bool) {
+	if s.user == nil {
+		return V3User{}, false
+	}
+	return s.user.Clone(), true
+}
+
+// carriesTrapV2 reports whether the PDU of a reportable message can be decoded
+// and is a trap.
+func (s trapSnapshot) carriesTrapV2(parsed parsedV3Raw, raw []byte) bool {
+	var pkt Packet
+	var err error
+	if parsed.encrypted {
+		pkt, _, err = s.usm.decodeV3MessageWithUser(raw, s.lookup, true)
+	} else {
+		_, _, pkt, err = unmarshalScopedPDU(parsed.msgDataTLV, false)
+	}
+	return err == nil && pkt.PDUType == PDUTrapV2
 }
 
 type trapEvalResult struct {
@@ -207,6 +227,10 @@ func evalTrapDatagram(stats *usmStats, p trapParsedDatagram, snap trapSnapshot, 
 	case trapKindV1V2:
 		return evalTrapV1V2c(p.v1v2, remoteAP, raw)
 	case trapKindV3Reportable:
+		// RFC 3412 section 6.4: a trap is processed as if the flag were zero.
+		if snap.carriesTrapV2(p.v3, raw) {
+			return evalTrapV3NonReportable(p.v3, snap, remoteAP, raw)
+		}
 		return evalTrapV3Reportable(stats, p.v3, snap, remoteAP, raw)
 	case trapKindV3NonReportable:
 		return evalTrapV3NonReportable(p.v3, snap, remoteAP, raw)
@@ -252,13 +276,7 @@ func evalTrapV1V2c(pkt Packet, remoteAP netip.AddrPort, raw []byte) trapEvalResu
 
 func evalTrapV3NonReportable(parsed parsedV3Raw, snap trapSnapshot, remoteAP netip.AddrPort, raw []byte) trapEvalResult {
 	h := parsed.header
-	lookup := func(string, []byte) (V3User, bool) {
-		if snap.user == nil {
-			return V3User{}, false
-		}
-		return snap.user.Clone(), true
-	}
-	pkt, matchedUser, err := snap.usm.decodeV3MessageWithUser(raw, lookup, true)
+	pkt, matchedUser, err := snap.usm.decodeV3MessageWithUser(raw, snap.lookup, true)
 	if err != nil {
 		return trapEvalResult{
 			record: true,
@@ -345,7 +363,7 @@ func evalTrapV3Reportable(stats *usmStats, parsed parsedV3Raw, snap trapSnapshot
 	}
 
 	pkt := res.packet
-	if pkt.PDUType != PDUInformRequest && pkt.PDUType != PDUTrapV2 {
+	if pkt.PDUType != PDUInformRequest {
 		return trapEvalResult{}
 	}
 

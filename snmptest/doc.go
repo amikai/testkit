@@ -20,7 +20,9 @@
 // [TrapReceiver] captures SNMPv1 traps (mapping [Trap.TrapOID] per RFC 3584),
 // SNMPv2c traps and informs, and SNMPv3 traps and informs, and acknowledges
 // informs automatically. Malformed datagrams and failed SNMPv3 trap
-// authentications are recorded with [Trap.Raw] and [Trap.ParseErr] populated.
+// authentications are recorded with [Trap.Raw] and [Trap.ParseErr] populated. A
+// reportable SNMPv3 message for another engine that cannot be decrypted counts
+// as an inform that needs discovery: it gets a Report and is not recorded.
 //
 // MIB file parsing, VACM view-based access control, and SNMP over TCP or DTLS
 // are out of scope.
