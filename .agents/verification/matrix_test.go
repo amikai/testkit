@@ -45,6 +45,24 @@ func TestVerificationMatrix(t *testing.T) {
 	}
 	doc := read("README.md")
 	testNames := regexp.MustCompile(`(?m)^func (Test\w+)\(`)
+	loadedTests := map[string]map[string]bool{}
+	loadTests := func(pkg string) map[string]bool {
+		if tests := loadedTests[pkg]; tests != nil {
+			return tests
+		}
+		tests := map[string]bool{}
+		files, err := filepath.Glob(filepath.Join("..", "..", pkg, "*_test.go"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, file := range files {
+			for _, match := range testNames.FindAllStringSubmatch(read(file), -1) {
+				tests[match[1]] = true
+			}
+		}
+		loadedTests[pkg] = tests
+		return tests
+	}
 	factDecl := regexp.MustCompile(`(?m)^(\w+) == `)
 	documented := map[string]bool{}
 	documentedFacts := map[string]bool{}
@@ -77,16 +95,7 @@ func TestVerificationMatrix(t *testing.T) {
 			}
 			declaredFacts[model.skill] = facts
 		}
-		tests := map[string]bool{}
-		files, err := filepath.Glob(filepath.Join("..", "..", pkg, "*_test.go"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, file := range files {
-			for _, match := range testNames.FindAllStringSubmatch(read(file), -1) {
-				tests[match[1]] = true
-			}
-		}
+		tests := loadTests(pkg)
 		checkTests := func(name, list string) {
 			t.Helper()
 			for _, test := range strings.Split(list, ", ") {
@@ -174,6 +183,75 @@ func TestVerificationMatrix(t *testing.T) {
 			if !documented[suite.pkg+"/"+m.name] {
 				t.Errorf("undocumented mutant %s/%s", suite.pkg, m.name)
 			}
+		}
+	}
+
+	fizzSpec := read(filepath.Join("..", "skills", "wiretest-fizzbee-mbt", "model", "WiretestNetDial.fizz"))
+	assertionDecl := regexp.MustCompile(`(?m)^always assertion (\w+):`)
+	var wantAssertions []string
+	for _, match := range assertionDecl.FindAllStringSubmatch(fizzSpec, -1) {
+		wantAssertions = append(wantAssertions, match[1])
+	}
+	slices.Sort(wantAssertions)
+
+	fizzRows := matrixRows(t, doc, "WiretestNetDial", 4)
+	gotAssertions := make([]string, 0, len(fizzRows))
+	for name := range fizzRows {
+		gotAssertions = append(gotAssertions, name)
+	}
+	slices.Sort(gotAssertions)
+	if !slices.Equal(gotAssertions, wantAssertions) {
+		t.Errorf("WiretestNetDial assertions differ\n got %q\nwant %q", gotAssertions, wantAssertions)
+	}
+
+	fizzMBTRows := matrixRows(t, doc, "WiretestNetDial MBT", 4)
+	fizzSkill := read(filepath.Join("..", "skills", "wiretest-fizzbee-mbt", "SKILL.md"))
+	for name := range fizzMBTRows {
+		if !strings.Contains(fizzSkill, "**"+name+".**") {
+			t.Errorf("WiretestNetDial MBT property %s is not documented in wiretest-fizzbee-mbt/SKILL.md", name)
+		}
+	}
+
+	wireTests := loadTests("wiretest")
+	knownFizzMutations := map[string]string{
+		fizzbeeModelMutationName: fizzbeeModelMutationProperty,
+	}
+	for _, m := range fizzbeeGoMutations {
+		if m.property == "" {
+			t.Errorf("FizzBee mutant %q missing property binding", m.name)
+		}
+		knownFizzMutations[m.name] = m.property
+	}
+	documentedFizzMutations := map[string]bool{}
+	for _, section := range []struct {
+		heading string
+		rows    map[string][]string
+	}{
+		{"WiretestNetDial", fizzRows},
+		{"WiretestNetDial MBT", fizzMBTRows},
+	} {
+		for name, cells := range section.rows {
+			if cells[2] != "-" {
+				for _, id := range strings.Split(cells[2], ", ") {
+					wantProp, ok := knownFizzMutations[id]
+					if !ok {
+						t.Errorf("%s.%s refers to unknown FizzBee mutant %q", section.heading, name, id)
+					} else if wantProp != name {
+						t.Errorf("%s.%s binds FizzBee mutant %q, want property %q", section.heading, name, id, wantProp)
+					}
+					documentedFizzMutations[id] = true
+				}
+			}
+			for _, test := range strings.Split(cells[3], ", ") {
+				if !wireTests[test] {
+					t.Errorf("%s.%s refers to unknown test %s", section.heading, name, test)
+				}
+			}
+		}
+	}
+	for id := range knownFizzMutations {
+		if !documentedFizzMutations[id] {
+			t.Errorf("undocumented FizzBee mutant wiretest/%s", id)
 		}
 	}
 }

@@ -1,19 +1,23 @@
-# Go and TLA+ verification
+# Go, TLA+, and FizzBee verification
 
-The two checkers extract facts from Go syntax and run TLC on bounded models.
+The two TLA+ checkers extract facts from Go syntax and run TLC on bounded models.
+The FizzBee checker verifies a bounded `wiretest.Net` TCP dial model and runs model-based tests against real `wiretest.Net` instances inside `testing/synctest` bubbles.
 A digest tracks source changes. An AST fact describes a specific code pattern.
 A counterexample shows how the model can fail when that fact changes.
-The checks cover 23 state invariants, four conditional liveness properties, one action property and
+The checks cover 23 TLA+ state invariants, seven FizzBee assertions, four conditional liveness properties, one action property, and
 a bounded comparison of NETCONF executions. They do not cover every Go execution.
 
 ## Running the checks
 
-Run from the repository root with Go and Java. Each checker verifies its pinned
+Run from the repository root with Go and Java. Each TLA+ checker verifies its pinned
 TLC jar and downloads it if necessary. Use an absolute path for `TLA2TOOLS_JAR`
-when supplying the jar locally.
+when supplying the jar locally. The FizzBee checker verifies and downloads pinned
+`fizzbee` and `fizzbee-mbt` archives into `~/.cache/testkit-fizzbee`, or reads local
+archives from `FIZZBEE_ARCHIVE` and `FIZZBEE_MBT_ARCHIVE`.
 
 ```sh
 go run ./.agents/skills/wiretest-synchronization/scripts/check.go --thorough --strict-drift
+go run ./.agents/skills/wiretest-fizzbee-mbt/scripts/check.go --thorough --strict-drift --check-scaffold
 go run ./.agents/skills/netconftest-session-protocol/scripts/check.go --thorough --strict-drift
 go test -count=1 -race -vet=all ./wiretest ./netconftest
 go test -tags=tlareplay -race -vet=all -count=1 -v -run '^TestTLAReplay$' ./netconftest
@@ -34,6 +38,11 @@ configuration with one TLC worker. Only the mutated copies run without strict di
   `waitDeadline`, the closed-endpoint guard from `deliverLocked`, or hold rule
   removal from `Release` or `ReleaseAll` stops extraction before TLC. These
   checks do not count as detections.
+- `MBT MISMATCH` verifies that Go `-overlay` mutations of `wiretest/net.go` fail
+  `fizzbee-mbt-runner` trace validation against the unmodified FizzBee model.
+- `MODEL VIOLATION` verifies that removing dial unblock from `HealAll` in
+  `WiretestNetDial.fizz` fails the FizzBee model checker on
+  `BlockedDialRequiresBlocker`.
 
 The tables name representative Go tests, which run on the original implementation.
 The suite compiles the mutants and checks their extracted facts. It does not run
@@ -147,6 +156,32 @@ See [wiretest bounds](../skills/wiretest-synchronization/SKILL.md). Paths are re
 | NoMissedTimerPreemption | net.go PacketEndpoint.writeTo, Net.scheduleReleasedLocked, Net.runScheduler, packet.go notifyChan | SchedulerWakesOnEmptyOrEarlierHead, ReleaseWakesOnEmptyOrEarlierHead, NotifyChanClosesBeforeReplace | timer-wake, release-timer-wake | TestNetEarlierPacketPreemptsSchedulerTimer |
 | NoStrandedPacketOrReader | net.go Net.deliverLocked, PacketEndpoint.ReadFrom, packet.go notifyChan | DeliverNotifiesReadable, NotifyChanClosesBeforeReplace, PacketReadFromSnapshotsUnderMuAndFlushesDue | reader-wake, notify-close, notify-order | TestNetPacketQueueOverflowAndShortenedDeadline |
 | QueueBoundAndDeliveryAccounting | net.go Net.deliverLocked, PacketEndpoint.writeTo, Net.Release, Net.ReleaseAll, Net.scheduleReleasedLocked | DeliverEnforcesQueueCap, HoldReleaseConservesAccounting, ReleaseForwardsHeldPackets, ReleaseDrainsHeldPackets | queue-cap, release-partition-drop, release-empty, release-all-empty, release-all-retained, release-retained, release-untrimmed | TestNetReleaseRemovesOnlyCoveredHolds, TestNetPacketQueueOverflowAndShortenedDeadline, TestNetQueueCapAtDelivery, TestNetHoldReleaseMicroburstAndStall |
+
+## WiretestNetDial
+
+See [wiretest FizzBee bounds](../skills/wiretest-fizzbee-mbt/SKILL.md). Paths are relative to `wiretest/`.
+[WiretestNetDial.fizz](../skills/wiretest-fizzbee-mbt/model/WiretestNetDial.fizz) explores 5,406 unique states for one `NetSwitch` role over fixed client and server addresses, directional partitions, client isolation, directional holds, listener lifecycle, and up to two dials.
+The Go adapter drives `wiretest.Net` inside `testing/synctest` bubbles and compares state snapshots after every action.
+`TestFizzBeeMBTDetectsMutations` mutates `wiretest/net.go` through a Go build overlay, including `cancel-port-leak` to check client port release on blocked-dial cancellation.
+`TestFizzBeeModelDetectsInvariantViolation` removes `maybe_unblock_dial` from `HealAll` in a temporary copy of the model.
+
+| Invariant | Go implementation | Mutations | Related Go tests |
+|---|---|---|---|
+| BlockedDialRequiresBlocker | net.go Net.dialTCP, SetPartition, Isolate, Rejoin, HealAll, Hold, Release, ReleaseAll | fizzbee-unblock-guard, bypass-block-guard | TestNetHoldReleaseMicroburstAndStall, TestNetPartialHealAndValidationPanics, TestNetRejoinKeepsPartitions |
+| OpenListenerStatsParity | net.go Net.recordTCPBlockedTimeoutLocked, Net.StreamStats, StreamListener.Stats | hold-counts-as-partition | TestNetHoldReleaseMicroburstAndStall, TestNetCanceledDialDoesNotCountAsTimeout |
+| DialedEqualsAccepted | net.go Net.dialTCP, Net.recordTCPDialed, Net.registerAcceptedStream, StreamListener.Accept | - | TestNetMultiClientUDPRoutingAndDial, TestNetTCPClientPortReusableAfterClose |
+| NetStatsGeListenerStats | net.go Net.recordTCPBlockedTimeoutLocked, Net.unregisterListener, StreamListener.Close | - | TestNetHoldReleaseMicroburstAndStall, TestNetBlockedOperationsCloseNoLeak |
+| NoAwaitAcceptWithoutListener | net.go Net.dialTCP, StreamListener.Close | - | TestNetBlockedOperationsCloseNoLeak, TestNetAddressErrorsRebindAndIPv6 |
+| NoAcceptWaitingWhenAwaitAcceptOrClosed | net.go Net.dialTCP, StreamListener.Accept, StreamListener.Close | - | TestNetBlockedOperationsCloseNoLeak, TestNetAddressErrorsRebindAndIPv6 |
+| OpenConnRequiresAccepted | net.go Net.dialTCP, StreamListener.Accept, Net.registerAcceptedStream | - | TestNetMultiClientUDPRoutingAndDial, TestNetPendingDialKeepsStreamConfig |
+
+## WiretestNetDial MBT
+
+Trace-level contracts checked by `fizzbee-mbt-runner` action sequences beyond the seven `always assertion` state invariants.
+
+| Property | Go implementation | Mutations | Related Go tests |
+|---|---|---|---|
+| PortReservationAndReuse | net.go Net.dialTCP, Net.removeStream | cancel-port-leak | TestNetTCPClientPortReusableAfterClose, TestNetAddressErrorsRebindAndIPv6 |
 
 ## NetconfSessionProtocol
 
