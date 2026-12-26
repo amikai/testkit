@@ -249,6 +249,9 @@ func (c *PipeConn) destAddr() net.Addr {
 // before reading buffered data or returning [io.EOF].
 func (c *PipeConn) Read(b []byte) (int, error) {
 	n, err := c.r.read(b)
+	if err == syscall.ECONNRESET {
+		c.w.noteWriteReset()
+	}
 	if err != nil && err != io.EOF {
 		return n, &net.OpError{Op: "read", Net: c.networkName(), Source: c.sourceAddr(), Addr: c.destAddr(), Err: err}
 	}
@@ -265,6 +268,9 @@ func (c *PipeConn) Read(b []byte) (int, error) {
 // deadline errors.
 func (c *PipeConn) Write(p []byte) (int, error) {
 	n, err := c.w.write(p)
+	if err == syscall.ECONNRESET {
+		c.r.noteReadReset()
+	}
 	if err != nil {
 		return n, &net.OpError{Op: "write", Net: c.networkName(), Source: c.sourceAddr(), Addr: c.destAddr(), Err: err}
 	}
@@ -372,6 +378,8 @@ func (c *PipeConn) SetReadBufferSize(size int) error {
 // pipeHalf carries bytes, EOF, and RST from its writer to its reader. blocked
 // says that the network stops that direction. revBlocked says that it stops the
 // opposite direction, which carries the reader's close and RST to the writer.
+// readErr and writeErr keep the peer signal that a Read or Write already
+// returned, because a later partition cannot take it back.
 type pipeHalf struct {
 	order         uint8
 	tracker       *pairCloseTracker
@@ -381,6 +389,8 @@ type pipeHalf struct {
 	deadBytes     int
 	blocked       bool
 	revBlocked    bool
+	readErr       error
+	writeErr      error
 	readClosed    bool
 	writeClosed   bool
 	readReset     bool
@@ -439,18 +449,40 @@ func (h *pipeHalf) writeErrLocked() error {
 	if h.writeClosed {
 		return net.ErrClosed
 	}
-	if !h.revBlocked && h.readReset {
-		return syscall.ECONNRESET
-	}
 	// A plain close shows up only as the answer to data that reached the peer,
 	// so it needs both directions.
-	if !h.blocked && !h.revBlocked && h.readClosed {
-		return io.ErrClosedPipe
+	if !h.revBlocked && h.readReset {
+		h.writeErr = syscall.ECONNRESET
+	} else if !h.blocked && !h.revBlocked && h.readClosed {
+		h.writeErr = io.ErrClosedPipe
+	}
+	if h.writeErr != nil {
+		return h.writeErr
 	}
 	if !h.writeDeadline.IsZero() && !time.Now().Before(h.writeDeadline) {
 		return os.ErrDeadlineExceeded
 	}
 	return nil
+}
+
+// noteReadReset and noteWriteReset carry an RST that one half returned to the
+// other half of the same endpoint, since an RST ends both directions.
+func (h *pipeHalf) noteReadReset() {
+	h.mu.Lock()
+	if h.readErr != syscall.ECONNRESET {
+		h.readErr = syscall.ECONNRESET
+		notifyChan(&h.readWake)
+	}
+	h.mu.Unlock()
+}
+
+func (h *pipeHalf) noteWriteReset() {
+	h.mu.Lock()
+	if h.writeErr != syscall.ECONNRESET {
+		h.writeErr = syscall.ECONNRESET
+		notifyChan(&h.writeWake)
+	}
+	h.mu.Unlock()
 }
 
 func (h *pipeHalf) acquireWrite() error {
@@ -492,6 +524,7 @@ func (h *pipeHalf) read(b []byte) (int, error) {
 		blocked := h.blocked
 		if !blocked {
 			if h.writeReset {
+				h.readErr = syscall.ECONNRESET
 				h.mu.Unlock()
 				return 0, syscall.ECONNRESET
 			}
@@ -504,9 +537,13 @@ func (h *pipeHalf) read(b []byte) (int, error) {
 				return n, nil
 			}
 			if h.writeClosed {
+				h.readErr = io.EOF
 				h.mu.Unlock()
 				return 0, io.EOF
 			}
+		} else if err := h.readErr; err != nil {
+			h.mu.Unlock()
+			return 0, err
 		}
 		dl, readable, wake := h.readDeadline, h.readable, h.readWake
 		writeClosedCh := h.writeClosedCh

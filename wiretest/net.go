@@ -1220,8 +1220,12 @@ func (n *Net) SetPartition(from, to net.Addr, blocked bool) {
 // still deliver), while TCP isolation applies to pending dials until
 // [StreamListener.Accept] claims them and to underlying [PipeConn] halves
 // (bytes already staged in a [FaultConn] inbound delay buffer drain before
-// isolation takes effect on the next underlying read). Isolate panics if addr
-// is nil or invalid.
+// isolation takes effect on the next underlying read).
+//
+// On an established TCP stream, Isolate hides delivered bytes that the
+// application has not read yet, and any EOF, reset, or closed-peer error that no
+// Read or Write has returned yet. Once Read or Write returned such an error, it
+// stays in force. Isolate panics if addr is nil or invalid.
 func (n *Net) Isolate(addr net.Addr) {
 	sel := mustAddrSelector("Isolate", addr)
 	n.mu.Lock()

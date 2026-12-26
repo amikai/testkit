@@ -1649,3 +1649,61 @@ func TestNetOneWayHoldWakesFullWriter(t *testing.T) {
 		})
 	})
 }
+
+func TestNetPartitionKeepsObservedPeerSignals(t *testing.T) {
+	isolate := func(vnet *wiretest.Net, c net.Conn) { vnet.Isolate(c.LocalAddr()) }
+
+	t.Run("EOF and closed pipe", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			vnet, srv, cli := dialNetPair(t, wiretest.StreamConfig{})
+			_ = srv.Close()
+			checkConnErrs(t, "open", cli, io.EOF, io.ErrClosedPipe)
+			isolate(vnet, cli)
+			checkConnErrs(t, "isolated", cli, io.EOF, io.ErrClosedPipe)
+		})
+	})
+
+	for _, observer := range []string{"Read", "Write"} {
+		t.Run("reset seen by "+observer, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				vnet, srv, cli := dialNetPair(t, wiretest.StreamConfig{})
+				_ = srv.Reset()
+				var err error
+				if observer == "Read" {
+					_, err = cli.Read(make([]byte, 1))
+				} else {
+					_, err = cli.Write([]byte("x"))
+				}
+				if !errors.Is(err, syscall.ECONNRESET) {
+					t.Fatalf("%s err = %v, want ECONNRESET", observer, err)
+				}
+				isolate(vnet, cli)
+				checkConnErrs(t, "isolated", cli, syscall.ECONNRESET, syscall.ECONNRESET)
+			})
+		})
+	}
+
+	t.Run("reset after observed EOF stays hidden", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			vnet, srv, cli := dialNetPair(t, wiretest.StreamConfig{})
+			_ = srv.CloseWrite()
+			if _, err := cli.Read(make([]byte, 1)); err != io.EOF {
+				t.Fatalf("Read err = %v, want io.EOF", err)
+			}
+			isolate(vnet, cli)
+			_ = srv.Reset()
+			checkConnErrs(t, "isolated", cli, io.EOF, nil)
+			vnet.HealAll()
+			checkConnErrs(t, "healed", cli, syscall.ECONNRESET, syscall.ECONNRESET)
+		})
+	})
+
+	t.Run("unread signals stay hidden", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			vnet, srv, cli := dialNetPair(t, wiretest.StreamConfig{})
+			_ = srv.Reset()
+			isolate(vnet, cli)
+			checkConnErrs(t, "isolated", cli, os.ErrDeadlineExceeded, nil)
+		})
+	})
+}
