@@ -1406,3 +1406,109 @@ func TestNetDialTCPHoldBeforeDialReleaseAfterTimeoutKeepsHeld(t *testing.T) {
 		}
 	})
 }
+
+// Let the test trigger a deadline immediately after closing the listener or Net,
+// without advancing virtual time and letting the dialer finish first.
+type dialEndContext struct{ context.Context }
+
+func (c dialEndContext) Err() error { return context.Cause(c.Context) }
+
+func TestNetDialTCPCloseBeforeContextEnds(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		closeNet bool
+		cause    error
+		want     error
+	}{
+		{"ListenerThenCancel", false, context.Canceled, syscall.ECONNREFUSED},
+		{"ListenerThenDeadline", false, context.DeadlineExceeded, syscall.ECONNREFUSED},
+		{"NetThenCancel", true, context.Canceled, net.ErrClosed},
+		{"NetThenDeadline", true, context.DeadlineExceeded, net.ErrClosed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				n := wiretest.NewNet(1)
+				defer n.Close()
+				ln := n.MustListen("tcp", "10.0.0.2:80")
+				ctx, cancel := context.WithCancelCause(t.Context())
+				defer cancel(nil)
+				done := make(chan error, 1)
+				go func() {
+					_, err := n.DialContext(dialEndContext{ctx}, "tcp", ln.Addr().String())
+					done <- err
+				}()
+				synctest.Wait()
+
+				n.Hold(&net.IPAddr{IP: net.ParseIP("127.0.0.1")}, ln.Addr())
+				if tc.closeNet {
+					if err := n.Close(); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					if err := ln.Close(); err != nil {
+						t.Fatal(err)
+					}
+					n.ReleaseAll()
+				}
+				cancel(tc.cause)
+
+				if err := <-done; !errors.Is(err, tc.want) {
+					t.Errorf("dial error = %v, want %v", err, tc.want)
+				}
+				if ns, ls := n.StreamStats(), ln.Stats(); ns.Held != 0 || ls.Held != 0 {
+					t.Errorf("closed dial counted as held: net=%+v listener=%+v", ns, ls)
+				}
+			})
+		})
+	}
+}
+
+func TestNetDialTCPDeadlineBeforeNetClose(t *testing.T) {
+	for _, phase := range []string{"BeforeQueue", "WaitingForAccept"} {
+		for _, kind := range []string{"Hold", "Partition"} {
+			t.Run(phase+"/"+kind, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					n := wiretest.NewNet(1)
+					defer n.Close()
+					ln := n.MustListen("tcp", "10.0.0.2:80")
+					from := &net.IPAddr{IP: net.ParseIP("127.0.0.1")}
+					block := func() {
+						if kind == "Hold" {
+							n.Hold(from, ln.Addr())
+						} else {
+							n.SetPartition(from, ln.Addr(), true)
+						}
+					}
+					if phase == "BeforeQueue" {
+						block()
+					}
+					ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+					defer cancel()
+					done := make(chan error, 1)
+					time.AfterFunc(time.Millisecond, func() {
+						_, err := n.DialContext(ctx, "tcp", ln.Addr().String())
+						done <- err
+					})
+					if phase == "WaitingForAccept" {
+						time.AfterFunc(2*time.Millisecond, block)
+					}
+
+					<-ctx.Done()
+					if err := n.Close(); err != nil {
+						t.Fatal(err)
+					}
+					if err := <-done; !errors.Is(err, context.DeadlineExceeded) {
+						t.Errorf("dial error = %v, want DeadlineExceeded", err)
+					}
+					want := wiretest.StreamStats{Held: 1}
+					if kind == "Partition" {
+						want = wiretest.StreamStats{Partitioned: 1}
+					}
+					if ns, ls := n.StreamStats(), ln.Stats(); ns != want || ls != want {
+						t.Errorf("net=%+v listener=%+v, want both %+v", ns, ls, want)
+					}
+				})
+			})
+		}
+	}
+}
