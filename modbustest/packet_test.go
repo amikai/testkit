@@ -10,6 +10,7 @@ import (
 	"math"
 	"reflect"
 	"testing"
+	"testing/iotest"
 )
 
 func TestFrameEncodeParseAndReadFrame(t *testing.T) {
@@ -244,5 +245,34 @@ func TestCertRoleValidation(t *testing.T) {
 	}
 	if role, ok := CertRole(badUTF8Cert); ok || role != "" {
 		t.Fatalf("CertRole(invalid UTF-8) = (%q, %v), want false", role, ok)
+	}
+}
+
+func TestReadFrameReportsPartialFrameOnReadError(t *testing.T) {
+	t.Parallel()
+	errReset := errors.New("connection reset")
+	wire, err := (Frame{Function: FuncReadHoldingRegisters, Data: u16Pair(0, 1)}).MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	large, err := (Frame{Function: 0x41, Data: make([]byte, 5000)}).MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name        string
+		got         []byte
+		wantPartial bool
+	}{
+		{"frame boundary", nil, false},
+		{"inside header", wire[:3], true},
+		{"after header", wire[:MBAPHeaderLength], true},
+		{"inside PDU", wire[:MBAPHeaderLength+2], true},
+		{"inside large PDU", large[:4500], true},
+	} {
+		_, _, err := ReadFrame(io.MultiReader(bytes.NewReader(tc.got), iotest.ErrReader(errReset)), 6000)
+		if !errors.Is(err, errReset) || errors.Is(err, ErrTruncatedFrame) != tc.wantPartial {
+			t.Errorf("%s: err = %v, want ErrTruncatedFrame = %v with the read error", tc.name, err, tc.wantPartial)
+		}
 	}
 }

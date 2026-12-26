@@ -833,3 +833,53 @@ func TestWaitForRequestPrefersStoredRecordOverContextError(t *testing.T) {
 		}
 	}
 }
+
+func TestConnectionResetIsNotCountedAsRequest(t *testing.T) {
+	t.Parallel()
+	srv := NewServer(t)
+
+	dial := func() *net.TCPConn {
+		t.Helper()
+		conn, err := net.Dial("tcp", srv.Addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return conn.(*net.TCPConn)
+	}
+	// reset sends a TCP RST and waits until the server has handled it.
+	reset := func(conn *net.TCPConn) {
+		t.Helper()
+		if err := conn.SetLinger(0); err != nil {
+			t.Fatal(err)
+		}
+		_ = conn.Close()
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			srv.mu.Lock()
+			open := len(srv.conns)
+			srv.mu.Unlock()
+			if open == 0 {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("server kept the reset connection")
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+
+	conn := dial()
+	exchangeModbusFrame(t, conn, 1, 1, FuncReadHoldingRegisters, u16Pair(0, 1))
+	reset(conn)
+	if got := srv.RequestCount(); got != 1 {
+		t.Fatalf("RequestCount after one request and a reset = %d, want 1", got)
+	}
+
+	conn = dial()
+	defer conn.Close()
+	exchangeModbusFrame(t, conn, 2, 1, FuncReadHoldingRegisters, u16Pair(0, 1))
+	reqs := srv.Requests()
+	if len(reqs) != 2 || reqs[1].Seq != 2 {
+		t.Fatalf("second request = %+v, want Seq 2", reqs[len(reqs)-1])
+	}
+}

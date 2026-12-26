@@ -497,8 +497,8 @@ func (s *Server) SetOnRequest(fn func(*Exchange)) {
 
 // RequestCount returns the total number of Modbus TCP frames received,
 // including malformed frames that closed a connection before producing a
-// [RecordedRequest]. Clean idle connection closes (EOF at a frame boundary) do
-// not increment RequestCount.
+// [RecordedRequest]. A connection that ends at a frame boundary, by a clean
+// close or a reset, does not increment RequestCount.
 func (s *Server) RequestCount() int {
 	return int(s.reqCount.Load())
 }
@@ -665,7 +665,9 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn, maxPDU int) {
 		req, wireRaw, err := ReadFrame(conn, maxPDU)
 		if err != nil {
 			if !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
-				s.reqCount.Add(1)
+				if isFramingError(err) {
+					s.reqCount.Add(1)
+				}
 				if ctx.Err() == nil {
 					s.logDebug("modbustest: frame read from %v ended: %v", conn.RemoteAddr(), err)
 				}
@@ -718,6 +720,13 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn, maxPDU int) {
 			return
 		}
 	}
+}
+
+// isFramingError reports whether ReadFrame got at least part of a frame, as
+// opposed to a connection error between frames.
+func isFramingError(err error) bool {
+	return errors.Is(err, ErrTruncatedFrame) || errors.Is(err, ErrInvalidProtocolID) ||
+		errors.Is(err, ErrInvalidLength) || errors.Is(err, ErrFrameTooLarge)
 }
 
 func (s *Server) invokeOnRequest(fn func(*Exchange), ex *Exchange) (ok bool) {
