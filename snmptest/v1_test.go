@@ -63,3 +63,33 @@ func TestAgentV1HidesCounter64(t *testing.T) {
 		t.Errorf("logs = %q, want one that names the discarded SET", spy.logs)
 	}
 }
+
+func TestAgentV1GetBulkReachesHook(t *testing.T) {
+	agent := NewAgent(t)
+	bulk := Packet{
+		Version: Version1, Community: "public", PDUType: PDUGetBulkRequest, RequestID: 4, MaxRepetitions: 2,
+		VarBinds: []VarBind{{OID: oidSysUpTime, Value: Null()}},
+	}
+	wire, err := bulk.MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn := dialUDP(t, agent.Addr)
+
+	seen := make(chan Packet, 1)
+	agent.SetOnPacket(func(ex *Exchange) { seen <- ex.Request })
+	expectNoReply(t, conn, wire)
+	select {
+	case req := <-seen:
+		if req.PDUType != PDUGetBulkRequest || req.Version != Version1 {
+			t.Errorf("hook got %+v", req)
+		}
+	default:
+		t.Error("hook did not run")
+	}
+
+	agent.SetOnPacket(func(ex *Exchange) { ex.SetError(ErrGenErr, 1) })
+	if resp := roundTripPacket(t, conn, bulk); resp.PDUType != PDUGetResponse || resp.RequestID != 4 || resp.ErrorStatus != ErrGenErr {
+		t.Errorf("response set by the hook = %+v", resp)
+	}
+}

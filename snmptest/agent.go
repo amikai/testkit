@@ -27,6 +27,9 @@ type Exchange struct {
 	IsDiscovery   bool           // true for SNMPv3 empty-engineID discovery probes
 
 	// Response is pre-filled with the default GetResponse or SNMPv3 Report PDU.
+	// The agent drops a request with a wrong community, an SNMPv1 GetBulk, and
+	// an invalid SNMPv3 message without the reportable flag, unless the hook
+	// calls SendRaw or SetError.
 	Response Packet
 
 	// Delay adds a close-aware wait on top of Agent's configured delay before
@@ -373,7 +376,8 @@ func (a *Agent) SetDelay(d time.Duration) {
 }
 
 // SetOnPacket sets a per-packet hook invoked concurrently across per-packet
-// goroutines for each decoded request. Pass nil to restore default behavior.
+// goroutines for each request in [Agent.Requests], except a valid SNMPv3 message
+// with another PDU, such as an inform. Pass nil to restore default behavior.
 // Hooks must not block or call [Agent.Close].
 //
 // Without a hook, a SetRequest changes the MIB in arrival order and before

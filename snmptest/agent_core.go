@@ -226,14 +226,6 @@ func evalAgentV1V2c(req Packet, snap agentSnapshot) agentEvalResult {
 		return agentEvalResult{discardErr: fmt.Errorf("Counter64 value in SNMPv1 %v", req.PDUType)}
 	}
 
-	if req.Version == Version1 && req.PDUType == PDUGetBulkRequest {
-		return agentEvalResult{
-			record:        true,
-			req:           req,
-			authenticated: authenticated,
-		}
-	}
-
 	resp := Packet{
 		Version:   req.Version,
 		Community: req.Community,
@@ -244,7 +236,9 @@ func evalAgentV1V2c(req Packet, snap agentSnapshot) agentEvalResult {
 
 	action := actionDrop
 	var callbackErr error
-	if authenticated {
+	// SNMPv1 has no GetBulk, so only a hook can answer it.
+	v1Bulk := req.Version == Version1 && req.PDUType == PDUGetBulkRequest
+	if authenticated && !v1Bulk {
 		action = actionReply
 		switch req.PDUType {
 		case PDUGetRequest:
