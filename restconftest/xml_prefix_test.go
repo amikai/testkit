@@ -1,8 +1,6 @@
 package restconftest
 
-import (
-	"testing"
-)
+import "testing"
 
 func TestXMLTextPrefixSurvivesMove(t *testing.T) {
 	t.Parallel()
@@ -52,11 +50,10 @@ func TestXMLTextPrefixSurvivesMove(t *testing.T) {
 			`<box xmlns="urn:example" xmlns:p="urn:ianaift"><type>p:up</type></box>`); resp.StatusCode != 204 {
 			t.Fatalf("PATCH = %d %s", resp.StatusCode, body)
 		}
-		const want = `<p:box xmlns:p="urn:example"><type xmlns:p="urn:ianaift" xmlns="urn:example">p:up</type></p:box>`
+		const want = `<p:box xmlns:p="urn:example"><type xmlns="urn:example" xmlns:p="urn:ianaift">p:up</type></p:box>`
 		got, _ := srv.Resource("example:box")
-		root, ok := parseXMLTree(got)
-		if !ok || len(root.children) != 1 || root.children[0].start.Name.Space != "urn:example" || root.children[0].textPrefixes["p"] != "urn:ianaift" {
-			t.Errorf("got %s, want the meaning of %s", got, want)
+		if string(got) != want {
+			t.Errorf("got  %s\nwant %s", got, want)
 		}
 	})
 }
