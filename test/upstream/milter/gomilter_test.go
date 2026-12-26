@@ -22,7 +22,7 @@ import (
 // wiretest is not, so the test can wait for as long as it likes.
 func TestGoMilterFailedNegotiationClosesConn(t *testing.T) {
 	if os.Getenv("TESTKIT_UPSTREAM_BUGS") == "" {
-		t.Skip("upstream bug in emersion/go-milter v0.5.0, not reported yet: Session leaves the connection open when the negotiation fails")
+		t.Skip("upstream bug in emersion/go-milter v0.5.0, https://github.com/emersion/go-milter/issues/40: Session leaves the connection open when the negotiation fails")
 	}
 	run(t, func(t *testing.T, vnet *wiretest.Net, ln net.Listener) {
 		closed := make(chan struct{})
@@ -49,7 +49,7 @@ func TestGoMilterFailedNegotiationClosesConn(t *testing.T) {
 // return ActSkip and stop sending body chunks if it is returned."
 func TestGoMilterSkip(t *testing.T) {
 	if os.Getenv("TESTKIT_UPSTREAM_BUGS") == "" {
-		t.Skip("upstream bug in emersion/go-milter v0.5.0, not reported yet: the client fails when the milter answers a body chunk with SMFIR_SKIP, although it negotiated OptSkip")
+		t.Skip("upstream bug in emersion/go-milter v0.5.0, https://github.com/emersion/go-milter/issues/41: the client fails when the milter answers a body chunk with SMFIR_SKIP, although it negotiated OptSkip")
 	}
 	run(t, func(t *testing.T, vnet *wiretest.Net, ln net.Listener) {
 		go func() {

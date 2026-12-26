@@ -20,7 +20,7 @@ import (
 // random between its end and the next message, so messages are dropped although the
 // server reads them. By chance all of them get through about once in 500 runs.
 func TestIRCEventDisconnectSendsBuffered(t *testing.T) {
-	skip(t, "Disconnect drops messages that are still buffered")
+	skip(t, "https://github.com/thoj/go-ircevent/issues/149: Disconnect drops messages that are still buffered")
 	client, accepted := newClient(t)
 	require.NoError(t, client.Connect(client.Server))
 	server := <-accepted
@@ -54,7 +54,7 @@ func TestIRCEventDisconnectSendsBuffered(t *testing.T) {
 // close the old one. For the server the old session is still there, with the nick,
 // until the garbage collector of the client happens to close the connection.
 func TestIRCEventReconnectClosesOldConn(t *testing.T) {
-	skip(t, "a reconnect after a read timeout leaves the old connection open")
+	skip(t, "https://github.com/thoj/go-ircevent/issues/150: a reconnect after a read timeout leaves the old connection open")
 	client, accepted := newClient(t)
 	client.Timeout, client.PingFreq = 100*time.Millisecond, 100*time.Millisecond
 	require.NoError(t, client.Connect(client.Server))
@@ -82,7 +82,7 @@ func TestIRCEventReconnectClosesOldConn(t *testing.T) {
 // replaces them one after the other in the whole value, so the second half of an
 // escaped backslash is taken for the start of another escape.
 func TestIRCEventTagEscapes(t *testing.T) {
-	skip(t, "a message tag with an escaped backslash is decoded to other text")
+	skip(t, "https://github.com/thoj/go-ircevent/issues/151: a message tag with an escaped backslash is decoded to other text")
 	client, accepted := newClient(t)
 	tag := make(chan string, 1)
 	client.AddCallback("PRIVMSG", func(e *irc.Event) { tag <- e.Tags["path"] })
@@ -95,7 +95,7 @@ func TestIRCEventTagEscapes(t *testing.T) {
 
 func skip(t *testing.T, problem string) {
 	if os.Getenv("TESTKIT_UPSTREAM_BUGS") == "" {
-		t.Skip("upstream bug in thoj/go-ircevent 6fe0dcc, not reported yet: " + problem)
+		t.Skip("upstream bug in thoj/go-ircevent 6fe0dcc, " + problem)
 	}
 }
 

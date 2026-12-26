@@ -20,7 +20,7 @@ import (
 // JSON decoder, so it depends on how TCP splits the message.
 func TestJSONRPC2ContentWithTrailingNewline(t *testing.T) {
 	if os.Getenv("TESTKIT_UPSTREAM_BUGS") == "" {
-		t.Skip("upstream bug in sourcegraph/jsonrpc2 v0.2.5, not reported yet: a message that ends with a newline breaks the connection, depending on how TCP splits it")
+		t.Skip("upstream bug in sourcegraph/jsonrpc2 v0.2.5, https://github.com/sourcegraph/jsonrpc2/issues/109: a message that ends with a newline breaks the connection, depending on how TCP splits it")
 	}
 	for _, segment := range []int{0, 1} {
 		t.Run(fmt.Sprintf("MaxSegment=%d", segment), func(t *testing.T) {

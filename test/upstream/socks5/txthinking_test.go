@@ -17,7 +17,7 @@ import (
 // caller. A buffer that is large enough for the data, but not for the header too,
 // gives data without its end, and no error.
 func TestTxthinkingUDPReadTruncates(t *testing.T) {
-	skipTxthinking(t, "Read cuts off a UDP datagram that fits into the buffer without the SOCKS header")
+	skipTxthinking(t, "https://github.com/txthinking/socks5/issues/32: Read cuts off a UDP datagram that fits into the buffer without the SOCKS header")
 	const answer = "a somewhat longer answer"
 	got := receiveUDP(t, len(answer), "\x00\x00\x00\x01\xc0\x00\x02\x01\x00\x35"+answer)
 	require.Equal(t, []string{answer}, got)
@@ -27,7 +27,7 @@ func TestTxthinkingUDPReadTruncates(t *testing.T) {
 // that does not support fragmentation MUST drop any datagram whose FRAG field is
 // other than X'00'." The server of this package does that, the client does not.
 func TestTxthinkingUDPFragment(t *testing.T) {
-	skipTxthinking(t, "the client returns a fragment as a whole datagram instead of dropping it")
+	skipTxthinking(t, "not reported yet: the client returns a fragment as a whole datagram instead of dropping it")
 	got := receiveUDP(t, 1500,
 		"\x00\x00\x01\x01\xc0\x00\x02\x01\x00\x35half an ans",
 		"\x00\x00\x00\x01\xc0\x00\x02\x01\x00\x35answer")
@@ -38,7 +38,7 @@ func TestTxthinkingUDPFragment(t *testing.T) {
 // connection to the client open after the target has closed its side, so a client
 // that reads until the end waits forever, or until TCPTimeout if it is set.
 func TestTxthinkingServerPassesEOF(t *testing.T) {
-	skipTxthinking(t, "the server does not close the client connection when the target has closed")
+	skipTxthinking(t, "https://github.com/txthinking/socks5/issues/33: the server does not close the client connection when the target has closed")
 	target, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	defer target.Close()
@@ -72,7 +72,7 @@ func TestTxthinkingServerPassesEOF(t *testing.T) {
 
 func skipTxthinking(t *testing.T, problem string) {
 	if os.Getenv("TESTKIT_UPSTREAM_BUGS") == "" {
-		t.Skip("upstream bug in txthinking/socks5 339b044, not reported yet: " + problem)
+		t.Skip("upstream bug in txthinking/socks5 339b044, " + problem)
 	}
 }
 

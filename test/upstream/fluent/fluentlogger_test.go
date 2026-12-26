@@ -18,7 +18,7 @@ import (
 // needs to close the connection, so Close waits for it, by default without limit.
 func TestFluentForceStopWhileWaitingForAck(t *testing.T) {
 	if os.Getenv("TESTKIT_UPSTREAM_BUGS") == "" {
-		t.Skip("upstream bug in fluent/fluent-logger-golang v1.10.2, not reported yet: Close hangs with ForceStopAsyncSend while an acknowledgement is missing")
+		t.Skip("upstream bug in fluent/fluent-logger-golang v1.10.2, https://github.com/fluent/fluent-logger-golang/issues/151: Close hangs with ForceStopAsyncSend while an acknowledgement is missing")
 	}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
