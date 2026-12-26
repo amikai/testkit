@@ -221,6 +221,11 @@ func evalAgentV1V2c(req Packet, snap agentSnapshot) agentEvalResult {
 		return agentEvalResult{discardErr: fmt.Errorf("unsupported request PDU %v", req.PDUType)}
 	}
 
+	if req.Version == Version1 && hasCounter64(req.VarBinds) {
+		// RFC 3584 section 4.2.2.1 calls the request ill-formed and forbids a response.
+		return agentEvalResult{discardErr: fmt.Errorf("Counter64 value in SNMPv1 %v", req.PDUType)}
+	}
+
 	if req.Version == Version1 && req.PDUType == PDUGetBulkRequest {
 		return agentEvalResult{
 			record:        true,

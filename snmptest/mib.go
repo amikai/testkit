@@ -200,7 +200,7 @@ func evalGet(entries []mibEntry, ver Version, reqVars []VarBind) ([]VarBind, Err
 			if err != nil {
 				return cloneVarBinds(reqVars), ErrGenErr, int32(i + 1), err
 			}
-			if isExceptionValue(val.Type()) {
+			if isExceptionValue(val.Type()) || val.Type() == TypeCounter64 {
 				return cloneVarBinds(reqVars), ErrNoSuchName, int32(i + 1), nil
 			}
 			out[i] = VarBind{OID: vb.OID.Clone(), Value: val}
@@ -232,18 +232,14 @@ func evalGetNext(entries []mibEntry, ver Version, reqVars []VarBind) ([]VarBind,
 	if ver == Version1 {
 		out := make([]VarBind, len(reqVars))
 		for i, vb := range reqVars {
-			next, ok := nextEntry(entries, vb.OID)
-			if !ok {
-				return cloneVarBinds(reqVars), ErrNoSuchName, int32(i + 1), nil
-			}
-			val, err := next.read()
+			next, val, err := nextV1(entries, vb.OID)
 			if err != nil {
 				return cloneVarBinds(reqVars), ErrGenErr, int32(i + 1), err
 			}
-			if isExceptionValue(val.Type()) {
+			if val.Type() == TypeEndOfMibView {
 				return cloneVarBinds(reqVars), ErrNoSuchName, int32(i + 1), nil
 			}
-			out[i] = VarBind{OID: next.oid.Clone(), Value: val}
+			out[i] = VarBind{OID: next.Clone(), Value: val}
 		}
 		return out, ErrNoError, 0, nil
 	}
@@ -262,6 +258,28 @@ func evalGetNext(entries []mibEntry, ver Version, reqVars []VarBind) ([]VarBind,
 		out[i] = VarBind{OID: next.oid.Clone(), Value: val}
 	}
 	return out, ErrNoError, 0, nil
+}
+
+// nextV1 returns the first successor of oid that SNMPv1 can express, or
+// EndOfMibView. RFC 3584 section 4.2.2.1 excludes Counter64 objects from the
+// view. A stored noSuchObject or noSuchInstance marks an object that is absent.
+func nextV1(entries []mibEntry, oid OID) (OID, Value, error) {
+	for {
+		next, ok := nextEntry(entries, oid)
+		if !ok {
+			return oid, EndOfMibView(), nil
+		}
+		val, err := next.read()
+		if err != nil {
+			return nil, Value{}, err
+		}
+		switch val.Type() {
+		case TypeCounter64, TypeNoSuchObject, TypeNoSuchInstance:
+			oid = next.oid
+		default:
+			return next.oid, val, nil
+		}
+	}
 }
 
 // evalGetBulk stops before the repetition that would exceed maxBytes. It always
@@ -362,6 +380,10 @@ func validateSet(entries []mibEntry, ver Version, reqVars []VarBind) (ErrorStatu
 		}
 	}
 	return ErrNoError, 0
+}
+
+func hasCounter64(vbs []VarBind) bool {
+	return slices.ContainsFunc(vbs, func(vb VarBind) bool { return vb.Value.Type() == TypeCounter64 })
 }
 
 func isExceptionValue(t ValueType) bool {
