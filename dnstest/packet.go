@@ -928,25 +928,28 @@ func expandRData(wire []byte, rrType Type, dataStart, dataEnd int) ([]byte, erro
 		}
 		return encodeName(target)
 
-	case TypeMX:
-		if dataEnd-dataStart < 3 {
+	case TypeMX, TypeSRV:
+		// RFC 2782 forbids a compressed SRV target, but RFC 3597 §4 tells
+		// receivers to expand one.
+		fixed := 2
+		if rrType == TypeSRV {
+			fixed = 6
+		}
+		if dataEnd-dataStart < fixed+1 {
 			return nil, ErrTruncatedPacket
 		}
-		exchange, nextOff, err := decodeNameBounded(wire, dataStart+2, dataEnd)
+		target, nextOff, err := decodeNameBounded(wire, dataStart+fixed, dataEnd)
 		if err != nil {
 			return nil, err
 		}
 		if nextOff != dataEnd {
 			return nil, ErrInvalidName
 		}
-		enc, err := encodeName(exchange)
+		enc, err := encodeName(target)
 		if err != nil {
 			return nil, err
 		}
-		out := make([]byte, 2+len(enc))
-		copy(out[0:2], wire[dataStart:dataStart+2])
-		copy(out[2:], enc)
-		return out, nil
+		return append(bytes.Clone(wire[dataStart:dataStart+fixed]), enc...), nil
 
 	case TypeSOA:
 		mname, off1, err := decodeNameBounded(wire, dataStart, dataEnd)
