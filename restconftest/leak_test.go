@@ -156,7 +156,7 @@ func TestAbruptDisconnectHijackOversizeAndCloseNoLeak(t *testing.T) {
 		t.Fatalf("oversized JSON expected Response.Close=true")
 	}
 	var jsonEnv jsonErrorEnvelope
-	if err := json.Unmarshal(jsonBigBody, &jsonEnv); err != nil || len(jsonEnv.Errors.Error) != 1 || jsonEnv.Errors.Error[0].ErrorTag != "malformed-message" {
+	if err := json.Unmarshal(jsonBigBody, &jsonEnv); err != nil || len(jsonEnv.Errors.Error) != 1 || jsonEnv.Errors.Error[0].ErrorTag != "too-big" {
 		t.Fatalf("oversized JSON invalid RFC 8040 error envelope: %q (err=%v)", jsonBigBody, err)
 	}
 
@@ -182,7 +182,7 @@ func TestAbruptDisconnectHijackOversizeAndCloseNoLeak(t *testing.T) {
 		t.Fatalf("oversized XML expected Response.Close=true")
 	}
 	var xmlEnv xmlErrorEnvelope
-	if err := xml.Unmarshal(xmlBigBody, &xmlEnv); err != nil || len(xmlEnv.Error) != 1 || xmlEnv.Error[0].ErrorTag != "malformed-message" {
+	if err := xml.Unmarshal(xmlBigBody, &xmlEnv); err != nil || len(xmlEnv.Error) != 1 || xmlEnv.Error[0].ErrorTag != "too-big" {
 		t.Fatalf("oversized XML invalid RFC 8040 error envelope: %q (err=%v)", xmlBigBody, err)
 	}
 

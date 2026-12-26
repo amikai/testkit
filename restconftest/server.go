@@ -624,6 +624,7 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if len(body) > maxRequestBodyBytes {
+		s.recordOversized(r)
 		errFmt, ok := negotiateAccept(firstHeader(r.Header, "Accept"))
 		if !ok {
 			errFmt = formatJSON
@@ -633,7 +634,7 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Connection", "close")
 		w.WriteHeader(http.StatusRequestEntityTooLarge)
 		if r.Method != "HEAD" {
-			_, _ = w.Write(marshalErrors(errFmt, protocolError("malformed-message", "request body too large")))
+			_, _ = w.Write(marshalErrors(errFmt, protocolError("too-big", "request body too large")))
 		}
 		return
 	}
@@ -663,12 +664,10 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	prep, committed := s.prepareRequest(now, req)
 	if !committed {
 		if prep.opFn != nil {
-			out, ok, err := s.invokeOperation(prep.opFn, prep.opBody)
-			if !ok {
+			if !s.invokeOperation(prep.opFn, prep.opBody, prep.ex) {
 				abortHTTPConn(w)
 				return
 			}
-			applyOperationResult(prep.ex, out, err)
 		}
 		var hookSnap hookExchangeSnapshot
 		if prep.onRequest != nil {
@@ -700,6 +699,29 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	if len(prep.ex.ResponseBody) > 0 && r.Method != "HEAD" {
 		_, _ = w.Write(prep.ex.ResponseBody)
 	}
+}
+
+// recordOversized records a request that gets 413 before it is evaluated.
+func (s *Server) recordOversized(r *http.Request) {
+	now := time.Now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return
+	}
+	s.core.seq++
+	s.core.recordRequest(now, &Exchange{
+		Seq:           s.core.seq,
+		RemoteAddr:    r.RemoteAddr,
+		Method:        r.Method,
+		Path:          r.URL.Path,
+		RawQuery:      r.URL.RawQuery,
+		Headers:       r.Header,
+		Authenticated: s.core.checkAuth(r.Header, r.TLS),
+		StatusCode:    http.StatusRequestEntityTooLarge,
+		origTLS:       tlstest.CloneConnectionState(r.TLS),
+	})
+	s.broadcastLocked()
 }
 
 // prepareRequest evaluates req and, when no user callback has to run first,
@@ -751,7 +773,9 @@ func abortHTTPConn(w http.ResponseWriter) {
 	panic(http.ErrAbortHandler)
 }
 
-func (s *Server) invokeOperation(fn OperationFunc, body []byte) (output []byte, ok bool, err error) {
+// invokeOperation runs fn and stores its result in ex. Reading the result can
+// call user code too, such as the Error method of the returned error.
+func (s *Server) invokeOperation(fn OperationFunc, body []byte, ex *Exchange) (ok bool) {
 	normalReturn := false
 	defer func() {
 		if rec := recover(); rec != nil {
@@ -762,9 +786,10 @@ func (s *Server) invokeOperation(fn OperationFunc, body []byte) (output []byte, 
 			ok = false
 		}
 	}()
-	output, err = fn(body)
+	output, err := fn(body)
+	applyOperationResult(ex, output, err)
 	normalReturn = true
-	return output, true, err
+	return true
 }
 
 func (s *Server) invokeOnRequest(fn func(*Exchange), ex *Exchange) (ok bool) {

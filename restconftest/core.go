@@ -51,11 +51,15 @@ func (d Datastore) readOnly() bool {
 //
 // An [*Error] in err's chain is sent as the ietf-restconf:errors entry with
 // [Error.Status]. Any other error is sent as 500 with error-tag
-// "operation-failed" and err's text as error-message. To reply with another
+// "operation-failed" and err's text as error-message. This includes a nil
+// *Error stored in err, which is not a nil error. To reply with another
 // status, use [Server.SetOnRequest].
 type OperationFunc func(body []byte) (output []byte, err error)
 
 // RecordedRequest captures one HTTP request received by a [Server].
+//
+// A request with a body over 10 MiB is answered with 413 before any hook runs.
+// Its record has a nil Body.
 type RecordedRequest struct {
 	Seq           int
 	ReceivedAt    time.Time
@@ -67,7 +71,8 @@ type RecordedRequest struct {
 	Headers       map[string][]string
 	Body          []byte
 	Authenticated bool
-	StatusCode    int
+	StatusCode    int  // zero when Dropped is true
+	Dropped       bool // [Exchange.Drop] closed the connection without a response
 }
 
 func cloneHeaders(h map[string][]string) map[string][]string {
@@ -1189,6 +1194,12 @@ func applyOperationResult(ex *Exchange, output []byte, err error) {
 				ErrorTag:     "operation-failed",
 				ErrorMessage: err.Error(),
 			}
+		} else if rpcErr == nil {
+			rpcErr = &Error{
+				ErrorType:    "application",
+				ErrorTag:     "operation-failed",
+				ErrorMessage: "operation returned a nil *restconftest.Error as a non-nil error",
+			}
 		}
 		setErrorResp(ex, cmp.Or(rpcErr.Status, 500), ex.format, *rpcErr)
 		return
@@ -1261,6 +1272,10 @@ func (c *serverCore) commitMutation(now time.Time, m *pendingMutation, ex *Excha
 }
 
 func (c *serverCore) recordRequest(now time.Time, ex *Exchange) {
+	status := ex.StatusCode
+	if ex.dropConn {
+		status = 0
+	}
 	c.requests = append(c.requests, RecordedRequest{
 		Seq:           ex.Seq,
 		ReceivedAt:    now.UTC(),
@@ -1272,7 +1287,8 @@ func (c *serverCore) recordRequest(now time.Time, ex *Exchange) {
 		Headers:       cloneHeaders(ex.Headers),
 		Body:          bytes.Clone(ex.Body),
 		Authenticated: ex.Authenticated,
-		StatusCode:    ex.StatusCode,
+		StatusCode:    status,
+		Dropped:       ex.dropConn,
 	})
 }
 
