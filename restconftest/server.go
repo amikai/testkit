@@ -622,17 +622,7 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if len(body) > maxRequestBodyBytes {
-		errFmt, ok := negotiateAccept(firstHeader(r.Header, "Accept"))
-		if !ok {
-			errFmt = formatJSON
-		}
-		w.Header().Set("Content-Type", errFmt.mediaType())
-		w.Header().Set("Cache-Control", "no-cache")
-		w.Header().Set("Connection", "close")
-		w.WriteHeader(http.StatusRequestEntityTooLarge)
-		if r.Method != "HEAD" {
-			_, _ = w.Write(marshalErrors(errFmt, protocolError("malformed-message", "request body too large")))
-		}
+		writeTooLarge(w, r)
 		return
 	}
 

@@ -567,7 +567,7 @@ func TestSetHandlerHeadAndFlushOverrides(t *testing.T) {
 	t.Parallel()
 
 	srv := restconftest.NewServer(t)
-	secondWriteFailed := make(chan bool, 1)
+	secondWriteFailed := make(chan bool, 3)
 
 	srv.SetHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -582,7 +582,7 @@ func TestSetHandlerHeadAndFlushOverrides(t *testing.T) {
 			w.(http.Flusher).Flush()
 			_, _ = w.Write([]byte("data: two\n\n"))
 			w.(http.Flusher).Flush()
-		case "/stream-status-override":
+		case "/stream-status-override", "/stream-error-override", "/stream-drop":
 			w.Header().Set("Content-Type", restconftest.MediaTypeEventStream)
 			w.WriteHeader(http.StatusOK)
 			w.(http.Flusher).Flush()
@@ -592,9 +592,18 @@ func TestSetHandlerHeadAndFlushOverrides(t *testing.T) {
 	}))
 
 	srv.SetOnRequest(func(ex *restconftest.Exchange) {
-		if ex.Path == "/stream-status-override" {
+		switch ex.Path {
+		case "/stream-status-override":
 			ex.StatusCode = http.StatusForbidden
 			ex.ResponseBody = []byte(`{"denied":true}`)
+		case "/stream-error-override":
+			ex.RespondError(http.StatusServiceUnavailable, restconftest.Error{
+				ErrorType:    "application",
+				ErrorTag:     "resource-denied",
+				ErrorMessage: "stream unavailable",
+			})
+		case "/stream-drop":
+			ex.Drop()
 		}
 	})
 
@@ -624,6 +633,82 @@ func TestSetHandlerHeadAndFlushOverrides(t *testing.T) {
 	if !<-secondWriteFailed {
 		t.Fatal("expected subsequent Write after status override during Flush to fail")
 	}
+
+	resp, err = cli.Get(srv.URL + "/stream-error-override")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable || !strings.Contains(string(body), "stream unavailable") {
+		t.Fatalf("stream-error-override: status=%d body=%q", resp.StatusCode, string(body))
+	}
+	if !<-secondWriteFailed {
+		t.Fatal("expected subsequent Write after RespondError during Flush to fail")
+	}
+
+	if _, err := cli.Get(srv.URL + "/stream-drop"); err == nil {
+		t.Fatal("expected connection error on Drop during Flush")
+	}
+	if !<-secondWriteFailed {
+		t.Fatal("expected subsequent Write after Drop during Flush to fail")
+	}
+}
+
+func TestSetHandlerConcurrentSwapAndClose(t *testing.T) {
+	t.Parallel()
+
+	srv := restconftest.NewServer(t)
+	srv.SetResource("example:a", []byte(`{"example:a":1}`))
+	cli := srv.Client()
+
+	custom := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", restconftest.MediaTypeJSON)
+		_, _ = w.Write([]byte(`{"example:a":2}`))
+	})
+
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			switch i % 3 {
+			case 0:
+				srv.SetHandler(custom)
+			case 1:
+				srv.SetHandler(srv.DefaultHandler())
+			default:
+				srv.SetHandler(nil)
+			}
+		}
+	}()
+
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 15 {
+				resp, err := cli.Get(srv.URL + "/restconf/data/example:a")
+				if err != nil {
+					return
+				}
+				_, _ = io.ReadAll(resp.Body)
+				resp.Body.Close()
+			}
+		}()
+	}
+
+	time.Sleep(15 * time.Millisecond)
+	close(stop)
+	srv.Close()
+	wg.Wait()
 }
 
 func TestSetHandlerMTLSAndBodyLimit(t *testing.T) {
