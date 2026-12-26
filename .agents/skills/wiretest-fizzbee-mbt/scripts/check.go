@@ -342,8 +342,18 @@ func resolveMBTBinaries() (serverBin, runnerBin string, err error) {
 	return bins[0], bins[1], nil
 }
 
+func binariesPresent(extractDir string, relBins []string) bool {
+	for _, rel := range relBins {
+		if st, err := os.Stat(filepath.Join(extractDir, rel)); err != nil || st.IsDir() {
+			return false
+		}
+	}
+	return true
+}
+
 func ensureArchiveBinaries(envKey, url, archiveName, wantSHA256, extractDir string, relBins []string) ([]string, error) {
 	var archivePath string
+	fromEnv := false
 	if envPath := os.Getenv(envKey); envPath != "" {
 		ok, got, err := verifySHA256(envPath, wantSHA256)
 		if err != nil {
@@ -353,27 +363,36 @@ func ensureArchiveBinaries(envKey, url, archiveName, wantSHA256, extractDir stri
 			return nil, fmt.Errorf("%s (%s) SHA-256 mismatch: got %s, want %s", envKey, envPath, got, wantSHA256)
 		}
 		archivePath = envPath
+		fromEnv = true
 	} else {
 		archivePath = filepath.Join(cacheDir(), archiveName)
-		ok, _, err := verifySHA256(archivePath, wantSHA256)
-		if err != nil || !ok {
-			if err := downloadVerified(url, archivePath, wantSHA256); err != nil {
-				return nil, err
-			}
-			_ = os.RemoveAll(extractDir)
-		}
 	}
 
-	allPresent := true
-	for _, rel := range relBins {
-		if st, err := os.Stat(filepath.Join(extractDir, rel)); err != nil || st.IsDir() {
-			allPresent = false
-			break
-		}
+	archiveOK := fromEnv
+	if !archiveOK {
+		ok, _, err := verifySHA256(archivePath, wantSHA256)
+		archiveOK = err == nil && ok
 	}
-	if !allPresent {
-		if err := extractTarGzSafe(archivePath, extractDir); err != nil {
-			return nil, fmt.Errorf("extract %s: %w", archivePath, err)
+	if !archiveOK || !binariesPresent(extractDir, relBins) {
+		unlock, err := acquireFileLock("cache.lock")
+		if err != nil {
+			return nil, fmt.Errorf("acquire cache lock: %w", err)
+		}
+		defer unlock()
+
+		if !fromEnv {
+			ok, _, err := verifySHA256(archivePath, wantSHA256)
+			if err != nil || !ok {
+				if err := downloadVerified(url, archivePath, wantSHA256); err != nil {
+					return nil, err
+				}
+				_ = os.RemoveAll(extractDir)
+			}
+		}
+		if !binariesPresent(extractDir, relBins) {
+			if err := extractTarGzSafe(archivePath, extractDir); err != nil {
+				return nil, fmt.Errorf("extract %s: %w", archivePath, err)
+			}
 		}
 	}
 	resolved := make([]string, 0, len(relBins))
@@ -466,6 +485,13 @@ func extractTarGzSafe(archivePath, destDir string) error {
 	}
 	defer gzr.Close()
 
+	type pendingSymlink struct {
+		name       string
+		targetPath string
+		linkname   string
+	}
+	var symlinks []pendingSymlink
+
 	tr := tar.NewReader(gzr)
 	for {
 		hdr, err := tr.Next()
@@ -517,16 +543,42 @@ func extractTarGzSafe(archivePath, destDir string) error {
 			if err != nil || relLink == ".." || strings.HasPrefix(relLink, ".."+string(filepath.Separator)) {
 				return fmt.Errorf("symlink escapes extraction root: %q -> %q", hdr.Name, hdr.Linkname)
 			}
-			if err := os.MkdirAll(filepath.Dir(targetPath), 0o755); err != nil {
-				return err
-			}
-			if err := os.Symlink(hdr.Linkname, targetPath); err != nil {
-				return err
-			}
+			symlinks = append(symlinks, pendingSymlink{
+				name:       hdr.Name,
+				targetPath: targetPath,
+				linkname:   hdr.Linkname,
+			})
 		case tar.TypeXHeader, tar.TypeXGlobalHeader, tar.TypeGNULongName, tar.TypeGNULongLink:
 			continue
 		default:
 			return fmt.Errorf("unsupported tar entry type %d for %q", hdr.Typeflag, hdr.Name)
+		}
+	}
+
+	realDest, err := filepath.EvalSymlinks(absDest)
+	if err != nil {
+		return err
+	}
+	for _, sl := range symlinks {
+		parent := filepath.Dir(sl.targetPath)
+		if err := os.MkdirAll(parent, 0o755); err != nil {
+			return err
+		}
+		realParent, err := filepath.EvalSymlinks(parent)
+		if err != nil {
+			return err
+		}
+		relParent, err := filepath.Rel(realDest, realParent)
+		if err != nil || relParent == ".." || strings.HasPrefix(relParent, ".."+string(filepath.Separator)) {
+			return fmt.Errorf("symlink parent escapes extraction root: %q", sl.name)
+		}
+		resolved := filepath.Clean(filepath.Join(realParent, sl.linkname))
+		relLink, err := filepath.Rel(realDest, resolved)
+		if err != nil || relLink == ".." || strings.HasPrefix(relLink, ".."+string(filepath.Separator)) {
+			return fmt.Errorf("symlink escapes extraction root: %q -> %q", sl.name, sl.linkname)
+		}
+		if err := os.Symlink(sl.linkname, filepath.Join(realParent, filepath.Base(sl.targetPath))); err != nil {
+			return err
 		}
 	}
 
@@ -661,12 +713,12 @@ func readLogTail(path string, maxBytes int) string {
 	return strings.TrimSpace(string(raw))
 }
 
-func acquireMBTLock() (func(), error) {
+func acquireFileLock(name string) (func(), error) {
 	dir := cacheDir()
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
-	f, err := os.OpenFile(filepath.Join(dir, "mbt-server.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	f, err := os.OpenFile(filepath.Join(dir, name), os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, err
 	}
@@ -681,7 +733,7 @@ func acquireMBTLock() (func(), error) {
 }
 
 func runMBTSuite(ctx context.Context, skillDir, serverBin, runnerBin, outDir, absOverlay string, seqRuns, parRuns, actions int, seqSeed, parSeed int64) error {
-	unlock, err := acquireMBTLock()
+	unlock, err := acquireFileLock("mbt-server.lock")
 	if err != nil {
 		return fmt.Errorf("acquire MBT server lock: %w", err)
 	}
@@ -752,6 +804,13 @@ func runMBTSuite(ctx context.Context, skillDir, serverBin, runnerBin, outDir, ab
 	testCmd.Dir = filepath.Join(skillDir, "mbt")
 	testCmd.Stdout = os.Stdout
 	testCmd.Stderr = os.Stderr
+	testCmd.Cancel = func() error {
+		if err := testCmd.Process.Signal(syscall.SIGTERM); err != nil {
+			return testCmd.Process.Kill()
+		}
+		return nil
+	}
+	testCmd.WaitDelay = 3 * time.Second
 	runErr := testCmd.Run()
 	elapsed := time.Since(start).Round(10 * time.Millisecond)
 	if runErr != nil {

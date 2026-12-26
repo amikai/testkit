@@ -325,6 +325,11 @@ func newNetSwitchRoleAdapter() (*NetSwitchRoleAdapter, error) {
 		}()
 
 		synctest.Test(fakeT, func(_ *testing.T) {
+			defer func() {
+				if r := recover(); r != nil && bubbleErr == nil {
+					bubbleErr = fmt.Errorf("bubble callback panic: %v", r)
+				}
+			}()
 			var state bubbleState
 			var initErr error
 			func() {
