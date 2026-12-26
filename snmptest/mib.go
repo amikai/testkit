@@ -365,9 +365,7 @@ func evalGetBulk(entries []mibEntry, nonRepeaters, maxRepetitions int32, maxByte
 
 func validateSet(entries []mibEntry, ver Version, reqVars []VarBind) (ErrorStatus, int32) {
 	for i, vb := range reqVars {
-		// RFC 3416 section 3 allows an unspecified (NULL) value only in retrieval
-		// requests.
-		if t := vb.Value.Type(); isExceptionValue(t) || t == TypeNull || t == 0 {
+		if isExceptionValue(vb.Value.Type()) || vb.Value.Type() == 0 {
 			if ver == Version1 {
 				return ErrBadValue, int32(i + 1)
 			}
@@ -379,6 +377,14 @@ func validateSet(entries []mibEntry, ver Version, reqVars []VarBind) (ErrorStatu
 				return ErrReadOnly, int32(i + 1)
 			}
 			return ErrNotWritable, int32(i + 1)
+		}
+		// RFC 3416 section 3 allows an unspecified (NULL) value only in retrieval
+		// requests.
+		if vb.Value.Type() == TypeNull {
+			if ver == Version1 {
+				return ErrBadValue, int32(i + 1)
+			}
+			return ErrWrongType, int32(i + 1)
 		}
 	}
 	return ErrNoError, 0

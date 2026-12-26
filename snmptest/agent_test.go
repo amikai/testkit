@@ -1474,17 +1474,27 @@ func TestAgentV3GetBulkRespectsSmallMaxSize(t *testing.T) {
 }
 
 func TestAgentSetRejectsNull(t *testing.T) {
-	const oid = "1.3.6.1.4.1.8072.1.0"
+	const oid, readOnlyOID = "1.3.6.1.4.1.8072.1.0", "1.3.6.1.4.1.8072.2.0"
 	agent := NewAgent(t)
 	agent.Set(oid, Integer(1))
+	agent.SetReadOnly(readOnlyOID, Integer(2))
 	conn := dialUDP(t, agent.Addr)
-	for version, want := range map[Version]ErrorStatus{Version1: ErrBadValue, Version2c: ErrWrongType} {
+	for _, tc := range []struct {
+		version Version
+		oid     string
+		want    ErrorStatus
+	}{
+		{Version1, oid, ErrBadValue},
+		{Version2c, oid, ErrWrongType},
+		{Version1, readOnlyOID, ErrReadOnly},
+		{Version2c, readOnlyOID, ErrNotWritable},
+	} {
 		resp := roundTripPacket(t, conn, Packet{
-			Version: version, Community: "private", PDUType: PDUSetRequest, RequestID: 1,
-			VarBinds: []VarBind{{OID: MustParseOID(oid), Value: Null()}},
+			Version: tc.version, Community: "private", PDUType: PDUSetRequest, RequestID: 1,
+			VarBinds: []VarBind{{OID: MustParseOID(tc.oid), Value: Null()}},
 		})
-		if resp.ErrorStatus != want || resp.ErrorIndex != 1 {
-			t.Errorf("%v SET of Null = (%v, %d), want (%v, 1)", version, resp.ErrorStatus, resp.ErrorIndex, want)
+		if resp.ErrorStatus != tc.want || resp.ErrorIndex != 1 {
+			t.Errorf("%v SET of %s to Null = (%v, %d), want (%v, 1)", tc.version, tc.oid, resp.ErrorStatus, resp.ErrorIndex, tc.want)
 		}
 	}
 	if v, _ := agent.Get(oid); !v.Equal(Integer(1)) {

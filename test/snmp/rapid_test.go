@@ -635,7 +635,9 @@ func (m *mibModelMachine) AtomicSet(rt *rapid.T) {
 	var wantStatus snmptest.ErrorStatus
 	var wantIdx int32
 	for i, vb := range vbs {
-		if isExceptionType(vb.Value.Type()) || vb.Value.Type() == snmptest.TypeNull {
+		idx, found := m.search(vb.OID)
+		readOnly := found && m.entries[idx].readOnly
+		if isExceptionType(vb.Value.Type()) || (vb.Value.Type() == snmptest.TypeNull && !readOnly) {
 			if ver == snmptest.Version1 {
 				wantStatus = snmptest.ErrBadValue
 			} else {
@@ -644,8 +646,7 @@ func (m *mibModelMachine) AtomicSet(rt *rapid.T) {
 			wantIdx = int32(i + 1)
 			break
 		}
-		idx, found := m.search(vb.OID)
-		if found && m.entries[idx].readOnly {
+		if readOnly {
 			if ver == snmptest.Version1 {
 				wantStatus = snmptest.ErrReadOnly
 			} else {
