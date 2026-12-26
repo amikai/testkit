@@ -24,37 +24,70 @@ import (
 	"github.com/amikai/testkit/wiretest"
 )
 
+func okJSONHandler(body string) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", MediaTypeJSON)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(body))
+	})
+}
+
 func TestServerHTTPAndHTTPSLifecycle(t *testing.T) {
-	t.Run("https_crud_auth_and_wait", func(t *testing.T) {
-		srv := NewTLSServer(t)
+	t.Run("https_auth_hostmeta_nil_and_wait", func(t *testing.T) {
+		srv := NewTLSServer(t, nil)
 		srv.SetToken("secret-token")
-		srv.SetOperation("example:ping", func(body []byte) ([]byte, error) {
-			return []byte(`{"example:pong":true}`), nil
-		})
 
 		client := srv.Client()
 		defer client.CloseIdleConnections()
 
+		// Nil handler returns 501 operation-not-supported on host-meta (no auth gate).
 		resp, err := client.Get(srv.URL + "/.well-known/host-meta")
 		if err != nil {
 			t.Fatal(err)
 		}
 		body, _ := io.ReadAll(resp.Body)
 		resp.Body.Close()
-		if resp.StatusCode != 200 || !strings.Contains(string(body), `href="/restconf"`) {
-			t.Fatalf("host-meta = %d %q", resp.StatusCode, body)
+		if resp.StatusCode != http.StatusNotImplemented || !strings.Contains(string(body), "operation-not-supported") {
+			t.Fatalf("nil handler host-meta = (%d, %q)", resp.StatusCode, body)
 		}
 
+		// Unauthenticated request gets 401 before handler runs.
 		resp, err = client.Get(srv.URL + "/restconf/data")
 		if err != nil {
 			t.Fatal(err)
 		}
 		resp.Body.Close()
-		if resp.StatusCode != 401 {
+		if resp.StatusCode != http.StatusUnauthorized {
 			t.Fatalf("unauth status = %d, want 401", resp.StatusCode)
 		}
 
-		req, _ := http.NewRequest("PUT", srv.URL+"/restconf/data/ietf-interfaces:interfaces/interface=eth0", strings.NewReader(`{"name":"eth0"}`))
+		// Install handler at runtime.
+		srv.SetHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.URL.Path == "/.well-known/host-meta":
+				w.Header().Set("Content-Type", MediaTypeHostMeta)
+				_, _ = w.Write([]byte(`<XRD><Link rel="restconf" href="/restconf"/></XRD>`))
+			case r.Method == http.MethodPut:
+				w.WriteHeader(http.StatusCreated)
+			case r.Method == http.MethodPost && r.URL.Path == "/restconf/operations/example:ping":
+				w.Header().Set("Content-Type", MediaTypeJSON)
+				_, _ = w.Write([]byte(`{"example:pong":true}`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+
+		resp, err = client.Get(srv.URL + "/.well-known/host-meta")
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ = io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), `href="/restconf"`) {
+			t.Fatalf("host-meta = %d %q", resp.StatusCode, body)
+		}
+
+		req, _ := http.NewRequest(http.MethodPut, srv.URL+"/restconf/data/ietf-interfaces:interfaces/interface=eth0", strings.NewReader(`{"name":"eth0"}`))
 		req.Header.Set("Authorization", "Bearer secret-token")
 		req.Header.Set("Content-Type", MediaTypeJSON)
 		resp, err = client.Do(req)
@@ -62,16 +95,16 @@ func TestServerHTTPAndHTTPSLifecycle(t *testing.T) {
 			t.Fatal(err)
 		}
 		resp.Body.Close()
-		if resp.StatusCode != 201 {
+		if resp.StatusCode != http.StatusCreated {
 			t.Fatalf("PUT status = %d, want 201", resp.StatusCode)
 		}
 
-		rec, err := srv.WaitForRequest(t.Context(), func(r RecordedRequest) bool { return r.Method == "PUT" })
-		if err != nil || !rec.Authenticated || rec.StatusCode != 201 {
+		rec, err := srv.WaitForRequest(t.Context(), func(r RecordedRequest) bool { return r.Method == http.MethodPut })
+		if err != nil || !rec.Authenticated || rec.StatusCode != http.StatusCreated {
 			t.Fatalf("WaitForRequest(PUT) = (%+v, %v)", rec, err)
 		}
 
-		rpcReq, _ := http.NewRequest("POST", srv.URL+"/restconf/operations/example:ping", nil)
+		rpcReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/restconf/operations/example:ping", nil)
 		rpcReq.Header.Set("Authorization", "Bearer secret-token")
 		resp, err = client.Do(rpcReq)
 		if err != nil {
@@ -79,7 +112,7 @@ func TestServerHTTPAndHTTPSLifecycle(t *testing.T) {
 		}
 		rpcBody, _ := io.ReadAll(resp.Body)
 		resp.Body.Close()
-		if resp.StatusCode != 200 || !strings.Contains(string(rpcBody), `"example:pong":true`) {
+		if resp.StatusCode != http.StatusOK || !strings.Contains(string(rpcBody), `"example:pong":true`) {
 			t.Fatalf("RPC = %d %q", resp.StatusCode, rpcBody)
 		}
 	})
@@ -88,9 +121,8 @@ func TestServerHTTPAndHTTPSLifecycle(t *testing.T) {
 func TestSynctestVirtualDelayAndCloseCancellation(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ln := wiretest.NewPipeListener()
-		srv := NewUnstartedServer(t)
+		srv := NewUnstartedServer(t, okJSONHandler(`{"ok":true}`))
 		srv.Listener = ln
-		srv.SetResource("example:clock", []byte(`{"ok":true}`))
 		srv.SetDelay(5 * time.Second)
 		srv.Start()
 
@@ -107,7 +139,7 @@ func TestSynctestVirtualDelayAndCloseCancellation(t *testing.T) {
 			t.Fatal(err)
 		}
 		resp.Body.Close()
-		if resp.StatusCode != 200 || time.Since(start) != 5*time.Second {
+		if resp.StatusCode != http.StatusOK || time.Since(start) != 5*time.Second {
 			t.Fatalf("GET status=%d elapsed=%v, want 200 / 5s", resp.StatusCode, time.Since(start))
 		}
 
@@ -136,12 +168,12 @@ func TestSynctestVirtualDelayAndCloseCancellation(t *testing.T) {
 }
 
 func TestConstructorsTLSCloningAndIdleTransportCleanup(t *testing.T) {
-	unstartedNilLn := NewUnstartedServer(t)
+	unstartedNilLn := NewUnstartedServer(t, nil)
 	unstartedNilLn.Close()
 	unstartedNilLn.Close()
 
 	pipeLn := wiretest.NewPipeListener()
-	unstartedPipe := NewUnstartedServer(t)
+	unstartedPipe := NewUnstartedServer(t, nil)
 	unstartedPipe.Listener = pipeLn
 	unstartedPipe.Close()
 	unstartedPipe.Close()
@@ -149,7 +181,7 @@ func TestConstructorsTLSCloningAndIdleTransportCleanup(t *testing.T) {
 		t.Fatalf("PipeListener.Accept after unstarted Close = %v, want net.ErrClosed", err)
 	}
 
-	httpSrv := NewServer(t)
+	httpSrv := NewServer(t, okJSONHandler(`{"ok":true}`))
 	if !strings.HasPrefix(httpSrv.URL, "http://") || httpSrv.Addr == "" {
 		t.Fatalf("NewServer URL=%q Addr=%q", httpSrv.URL, httpSrv.Addr)
 	}
@@ -157,22 +189,20 @@ func TestConstructorsTLSCloningAndIdleTransportCleanup(t *testing.T) {
 		t.Fatal("plaintext HTTP server must return nil Certificate and ClientTLSConfig")
 	}
 	httpCli := httpSrv.Client()
-	for _, path := range []string{"/restconf/yang-library-version", "/restconf/data"} {
-		resp, err := httpCli.Get(httpSrv.URL + path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		_, _ = io.Copy(io.Discard, resp.Body)
-		resp.Body.Close()
-		if resp.StatusCode != 200 {
-			t.Fatalf("NewServer GET %s status = %d, want 200", path, resp.StatusCode)
-		}
+	resp, err := httpCli.Get(httpSrv.URL + "/restconf/data")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("NewServer GET status = %d, want 200", resp.StatusCode)
 	}
 	httpSrv.Close()
 	httpSrv.Close()
 	_ = httpSrv.Client()
 
-	tlsSrv := NewTLSServer(t)
+	tlsSrv := NewTLSServer(t, okJSONHandler(`{"ok":true}`))
 	if !strings.HasPrefix(tlsSrv.URL, "https://") || tlsSrv.Addr == "" {
 		t.Fatalf("NewTLSServer URL=%q Addr=%q", tlsSrv.URL, tlsSrv.Addr)
 	}
@@ -198,13 +228,13 @@ func TestConstructorsTLSCloningAndIdleTransportCleanup(t *testing.T) {
 	}
 
 	tlsCli := tlsSrv.Client()
-	resp, err := tlsCli.Get(tlsSrv.URL + "/restconf/yang-library-version")
+	resp, err = tlsCli.Get(tlsSrv.URL + "/restconf/data")
 	if err != nil {
 		t.Fatal(err)
 	}
 	_, _ = io.Copy(io.Discard, resp.Body)
 	resp.Body.Close()
-	if resp.StatusCode != 200 {
+	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("NewTLSServer GET status = %d, want 200", resp.StatusCode)
 	}
 	tlsSrv.Close()
@@ -219,88 +249,7 @@ type customAddrPipeListener struct {
 
 func (l *customAddrPipeListener) Addr() net.Addr { return l.addr }
 
-func TestRootPathAndUnspecifiedAddrNormalization(t *testing.T) {
-	for _, tc := range []struct {
-		name      string
-		inRoot    string
-		wantRoot  string
-		ylPath    string
-		dataWrite string
-	}{
-		{
-			name:      "trimmed_custom_root",
-			inRoot:    "custom/rc/",
-			wantRoot:  "/custom/rc",
-			ylPath:    "/custom/rc/yang-library-version",
-			dataWrite: "/custom/rc/data/example:node",
-		},
-		{
-			name:      "slash_root",
-			inRoot:    "/",
-			wantRoot:  "/",
-			ylPath:    "/yang-library-version",
-			dataWrite: "/data/example:node",
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ln := wiretest.NewPipeListener()
-			srv := NewUnstartedServer(t)
-			srv.Listener = ln
-			srv.RootPath = tc.inRoot
-			srv.Start()
-			defer srv.Close()
-
-			if srv.RootPath != tc.wantRoot {
-				t.Fatalf("srv.RootPath = %q, want %q", srv.RootPath, tc.wantRoot)
-			}
-
-			tr := &http.Transport{DialContext: ln.DialContext}
-			defer tr.CloseIdleConnections()
-			client := &http.Client{Transport: tr}
-
-			hmResp, err := client.Get(srv.URL + "/.well-known/host-meta")
-			if err != nil {
-				t.Fatal(err)
-			}
-			hmBody, _ := io.ReadAll(hmResp.Body)
-			hmResp.Body.Close()
-			wantHref := fmt.Sprintf(`href="%s"`, tc.wantRoot)
-			if hmResp.StatusCode != 200 || !strings.Contains(string(hmBody), wantHref) {
-				t.Fatalf("host-meta = (%d, %q), want %s", hmResp.StatusCode, hmBody, wantHref)
-			}
-
-			ylResp, err := client.Get(srv.URL + tc.ylPath)
-			if err != nil {
-				t.Fatal(err)
-			}
-			ylResp.Body.Close()
-			if ylResp.StatusCode != 200 {
-				t.Fatalf("GET %s status = %d, want 200", tc.ylPath, ylResp.StatusCode)
-			}
-
-			putReq, _ := http.NewRequest("PUT", srv.URL+tc.dataWrite, strings.NewReader(`{"v":42}`))
-			putReq.Header.Set("Content-Type", MediaTypeJSON)
-			putResp, err := client.Do(putReq)
-			if err != nil {
-				t.Fatal(err)
-			}
-			putResp.Body.Close()
-			if putResp.StatusCode != 201 {
-				t.Fatalf("PUT %s status = %d, want 201", tc.dataWrite, putResp.StatusCode)
-			}
-
-			getResp, err := client.Get(srv.URL + tc.dataWrite)
-			if err != nil {
-				t.Fatal(err)
-			}
-			gotBody, _ := io.ReadAll(getResp.Body)
-			getResp.Body.Close()
-			if getResp.StatusCode != 200 || string(gotBody) != `{"v":42}` {
-				t.Fatalf("GET %s = (%d, %q)", tc.dataWrite, getResp.StatusCode, gotBody)
-			}
-		})
-	}
-
+func TestUnspecifiedAddrNormalization(t *testing.T) {
 	for _, tc := range []struct {
 		addr     net.Addr
 		useTLS   bool
@@ -320,7 +269,7 @@ func TestRootPathAndUnspecifiedAddrNormalization(t *testing.T) {
 			wantURL:  "https://[::1]:8443",
 		},
 	} {
-		srv := NewUnstartedServer(t)
+		srv := NewUnstartedServer(t, nil)
 		srv.Listener = &customAddrPipeListener{PipeListener: wiretest.NewPipeListener(), addr: tc.addr}
 		if tc.useTLS {
 			srv.TLS = &tls.Config{}
@@ -380,42 +329,42 @@ func (b *syncBuffer) String() string {
 
 func TestCallbackPanicAndGoexitInterception(t *testing.T) {
 	ft := &fakeTB{TB: t}
-	srv := NewServer(ft)
-	client := srv.Client()
-
-	srv.SetOperation("example:act", func(body []byte) ([]byte, error) {
+	srv := NewServer(ft, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
 		switch string(body) {
 		case "panic":
-			panic("op-exploded")
+			panic("handler-exploded")
 		case "goexit":
 			runtime.Goexit()
 		}
-		return []byte(`{"example:ok":true}`), nil
-	})
+		w.Header().Set("Content-Type", MediaTypeJSON)
+		_, _ = w.Write([]byte(`{"example:ok":true}`))
+	}))
+	client := srv.Client()
 
 	for _, mode := range []string{"panic", "goexit"} {
 		resp, err := client.Post(srv.URL+"/restconf/operations/example:act", MediaTypeJSON, strings.NewReader(mode))
 		if err == nil {
 			resp.Body.Close()
-			t.Fatalf("Operation(%s) unexpectedly returned HTTP %d instead of aborting connection", mode, resp.StatusCode)
+			t.Fatalf("Handler(%s) unexpectedly returned HTTP %d instead of aborting connection", mode, resp.StatusCode)
 		}
 	}
 
 	okResp, err := client.Post(srv.URL+"/restconf/operations/example:act", MediaTypeJSON, strings.NewReader("healthy"))
 	if err != nil {
-		t.Fatalf("subsequent healthy Operation failed: %v", err)
+		t.Fatalf("subsequent healthy Handler call failed: %v", err)
 	}
 	okBody, _ := io.ReadAll(okResp.Body)
 	okResp.Body.Close()
-	if okResp.StatusCode != 200 || !strings.Contains(string(okBody), `"example:ok":true`) {
-		t.Fatalf("healthy Operation = (%d, %q)", okResp.StatusCode, okBody)
+	if okResp.StatusCode != http.StatusOK || !strings.Contains(string(okBody), `"example:ok":true`) {
+		t.Fatalf("healthy Handler = (%d, %q)", okResp.StatusCode, okBody)
 	}
 
-	if !ft.hasError("panic in Operation: op-exploded") {
-		t.Fatalf("missing Operation panic in Errorf: %v", ft.errors)
+	if !ft.hasError("panic in Handler: handler-exploded") {
+		t.Fatalf("missing Handler panic in Errorf: %v", ft.errors)
 	}
-	if !ft.hasError("Operation exited via runtime.Goexit") {
-		t.Fatalf("missing Operation Goexit in Errorf: %v", ft.errors)
+	if !ft.hasError("Handler exited via runtime.Goexit") {
+		t.Fatalf("missing Handler Goexit in Errorf: %v", ft.errors)
 	}
 
 	srv.SetOnRequest(func(ex *Exchange) {
@@ -428,7 +377,7 @@ func TestCallbackPanicAndGoexitInterception(t *testing.T) {
 	})
 
 	for _, fault := range []string{"panic", "goexit"} {
-		req, _ := http.NewRequest("PUT", srv.URL+"/restconf/data/example:guarded", strings.NewReader(`{"fault":true}`))
+		req, _ := http.NewRequest(http.MethodPut, srv.URL+"/restconf/data/example:guarded", strings.NewReader(`{"fault":true}`))
 		req.Header.Set("Content-Type", MediaTypeJSON)
 		req.Header.Set("X-Fault", fault)
 		resp, err := client.Do(req)
@@ -436,23 +385,6 @@ func TestCallbackPanicAndGoexitInterception(t *testing.T) {
 			resp.Body.Close()
 			t.Fatalf("OnRequest(%s) unexpectedly returned HTTP %d instead of aborting connection", fault, resp.StatusCode)
 		}
-		if _, exists := srv.Resource("example:guarded"); exists {
-			t.Fatalf("OnRequest(%s) committed datastore mutation despite abort", fault)
-		}
-	}
-
-	goodPut, _ := http.NewRequest("PUT", srv.URL+"/restconf/data/example:guarded", strings.NewReader(`{"fault":false}`))
-	goodPut.Header.Set("Content-Type", MediaTypeJSON)
-	goodResp, err := client.Do(goodPut)
-	if err != nil {
-		t.Fatalf("subsequent healthy PUT failed: %v", err)
-	}
-	goodResp.Body.Close()
-	if goodResp.StatusCode != 201 {
-		t.Fatalf("healthy PUT status = %d, want 201", goodResp.StatusCode)
-	}
-	if got, ok := srv.Resource("example:guarded"); !ok || string(got) != `{"fault":false}` {
-		t.Fatalf("Resource after healthy PUT = (%q, %v)", got, ok)
 	}
 
 	if !ft.hasError("panic in OnRequest: hook-exploded") {
@@ -470,7 +402,12 @@ func TestCallbackPanicAndGoexitInterception(t *testing.T) {
 		log.SetOutput(origLogOut)
 	})
 
-	standalone := NewUnstartedServer(nil)
+	standalone := NewUnstartedServer(nil, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/boom" {
+			panic("standalone-handler-panic")
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
 	standalone.Start()
 	defer standalone.Close()
 	standalone.SetOnRequest(func(ex *Exchange) {
@@ -478,20 +415,17 @@ func TestCallbackPanicAndGoexitInterception(t *testing.T) {
 			panic("standalone-hook-panic")
 		}
 	})
-	standalone.SetOperation("example:boom", func([]byte) ([]byte, error) {
-		panic("standalone-op-panic")
-	})
 
 	sCli := standalone.Client()
-	pReq, _ := http.NewRequest("GET", standalone.URL+"/restconf/data", nil)
+	pReq, _ := http.NewRequest(http.MethodGet, standalone.URL+"/ok", nil)
 	pReq.Header.Set("X-Log-Panic", "1")
 	if r, err := sCli.Do(pReq); err == nil {
 		r.Body.Close()
 		t.Fatalf("standalone OnRequest panic unexpectedly returned HTTP %d", r.StatusCode)
 	}
-	if r, err := sCli.Post(standalone.URL+"/restconf/operations/example:boom", MediaTypeJSON, nil); err == nil {
+	if r, err := sCli.Get(standalone.URL + "/boom"); err == nil {
 		r.Body.Close()
-		t.Fatalf("standalone Operation panic unexpectedly returned HTTP %d", r.StatusCode)
+		t.Fatalf("standalone Handler panic unexpectedly returned HTTP %d", r.StatusCode)
 	}
 	standalone.Close()
 
@@ -499,13 +433,13 @@ func TestCallbackPanicAndGoexitInterception(t *testing.T) {
 	if !strings.Contains(logged, "panic in OnRequest: standalone-hook-panic") {
 		t.Fatalf("expected OnRequest panic in log output, got %q", logged)
 	}
-	if !strings.Contains(logged, "panic in Operation: standalone-op-panic") {
-		t.Fatalf("expected Operation panic in log output, got %q", logged)
+	if !strings.Contains(logged, "panic in Handler: standalone-handler-panic") {
+		t.Fatalf("expected Handler panic in log output, got %q", logged)
 	}
 }
 
 func TestResetRequestsWakesWaitForRequestAndPreservesMonotonicSeq(t *testing.T) {
-	srv := NewServer(t)
+	srv := NewServer(t, okJSONHandler(`{"ok":true}`))
 	client := srv.Client()
 
 	for range 2 {
@@ -549,7 +483,7 @@ func TestResetRequestsWakesWaitForRequestAndPreservesMonotonicSeq(t *testing.T) 
 		t.Fatalf("Requests() after ResetRequests = %+v, want empty", got)
 	}
 
-	putReq, _ := http.NewRequest("PUT", srv.URL+"/restconf/data/example:after-reset", strings.NewReader(`{"seq":3}`))
+	putReq, _ := http.NewRequest(http.MethodPut, srv.URL+"/restconf/data/example:after-reset", strings.NewReader(`{"seq":3}`))
 	putReq.Header.Set("Content-Type", MediaTypeJSON)
 	putResp, err := client.Do(putReq)
 	if err != nil {
@@ -572,64 +506,16 @@ func TestResetRequestsWakesWaitForRequestAndPreservesMonotonicSeq(t *testing.T) 
 	}
 }
 
-func TestDatastoreHelpersAuthAndExchangeOverrides(t *testing.T) {
-	srv := NewServer(t)
+func TestAuthAndExchangeOverrides(t *testing.T) {
+	srv := NewServer(t, okJSONHandler(`{"ok":true}`))
 	client := srv.Client()
-
-	etagRun := srv.SetResource("example:run", []byte(`{"mode":"running"}`))
-	if etagRun == "" {
-		t.Fatal("SetResource returned empty ETag")
-	}
-	gotRun, ok := srv.Resource("example:run")
-	if !ok || string(gotRun) != `{"mode":"running"}` {
-		t.Fatalf("Resource(example:run) = (%q, %v)", gotRun, ok)
-	}
-	gotRun[0] = 'X'
-	if again, ok := srv.Resource("example:run"); !ok || string(again) != `{"mode":"running"}` {
-		t.Fatalf("Resource slice aliased internal state: %q", again)
-	}
-
-	etagCand := srv.SetDatastoreResource(DatastoreCandidate, "example:cand", []byte(`{"candidate":1}`))
-	etagXML := srv.SetDatastoreResource(DatastoreStartup, "example:xml", []byte("  <config xmlns=\"urn:ex\"><v>9</v></config>"))
-	if etagCand == "" || etagXML == "" || etagCand == etagXML {
-		t.Fatalf("unexpected ETags cand=%q xml=%q", etagCand, etagXML)
-	}
-	if candData, ok := srv.DatastoreResource(DatastoreCandidate, "example:cand"); !ok || string(candData) != `{"candidate":1}` {
-		t.Fatalf("DatastoreResource(candidate) = (%q, %v)", candData, ok)
-	}
-	if _, ok := srv.DatastoreResource(DatastoreIntended, "example:missing"); ok {
-		t.Fatal("DatastoreResource unexpectedly found missing resource")
-	}
-
-	xmlGetReq, _ := http.NewRequest("GET", srv.URL+"/restconf/ds/ietf-datastores:startup/example:xml", nil)
-	xmlGetReq.Header.Set("Accept", MediaTypeXML)
-	xmlGetResp, err := client.Do(xmlGetReq)
-	if err != nil {
-		t.Fatal(err)
-	}
-	xmlGetBody, _ := io.ReadAll(xmlGetResp.Body)
-	xmlGetResp.Body.Close()
-	if xmlGetResp.StatusCode != 200 || xmlGetResp.Header.Get("Content-Type") != MediaTypeXML || xmlGetResp.Header.Get("ETag") != etagXML {
-		t.Fatalf("GET startup XML = (status=%d ct=%q etag=%q body=%q)",
-			xmlGetResp.StatusCode, xmlGetResp.Header.Get("Content-Type"), xmlGetResp.Header.Get("ETag"), xmlGetBody)
-	}
-
-	if !srv.DeleteResource("example:run") {
-		t.Fatal("first DeleteResource returned false")
-	}
-	if srv.DeleteResource("example:run") {
-		t.Fatal("second DeleteResource returned true")
-	}
-	if _, ok := srv.Resource("example:run"); ok {
-		t.Fatal("Resource still present after DeleteResource")
-	}
 
 	srv.SetUser("alice", "pw-1")
 	srv.SetUser("bob", "pw-2")
 
 	doAuthGet := func(authHdr string) *http.Response {
 		t.Helper()
-		req, _ := http.NewRequest("GET", srv.URL+"/restconf/ds/ietf-datastores:candidate/example:cand", nil)
+		req, _ := http.NewRequest(http.MethodGet, srv.URL+"/restconf/data/example:cand", nil)
 		if authHdr != "" {
 			req.Header.Set("Authorization", authHdr)
 		}
@@ -645,36 +531,36 @@ func TestDatastoreHelpersAuthAndExchangeOverrides(t *testing.T) {
 		return "Basic " + base64.StdEncoding.EncodeToString([]byte(u+":"+p))
 	}
 
-	if r := doAuthGet(""); r.StatusCode != 401 || !strings.HasPrefix(r.Header.Get("WWW-Authenticate"), "Basic ") {
+	if r := doAuthGet(""); r.StatusCode != http.StatusUnauthorized || !strings.HasPrefix(r.Header.Get("WWW-Authenticate"), "Basic ") {
 		t.Fatalf("missing auth = (%d, %q)", r.StatusCode, r.Header.Get("WWW-Authenticate"))
 	}
-	if r := doAuthGet(basicHdr("alice", "pw-1")); r.StatusCode != 200 {
+	if r := doAuthGet(basicHdr("alice", "pw-1")); r.StatusCode != http.StatusOK {
 		t.Fatalf("alice pw-1 status = %d, want 200", r.StatusCode)
 	}
 	srv.SetUser("alice", "pw-rotated")
-	if r := doAuthGet(basicHdr("alice", "pw-1")); r.StatusCode != 401 {
+	if r := doAuthGet(basicHdr("alice", "pw-1")); r.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("alice old password status = %d, want 401", r.StatusCode)
 	}
-	if r := doAuthGet(basicHdr("alice", "pw-rotated")); r.StatusCode != 200 {
+	if r := doAuthGet(basicHdr("alice", "pw-rotated")); r.StatusCode != http.StatusOK {
 		t.Fatalf("alice rotated password status = %d, want 200", r.StatusCode)
 	}
 	srv.DeleteUser("alice")
-	if r := doAuthGet(basicHdr("alice", "pw-rotated")); r.StatusCode != 401 {
+	if r := doAuthGet(basicHdr("alice", "pw-rotated")); r.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("deleted alice status = %d, want 401", r.StatusCode)
 	}
-	if r := doAuthGet(basicHdr("bob", "pw-2")); r.StatusCode != 200 {
+	if r := doAuthGet(basicHdr("bob", "pw-2")); r.StatusCode != http.StatusOK {
 		t.Fatalf("bob status = %d, want 200", r.StatusCode)
 	}
 
 	srv.SetToken("tok-live")
 	srv.DeleteUser("bob")
-	if r := doAuthGet(""); r.StatusCode != 401 || !strings.HasPrefix(r.Header.Get("WWW-Authenticate"), "Bearer ") {
+	if r := doAuthGet(""); r.StatusCode != http.StatusUnauthorized || !strings.HasPrefix(r.Header.Get("WWW-Authenticate"), "Bearer ") {
 		t.Fatalf("token-only unauth = (%d, %q)", r.StatusCode, r.Header.Get("WWW-Authenticate"))
 	}
-	if r := doAuthGet("Bearer wrong-tok"); r.StatusCode != 401 {
+	if r := doAuthGet("Bearer wrong-tok"); r.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("wrong bearer status = %d, want 401", r.StatusCode)
 	}
-	if r := doAuthGet("Bearer tok-live"); r.StatusCode != 200 {
+	if r := doAuthGet("Bearer tok-live"); r.StatusCode != http.StatusOK {
 		t.Fatalf("valid bearer status = %d, want 200", r.StatusCode)
 	}
 
@@ -695,7 +581,7 @@ func TestDatastoreHelpersAuthAndExchangeOverrides(t *testing.T) {
 		}
 	})
 
-	rawReq, _ := http.NewRequest("PUT", srv.URL+"/restconf/data/example:raw", strings.NewReader(`{"ignored":true}`))
+	rawReq, _ := http.NewRequest(http.MethodPut, srv.URL+"/restconf/data/example:raw", strings.NewReader(`{"ignored":true}`))
 	rawReq.Header.Set("Authorization", "Bearer tok-live")
 	rawReq.Header.Set("Content-Type", MediaTypeJSON)
 	rawResp, err := client.Do(rawReq)
@@ -707,11 +593,8 @@ func TestDatastoreHelpersAuthAndExchangeOverrides(t *testing.T) {
 	if rawResp.StatusCode != http.StatusAccepted || rawResp.Header.Get("Content-Type") != "text/plain" || string(rawBody) != "accepted-async" {
 		t.Fatalf("SendRaw = (%d, %q, %q)", rawResp.StatusCode, rawResp.Header.Get("Content-Type"), rawBody)
 	}
-	if _, ok := srv.Resource("example:raw"); ok {
-		t.Fatal("SendRaw must skip datastore mutation")
-	}
 
-	jsonErrReq, _ := http.NewRequest("PUT", srv.URL+"/restconf/data/example:custom-err", strings.NewReader(`{"ignored":true}`))
+	jsonErrReq, _ := http.NewRequest(http.MethodPut, srv.URL+"/restconf/data/example:custom-err", strings.NewReader(`{"ignored":true}`))
 	jsonErrReq.Header.Set("Authorization", "Bearer tok-live")
 	jsonErrReq.Header.Set("Content-Type", MediaTypeJSON)
 	jsonErrReq.Header.Set("Accept", MediaTypeJSON)
@@ -726,7 +609,7 @@ func TestDatastoreHelpersAuthAndExchangeOverrides(t *testing.T) {
 		t.Fatalf("RespondError JSON = (%d, %q)", jsonErrResp.StatusCode, jsonErrBody)
 	}
 
-	xmlErrReq, _ := http.NewRequest("PUT", srv.URL+"/restconf/data/example:custom-err", strings.NewReader(`{"ignored":true}`))
+	xmlErrReq, _ := http.NewRequest(http.MethodPut, srv.URL+"/restconf/data/example:custom-err", strings.NewReader(`{"ignored":true}`))
 	xmlErrReq.Header.Set("Authorization", "Bearer tok-live")
 	xmlErrReq.Header.Set("Content-Type", MediaTypeJSON)
 	xmlErrReq.Header.Set("Accept", MediaTypeXML)
@@ -739,9 +622,6 @@ func TestDatastoreHelpersAuthAndExchangeOverrides(t *testing.T) {
 	var xEnv xmlErrorEnvelope
 	if xmlErrResp.StatusCode != http.StatusForbidden || xmlErrResp.Header.Get("Content-Type") != MediaTypeXML || xml.Unmarshal(xmlErrBody, &xEnv) != nil || len(xEnv.Error) != 1 || xEnv.Error[0].ErrorPath != "/example:custom-err" {
 		t.Fatalf("RespondError XML = (%d, %q, %q)", xmlErrResp.StatusCode, xmlErrResp.Header.Get("Content-Type"), xmlErrBody)
-	}
-	if _, ok := srv.Resource("example:custom-err"); ok {
-		t.Fatal("RespondError must skip datastore mutation")
 	}
 }
 
@@ -757,7 +637,7 @@ func TestServerLifecyclePanicGuards(t *testing.T) {
 	}
 
 	assertPanics("double_start", func() {
-		s := NewUnstartedServer(t)
+		s := NewUnstartedServer(t, nil)
 		s.Listener = wiretest.NewPipeListener()
 		s.Start()
 		defer s.Close()
@@ -765,23 +645,13 @@ func TestServerLifecyclePanicGuards(t *testing.T) {
 	})
 
 	assertPanics("start_after_close", func() {
-		s := NewUnstartedServer(t)
+		s := NewUnstartedServer(t, nil)
 		s.Close()
 		s.Start()
 	})
 
-	assertPanics("set_operation_nil", func() {
-		s := NewUnstartedServer(t)
-		s.SetOperation("example:op", nil)
-	})
-
-	assertPanics("set_datastore_invalid", func() {
-		s := NewUnstartedServer(t)
-		s.SetDatastoreResource(Datastore("invalid"), "example:x", []byte(`{}`))
-	})
-
 	assertPanics("wait_for_request_nil", func() {
-		s := NewUnstartedServer(t)
+		s := NewUnstartedServer(t, nil)
 		_, _ = s.WaitForRequest(context.Background(), nil)
 	})
 }
@@ -789,10 +659,9 @@ func TestServerLifecyclePanicGuards(t *testing.T) {
 func TestClientVirtualDialingAndStandaloneGoexit(t *testing.T) {
 	t.Run("synctest_pipe_and_wiretest_net_with_dnstest", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			pipeSrv := NewUnstartedServer(t)
+			pipeSrv := NewUnstartedServer(t, okJSONHandler(`{"ok":true}`))
 			pipeSrv.Listener = wiretest.NewPipeListener()
 			pipeSrv.TLS = &tls.Config{}
-			pipeSrv.SetResource("example:pipe", []byte(`{"ok":true}`))
 			pipeSrv.Start()
 
 			resp, err := pipeSrv.Client().Get(pipeSrv.URL + "/restconf/data/example:pipe")
@@ -801,7 +670,7 @@ func TestClientVirtualDialingAndStandaloneGoexit(t *testing.T) {
 			}
 			body, _ := io.ReadAll(resp.Body)
 			resp.Body.Close()
-			if resp.StatusCode != 200 || string(body) != `{"ok":true}` {
+			if resp.StatusCode != http.StatusOK || string(body) != `{"ok":true}` {
 				t.Fatalf("PipeListener GET = (%d, %q)", resp.StatusCode, body)
 			}
 			pipeSrv.Close()
@@ -817,10 +686,9 @@ func TestClientVirtualDialingAndStandaloneGoexit(t *testing.T) {
 			defer dns.Close()
 			vnet.SetResolver(dns.Resolver())
 
-			rc := NewUnstartedServer(t)
+			rc := NewUnstartedServer(t, okJSONHandler(`{"hostname":"edge-01"}`))
 			rc.Listener = vnet.MustListen("tcp", "10.0.0.10:8443")
 			rc.TLS = &tls.Config{}
-			rc.SetResource("ietf-system:system", []byte(`{"hostname":"edge-01"}`))
 			rc.Start()
 			defer rc.Close()
 
@@ -830,7 +698,7 @@ func TestClientVirtualDialingAndStandaloneGoexit(t *testing.T) {
 			}
 			hBody, _ := io.ReadAll(hResp.Body)
 			hResp.Body.Close()
-			if hResp.StatusCode != 200 || string(hBody) != `{"hostname":"edge-01"}` {
+			if hResp.StatusCode != http.StatusOK || string(hBody) != `{"hostname":"edge-01"}` {
 				t.Fatalf("virtual hostname GET = (%d, %q)", hResp.StatusCode, hBody)
 			}
 		})
@@ -841,18 +709,18 @@ func TestClientVirtualDialingAndStandaloneGoexit(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		wrappedSrv := NewUnstartedServer(t)
+		wrappedSrv := NewUnstartedServer(t, okJSONHandler(`{"ok":true}`))
 		wrappedSrv.Listener = wiretest.WrapListener(realLn, wiretest.StreamFault{})
 		wrappedSrv.Start()
 		defer wrappedSrv.Close()
 
-		resp, err := wrappedSrv.Client().Get(wrappedSrv.URL + "/restconf/yang-library-version")
+		resp, err := wrappedSrv.Client().Get(wrappedSrv.URL + "/restconf/data")
 		if err != nil {
 			t.Fatalf("wrapped real listener Client().Get: %v", err)
 		}
 		_, _ = io.Copy(io.Discard, resp.Body)
 		resp.Body.Close()
-		if resp.StatusCode != 200 {
+		if resp.StatusCode != http.StatusOK {
 			t.Fatalf("status = %d, want 200", resp.StatusCode)
 		}
 
@@ -862,32 +730,33 @@ func TestClientVirtualDialingAndStandaloneGoexit(t *testing.T) {
 		defer log.SetOutput(origLogOut)
 
 		synctest.Test(t, func(t *testing.T) {
-			srv := NewUnstartedServer(nil)
+			srv := NewUnstartedServer(nil, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/exit" {
+					runtime.Goexit()
+				}
+				w.WriteHeader(http.StatusOK)
+			}))
 			srv.Listener = wiretest.NewPipeListener()
 			srv.SetOnRequest(func(ex *Exchange) {
 				if firstHeader(ex.Headers, "X-Goexit") == "1" {
 					runtime.Goexit()
 				}
 			})
-			srv.SetOperation("example:exit", func([]byte) ([]byte, error) {
-				runtime.Goexit()
-				return nil, nil
-			})
 			srv.Start()
 			defer srv.Close()
 
 			cli := srv.Client()
-			req, _ := http.NewRequest("GET", srv.URL+"/restconf/data", nil)
+			req, _ := http.NewRequest(http.MethodGet, srv.URL+"/ok", nil)
 			req.Header.Set("X-Goexit", "1")
 			if r, err := cli.Do(req); err == nil {
 				r.Body.Close()
 				t.Fatalf("standalone OnRequest Goexit unexpectedly returned HTTP %d", r.StatusCode)
 			}
-			if r, err := cli.Post(srv.URL+"/restconf/operations/example:exit", MediaTypeJSON, nil); err == nil {
+			if r, err := cli.Get(srv.URL + "/exit"); err == nil {
 				r.Body.Close()
-				t.Fatalf("standalone Operation Goexit unexpectedly returned HTTP %d", r.StatusCode)
+				t.Fatalf("standalone Handler Goexit unexpectedly returned HTTP %d", r.StatusCode)
 			}
-			okResp, err := cli.Get(srv.URL + "/restconf/yang-library-version")
+			okResp, err := cli.Get(srv.URL + "/ok")
 			if err != nil {
 				t.Fatalf("healthy GET after Goexit failed: %v", err)
 			}
@@ -896,109 +765,8 @@ func TestClientVirtualDialingAndStandaloneGoexit(t *testing.T) {
 		})
 
 		logged := logBuf.String()
-		if !strings.Contains(logged, "OnRequest exited via runtime.Goexit") || !strings.Contains(logged, "Operation exited via runtime.Goexit") {
+		if !strings.Contains(logged, "OnRequest exited via runtime.Goexit") || !strings.Contains(logged, "Handler exited via runtime.Goexit") {
 			t.Fatalf("missing standalone Goexit logs: %q", logged)
-		}
-	})
-}
-
-func TestSynctestSSEReplayAndStopTimeAutoClose(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		ln := wiretest.NewPipeListener()
-		srv := NewUnstartedServer(t)
-		srv.Listener = ln
-		srv.Start()
-		defer srv.Close()
-
-		cli := srv.Client()
-
-		t0 := time.Now().UTC()
-		srv.Notify([]byte(`{"example:ev":{"seq":1}}`))
-
-		time.Sleep(10 * time.Second)
-		srv.Notify([]byte(`{"example:ev":{"seq":2}}`))
-
-		time.Sleep(10 * time.Second)
-		// Current virtual time is T+20s; subscribe from T+5s until T+60s.
-		startParam := t0.Add(5 * time.Second).Format(time.RFC3339)
-		stopParam := t0.Add(60 * time.Second).Format(time.RFC3339)
-
-		doneCh := make(chan string, 1)
-		errCh := make(chan error, 1)
-		go func() {
-			resp, err := cli.Get(srv.URL + "/restconf/streams/NETCONF?start-time=" + startParam + "&stop-time=" + stopParam)
-			if err != nil {
-				errCh <- err
-				return
-			}
-			raw, err := io.ReadAll(resp.Body)
-			resp.Body.Close()
-			if err != nil {
-				errCh <- err
-				return
-			}
-			doneCh <- string(raw)
-		}()
-
-		_, err := srv.WaitForRequest(t.Context(), func(r RecordedRequest) bool {
-			return r.Path == "/restconf/streams/NETCONF" && r.StatusCode == 200
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		time.Sleep(10 * time.Second) // T+30s
-		if n := srv.Notify([]byte(`{"example:ev":{"seq":3}}`)); n != 1 {
-			t.Fatalf("live Notify delivered to %d subscribers, want 1", n)
-		}
-
-		// Advance to T+60s so stop-time timer closes the SSE stream deterministically.
-		time.Sleep(30 * time.Second)
-		synctest.Wait()
-
-		select {
-		case err := <-errCh:
-			t.Fatalf("SSE client failed: %v", err)
-		case streamBody := <-doneCh:
-			if strings.Contains(streamBody, `"seq":1`) {
-				t.Fatalf("replayed event before start-time: %s", streamBody)
-			}
-			if !strings.Contains(streamBody, `"seq":2`) || !strings.Contains(streamBody, `"seq":3`) {
-				t.Fatalf("missing expected replayed/live events in SSE stream:\n%s", streamBody)
-			}
-		default:
-			t.Fatal("SSE stream did not auto-close at virtual stop-time")
-		}
-
-		// Backpressure race check: queue multiple pre-stop-time events into subscriber.ch
-		// while the client has not read resp.Body yet, advance past stop-time so stopCh is
-		// ready concurrently with subscriber.ch, then read all events to EOF.
-		tBase := time.Now().UTC()
-		start2 := tBase.Format(time.RFC3339)
-		stop2 := tBase.Add(10 * time.Second).Format(time.RFC3339)
-		resp2, err := cli.Get(srv.URL + "/restconf/streams/NETCONF?start-time=" + start2 + "&stop-time=" + stop2)
-		if err != nil {
-			t.Fatal(err)
-		}
-		time.Sleep(5 * time.Second)
-		bigPad := strings.Repeat("x", 16384)
-		for seq := 10; seq < 20; seq++ {
-			srv.Notify([]byte(fmt.Sprintf(`{"example:ev":{"seq":%d,"pad":%q}}`, seq, bigPad)))
-		}
-		// Advance past stop2 before draining resp2.Body so stopCh is already fired while
-		// events remain queued in subscriber.ch.
-		time.Sleep(10 * time.Second)
-		raw2, err := io.ReadAll(resp2.Body)
-		resp2.Body.Close()
-		if err != nil {
-			t.Fatal(err)
-		}
-		body2 := string(raw2)
-		for seq := 10; seq < 20; seq++ {
-			want := fmt.Sprintf(`"seq":%d`, seq)
-			if !strings.Contains(body2, want) {
-				t.Fatalf("stop-time dropped queued pre-stop event %s", want)
-			}
 		}
 	})
 }

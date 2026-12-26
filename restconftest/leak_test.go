@@ -29,7 +29,7 @@ func TestAbruptDisconnectHijackOversizeAndCloseNoLeak(t *testing.T) {
 	base := leaktest.Snapshot()
 
 	tlsLn := wiretest.NewPipeListener()
-	tlsSrv := NewUnstartedServer(t)
+	tlsSrv := NewUnstartedServer(t, okJSONHandler(`{"ok":true}`))
 	tlsSrv.Listener = tlsLn
 	tlsSrv.TLS = &tls.Config{}
 	tlsSrv.Start()
@@ -57,7 +57,7 @@ func TestAbruptDisconnectHijackOversizeAndCloseNoLeak(t *testing.T) {
 	tlsSrv.Close()
 
 	ln := wiretest.NewPipeListener()
-	srv := NewUnstartedServer(t)
+	srv := NewUnstartedServer(t, okJSONHandler(`{"ok":true}`))
 	srv.Listener = ln
 
 	entered := make(chan struct{}, 6)
@@ -75,7 +75,7 @@ func TestAbruptDisconnectHijackOversizeAndCloseNoLeak(t *testing.T) {
 	tr := &http.Transport{DialContext: ln.DialContext}
 	client := &http.Client{Transport: tr}
 
-	dropReq, err := http.NewRequest("PUT", srv.URL+"/restconf/data/example:drop", strings.NewReader(`{"dropped":true}`))
+	dropReq, err := http.NewRequest(http.MethodPut, srv.URL+"/restconf/data/example:drop", strings.NewReader(`{"dropped":true}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -83,9 +83,6 @@ func TestAbruptDisconnectHijackOversizeAndCloseNoLeak(t *testing.T) {
 	if resp, err := client.Do(dropReq); err == nil {
 		resp.Body.Close()
 		t.Fatalf("expected error on hijacked Drop response, got status %d", resp.StatusCode)
-	}
-	if _, ok := srv.Resource("example:drop"); ok {
-		t.Fatal("dropped write request must not commit resource")
 	}
 
 	for i, raw := range []string{
@@ -113,8 +110,6 @@ func TestAbruptDisconnectHijackOversizeAndCloseNoLeak(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected *wiretest.PipeConn, got %T", rstConn)
 	}
-	// Expect: 100-continue synchronizes with serveHTTP entering io.ReadAll(r.Body)
-	// before triggering TCP RST mid-body.
 	const rstHdr = "POST /restconf/data/example:rst HTTP/1.1\r\n" +
 		"Host: localhost\r\n" +
 		"Content-Type: application/yang-data+json\r\n" +
@@ -134,7 +129,7 @@ func TestAbruptDisconnectHijackOversizeAndCloseNoLeak(t *testing.T) {
 
 	oversized := bytes.Repeat([]byte("a"), maxRequestBodyBytes+128)
 
-	jsonBigReq, err := http.NewRequest("POST", srv.URL+"/restconf/data/example:big-json", bytes.NewReader(oversized))
+	jsonBigReq, err := http.NewRequest(http.MethodPost, srv.URL+"/restconf/data/example:big-json", bytes.NewReader(oversized))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -151,16 +146,15 @@ func TestAbruptDisconnectHijackOversizeAndCloseNoLeak(t *testing.T) {
 	if jsonBigResp.StatusCode != http.StatusRequestEntityTooLarge {
 		t.Fatalf("oversized JSON status = %d, want 413", jsonBigResp.StatusCode)
 	}
-	// net/http strips the parsed Connection header into Response.Close.
 	if !jsonBigResp.Close {
 		t.Fatalf("oversized JSON expected Response.Close=true")
 	}
 	var jsonEnv jsonErrorEnvelope
-	if err := json.Unmarshal(jsonBigBody, &jsonEnv); err != nil || len(jsonEnv.Errors.Error) != 1 || jsonEnv.Errors.Error[0].ErrorTag != "malformed-message" {
+	if err := json.Unmarshal(jsonBigBody, &jsonEnv); err != nil || len(jsonEnv.Errors.Error) != 1 || jsonEnv.Errors.Error[0].ErrorTag != "too-big" {
 		t.Fatalf("oversized JSON invalid RFC 8040 error envelope: %q (err=%v)", jsonBigBody, err)
 	}
 
-	xmlBigReq, err := http.NewRequest("PUT", srv.URL+"/restconf/data/example:big-xml", bytes.NewReader(oversized))
+	xmlBigReq, err := http.NewRequest(http.MethodPut, srv.URL+"/restconf/data/example:big-xml", bytes.NewReader(oversized))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -182,7 +176,7 @@ func TestAbruptDisconnectHijackOversizeAndCloseNoLeak(t *testing.T) {
 		t.Fatalf("oversized XML expected Response.Close=true")
 	}
 	var xmlEnv xmlErrorEnvelope
-	if err := xml.Unmarshal(xmlBigBody, &xmlEnv); err != nil || len(xmlEnv.Error) != 1 || xmlEnv.Error[0].ErrorTag != "malformed-message" {
+	if err := xml.Unmarshal(xmlBigBody, &xmlEnv); err != nil || len(xmlEnv.Error) != 1 || xmlEnv.Error[0].ErrorTag != "too-big" {
 		t.Fatalf("oversized XML invalid RFC 8040 error envelope: %q (err=%v)", xmlBigBody, err)
 	}
 
@@ -265,7 +259,7 @@ func TestOversizedContentLengthEOFAllocationBounded(t *testing.T) {
 		"Content-Length: 1073741824\r\n\r\n"
 
 	ln := wiretest.NewPipeListener()
-	srv := NewUnstartedServer(t)
+	srv := NewUnstartedServer(t, okJSONHandler(`{"ok":true}`))
 	srv.Listener = ln
 	srv.Start()
 	defer srv.Close()
@@ -308,20 +302,23 @@ func TestOversizedContentLengthEOFAllocationBounded(t *testing.T) {
 	if bytesPerOp > 65536 {
 		t.Fatalf("truncated 1GiB Content-Length POST allocated %d bytes/op, want <= 65536", bytesPerOp)
 	}
-	if _, ok := srv.Resource("example:bomb"); ok {
-		t.Fatal("truncated POST must not store resource")
-	}
 }
 
-func TestSSEAbruptDisconnectAndServerCloseNoLeak(t *testing.T) {
+func TestStreamingAbruptDisconnectAndServerCloseNoLeak(t *testing.T) {
 	base := leaktest.Snapshot()
 
 	ln := wiretest.NewPipeListener()
-	srv := NewUnstartedServer(t)
+	srv := NewUnstartedServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", MediaTypeEventStream)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("data: ready\n\n"))
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
 	srv.Listener = ln
 	srv.Start()
 
-	// Client 1: raw PipeConn subscribes to SSE and resets abruptly after headers + 1 event.
+	// Client 1: raw PipeConn subscribes and resets abruptly after headers + 1 event.
 	c1, err := ln.DialContext(t.Context(), "tcp", srv.Addr)
 	if err != nil {
 		t.Fatal(err)
@@ -337,10 +334,9 @@ func TestSSEAbruptDisconnectAndServerCloseNoLeak(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv.Notify([]byte(`{"example:ev":1}`))
 	_ = p1.Reset()
 
-	// Client 2: stays subscribed while Server.Close tears down active SSE streams.
+	// Client 2: stays connected while Server.Close tears down active streams.
 	cli := srv.Client()
 	var subWG sync.WaitGroup
 	subWG.Add(1)
@@ -359,12 +355,11 @@ func TestSSEAbruptDisconnectAndServerCloseNoLeak(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv.Notify([]byte(`<alarm xmlns="urn:ex"><severity>major</severity></alarm>`))
 
 	srv.Close()
 	subWG.Wait()
 
 	if leaked := leaktest.Check(base); leaked != "" {
-		t.Fatalf("leaked goroutines after SSE disconnect/close:\n%s", leaked)
+		t.Fatalf("leaked goroutines after streaming disconnect/close:\n%s", leaked)
 	}
 }

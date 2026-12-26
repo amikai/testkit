@@ -670,17 +670,21 @@ func TestDSTDNSChaos(t *testing.T) {
 			}
 
 			primaryLn := vnet.MustListen("tcp", "127.0.0.1:8001")
-			primarySrv := restconftest.NewUnstartedServer(t)
+			primarySrv := restconftest.NewUnstartedServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", restconftest.MediaTypeJSON)
+				_, _ = w.Write([]byte(`{"role":"primary"}`))
+			}))
 			primarySrv.Listener = primaryLn
 			primarySrv.SetToken("failover-tok")
-			primarySrv.SetResource("ietf-system:system", []byte(`{"role":"primary"}`))
 			primarySrv.Start()
 
 			backupLn := vnet.MustListen("tcp", "127.0.0.1:8002")
-			backupSrv := restconftest.NewUnstartedServer(t)
+			backupSrv := restconftest.NewUnstartedServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", restconftest.MediaTypeJSON)
+				_, _ = w.Write([]byte(`{"role":"backup"}`))
+			}))
 			backupSrv.Listener = backupLn
 			backupSrv.SetToken("failover-tok")
-			backupSrv.SetResource("ietf-system:system", []byte(`{"role":"backup"}`))
 			backupSrv.Start()
 
 			tr := &http.Transport{

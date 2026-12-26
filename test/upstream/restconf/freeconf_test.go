@@ -70,9 +70,23 @@ func TestFreeconfEditWithoutWithDefaultsCapability(t *testing.T) {
 		t.Skip("upstream bug in github.com/freeconf/restconf (client/node.go:startEditMode), not reported yet: unconditionally sends ?with-defaults=trim without checking server capabilities")
 	}
 
-	srv := restconftest.NewTLSServer(t)
-	srv.SetResource("ietf-yang-library:modules-state", []byte(exampleModulesStateJSON))
-	srv.SetResource("example-device:device", []byte(`{"example-device:device":{"hostname":"edge-1"}}`))
+	srv := restconftest.NewTLSServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", restconftest.MediaTypeJSON)
+		switch r.URL.Path {
+		case "/restconf/data/ietf-yang-library:modules-state/module":
+			_, _ = w.Write([]byte(`{"module":[{"name":"example-device","revision":"2026-01-01","namespace":"urn:example:device","conformance-type":"implement"}]}`))
+		case "/restconf/data/ietf-yang-library:modules-state":
+			_, _ = w.Write([]byte(exampleModulesStateJSON))
+		case "/restconf/data/example-device:device":
+			if r.URL.RawQuery != "" {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			_, _ = w.Write([]byte(`{"example-device:device":{"hostname":"edge-1"}}`))
+		default:
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
 
 	cli := fcclient.Client{
 		YangPath:  exampleDeviceYPath(),
@@ -100,9 +114,23 @@ func TestFreeconfStrictContainerGetUnwrapsRFC8040Wrapper(t *testing.T) {
 		t.Skip("upstream bug in github.com/freeconf/restconf (client/node.go:jsonNode), not reported yet: Strict container GET does not unwrap RFC 8040 §4.3 resource wrapper")
 	}
 
-	srv := restconftest.NewTLSServer(t)
-	srv.SetResource("ietf-yang-library:modules-state", []byte(exampleModulesStateJSON))
-	srv.SetResource("example-device:device", []byte(`{"example-device:device":{"hostname":"edge-1"}}`))
+	srv := restconftest.NewTLSServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", restconftest.MediaTypeJSON)
+		switch r.URL.Path {
+		case "/restconf/data/ietf-yang-library:modules-state/module":
+			_, _ = w.Write([]byte(`{"module":[{"name":"example-device","revision":"2026-01-01","namespace":"urn:example:device","conformance-type":"implement"}]}`))
+		case "/restconf/data/ietf-yang-library:modules-state":
+			_, _ = w.Write([]byte(exampleModulesStateJSON))
+		case "/restconf/data/example-device:device":
+			if r.URL.RawQuery != "" {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			_, _ = w.Write([]byte(`{"example-device:device":{"hostname":"edge-1"}}`))
+		default:
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
 
 	cli := fcclient.Client{
 		YangPath:  exampleDeviceYPath(),
