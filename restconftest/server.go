@@ -3,14 +3,17 @@ package restconftest
 import (
 	"bytes"
 	"context"
+	"crypto/subtle"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
 	"log"
 	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -18,7 +21,8 @@ import (
 	"github.com/amikai/testkit/internal/tlstest"
 )
 
-// Server is an in-process RESTCONF (RFC 8040 / RFC 8527) HTTP/HTTPS test double.
+// Server is an in-process HTTP/HTTPS test server shell for testing RESTCONF
+// clients against a caller-supplied [http.Handler].
 //
 // [NewServer], [NewTLSServer], [NewMTLSServer], and [Server.Start] with a nil
 // [Server.Listener] bind real OS sockets and must not be used inside a
@@ -45,9 +49,6 @@ type Server struct {
 	// [Server.ClientTLSConfig] when the server certificate was also generated).
 	TLS *tls.Config
 
-	// RootPath is the RESTCONF root path (defaults to "/restconf").
-	RootPath string
-
 	t testing.TB
 
 	mu        sync.Mutex
@@ -64,55 +65,64 @@ type Server struct {
 	conns      map[net.Conn]struct{}
 	transports []*http.Transport
 	pki        *tlstest.PKI
-	sseSubs    map[string]map[*sseSubscriber]struct{}
-	handler    http.Handler
 
-	core serverCore
+	handler   http.Handler
+	users     map[string]string
+	tokens    map[string]struct{}
+	certUsers map[string]struct{}
+	delay     time.Duration
+	onRequest func(*Exchange)
+
+	seq      int
+	reqGen   uint64
+	requests []RecordedRequest
 }
 
-// NewServer starts a plaintext HTTP RESTCONF [Server] bound to t and
-// registers [Server.Close] with t.Cleanup.
-func NewServer(t testing.TB) *Server {
+// NewServer starts a plaintext HTTP RESTCONF [Server] serving h, bound to t,
+// and registers [Server.Close] with t.Cleanup. If h is nil, authenticated
+// requests receive an RFC 8040 501 operation-not-supported error until
+// [Server.SetHandler] installs a handler.
+func NewServer(t testing.TB, h http.Handler) *Server {
 	t.Helper()
-	s := NewUnstartedServer(t)
+	s := NewUnstartedServer(t, h)
 	s.Start()
 	return s
 }
 
-// NewTLSServer starts an HTTPS RESTCONF [Server] with an ephemeral self-signed
-// loopback certificate bound to t and registers [Server.Close] with t.Cleanup.
-func NewTLSServer(t testing.TB) *Server {
+// NewTLSServer starts an HTTPS RESTCONF [Server] serving h with an ephemeral
+// self-signed loopback certificate bound to t and registers [Server.Close]
+// with t.Cleanup.
+func NewTLSServer(t testing.TB, h http.Handler) *Server {
 	t.Helper()
-	s := NewUnstartedServer(t)
+	s := NewUnstartedServer(t, h)
 	s.TLS = &tls.Config{}
 	s.Start()
 	return s
 }
 
-// NewMTLSServer starts a mutual-TLS HTTPS RESTCONF [Server] bound to t,
-// requiring and verifying client certificates against an ephemeral generated
-// client CA, and registers [Server.Close] with t.Cleanup.
-func NewMTLSServer(t testing.TB) *Server {
+// NewMTLSServer starts a mutual-TLS HTTPS RESTCONF [Server] serving h bound to
+// t, requiring and verifying client certificates against an ephemeral
+// generated client CA, and registers [Server.Close] with t.Cleanup.
+func NewMTLSServer(t testing.TB, h http.Handler) *Server {
 	t.Helper()
-	s := NewUnstartedServer(t)
+	s := NewUnstartedServer(t, h)
 	s.TLS = &tls.Config{ClientAuth: tls.RequireAndVerifyClientCert}
 	s.Start()
 	return s
 }
 
-// NewUnstartedServer returns an unstarted [Server].
+// NewUnstartedServer returns an unstarted [Server] configured to serve h.
 //
 // Errors are reported on t, and [Server.Close] is registered with t.Cleanup.
-// Pass nil outside a test: errors then go to the [log] package and the caller
-// must call Close.
-func NewUnstartedServer(t testing.TB) *Server {
+// Pass nil for t outside a test: errors then go to the [log] package and the
+// caller must call Close.
+func NewUnstartedServer(t testing.TB, h http.Handler) *Server {
 	s := &Server{
-		RootPath: "/restconf",
-		notify:   make(chan struct{}),
-		conns:    make(map[net.Conn]struct{}),
-		core:     newServerCore("/restconf"),
+		notify:  make(chan struct{}),
+		conns:   make(map[net.Conn]struct{}),
+		handler: h,
+		t:       t,
 	}
-	s.t = t
 	if t != nil {
 		t.Cleanup(s.Close)
 	}
@@ -120,7 +130,7 @@ func NewUnstartedServer(t testing.TB) *Server {
 }
 
 // Start binds a loopback TCP listener if Listener is nil and begins serving
-// RESTCONF requests.
+// requests.
 func (s *Server) Start() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -137,8 +147,6 @@ func (s *Server) Start() {
 	if s.conns == nil {
 		s.conns = make(map[net.Conn]struct{})
 	}
-	s.core.rootPath = normalizeRootPath(s.RootPath)
-	s.RootPath = s.core.rootPath
 
 	if s.Listener == nil {
 		s.Listener = listenLoopbackTCP()
@@ -351,130 +359,46 @@ func (s *Server) onConnState(c net.Conn, state http.ConnState) {
 	}
 }
 
-// SetResource stores JSON data at path in the default running datastore and
-// returns its assigned ETag. List key values containing '/', ',', or '%' must
-// be percent-encoded (e.g. %2F, %2C, %25) as in RFC 8040 resource paths.
-func (s *Server) SetResource(path string, data []byte) string {
-	return s.SetDatastoreResource(DatastoreRunning, path, data)
-}
-
-// SetConfigResource stores a config-only (config true) resource at path in the
-// running datastore and returns its assigned ETag. Queries with
-// content=nonconfig omit this resource (returning 404). List key values
-// containing '/', ',', or '%' must be percent-encoded.
-func (s *Server) SetConfigResource(path string, data []byte) string {
-	return s.setResourceWithClass(DatastoreRunning, path, data, resourceConfigOnly)
-}
-
-// SetStateResource stores a state-only (config false) resource at path in the
-// running datastore and returns its assigned ETag. Queries with content=config
-// omit this resource (returning 404). List key values containing '/', ',',
-// or '%' must be percent-encoded.
-func (s *Server) SetStateResource(path string, data []byte) string {
-	return s.setResourceWithClass(DatastoreRunning, path, data, resourceNonConfigOnly)
-}
-
-// SetDatastoreResource stores JSON (or XML if data starts with '<') at path in
-// ds and returns its assigned ETag. Panics if ds is invalid. List key values
-// containing '/', ',', or '%' must be percent-encoded.
-func (s *Server) SetDatastoreResource(ds Datastore, path string, data []byte) string {
-	return s.setResourceWithClass(ds, path, data, resourceUnclassified)
-}
-
-// SetListKeys specifies ordered key leaf names for a list, e.g.
-// SetListKeys("example:route", "prefix", "metric"). The name may be
-// module-qualified or local. Datastore URIs and YANG Patch targets and
-// points use the same key order. Call before populating the datastore.
-// Passing no keys disables key inference for that list name.
-func (s *Server) SetListKeys(name string, keys ...string) {
-	if !isValidYANGFieldToken(name) {
-		panic("restconftest: invalid list name")
-	}
-	for _, k := range keys {
-		if !isValidYANGFieldToken(k) {
-			panic("restconftest: invalid key name")
-		}
-	}
+// SetHandler replaces the [http.Handler] that serves authenticated requests.
+// Pass nil to return RFC 8040 501 operation-not-supported errors until another
+// handler is installed. Safe to call before or after [Server.Start].
+//
+// Each invocation receives a cloned [*http.Request] whose Body contains the
+// raw request bytes, so mutating r.URL or draining r.Body inside h does not
+// affect recorded requests. The server does not hold its lock while h runs, so
+// h may call other [Server] methods except [Server.Close].
+func (s *Server) SetHandler(h http.Handler) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.core.setListKeys(name, keys...)
-}
-
-func (s *Server) setResourceWithClass(ds Datastore, path string, data []byte, class resourceClass) string {
-	if !ds.valid() {
-		panic(fmt.Sprintf("restconftest: invalid datastore %q", ds))
-	}
-	format := formatJSON
-	if trimmed := bytes.TrimSpace(data); len(trimmed) > 0 && trimmed[0] == '<' {
-		format = formatXML
-	}
-	now := time.Now()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.core.setResourceWithClass(ds, path, data, format, class, now)
-}
-
-// Resource returns a copy of the stored resource in the running datastore.
-// List key values containing '/', ',', or '%' must be percent-encoded.
-func (s *Server) Resource(path string) ([]byte, bool) {
-	return s.DatastoreResource(DatastoreRunning, path)
-}
-
-// DatastoreResource returns a copy of the stored resource in ds.
-// List key values containing '/', ',', or '%' must be percent-encoded.
-func (s *Server) DatastoreResource(ds Datastore, path string) ([]byte, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	r, ok := s.core.getResource(ds, path)
-	if !ok {
-		return nil, false
-	}
-	return r.data, true
-}
-
-// DeleteResource removes path from the running datastore.
-// List key values containing '/', ',', or '%' must be percent-encoded.
-func (s *Server) DeleteResource(path string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.core.deleteResource(DatastoreRunning, path) {
-		return true
-	}
-	m, ok := s.core.editNested(&pendingMutation{ds: DatastoreRunning, path: normalizeResourcePath(path), kind: "delete"}, nestedExisting)
-	if ok {
-		s.core.setResourceWithClass(m.ds, m.path, m.data, m.format, m.class, time.Now())
-	}
-	return ok
-}
-
-// SetOperation registers an RPC handler for POST {root}/operations/{name}.
-func (s *Server) SetOperation(name string, fn OperationFunc) {
-	if fn == nil {
-		panic("restconftest: SetOperation handler is nil")
-	}
-	s.mu.Lock()
-	s.core.setOperation(name, fn)
+	s.handler = h
 	s.mu.Unlock()
 }
 
 // SetUser registers or replaces an HTTP Basic authentication user.
 func (s *Server) SetUser(username, password string) {
 	s.mu.Lock()
-	s.core.setUser(username, password)
+	if s.users == nil {
+		s.users = make(map[string]string)
+	}
+	s.users[username] = password
 	s.mu.Unlock()
 }
 
-// DeleteUser removes username from HTTP Basic authentication.
+// DeleteUser removes username from HTTP Basic authentication. Once no user,
+// token, or client certificate identity is left, the server stops requiring
+// authentication.
 func (s *Server) DeleteUser(username string) {
 	s.mu.Lock()
-	delete(s.core.users, username)
+	delete(s.users, username)
 	s.mu.Unlock()
 }
 
 // SetToken registers a valid HTTP Bearer token.
 func (s *Server) SetToken(token string) {
 	s.mu.Lock()
-	s.core.setToken(token)
+	if s.tokens == nil {
+		s.tokens = make(map[string]struct{})
+	}
+	s.tokens[token] = struct{}{}
 	s.mu.Unlock()
 }
 
@@ -487,32 +411,36 @@ func (s *Server) SetClientCertUser(commonName string) {
 		panic("restconftest: SetClientCertUser commonName must not be empty")
 	}
 	s.mu.Lock()
-	s.core.setClientCertUser(commonName)
+	if s.certUsers == nil {
+		s.certUsers = make(map[string]struct{})
+	}
+	s.certUsers[commonName] = struct{}{}
 	s.mu.Unlock()
 }
 
 // DeleteClientCertUser removes commonName from TLS client certificate
-// authentication.
+// authentication. Removing the last credential turns authentication off.
 func (s *Server) DeleteClientCertUser(commonName string) {
 	s.mu.Lock()
-	s.core.deleteClientCertUser(commonName)
+	delete(s.certUsers, commonName)
 	s.mu.Unlock()
 }
 
 // SetDelay configures a fixed close-aware response delay.
 func (s *Server) SetDelay(d time.Duration) {
 	s.mu.Lock()
-	s.core.delay = max(d, 0)
+	s.delay = max(d, 0)
 	s.mu.Unlock()
 }
 
-// SetOnRequest sets a per-request hook invoked before committing mutations or
-// writing the HTTP response. The hook runs without holding the server lock so
-// it may safely call other [Server] methods; concurrent requests are not
+// SetOnRequest sets a per-request hook invoked before writing the HTTP
+// response (or on the first [http.Flusher.Flush] of a streaming handler). The
+// hook runs without holding the server lock so it may safely call other
+// [Server] methods except [Server.Close]. Concurrent requests are not
 // serialized across the hook.
 func (s *Server) SetOnRequest(fn func(*Exchange)) {
 	s.mu.Lock()
-	s.core.onRequest = fn
+	s.onRequest = fn
 	s.mu.Unlock()
 }
 
@@ -520,14 +448,22 @@ func (s *Server) SetOnRequest(fn func(*Exchange)) {
 func (s *Server) Requests() []RecordedRequest {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.core.requestsSnapshot()
+	if len(s.requests) == 0 {
+		return nil
+	}
+	out := make([]RecordedRequest, len(s.requests))
+	for i, r := range s.requests {
+		out[i] = cloneRecordedRequest(r)
+	}
+	return out
 }
 
 // ResetRequests clears recorded requests while keeping [RecordedRequest.Seq]
 // monotonic. Active [Server.WaitForRequest] callers are woken.
 func (s *Server) ResetRequests() {
 	s.mu.Lock()
-	s.core.resetRequests()
+	s.requests = nil
+	s.reqGen++
 	s.broadcastLocked()
 	s.mu.Unlock()
 }
@@ -541,23 +477,24 @@ func (s *Server) WaitForRequest(ctx context.Context, pred func(RecordedRequest) 
 	scannedIdx := 0
 	var gen uint64
 	haveGen := false
+	var ctxErr error
 
 	for {
 		s.mu.Lock()
 		if !haveGen {
-			gen = s.core.reqGen
+			gen = s.reqGen
 			haveGen = true
-		} else if s.core.reqGen != gen {
-			gen = s.core.reqGen
+		} else if s.reqGen != gen {
+			gen = s.reqGen
 			scannedIdx = 0
 		}
 		var batch []RecordedRequest
-		if scannedIdx < len(s.core.requests) {
-			batch = make([]RecordedRequest, len(s.core.requests)-scannedIdx)
-			for i, r := range s.core.requests[scannedIdx:] {
+		if scannedIdx < len(s.requests) {
+			batch = make([]RecordedRequest, len(s.requests)-scannedIdx)
+			for i, r := range s.requests[scannedIdx:] {
 				batch[i] = cloneRecordedRequest(r)
 			}
-			scannedIdx = len(s.core.requests)
+			scannedIdx = len(s.requests)
 		}
 		closed := s.closed
 		serveErr := s.serveErr
@@ -575,10 +512,13 @@ func (s *Server) WaitForRequest(ctx context.Context, pred func(RecordedRequest) 
 		if serveErr != nil {
 			return RecordedRequest{}, fmt.Errorf("restconftest: WaitForRequest aborted: %w", serveErr)
 		}
+		if ctxErr != nil {
+			return RecordedRequest{}, fmt.Errorf("restconftest: WaitForRequest failed: %w", ctxErr)
+		}
 		select {
 		case <-ch:
 		case <-ctx.Done():
-			return RecordedRequest{}, fmt.Errorf("restconftest: WaitForRequest failed: %w", ctx.Err())
+			ctxErr = ctx.Err()
 		}
 	}
 }
@@ -606,10 +546,65 @@ func (s *Server) failServe(err error) {
 	s.mu.Unlock()
 }
 
+func (s *Server) authRequiredLocked() bool {
+	return len(s.users) > 0 || len(s.tokens) > 0 || len(s.certUsers) > 0
+}
+
+func (s *Server) wwwAuthenticateHeaderLocked() string {
+	if len(s.tokens) > 0 && len(s.users) == 0 {
+		return `Bearer realm="restconf"`
+	}
+	if len(s.users) > 0 {
+		return `Basic realm="restconf"`
+	}
+	return ""
+}
+
+func (s *Server) checkAuthLocked(headers map[string][]string, tlsState *tls.ConnectionState) bool {
+	if !s.authRequiredLocked() {
+		return true
+	}
+	if len(s.certUsers) > 0 && tlsState != nil && len(tlsState.VerifiedChains) > 0 && len(tlsState.PeerCertificates) > 0 {
+		if _, ok := s.certUsers[tlsState.PeerCertificates[0].Subject.CommonName]; ok {
+			return true
+		}
+	}
+	authVal := firstHeader(headers, "Authorization")
+	if authVal == "" {
+		return false
+	}
+	scheme, param, ok := strings.Cut(strings.TrimSpace(authVal), " ")
+	if !ok {
+		return false
+	}
+	param = strings.TrimSpace(param)
+	if strings.EqualFold(scheme, "Basic") {
+		decoded, err := base64.StdEncoding.DecodeString(param)
+		if err != nil {
+			return false
+		}
+		user, pass, ok := strings.Cut(string(decoded), ":")
+		if !ok {
+			return false
+		}
+		wantPass, exists := s.users[user]
+		return exists && subtle.ConstantTimeCompare([]byte(pass), []byte(wantPass)) == 1
+	}
+	if strings.EqualFold(scheme, "Bearer") {
+		for want := range s.tokens {
+			if subtle.ConstantTimeCompare([]byte(param), []byte(want)) == 1 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
+		abortHTTPConn(w)
 		return
 	}
 	s.wg.Add(1)
@@ -622,113 +617,162 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if len(body) > maxRequestBodyBytes {
+		s.recordOversized(r)
 		writeTooLarge(w, r)
 		return
 	}
 
+	now := time.Now()
+	errFmt, ok := negotiateAccept(firstHeader(r.Header, "Accept"))
+	if !ok {
+		errFmt = formatJSON
+	}
+
 	s.mu.Lock()
-	customHandler := s.handler
+	s.seq++
+	seq := s.seq
+	h := s.handler
+	authed := s.checkAuthLocked(r.Header, r.TLS)
+	wwwAuth := s.wwwAuthenticateHeaderLocked()
+	onReq := s.onRequest
+	srvDelay := s.delay
 	s.mu.Unlock()
-	if customHandler != nil {
-		s.serveCustomHandler(w, r, body, customHandler)
+
+	var exTLS *tls.ConnectionState
+	if onReq != nil {
+		exTLS = tlstest.CloneConnectionState(r.TLS)
+	}
+	ex := &Exchange{
+		Seq:           seq,
+		RemoteAddr:    r.RemoteAddr,
+		TLS:           exTLS,
+		Method:        r.Method,
+		Path:          r.URL.Path,
+		RawQuery:      r.URL.RawQuery,
+		Headers:       cloneHeaders(r.Header),
+		Body:          bytes.Clone(body),
+		Authenticated: authed,
+		origTLS:       tlstest.CloneConnectionState(r.TLS),
+		format:        errFmt,
+	}
+
+	// RFC 8040 §3.1 host-meta discovery is accessible without credentials.
+	if r.URL.Path != "/.well-known/host-meta" && !authed {
+		ex.ResponseHeaders = map[string][]string{"Cache-Control": {"no-cache"}}
+		setErrorResp(ex, http.StatusUnauthorized, errFmt, protocolError("access-denied", "authentication required"))
+		if wwwAuth != "" {
+			ex.ResponseHeaders["WWW-Authenticate"] = []string{wwwAuth}
+		}
+		s.finishExchange(w, r, now, ex, onReq, srvDelay)
 		return
 	}
 
-	s.serveBuiltin(w, r, body, 0)
+	if h == nil {
+		ex.ResponseHeaders = map[string][]string{"Cache-Control": {"no-cache"}}
+		setErrorResp(ex, http.StatusNotImplemented, errFmt, protocolError("operation-not-supported", "no RESTCONF handler configured"))
+		s.finishExchange(w, r, now, ex, onReq, srvDelay)
+		return
+	}
+
+	capW := &responseCapture{
+		srv:   s,
+		raw:   w,
+		req:   r,
+		ex:    ex,
+		now:   now,
+		onReq: onReq,
+		delay: srvDelay,
+		hdr:   make(http.Header),
+	}
+	reqCopy := r.Clone(r.Context())
+	reqCopy.Body = io.NopCloser(bytes.NewReader(body))
+	reqCopy.ContentLength = int64(len(body))
+
+	if !s.invokeHandler(h, capW, reqCopy) {
+		abortHTTPConn(w)
+		return
+	}
+	if capW.streaming || capW.aborted {
+		return
+	}
+
+	capW.populateExchange()
+	s.finishExchange(w, r, now, ex, onReq, srvDelay)
 }
 
-func (s *Server) serveBuiltin(w http.ResponseWriter, r *http.Request, body []byte, preSeq int) {
-	escapedPath := r.URL.EscapedPath()
-	if escapedPath == "" {
-		escapedPath = r.URL.Path
-	}
-	if streamSub, ok := s.isStreamRequest(escapedPath); ok {
-		s.serveSSE(w, r, streamSub, body, preSeq)
+func (s *Server) finishExchange(w http.ResponseWriter, r *http.Request, now time.Time, ex *Exchange, onReq func(*Exchange), srvDelay time.Duration) {
+	if onReq != nil && !s.invokeOnRequest(onReq, ex) {
+		abortHTTPConn(w)
 		return
 	}
-
-	req := coreRequest{
-		Seq:         preSeq,
-		Method:      r.Method,
-		Path:        r.URL.Path,
-		EscapedPath: escapedPath,
-		RawQuery:    r.URL.RawQuery,
-		RemoteAddr:  r.RemoteAddr,
-		TLS:         r.TLS,
-		BaseURL:     s.URL,
-		Headers:     r.Header,
-		Body:        body,
+	s.recordExchange(now, ex)
+	if ex.dropConn {
+		abortHTTPConn(w)
+		return
 	}
+	if !sleepContext(r.Context(), responseDelay(srvDelay, ex.Delay)) {
+		abortHTTPConn(w)
+		return
+	}
+	writeExchangeResponse(w, r.Method, ex)
+}
 
+func (s *Server) recordOversized(r *http.Request) {
 	now := time.Now()
 	s.mu.Lock()
-	prep := s.core.prepare(now, req)
-	if prep.opFn == nil && prep.onRequest == nil {
-		if !prep.ex.dropConn {
-			s.core.commitMutation(now, prep.mutation, prep.ex)
-		}
-		if !s.closed {
-			s.core.recordRequest(now, prep.ex)
-			s.broadcastLocked()
-		}
-		s.mu.Unlock()
-	} else {
-		s.mu.Unlock()
-
-		if prep.opFn != nil {
-			out, ok, err := s.invokeOperation(prep.opFn, prep.opBody)
-			if !ok {
-				abortHTTPConn(w)
-				return
-			}
-			applyOperationResult(prep.ex, out, err)
-		}
-		var hookSnap hookExchangeSnapshot
-		if prep.onRequest != nil {
-			hookSnap = snapshotExchangeForHook(prep.ex)
-			if !s.invokeOnRequest(prep.onRequest, prep.ex) {
-				abortHTTPConn(w)
-				return
-			}
-		}
-
-		s.mu.Lock()
-		if prep.onRequest != nil && !prep.ex.dropConn && !prep.ex.skipMutate && prep.isWrite {
-			if s.core.writeGen != prep.writeGen {
-				s.core.reprepareDatastoreWrite(now, req, &prep, hookSnap)
-			} else {
-				noteHookHeaderOverrides(prep.mutation, prep.ex, hookSnap)
-			}
-		}
-		if !prep.ex.dropConn {
-			s.core.commitMutation(now, prep.mutation, prep.ex)
-		}
-		if !s.closed {
-			s.core.recordRequest(now, prep.ex)
-			s.broadcastLocked()
-		}
-		s.mu.Unlock()
-	}
-
-	if prep.ex.dropConn {
-		abortHTTPConn(w)
+	defer s.mu.Unlock()
+	if s.closed {
 		return
 	}
+	s.seq++
+	s.requests = append(s.requests, RecordedRequest{
+		Seq:           s.seq,
+		ReceivedAt:    now.UTC(),
+		RemoteAddr:    r.RemoteAddr,
+		TLS:           tlstest.CloneConnectionState(r.TLS),
+		Method:        r.Method,
+		Path:          r.URL.Path,
+		RawQuery:      r.URL.RawQuery,
+		Headers:       cloneHeaders(r.Header),
+		Authenticated: s.checkAuthLocked(r.Header, r.TLS),
+		StatusCode:    http.StatusRequestEntityTooLarge,
+	})
+	s.broadcastLocked()
+}
 
-	if !sleepContext(r.Context(), responseDelay(prep.serverDelay, prep.ex.Delay)) {
-		abortHTTPConn(w)
-		return
+func writeTooLarge(w http.ResponseWriter, r *http.Request) {
+	errFmt, ok := negotiateAccept(firstHeader(r.Header, "Accept"))
+	if !ok {
+		errFmt = formatJSON
 	}
+	w.Header().Set("Content-Type", errFmt.mediaType())
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "close")
+	w.WriteHeader(http.StatusRequestEntityTooLarge)
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(marshalErrors(errFmt, protocolError("too-big", "request body too large")))
+	}
+}
 
-	for k, vals := range prep.ex.ResponseHeaders {
-		for _, v := range vals {
-			w.Header().Add(k, v)
-		}
+func (s *Server) recordExchange(now time.Time, ex *Exchange) {
+	s.mu.Lock()
+	if !s.closed {
+		s.requests = append(s.requests, RecordedRequest{
+			Seq:           ex.Seq,
+			ReceivedAt:    now.UTC(),
+			RemoteAddr:    ex.RemoteAddr,
+			TLS:           ex.origTLS,
+			Method:        ex.Method,
+			Path:          ex.Path,
+			RawQuery:      ex.RawQuery,
+			Headers:       cloneHeaders(ex.Headers),
+			Body:          bytes.Clone(ex.Body),
+			Authenticated: ex.Authenticated,
+			StatusCode:    ex.StatusCode,
+		})
+		s.broadcastLocked()
 	}
-	w.WriteHeader(prep.ex.StatusCode)
-	if len(prep.ex.ResponseBody) > 0 && r.Method != "HEAD" {
-		_, _ = w.Write(prep.ex.ResponseBody)
-	}
+	s.mu.Unlock()
 }
 
 func abortHTTPConn(w http.ResponseWriter) {
@@ -743,20 +787,22 @@ func abortHTTPConn(w http.ResponseWriter) {
 	panic(http.ErrAbortHandler)
 }
 
-func (s *Server) invokeOperation(fn OperationFunc, body []byte) (output []byte, ok bool, err error) {
+func (s *Server) invokeHandler(h http.Handler, w http.ResponseWriter, r *http.Request) (ok bool) {
 	normalReturn := false
 	defer func() {
 		if rec := recover(); rec != nil {
-			s.reportError("restconftest: panic in Operation: %v", rec)
+			if rec != http.ErrAbortHandler {
+				s.reportError("restconftest: panic in Handler: %v", rec)
+			}
 			ok = false
 		} else if !normalReturn {
-			s.reportError("restconftest: Operation exited via runtime.Goexit")
+			s.reportError("restconftest: Handler exited via runtime.Goexit")
 			ok = false
 		}
 	}()
-	output, err = fn(body)
+	h.ServeHTTP(w, r)
 	normalReturn = true
-	return output, true, err
+	return true
 }
 
 func (s *Server) invokeOnRequest(fn func(*Exchange), ex *Exchange) (ok bool) {

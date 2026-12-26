@@ -1,14 +1,11 @@
 package restconftest_test
 
 import (
-	"bufio"
 	"bytes"
-	"context"
 	"crypto/tls"
 	"fmt"
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"runtime"
 	"strconv"
 	"strings"
@@ -21,10 +18,8 @@ import (
 	"github.com/amikai/testkit/wiretest"
 )
 
-func TestSetHandlerRawBytesAndEscapedPath(t *testing.T) {
+func TestHandlerRawBytesAndEscapedPath(t *testing.T) {
 	t.Parallel()
-
-	srv := restconftest.NewTLSServer(t)
 
 	var (
 		mu          sync.Mutex
@@ -33,7 +28,7 @@ func TestSetHandlerRawBytesAndEscapedPath(t *testing.T) {
 		gotBody     string
 		gotCT       string
 	)
-	srv.SetHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := restconftest.NewTLSServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, err := io.ReadAll(r.Body)
 		if err != nil {
 			t.Errorf("read body: %v", err)
@@ -46,7 +41,7 @@ func TestSetHandlerRawBytesAndEscapedPath(t *testing.T) {
 		gotCT = r.Header.Get("Content-Type")
 		mu.Unlock()
 
-		// Mutate r.URL like third-party routers (e.g. freeconf/restconf) do;
+		// Mutate r.URL like external routers (e.g. freeconf/restconf) do;
 		// RecordedRequest must preserve the original path.
 		r.URL.Path = "/mutated-by-handler"
 
@@ -113,146 +108,65 @@ func TestSetHandlerRawBytesAndEscapedPath(t *testing.T) {
 	}
 }
 
-func TestSetHandlerPartialDelegationWithDefaultHandler(t *testing.T) {
+func TestHandlerNilReturns501AndSetHandlerReplaces(t *testing.T) {
 	t.Parallel()
 
-	srv := restconftest.NewTLSServer(t)
-	srv.SetToken("tok")
-	srv.SetResource("ietf-yang-library:modules-state", []byte(`{"ietf-yang-library:modules-state":{"module-set-id":"1"}}`))
-	srv.SetOperation("example:echo", func(body []byte) ([]byte, error) {
-		return body, nil
-	})
-
-	builtin := srv.DefaultHandler()
-	srv.SetHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasPrefix(r.URL.Path, srv.RootPath+"/data/example:") {
-			w.Header().Set("Content-Type", restconftest.MediaTypeJSON)
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte(`{"example:handled":"by-yang"}`))
-			return
-		}
-		w.Header().Set("X-Delegated", "1")
-		builtin.ServeHTTP(w, r)
-	}))
-
+	srv := restconftest.NewServer(t, nil)
 	cli := srv.Client()
-	do := func(method, path, token, body string) (*http.Response, string) {
-		t.Helper()
-		var rdr io.Reader
-		if body != "" {
-			rdr = strings.NewReader(body)
-		}
-		req, err := http.NewRequest(method, srv.URL+path, rdr)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if token != "" {
-			req.Header.Set("Authorization", "Bearer "+token)
-		}
-		if body != "" {
-			req.Header.Set("Content-Type", restconftest.MediaTypeJSON)
-		}
-		resp, err := cli.Do(req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		b, _ := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		return resp, string(b)
-	}
 
-	// 1. Discovery bypasses auth per RFC 8040 §3.1 and delegates to DefaultHandler.
-	resp, body := do(http.MethodGet, "/.well-known/host-meta", "", "")
-	if resp.StatusCode != http.StatusOK || !strings.Contains(body, `href="/restconf"`) {
-		t.Fatalf("host-meta: status=%d body=%q", resp.StatusCode, body)
-	}
-	if resp.Header.Get("X-Delegated") != "1" {
-		t.Fatalf("host-meta missing X-Delegated header")
-	}
-
-	// 2. Unauthenticated data request is rejected by Server auth before reaching Handler.
-	resp, _ = do(http.MethodGet, "/restconf/data/example:device", "", "")
-	if resp.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("unauthenticated status = %d, want 401", resp.StatusCode)
-	}
-
-	// 3. Authenticated custom path handled by external handler.
-	resp, body = do(http.MethodGet, "/restconf/data/example:device", "tok", "")
-	if resp.StatusCode != http.StatusOK || body != `{"example:handled":"by-yang"}` {
-		t.Fatalf("custom path: status=%d body=%q", resp.StatusCode, body)
-	}
-
-	// 4. Authenticated fixture path delegated to DefaultHandler.
-	resp, body = do(http.MethodGet, "/restconf/data/ietf-yang-library:modules-state", "tok", "")
-	if resp.StatusCode != http.StatusOK || !strings.Contains(body, `"module-set-id":"1"`) {
-		t.Fatalf("fixture path: status=%d body=%q", resp.StatusCode, body)
-	}
-
-	// 5. Authenticated RPC delegated to DefaultHandler.
-	resp, body = do(http.MethodPost, "/restconf/operations/example:echo", "tok", `{"ok":1}`)
-	if resp.StatusCode != http.StatusOK || body != `{"ok":1}` {
-		t.Fatalf("rpc path: status=%d body=%q", resp.StatusCode, body)
-	}
-
-	// 6. SSE stream delegated to DefaultHandler still streams live events.
-	sseCtx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	sseReq, err := http.NewRequestWithContext(sseCtx, http.MethodGet, srv.URL+"/restconf/streams/NETCONF", nil)
+	resp, err := cli.Get(srv.URL + "/restconf/data/example:a")
 	if err != nil {
 		t.Fatal(err)
 	}
-	sseReq.Header.Set("Authorization", "Bearer tok")
-	sseReq.Header.Set("Accept", restconftest.MediaTypeEventStream)
-	sseResp, err := cli.Do(sseReq)
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotImplemented || !strings.Contains(string(body), "operation-not-supported") {
+		t.Fatalf("nil handler JSON: status=%d body=%q", resp.StatusCode, string(body))
+	}
+
+	xmlReq, _ := http.NewRequest(http.MethodGet, srv.URL+"/restconf/data/example:a", nil)
+	xmlReq.Header.Set("Accept", restconftest.MediaTypeXML)
+	resp, err = cli.Do(xmlReq)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer sseResp.Body.Close()
-	if sseResp.StatusCode != http.StatusOK {
-		t.Fatalf("sse status = %d, want 200", sseResp.StatusCode)
-	}
-	if _, err := srv.WaitForRequest(t.Context(), func(r restconftest.RecordedRequest) bool {
-		return r.Path == "/restconf/streams/NETCONF"
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if n := srv.Notify([]byte(`{"event":"link-up"}`)); n != 1 {
-		t.Fatalf("Notify delivered to %d, want 1", n)
-	}
-	sc := bufio.NewScanner(sseResp.Body)
-	var gotEvent string
-	for sc.Scan() {
-		line := sc.Text()
-		if strings.HasPrefix(line, "data:") {
-			gotEvent = line
-			break
-		}
-	}
-	cancel()
-	if !strings.Contains(gotEvent, "link-up") {
-		t.Fatalf("sse event = %q, want link-up", gotEvent)
+	body, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotImplemented || resp.Header.Get("Content-Type") != restconftest.MediaTypeXML || !strings.Contains(string(body), "<error-tag>operation-not-supported</error-tag>") {
+		t.Fatalf("nil handler XML: status=%d ct=%q body=%q", resp.StatusCode, resp.Header.Get("Content-Type"), string(body))
 	}
 
-	// Verify monotonic Seq without gaps or duplicate recordings across all 6 requests.
-	reqs := srv.Requests()
-	if len(reqs) != 6 {
-		t.Fatalf("len(Requests) = %d, want 6", len(reqs))
+	srv.SetHandler(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", restconftest.MediaTypeJSON)
+		_, _ = w.Write([]byte(`{"example:a":1}`))
+	}))
+	resp, err = cli.Get(srv.URL + "/restconf/data/example:a")
+	if err != nil {
+		t.Fatal(err)
 	}
-	for i, r := range reqs {
-		if r.Seq != i+1 {
-			t.Fatalf("Requests[%d].Seq = %d, want %d", i, r.Seq, i+1)
-		}
+	body, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(body) != `{"example:a":1}` {
+		t.Fatalf("after SetHandler: status=%d body=%q", resp.StatusCode, string(body))
+	}
+
+	srv.SetHandler(nil)
+	resp, err = cli.Get(srv.URL + "/restconf/data/example:a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotImplemented {
+		t.Fatalf("after SetHandler(nil): status=%d, want 501", resp.StatusCode)
 	}
 }
 
-func TestSetHandlerFaultInjectionAndStreamingFlush(t *testing.T) {
+func TestHandlerFaultInjectionAndStreamingFlush(t *testing.T) {
 	t.Parallel()
-
-	srv := restconftest.NewServer(t)
 
 	streamReady := make(chan struct{})
 	streamRelease := make(chan struct{})
-	srv.SetHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := restconftest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/restconf/streams/custom" {
 			w.Header().Set("Content-Type", restconftest.MediaTypeEventStream)
 			w.WriteHeader(http.StatusOK)
@@ -269,7 +183,6 @@ func TestSetHandlerFaultInjectionAndStreamingFlush(t *testing.T) {
 		_, _ = w.Write([]byte(`{"ok":true}`))
 	}))
 
-	// Fault injection: RespondError replaces custom handler output.
 	srv.SetOnRequest(func(ex *restconftest.Exchange) {
 		if ex.Path == "/restconf/data/fault" {
 			ex.RespondError(http.StatusServiceUnavailable, restconftest.Error{
@@ -324,45 +237,6 @@ func TestSetHandlerFaultInjectionAndStreamingFlush(t *testing.T) {
 	}
 }
 
-func TestSetHandlerRestoreAndNoRecursionAndStandaloneDefault(t *testing.T) {
-	t.Parallel()
-
-	srv := restconftest.NewServer(t)
-	srv.SetResource("example:a", []byte(`{"example:a":1}`))
-
-	// SetHandler(srv.DefaultHandler()) must not recurse infinitely.
-	srv.SetHandler(srv.DefaultHandler())
-	resp, err := srv.Client().Get(srv.URL + "/restconf/data/example:a")
-	if err != nil {
-		t.Fatal(err)
-	}
-	body, _ := io.ReadAll(resp.Body)
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK || string(body) != `{"example:a":1}` {
-		t.Fatalf("DefaultHandler self-install: status=%d body=%q", resp.StatusCode, string(body))
-	}
-
-	// SetHandler(nil) restores built-in path.
-	srv.SetHandler(nil)
-	resp, err = srv.Client().Get(srv.URL + "/restconf/data/example:a")
-	if err != nil {
-		t.Fatal(err)
-	}
-	body, _ = io.ReadAll(resp.Body)
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK || string(body) != `{"example:a":1}` {
-		t.Fatalf("SetHandler(nil): status=%d body=%q", resp.StatusCode, string(body))
-	}
-
-	// Standalone DefaultHandler works with httptest.NewRecorder.
-	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodGet, "/restconf/data/example:a", nil)
-	srv.DefaultHandler().ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK || rec.Body.String() != `{"example:a":1}` {
-		t.Fatalf("standalone DefaultHandler: code=%d body=%q", rec.Code, rec.Body.String())
-	}
-}
-
 type spyTB struct {
 	testing.TB
 	mu     sync.Mutex
@@ -377,13 +251,11 @@ func (s *spyTB) Errorf(format string, args ...any) {
 
 func (s *spyTB) Cleanup(fn func()) { s.TB.Cleanup(fn) }
 
-func TestSetHandlerPanicGoexitAbortAndInvalidStatus(t *testing.T) {
+func TestHandlerPanicGoexitAbortAndInvalidStatus(t *testing.T) {
 	t.Parallel()
 
 	spy := &spyTB{TB: t}
-	srv := restconftest.NewServer(spy)
-
-	srv.SetHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := restconftest.NewServer(spy, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/panic":
 			panic("boom")
@@ -416,99 +288,10 @@ func TestSetHandlerPanicGoexitAbortAndInvalidStatus(t *testing.T) {
 	}
 }
 
-func TestSetHandlerDefaultHandlerEdgeCases(t *testing.T) {
+func TestHandlerContentLengthOverrideByOnRequest(t *testing.T) {
 	t.Parallel()
 
-	srv := restconftest.NewServer(t)
-	srv.SetResource("example:item", []byte(`{"example:item":"ok"}`))
-	builtin := srv.DefaultHandler()
-
-	srv.SetHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/capture-builtin":
-			// Calling DefaultHandler with a ResponseRecorder must write into rec,
-			// not hijack the live connection.
-			rec := httptest.NewRecorder()
-			innerReq := httptest.NewRequest(http.MethodGet, "/restconf/data/example:item", nil)
-			innerReq = innerReq.WithContext(r.Context())
-			builtin.ServeHTTP(rec, innerReq)
-			w.Header().Set("Content-Type", restconftest.MediaTypeJSON)
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte(`{"captured":` + rec.Body.String() + `}`))
-		case "/double-delegate":
-			innerReq := r.Clone(r.Context())
-			innerReq.URL.Path = "/restconf/data/example:item"
-			builtin.ServeHTTP(w, innerReq)
-			// Second delegation on the same request must be a no-op.
-			builtin.ServeHTTP(w, innerReq)
-		case "/after-commit":
-			w.Header().Set("Content-Type", restconftest.MediaTypeJSON)
-			w.WriteHeader(http.StatusAccepted)
-			_, _ = w.Write([]byte(`{"committed":true}`))
-			// Delegating after WriteHeader must not fall through or duplicate records.
-			builtin.ServeHTTP(w, r)
-		}
-	}))
-
-	cli := srv.Client()
-
-	resp, err := cli.Get(srv.URL + "/capture-builtin")
-	if err != nil {
-		t.Fatal(err)
-	}
-	body, _ := io.ReadAll(resp.Body)
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK || string(body) != `{"captured":{"example:item":"ok"}}` {
-		t.Fatalf("capture-builtin: status=%d body=%q", resp.StatusCode, string(body))
-	}
-
-	srv.ResetRequests()
-
-	resp, err = cli.Get(srv.URL + "/double-delegate")
-	if err != nil {
-		t.Fatal(err)
-	}
-	body, _ = io.ReadAll(resp.Body)
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK || string(body) != `{"example:item":"ok"}` {
-		t.Fatalf("double-delegate: status=%d body=%q", resp.StatusCode, string(body))
-	}
-	if reqs := srv.Requests(); len(reqs) != 1 {
-		t.Fatalf("double-delegate recorded %d requests, want 1", len(reqs))
-	}
-
-	srv.ResetRequests()
-
-	resp, err = cli.Get(srv.URL + "/after-commit")
-	if err != nil {
-		t.Fatal(err)
-	}
-	body, _ = io.ReadAll(resp.Body)
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusAccepted || string(body) != `{"committed":true}` {
-		t.Fatalf("after-commit: status=%d body=%q", resp.StatusCode, string(body))
-	}
-	if reqs := srv.Requests(); len(reqs) != 1 {
-		t.Fatalf("after-commit recorded %d requests, want 1", len(reqs))
-	}
-
-	// Standalone DefaultHandler on an unstarted server honors custom RootPath.
-	unstarted := restconftest.NewUnstartedServer(t)
-	unstarted.RootPath = "/api"
-	unstarted.SetResource("example:a", []byte(`{"example:a":1}`))
-	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodGet, "/api/data/example:a", nil)
-	unstarted.DefaultHandler().ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK || rec.Body.String() != `{"example:a":1}` {
-		t.Fatalf("unstarted custom RootPath: code=%d body=%q", rec.Code, rec.Body.String())
-	}
-}
-
-func TestSetHandlerContentLengthOverrideByOnRequest(t *testing.T) {
-	t.Parallel()
-
-	srv := restconftest.NewServer(t)
-	srv.SetHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := restconftest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		payload := []byte(`{"ok":true}`)
 		if r.URL.Path == "/long" {
 			payload = bytes.Repeat([]byte("a"), 512)
@@ -522,14 +305,12 @@ func TestSetHandlerContentLengthOverrideByOnRequest(t *testing.T) {
 	srv.SetOnRequest(func(ex *restconftest.Exchange) {
 		switch ex.Path {
 		case "/short":
-			// Replacement is longer than original Content-Length (11 bytes).
 			ex.RespondError(http.StatusBadGateway, restconftest.Error{
 				ErrorType:    "application",
 				ErrorTag:     "operation-failed",
 				ErrorMessage: "replacement error body much longer than eleven bytes",
 			})
 		case "/long":
-			// Replacement is shorter than original Content-Length (512 bytes).
 			ex.SendRaw(http.StatusTeapot, restconftest.MediaTypeJSON, []byte(`{"x":1}`))
 		}
 	})
@@ -563,13 +344,11 @@ func TestSetHandlerContentLengthOverrideByOnRequest(t *testing.T) {
 	}
 }
 
-func TestSetHandlerHeadAndFlushOverrides(t *testing.T) {
+func TestHandlerHeadAndFlushOverrides(t *testing.T) {
 	t.Parallel()
 
-	srv := restconftest.NewServer(t)
 	secondWriteFailed := make(chan bool, 3)
-
-	srv.SetHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := restconftest.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/buffered":
 			w.Header().Set("Content-Type", restconftest.MediaTypeJSON)
@@ -655,17 +434,15 @@ func TestSetHandlerHeadAndFlushOverrides(t *testing.T) {
 	}
 }
 
-func TestSetHandlerConcurrentSwapAndClose(t *testing.T) {
+func TestHandlerConcurrentSwapAndClose(t *testing.T) {
 	t.Parallel()
 
-	srv := restconftest.NewServer(t)
-	srv.SetResource("example:a", []byte(`{"example:a":1}`))
-	cli := srv.Client()
-
-	custom := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	custom := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", restconftest.MediaTypeJSON)
 		_, _ = w.Write([]byte(`{"example:a":2}`))
 	})
+	srv := restconftest.NewServer(t, custom)
+	cli := srv.Client()
 
 	var wg sync.WaitGroup
 	stop := make(chan struct{})
@@ -679,12 +456,9 @@ func TestSetHandlerConcurrentSwapAndClose(t *testing.T) {
 				return
 			default:
 			}
-			switch i % 3 {
-			case 0:
+			if i%2 == 0 {
 				srv.SetHandler(custom)
-			case 1:
-				srv.SetHandler(srv.DefaultHandler())
-			default:
+			} else {
 				srv.SetHandler(nil)
 			}
 		}
@@ -711,21 +485,19 @@ func TestSetHandlerConcurrentSwapAndClose(t *testing.T) {
 	wg.Wait()
 }
 
-func TestSetHandlerMTLSAndBodyLimit(t *testing.T) {
+func TestHandlerMTLSAndBodyLimit(t *testing.T) {
 	t.Parallel()
-
-	srv := restconftest.NewMTLSServer(t)
-	srv.SetClientCertUser("ops-admin")
 
 	var handlerCalls int
 	var mu sync.Mutex
-	srv.SetHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := restconftest.NewMTLSServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		mu.Lock()
 		handlerCalls++
 		mu.Unlock()
 		w.Header().Set("Content-Type", restconftest.MediaTypeJSON)
 		_, _ = w.Write([]byte(`{"user":"ops-admin"}`))
 	}))
+	srv.SetClientCertUser("ops-admin")
 
 	makeClient := func(cn string) *http.Client {
 		cfg := srv.ClientTLSConfig()
@@ -735,7 +507,6 @@ func TestSetHandlerMTLSAndBodyLimit(t *testing.T) {
 		return &http.Client{Transport: tr}
 	}
 
-	// Untrusted CN gets 401 before handler runs.
 	resp, err := makeClient("guest").Get(srv.URL + "/restconf/data/example:x")
 	if err != nil {
 		t.Fatal(err)
@@ -745,7 +516,6 @@ func TestSetHandlerMTLSAndBodyLimit(t *testing.T) {
 		t.Fatalf("guest status = %d, want 401", resp.StatusCode)
 	}
 
-	// Authorized CN reaches handler and records TLS state.
 	adminCli := makeClient("ops-admin")
 	resp, err = adminCli.Get(srv.URL + "/restconf/data/example:x")
 	if err != nil {
@@ -757,7 +527,6 @@ func TestSetHandlerMTLSAndBodyLimit(t *testing.T) {
 		t.Fatalf("admin resp: status=%d body=%q", resp.StatusCode, string(body))
 	}
 
-	// Body > 10 MiB is rejected with 413 before handler runs.
 	oversized := bytes.NewReader(bytes.Repeat([]byte("x"), (10<<20)+1))
 	resp, err = adminCli.Post(srv.URL+"/restconf/data/example:x", restconftest.MediaTypeJSON, oversized)
 	if err != nil {
@@ -776,25 +545,25 @@ func TestSetHandlerMTLSAndBodyLimit(t *testing.T) {
 	}
 
 	reqs := srv.Requests()
-	if len(reqs) < 2 || reqs[1].TLS == nil || len(reqs[1].TLS.PeerCertificates) == 0 ||
-		reqs[1].TLS.PeerCertificates[0].Subject.CommonName != "ops-admin" {
-		t.Fatalf("recorded TLS state missing ops-admin peer cert: %+v", reqs)
+	if len(reqs) != 3 || reqs[1].TLS == nil || len(reqs[1].TLS.PeerCertificates) == 0 ||
+		reqs[1].TLS.PeerCertificates[0].Subject.CommonName != "ops-admin" ||
+		reqs[2].StatusCode != http.StatusRequestEntityTooLarge || reqs[2].Body != nil {
+		t.Fatalf("unexpected recorded requests: %+v", reqs)
 	}
 }
 
-func TestSetHandlerSynctestWiretest(t *testing.T) {
+func TestHandlerSynctestWiretest(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		vnet := wiretest.NewNet(1)
 		defer vnet.Close()
 
-		srv := restconftest.NewUnstartedServer(t)
-		srv.TLS = &tls.Config{}
-		srv.Listener = vnet.MustListen("tcp", "10.0.0.2:8443")
-		srv.SetDelay(200 * time.Millisecond)
-		srv.SetHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv := restconftest.NewUnstartedServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("Content-Type", restconftest.MediaTypeJSON)
 			_, _ = w.Write([]byte(`{"virtual":true}`))
 		}))
+		srv.TLS = &tls.Config{}
+		srv.Listener = vnet.MustListen("tcp", "10.0.0.2:8443")
+		srv.SetDelay(200 * time.Millisecond)
 		srv.Start()
 		defer srv.Close()
 

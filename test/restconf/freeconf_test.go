@@ -9,6 +9,9 @@ import (
 
 	"github.com/freeconf/restconf"
 	fcclient "github.com/freeconf/restconf/client"
+	"github.com/freeconf/restconf/device"
+	"github.com/freeconf/yang/fc"
+	"github.com/freeconf/yang/node"
 	"github.com/freeconf/yang/nodeutil"
 	"github.com/freeconf/yang/source"
 	"github.com/stretchr/testify/assert"
@@ -73,87 +76,71 @@ func exampleDeviceYPath() source.Opener {
 	return source.Any(inline, restconf.InternalYPath)
 }
 
+// TestFreeconfStrictDiscoveryListReadAndRPC runs the freeconf/restconf client
+// against a freeconf/restconf server mounted inside restconftest.NewTLSServer.
 func TestFreeconfStrictDiscoveryListReadAndRPC(t *testing.T) {
-	t.Parallel()
-
-	srv := restconftest.NewTLSServer(t)
-
-	srv.SetResource("ietf-yang-library:modules-state", []byte(`{
-		"ietf-yang-library:modules-state": {
-			"module-set-id": "1",
-			"module": [
-				{
-					"name": "example-device",
-					"revision": "2026-01-01",
-					"namespace": "urn:example:device",
-					"conformance-type": "implement"
-				}
-			]
-		}
-	}`))
-
-	srv.SetResource("example-device:device", []byte(`{
-		"example-device:device": {
-			"hostname": "edge-1",
-			"uptime": 4200,
-			"interface": [
-				{"name": "eth0", "enabled": true, "oper-status": "up"},
-				{"name": "eth1", "enabled": false, "oper-status": "down"}
-			]
-		}
-	}`))
+	type iface struct {
+		Name       string
+		Enabled    bool
+		OperStatus string
+	}
+	type devCfg struct {
+		Hostname  string
+		Uptime    uint32
+		Interface []*iface
+	}
+	model := &struct{ Device *devCfg }{
+		Device: &devCfg{
+			Hostname: "edge-1",
+			Uptime:   4200,
+			Interface: []*iface{
+				{Name: "eth0", Enabled: true, OperStatus: "up"},
+				{Name: "eth1", Enabled: false, OperStatus: "down"},
+			},
+		},
+	}
 
 	var resetCalled bool
-	srv.SetOperation("example-device:ping", func(body []byte) ([]byte, error) {
-		var in struct {
-			Input struct {
-				Message string `json:"message"`
-			} `json:"example-device:input"`
-		}
-		if err := json.Unmarshal(body, &in); err != nil {
-			return nil, &restconftest.Error{
-				Status:       http.StatusBadRequest,
-				ErrorType:    "protocol",
-				ErrorTag:     "malformed-message",
-				ErrorMessage: err.Error(),
+	dev := device.New(exampleDeviceYPath())
+	require.NoError(t, dev.Add("example-device", &nodeutil.Node{
+		Object: model,
+		OnAction: func(_ *nodeutil.Node, r node.ActionRequest) (node.Node, error) {
+			switch r.Meta.Ident() {
+			case "ping":
+				var in struct{ Message string }
+				if r.Input != nil {
+					if err := r.Input.UpsertInto(&nodeutil.Node{Object: &in}); err != nil {
+						return nil, err
+					}
+				}
+				if in.Message == "fail" {
+					return nil, fc.BadRequestError
+				}
+				out := struct{ Reply string }{Reply: "pong:" + in.Message}
+				return &nodeutil.Node{Object: &out}, nil
+			case "reset":
+				resetCalled = true
+				return nil, nil
 			}
-		}
-		if in.Input.Message == "fail" {
-			return nil, &restconftest.Error{
-				Status:       http.StatusBadRequest,
-				ErrorType:    "application",
-				ErrorTag:     "invalid-value",
-				ErrorMessage: "rejected by rpc",
-			}
-		}
-		out, err := json.Marshal(map[string]any{
-			"example-device:output": map[string]any{
-				"reply": "pong:" + in.Input.Message,
-			},
-		})
-		return out, err
-	})
-	srv.SetOperation("example-device:reset", func(body []byte) ([]byte, error) {
-		resetCalled = true
-		return nil, nil
-	})
+			return nil, nil
+		},
+	}))
+
+	srv := restconftest.NewTLSServer(t, restconf.NewHttpServe(dev))
 
 	cli := fcclient.Client{
 		YangPath:  exampleDeviceYPath(),
 		Complance: restconf.Strict,
 	}
-	dev, err := cli.NewDevice(srv.URL + "/restconf")
+	remoteDev, err := cli.NewDevice(srv.URL + "/restconf")
 	require.NoError(t, err)
-	t.Cleanup(dev.Close)
+	t.Cleanup(remoteDev.Close)
 
-	require.Contains(t, dev.Modules(), "example-device")
+	require.Contains(t, remoteDev.Modules(), "example-device")
 
-	b, err := dev.Browser("example-device")
+	b, err := remoteDev.Browser("example-device")
 	require.NoError(t, err)
 
-	// Note: freeconf/restconf/client only unwraps the target resource wrapper for lists
-	// (JsonContainerReader.OnNext looks up the list name key); for containers and list
-	// entries it expects FreeCONF's unwrapped JSON rather than RFC 8040 §4.3 wrapped JSON.
 	ifSel, err := b.Root().Find("device/interface")
 	require.NoError(t, err)
 	require.NotNil(t, ifSel)
@@ -191,7 +178,6 @@ func TestFreeconfStrictDiscoveryListReadAndRPC(t *testing.T) {
 	require.Error(t, err)
 	assert.Nil(t, failOut)
 	assert.Contains(t, err.Error(), "400")
-	assert.Contains(t, err.Error(), "rejected by rpc")
 
 	resetSel, err := b.Root().Find("reset")
 	require.NoError(t, err)
@@ -204,23 +190,22 @@ func TestFreeconfStrictDiscoveryListReadAndRPC(t *testing.T) {
 	var sawDiscovery, sawListGet, sawPingOK, sawPingErr, sawResetRPC bool
 	for _, r := range reqs {
 		switch {
-		case r.Method == "GET" && r.Path == "/restconf/data/ietf-yang-library:modules-state/module":
+		case r.Method == http.MethodGet && r.Path == "/restconf/data/ietf-yang-library:modules-state/module":
 			sawDiscovery = true
 			assert.Equal(t, http.StatusOK, r.StatusCode)
-		case r.Method == "GET" && r.Path == "/restconf/data/example-device:device/interface":
+		case r.Method == http.MethodGet && r.Path == "/restconf/data/example-device:device/interface":
 			sawListGet = true
 			assert.Equal(t, http.StatusOK, r.StatusCode)
 			assert.Equal(t, []string{restconftest.MediaTypeJSON}, r.Headers["Accept"])
-		case r.Method == "POST" && r.Path == "/restconf/operations/example-device:ping" && r.StatusCode == http.StatusOK:
+		case r.Method == http.MethodPost && r.Path == "/restconf/operations/example-device:ping" && r.StatusCode == http.StatusOK:
 			sawPingOK = true
-			assert.Equal(t, []string{restconftest.MediaTypeJSON}, r.Headers["Content-Type"])
+			var in map[string]any
+			require.NoError(t, json.Unmarshal(r.Body, &in))
 			assert.JSONEq(t, `{"example-device:input":{"message":"hello"}}`, string(r.Body))
-		case r.Method == "POST" && r.Path == "/restconf/operations/example-device:ping" && r.StatusCode == http.StatusBadRequest:
+		case r.Method == http.MethodPost && r.Path == "/restconf/operations/example-device:ping" && r.StatusCode == http.StatusBadRequest:
 			sawPingErr = true
-			assert.JSONEq(t, `{"example-device:input":{"message":"fail"}}`, string(r.Body))
-		case r.Method == "POST" && r.Path == "/restconf/operations/example-device:reset":
+		case r.Method == http.MethodPost && r.Path == "/restconf/operations/example-device:reset":
 			sawResetRPC = true
-			assert.Equal(t, http.StatusNoContent, r.StatusCode)
 		}
 	}
 	assert.True(t, sawDiscovery, "expected GET ietf-yang-library:modules-state/module")

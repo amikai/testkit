@@ -2,6 +2,8 @@ package restconf_test
 
 import (
 	"crypto/tls"
+	"encoding/json"
+	"io"
 	"net/http"
 	"strings"
 	"sync"
@@ -14,9 +16,6 @@ import (
 	"github.com/amikai/testkit/restconftest"
 )
 
-// headerCaptureTransport wraps an *http.Transport so tests can assert wire
-// response headers (such as Location on POST 201) that netascode.Res does not
-// surface.
 type headerCaptureTransport struct {
 	base *http.Transport
 
@@ -62,14 +61,72 @@ func newNetascodeClient(t *testing.T, srv *restconftest.Server, user, pass strin
 	return cli, capture
 }
 
-func TestNetascodeCRUDAndYANGPatch(t *testing.T) {
+func writeRFC8040Error(w http.ResponseWriter, status int, tag, msg string) {
+	w.Header().Set("Content-Type", restconftest.MediaTypeJSON)
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"ietf-restconf:errors": map[string]any{
+			"error": []restconftest.Error{{
+				ErrorType:    "protocol",
+				ErrorTag:     tag,
+				ErrorMessage: msg,
+			}},
+		},
+	})
+}
+
+func TestNetascodeCRUDWithHandler(t *testing.T) {
 	t.Parallel()
 
-	srv := restconftest.NewTLSServer(t)
+	var mu sync.Mutex
+	store := map[string][]byte{
+		"/restconf/data/example:config-node": []byte(`{"example:config-node":{"hostname":"edge-1"}}`),
+	}
+
+	srv := restconftest.NewTLSServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+
+		switch r.Method {
+		case http.MethodGet:
+			data, ok := store[r.URL.Path]
+			if !ok {
+				writeRFC8040Error(w, http.StatusNotFound, "data-missing", "resource not found")
+				return
+			}
+			w.Header().Set("Content-Type", restconftest.MediaTypeJSON)
+			_, _ = w.Write(data)
+		case http.MethodPost:
+			body, _ := io.ReadAll(r.Body)
+			loc := r.URL.Path + "/interface=eth0"
+			if _, exists := store[loc]; exists {
+				writeRFC8040Error(w, http.StatusConflict, "data-exists", "resource already exists")
+				return
+			}
+			store[loc] = body
+			w.Header().Set("Location", loc)
+			w.WriteHeader(http.StatusCreated)
+		case http.MethodPut:
+			body, _ := io.ReadAll(r.Body)
+			_, existed := store[r.URL.Path]
+			store[r.URL.Path] = body
+			if existed {
+				w.WriteHeader(http.StatusNoContent)
+			} else {
+				w.WriteHeader(http.StatusCreated)
+			}
+		case http.MethodDelete:
+			if _, ok := store[r.URL.Path]; !ok {
+				writeRFC8040Error(w, http.StatusNotFound, "data-missing", "resource not found")
+				return
+			}
+			delete(store, r.URL.Path)
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			writeRFC8040Error(w, http.StatusMethodNotAllowed, "operation-not-supported", "method not allowed")
+		}
+	}))
 	srv.SetUser("admin", "s3cret")
-	srv.SetConfigResource("example:config-node", []byte(`{"example:config-node":{"hostname":"edge-1"}}`))
-	srv.SetStateResource("example:state-node", []byte(`{"example:state-node":{"uptime":12345}}`))
-	srv.SetResource("ietf-interfaces:interfaces", []byte(`{"ietf-interfaces:interfaces":{}}`))
 
 	cli, capture := newNetascodeClient(t, srv, "admin", "s3cret", srv.ClientTLSConfig())
 
@@ -81,17 +138,6 @@ func TestNetascodeCRUDAndYANGPatch(t *testing.T) {
 	reqs := srv.Requests()
 	require.NotEmpty(t, reqs)
 	assert.Equal(t, "content=config", reqs[len(reqs)-1].RawQuery)
-
-	res, err = cli.GetData("example:state-node", netascode.Query("content", "config"))
-	require.Error(t, err)
-	assert.Equal(t, http.StatusNotFound, res.StatusCode)
-	require.NotEmpty(t, res.Errors.Error)
-	assert.Equal(t, "data-missing", res.Errors.Error[0].ErrorTag)
-
-	res, err = cli.GetData("example:state-node", netascode.Query("content", "nonconfig"))
-	require.NoError(t, err)
-	assert.Equal(t, http.StatusOK, res.StatusCode)
-	assert.Equal(t, int64(12345), res.Res.Get(`example\:state-node.uptime`).Int())
 
 	childBody := netascode.Body{}.SetRaw(
 		`ietf-interfaces\:interface`,
@@ -107,10 +153,7 @@ func TestNetascodeCRUDAndYANGPatch(t *testing.T) {
 	childPath := strings.TrimPrefix(loc, "/restconf/data/")
 	res, err = cli.GetData(childPath)
 	require.NoError(t, err)
-	assert.Equal(t, http.StatusOK, res.StatusCode)
 	assert.Equal(t, "eth0", res.Res.Get(`ietf-interfaces\:interface.0.name`).String())
-	assert.False(t, res.Res.Get(`ietf-interfaces\:interface.0.enabled`).Bool())
-	assert.Equal(t, int64(1500), res.Res.Get(`ietf-interfaces\:interface.0.mtu`).Int())
 
 	res, err = cli.PostData("ietf-interfaces:interfaces", childBody)
 	require.Error(t, err)
@@ -118,68 +161,9 @@ func TestNetascodeCRUDAndYANGPatch(t *testing.T) {
 	require.NotEmpty(t, res.Errors.Error)
 	assert.Equal(t, "data-exists", res.Errors.Error[0].ErrorTag)
 
-	ipv4Body := `{"ipv4":{"enabled":true,"mtu":1500}}`
-	res, err = cli.PostData(childPath, ipv4Body)
-	require.NoError(t, err)
-	assert.Equal(t, http.StatusCreated, res.StatusCode)
-	ipv4Loc := capture.LastHeader("Location")
-	assert.Equal(t, "/restconf/data/ietf-interfaces:interfaces/interface=eth0/ipv4", ipv4Loc)
-
-	res, err = cli.GetData(strings.TrimPrefix(ipv4Loc, "/restconf/data/"))
-	require.NoError(t, err)
-	assert.Equal(t, http.StatusOK, res.StatusCode)
-	assert.True(t, res.Res.Get(`ietf-interfaces\:ipv4.enabled`).Bool())
-
-	patchBody := `{"ietf-interfaces:interface":[{"name":"eth0","enabled":true}]}`
-	res, err = cli.PatchData(childPath, patchBody)
-	require.NoError(t, err)
-	assert.Equal(t, http.StatusNoContent, res.StatusCode)
-
-	res, err = cli.GetData(childPath)
-	require.NoError(t, err)
-	assert.Equal(t, http.StatusOK, res.StatusCode)
-	assert.True(t, res.Res.Get(`ietf-interfaces\:interface.0.enabled`).Bool())
-	assert.Equal(t, int64(1500), res.Res.Get(`ietf-interfaces\:interface.0.mtu`).Int())
-
-	eth1Val := netascode.Body{}.
-		Set("name", "eth1").
-		Set("enabled", true).
-		Set("mtu", 9000)
-	edits := []netascode.YangPatchEdit{
-		netascode.NewYangPatchEdit("create", "/interface=eth1", eth1Val),
-		netascode.NewYangPatchEdit("replace", "/interface=eth0/mtu", netascode.Body{Str: "1600"}),
-	}
-	res, err = cli.YangPatchData("ietf-interfaces:interfaces", "patch-1", "add eth1 and update eth0 mtu", edits)
-	require.NoError(t, err)
-	assert.Equal(t, http.StatusOK, res.StatusCode)
-	assert.Equal(t, "patch-1", res.Res.Get(`ietf-yang-patch\:yang-patch-status.patch-id`).String())
-	assert.True(t, res.Res.Get(`ietf-yang-patch\:yang-patch-status.ok`).Exists())
-
-	res, err = cli.GetData("ietf-interfaces:interfaces/interface=eth0")
-	require.NoError(t, err)
-	assert.Equal(t, int64(1600), res.Res.Get(`ietf-interfaces\:interface.0.mtu`).Int())
-
-	res, err = cli.GetData("ietf-interfaces:interfaces/interface=eth1")
-	require.NoError(t, err)
-	assert.Equal(t, "eth1", res.Res.Get(`ietf-interfaces\:interface.0.name`).String())
-	assert.True(t, res.Res.Get(`ietf-interfaces\:interface.0.enabled`).Bool())
-	assert.Equal(t, int64(9000), res.Res.Get(`ietf-interfaces\:interface.0.mtu`).Int())
-
-	res, err = cli.PutData("example:banner", `{"example:banner":{"motd":"welcome"}}`)
-	require.NoError(t, err)
-	assert.Equal(t, http.StatusCreated, res.StatusCode)
-
-	res, err = cli.GetData("example:banner")
-	require.NoError(t, err)
-	assert.Equal(t, "welcome", res.Res.Get(`example\:banner.motd`).String())
-
 	res, err = cli.PutData("example:banner", `{"example:banner":{"motd":"updated"}}`)
 	require.NoError(t, err)
-	assert.Equal(t, http.StatusNoContent, res.StatusCode)
-
-	res, err = cli.GetData("example:banner")
-	require.NoError(t, err)
-	assert.Equal(t, "updated", res.Res.Get(`example\:banner.motd`).String())
+	assert.Equal(t, http.StatusCreated, res.StatusCode)
 
 	res, err = cli.DeleteData("example:banner")
 	require.NoError(t, err)
@@ -193,9 +177,11 @@ func TestNetascodeCRUDAndYANGPatch(t *testing.T) {
 func TestNetascodeMTLSClientCertAuth(t *testing.T) {
 	t.Parallel()
 
-	srv := restconftest.NewMTLSServer(t)
+	srv := restconftest.NewMTLSServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", restconftest.MediaTypeJSON)
+		_, _ = w.Write([]byte(`{"ietf-system:system":{"hostname":"mtls-edge"}}`))
+	}))
 	srv.SetClientCertUser("netascode-ops")
-	srv.SetResource("ietf-system:system", []byte(`{"ietf-system:system":{"hostname":"mtls-edge"}}`))
 
 	stripBasicAuth := func(r *netascode.Req) {
 		r.HttpReq.Header.Del("Authorization")
@@ -240,16 +226,22 @@ func TestNetascodeMTLSClientCertAuth(t *testing.T) {
 	assert.NotEmpty(t, reqs[1].TLS.VerifiedChains)
 }
 
-func TestNetascodeErrorHandling(t *testing.T) {
+func TestNetascodeAuthAndErrorHandling(t *testing.T) {
 	t.Parallel()
 
-	srv := restconftest.NewTLSServer(t)
+	srv := restconftest.NewTLSServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/restconf/ds/ietf-datastores:operational/ietf-system:system-state" {
+			if r.Method == http.MethodGet {
+				w.Header().Set("Content-Type", restconftest.MediaTypeJSON)
+				_, _ = w.Write([]byte(`{"ietf-system:system-state":{"clock":"utc"}}`))
+				return
+			}
+			writeRFC8040Error(w, http.StatusMethodNotAllowed, "operation-not-supported", "datastore is read-only")
+			return
+		}
+		writeRFC8040Error(w, http.StatusNotFound, "data-missing", "resource not found")
+	}))
 	srv.SetUser("admin", "s3cret")
-	srv.SetDatastoreResource(
-		restconftest.DatastoreOperational,
-		"ietf-system:system-state",
-		[]byte(`{"ietf-system:system-state":{"clock":"utc"}}`),
-	)
 
 	badAuthCli, _ := newNetascodeClient(t, srv, "admin", "wrong-pass", srv.ClientTLSConfig())
 	res, err := badAuthCli.GetData("ietf-system:system-state")
@@ -265,14 +257,14 @@ func TestNetascodeErrorHandling(t *testing.T) {
 	require.NotEmpty(t, res.Errors.Error)
 	assert.Equal(t, "data-missing", res.Errors.Error[0].ErrorTag)
 
-	getOpReq := cli.NewReq("GET", "/ds/ietf-datastores:operational/ietf-system:system-state", nil)
+	getOpReq := cli.NewReq(http.MethodGet, "/ds/ietf-datastores:operational/ietf-system:system-state", nil)
 	res, err = cli.Do(getOpReq)
 	require.NoError(t, err)
 	assert.Equal(t, http.StatusOK, res.StatusCode)
 	assert.Equal(t, "utc", res.Res.Get(`ietf-system\:system-state.clock`).String())
 
 	putOpReq := cli.NewReq(
-		"PUT",
+		http.MethodPut,
 		"/ds/ietf-datastores:operational/ietf-system:system-state",
 		strings.NewReader(`{"ietf-system:system-state":{"clock":"bad"}}`),
 	)

@@ -92,15 +92,189 @@ func (c *restconfDSTClient) resetConn() {
 	c.br = nil
 }
 
-func summarizeRestconfServer(label string, srv *restconftest.Server) string {
+type dstStoredItem struct {
+	data []byte
+	etag string
+}
+
+type dstRESTCONFStore struct {
+	mu          sync.Mutex
+	etagSeq     int
+	items       map[string]dstStoredItem
+	operational map[string][]byte
+	verifyGen   func([]byte) []byte
+}
+
+func newDSTRESTCONFStore(verifyGen func([]byte) []byte) *dstRESTCONFStore {
+	return &dstRESTCONFStore{
+		items:       make(map[string]dstStoredItem),
+		operational: make(map[string][]byte),
+		verifyGen:   verifyGen,
+	}
+}
+
+func (st *dstRESTCONFStore) nextETagLocked() string {
+	st.etagSeq++
+	return fmt.Sprintf(`"%d"`, st.etagSeq)
+}
+
+func (st *dstRESTCONFStore) set(path string, data []byte) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	st.items[path] = dstStoredItem{data: bytes.Clone(data), etag: st.nextETagLocked()}
+}
+
+func (st *dstRESTCONFStore) get(path string) ([]byte, bool) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	it, ok := st.items[path]
+	if !ok {
+		return nil, false
+	}
+	return bytes.Clone(it.data), true
+}
+
+func (st *dstRESTCONFStore) setOperational(path string, data []byte) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	st.operational[path] = bytes.Clone(data)
+}
+
+func (st *dstRESTCONFStore) getOperational(path string) ([]byte, bool) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	b, ok := st.operational[path]
+	if !ok {
+		return nil, false
+	}
+	return bytes.Clone(b), true
+}
+
+func (st *dstRESTCONFStore) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	acceptCT := restconftest.MediaTypeJSON
+	if strings.Contains(r.Header.Get("Accept"), "xml") {
+		acceptCT = restconftest.MediaTypeXML
+	}
+	body, _ := io.ReadAll(r.Body)
+
+	if r.Method == http.MethodPost && r.URL.Path == "/restconf/operations/example:verify-gen" {
+		w.Header().Set("Content-Type", acceptCT)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(st.verifyGen(body))
+		return
+	}
+
+	if opPath, ok := strings.CutPrefix(r.URL.Path, "/restconf/ds/ietf-datastores:operational/"); ok {
+		if r.Method == http.MethodGet {
+			data, exists := st.getOperational(opPath)
+			if !exists {
+				w.Header().Set("Content-Type", acceptCT)
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.Header().Set("Content-Type", restconftest.MediaTypeJSON)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(data)
+			return
+		}
+		w.Header().Set("Content-Type", acceptCT)
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+
+	st.mu.Lock()
+	defer st.mu.Unlock()
+
+	if r.Method == http.MethodPost && r.URL.Path == "/restconf/ds/ietf-datastores:candidate" {
+		var ephemID string
+		if bytes.HasPrefix(bytes.TrimSpace(body), []byte("<")) {
+			var doc struct {
+				ID string `xml:"id"`
+			}
+			_ = xml.Unmarshal(body, &doc)
+			ephemID = doc.ID
+		} else {
+			var doc struct {
+				Ephem []struct {
+					ID string `json:"id"`
+				} `json:"example:ephem"`
+			}
+			_ = json.Unmarshal(body, &doc)
+			if len(doc.Ephem) > 0 {
+				ephemID = doc.Ephem[0].ID
+			}
+		}
+		loc := r.URL.Path + "/example:ephem=" + ephemID
+		etag := st.nextETagLocked()
+		st.items[loc] = dstStoredItem{data: bytes.Clone(body), etag: etag}
+		w.Header().Set("Location", loc)
+		w.Header().Set("ETag", etag)
+		w.WriteHeader(http.StatusCreated)
+		return
+	}
+
+	item, exists := st.items[r.URL.Path]
+	ifMatch := strings.TrimSpace(r.Header.Get("If-Match"))
+	ifNoneMatch := strings.TrimSpace(r.Header.Get("If-None-Match"))
+
+	switch r.Method {
+	case http.MethodGet:
+		if !exists {
+			w.Header().Set("Content-Type", acceptCT)
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", restconftest.MediaTypeJSON)
+		w.Header().Set("ETag", item.etag)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(item.data)
+	case http.MethodPut, http.MethodPatch:
+		if ifMatch != "" && (!exists || item.etag != ifMatch) {
+			w.Header().Set("Content-Type", acceptCT)
+			w.WriteHeader(http.StatusPreconditionFailed)
+			return
+		}
+		if ifNoneMatch == "*" && exists {
+			w.Header().Set("Content-Type", acceptCT)
+			w.WriteHeader(http.StatusPreconditionFailed)
+			return
+		}
+		etag := st.nextETagLocked()
+		st.items[r.URL.Path] = dstStoredItem{data: bytes.Clone(body), etag: etag}
+		w.Header().Set("ETag", etag)
+		if exists {
+			w.WriteHeader(http.StatusNoContent)
+		} else {
+			w.WriteHeader(http.StatusCreated)
+		}
+	case http.MethodDelete:
+		if !exists {
+			w.Header().Set("Content-Type", acceptCT)
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		if ifMatch != "" && item.etag != ifMatch {
+			w.Header().Set("Content-Type", acceptCT)
+			w.WriteHeader(http.StatusPreconditionFailed)
+			return
+		}
+		delete(st.items, r.URL.Path)
+		w.WriteHeader(http.StatusNoContent)
+	default:
+		w.Header().Set("Content-Type", acceptCT)
+		w.WriteHeader(http.StatusMethodNotAllowed)
+	}
+}
+
+func summarizeRestconfServer(label string, srv *restconftest.Server, store *dstRESTCONFStore) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s:", label)
 	for slot := range 2 {
-		key := fmt.Sprintf("example:slot=%d", slot)
-		raw, ok := srv.Resource(key)
+		key := fmt.Sprintf("/restconf/data/example:slot=%d", slot)
+		raw, ok := store.get(key)
 		fmt.Fprintf(&b, "|%s=%t:%s", key, ok, string(raw))
 	}
-	opRaw, opOK := srv.DatastoreResource(restconftest.DatastoreOperational, "ietf-system:system-state")
+	opRaw, opOK := store.getOperational("ietf-system:system-state")
 	fmt.Fprintf(&b, "|op=%t:%s", opOK, string(opRaw))
 	reqs := srv.Requests()
 	fmt.Fprintf(&b, "|reqs=%d", len(reqs))
@@ -110,18 +284,18 @@ func summarizeRestconfServer(label string, srv *restconftest.Server) string {
 	return b.String()
 }
 
-func verifyRestconfServerInvariants(t *testing.T, label string, srv *restconftest.Server, maxGen int) {
+func verifyRestconfServerInvariants(t *testing.T, label string, store *dstRESTCONFStore, maxGen int) {
 	t.Helper()
 	const wantOperational = `{"ro":true,"clock":"utc"}`
 
-	opRaw, ok := srv.DatastoreResource(restconftest.DatastoreOperational, "ietf-system:system-state")
+	opRaw, ok := store.getOperational("ietf-system:system-state")
 	if !ok || string(opRaw) != wantOperational {
 		t.Fatalf("%s operational datastore mutated: ok=%v body=%q", label, ok, string(opRaw))
 	}
 
 	for slot := range 2 {
-		key := fmt.Sprintf("example:slot=%d", slot)
-		raw, ok := srv.Resource(key)
+		key := fmt.Sprintf("/restconf/data/example:slot=%d", slot)
+		raw, ok := store.get(key)
 		if !ok {
 			t.Fatalf("%s missing %s", label, key)
 		}
@@ -160,13 +334,33 @@ func runRestconfDST(t *testing.T, seed uint64, steps int) restconfSimResult {
 			Direction:         wiretest.DirInbound,
 		})
 
+		var currentGen atomic.Int64
+		currentGen.Store(1)
+
+		verifyGenRPC := func(body []byte) []byte {
+			g := int(currentGen.Load())
+			trimmed := bytes.TrimSpace(body)
+			if len(trimmed) > 0 && trimmed[0] == '<' {
+				return []byte(fmt.Sprintf(`<output xmlns="urn:example"><gen_a>%d</gen_a><gen_b>%d</gen_b></output>`, g, g))
+			}
+			return []byte(fmt.Sprintf(`{"ietf-restconf:output":{"gen_a":%d,"gen_b":%d}}`, g, g))
+		}
+
+		httpStore := newDSTRESTCONFStore(verifyGenRPC)
+		httpsStore := newDSTRESTCONFStore(verifyGenRPC)
+		for _, st := range []*dstRESTCONFStore{httpStore, httpsStore} {
+			st.setOperational("ietf-system:system-state", []byte(operationalSeed))
+			st.set("/restconf/data/example:slot=0", []byte(initialSlotJSON))
+			st.set("/restconf/data/example:slot=1", []byte(initialSlotJSON))
+		}
+
 		httpLn := vnet.MustListen("tcp", "127.0.0.1:8080")
-		httpSrv := restconftest.NewUnstartedServer(t)
+		httpSrv := restconftest.NewUnstartedServer(t, httpStore)
 		httpSrv.Listener = httpLn
 
 		httpsLn := vnet.MustListen("tcp", "127.0.0.1:8443")
 		tlsSrvRng := rand.New(rand.NewPCG(seed, 0x8040))
-		httpsSrv := restconftest.NewUnstartedServer(t)
+		httpsSrv := restconftest.NewUnstartedServer(t, httpsStore)
 		httpsSrv.Listener = httpsLn
 		// SessionTicketsDisabled avoids post-handshake NewSessionTicket draws from tlsSrvRng.
 		httpsSrv.TLS = &tls.Config{
@@ -176,27 +370,6 @@ func runRestconfDST(t *testing.T, seed uint64, steps int) restconfSimResult {
 			MaxVersion:             tls.VersionTLS13,
 			CurvePreferences:       []tls.CurveID{tls.X25519},
 			Rand:                   &pcgReader{rng: tlsSrvRng},
-		}
-
-		var currentGen atomic.Int64
-		currentGen.Store(1)
-
-		verifyGenRPC := func(body []byte) ([]byte, error) {
-			g := int(currentGen.Load())
-			trimmed := bytes.TrimSpace(body)
-			if len(trimmed) > 0 && trimmed[0] == '<' {
-				out := fmt.Sprintf(`<output xmlns="urn:example"><gen_a>%d</gen_a><gen_b>%d</gen_b></output>`, g, g)
-				return []byte(out), nil
-			}
-			out := fmt.Sprintf(`{"ietf-restconf:output":{"gen_a":%d,"gen_b":%d}}`, g, g)
-			return []byte(out), nil
-		}
-
-		for _, s := range []*restconftest.Server{httpSrv, httpsSrv} {
-			s.SetDatastoreResource(restconftest.DatastoreOperational, "ietf-system:system-state", []byte(operationalSeed))
-			s.SetResource("example:slot=0", []byte(initialSlotJSON))
-			s.SetResource("example:slot=1", []byte(initialSlotJSON))
-			s.SetOperation("example:verify-gen", verifyGenRPC)
 		}
 
 		activeGen := 1
@@ -524,8 +697,8 @@ func runRestconfDST(t *testing.T, seed uint64, steps int) restconfSimResult {
 			time.Sleep(10 * time.Millisecond)
 			synctest.Wait()
 
-			verifyRestconfServerInvariants(t, "httpSrv", httpSrv, activeGen)
-			verifyRestconfServerInvariants(t, "httpsSrv", httpsSrv, activeGen)
+			verifyRestconfServerInvariants(t, "httpSrv", httpStore, activeGen)
+			verifyRestconfServerInvariants(t, "httpsSrv", httpsStore, activeGen)
 		}
 
 		for _, c := range clients {
@@ -558,16 +731,16 @@ func runRestconfDST(t *testing.T, seed uint64, steps int) restconfSimResult {
 		synctest.Wait()
 
 		for _, entry := range []struct {
-			name string
-			srv  *restconftest.Server
+			name  string
+			store *dstRESTCONFStore
 		}{
-			{"httpSrv", httpSrv},
-			{"httpsSrv", httpsSrv},
+			{"httpSrv", httpStore},
+			{"httpsSrv", httpsStore},
 		} {
-			verifyRestconfServerInvariants(t, entry.name, entry.srv, activeGen)
+			verifyRestconfServerInvariants(t, entry.name, entry.store, activeGen)
 			for slot := range 2 {
-				key := fmt.Sprintf("example:slot=%d", slot)
-				raw, ok := entry.srv.Resource(key)
+				key := fmt.Sprintf("/restconf/data/example:slot=%d", slot)
+				raw, ok := entry.store.get(key)
 				if !ok {
 					t.Fatalf("healed %s missing %s", entry.name, key)
 				}
@@ -586,7 +759,7 @@ func runRestconfDST(t *testing.T, seed uint64, steps int) restconfSimResult {
 		res.netStats = vnet.StreamStats()
 		res.httpStats = httpLn.Stats()
 		res.httpsStats = httpsLn.Stats()
-		res.stateSummary = summarizeRestconfServer("http", httpSrv) + "\n" + summarizeRestconfServer("https", httpsSrv)
+		res.stateSummary = summarizeRestconfServer("http", httpSrv, httpStore) + "\n" + summarizeRestconfServer("https", httpsSrv, httpsStore)
 
 		closeStart := time.Now()
 		httpSrv.Close()
@@ -654,7 +827,8 @@ func TestDSTRestconfChaos(t *testing.T) {
 			})
 			defer ln.Close()
 
-			srv := restconftest.NewUnstartedServer(t)
+			casStore := newDSTRESTCONFStore(nil)
+			srv := restconftest.NewUnstartedServer(t, casStore)
 			srv.Listener = ln
 			srv.SetUser("ops", "cas-secret")
 			srv.Start()
@@ -831,7 +1005,7 @@ func TestDSTRestconfChaos(t *testing.T) {
 			}
 			synctest.Wait()
 
-			raw, ok := srv.Resource("example:cas-counter")
+			raw, ok := casStore.get(counterPath)
 			if !ok {
 				t.Fatal("missing example:cas-counter after concurrent CAS")
 			}

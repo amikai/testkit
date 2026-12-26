@@ -119,8 +119,8 @@ func newRouterNode(m *routerModel) node.Node {
 }
 
 // TestFreeconfRestconfServerViaSetHandler verifies that a full YANG-backed
-// freeconf/restconf server plugs directly into restconftest.Server.SetHandler
-// while retaining restconftest TLS, Bearer auth, WaitForRequest, and fault injection.
+// freeconf/restconf server plugs directly into restconftest.NewTLSServer while
+// retaining TLS, Bearer auth, WaitForRequest, and fault injection.
 //
 // Note: freeconf/yang's meta.Builder.Uses mutates package-global state during
 // parser.LoadModule, so tests calling it do not use t.Parallel().
@@ -140,9 +140,8 @@ func TestFreeconfRestconfServerViaSetHandler(t *testing.T) {
 	require.NoError(t, dev.Add("example-router", newRouterNode(model)))
 	fcSrv := restconf.NewHttpServe(dev)
 
-	srv := restconftest.NewTLSServer(t)
+	srv := restconftest.NewTLSServer(t, fcSrv)
 	srv.SetToken("yang-secret")
-	srv.SetHandler(fcSrv)
 
 	cli := srv.Client()
 	do := func(method, path, token, body string) (*http.Response, string) {
@@ -199,7 +198,7 @@ func TestFreeconfRestconfServerViaSetHandler(t *testing.T) {
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 	assert.JSONEq(t, `{"example-router:output":{"ok":true}}`, body)
 
-	// Fault injection via SetOnRequest still composes on top of SetHandler.
+	// Fault injection via SetOnRequest still composes on top of the handler.
 	srv.SetOnRequest(func(ex *restconftest.Exchange) {
 		if ex.Method == http.MethodDelete {
 			ex.RespondError(http.StatusServiceUnavailable, restconftest.Error{
@@ -221,11 +220,11 @@ func TestFreeconfRestconfServerViaSetHandler(t *testing.T) {
 	assert.Equal(t, http.StatusOK, rec.StatusCode)
 }
 
-// TestFreeconfYangParserOnlyViaSetHandlerAndDefaultHandler verifies plugging
-// only github.com/freeconf/yang (without freeconf/restconf) into
-// restconftest.Server.SetHandler while delegating discovery and SSE streams
-// to Server.DefaultHandler.
-func TestFreeconfYangParserOnlyViaSetHandlerAndDefaultHandler(t *testing.T) {
+// TestFreeconfYangParserOnlyHandler verifies plugging only
+// github.com/freeconf/yang (without freeconf/restconf) into restconftest,
+// including host-meta discovery, composite percent-encoded list keys, JSON/XML
+// encoding, YANG range/pattern validation, and SSE streaming via http.Flusher.
+func TestFreeconfYangParserOnlyHandler(t *testing.T) {
 	mod, err := parser.LoadModuleFromString(nil, routerYANG)
 	require.NoError(t, err)
 
@@ -241,6 +240,7 @@ func TestFreeconfYangParserOnlyViaSetHandlerAndDefaultHandler(t *testing.T) {
 			},
 		},
 	}
+	sseEvents := make(chan string, 1)
 
 	writeYANGError := func(w http.ResponseWriter, status int, tag, msg string) {
 		w.Header().Set("Content-Type", restconftest.MediaTypeJSON)
@@ -257,6 +257,24 @@ func TestFreeconfYangParserOnlyViaSetHandlerAndDefaultHandler(t *testing.T) {
 	}
 
 	yangHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/.well-known/host-meta":
+			w.Header().Set("Content-Type", restconftest.MediaTypeHostMeta)
+			_, _ = w.Write([]byte(`<XRD xmlns="http://docs.oasis-open.org/ns/xri/xrd-1.0"><Link rel="restconf" href="/restconf"/></XRD>`))
+			return
+		case "/restconf/streams/NETCONF":
+			w.Header().Set("Content-Type", restconftest.MediaTypeEventStream)
+			w.WriteHeader(http.StatusOK)
+			w.(http.Flusher).Flush()
+			select {
+			case ev := <-sseEvents:
+				_, _ = w.Write([]byte("data: " + ev + "\n\n"))
+				w.(http.Flusher).Flush()
+			case <-r.Context().Done():
+			}
+			return
+		}
+
 		rel := strings.TrimPrefix(r.URL.EscapedPath(), "/restconf/data/example-router:")
 		if rel == r.URL.EscapedPath() {
 			writeYANGError(w, http.StatusNotFound, "data-missing", "unknown module")
@@ -327,16 +345,8 @@ func TestFreeconfYangParserOnlyViaSetHandlerAndDefaultHandler(t *testing.T) {
 		}
 	})
 
-	srv := restconftest.NewTLSServer(t)
+	srv := restconftest.NewTLSServer(t, yangHandler)
 	srv.SetToken("parser-tok")
-	builtin := srv.DefaultHandler()
-	srv.SetHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasPrefix(r.URL.Path, srv.RootPath+"/data/example-router:") {
-			yangHandler.ServeHTTP(w, r)
-			return
-		}
-		builtin.ServeHTTP(w, r)
-	}))
 
 	cli := srv.Client()
 	do := func(method, path, accept, body string) (*http.Response, string) {
@@ -364,7 +374,7 @@ func TestFreeconfYangParserOnlyViaSetHandlerAndDefaultHandler(t *testing.T) {
 		return resp, string(b)
 	}
 
-	// Built-in host-meta discovery works through DefaultHandler without auth.
+	// host-meta discovery bypasses auth per RFC 8040 §3.1.
 	resp, body := do(http.MethodGet, "/.well-known/host-meta", "", "")
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 	assert.Contains(t, body, `href="/restconf"`)
@@ -395,7 +405,7 @@ func TestFreeconfYangParserOnlyViaSetHandlerAndDefaultHandler(t *testing.T) {
 	resp, _ = do(http.MethodPatch, "/restconf/data/example-router:router", restconftest.MediaTypeJSON, `{"hostname":"edge-2","mtu":2000}`)
 	assert.Equal(t, http.StatusNoContent, resp.StatusCode)
 
-	// Built-in SSE stream still works alongside the external YANG parser.
+	// Streaming SSE through restconftest's http.Flusher capture.
 	sseCtx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	sseReq, err := http.NewRequestWithContext(sseCtx, http.MethodGet, srv.URL+"/restconf/streams/NETCONF", nil)
@@ -411,7 +421,7 @@ func TestFreeconfYangParserOnlyViaSetHandlerAndDefaultHandler(t *testing.T) {
 		return r.Path == "/restconf/streams/NETCONF"
 	})
 	require.NoError(t, err)
-	require.Equal(t, 1, srv.Notify([]byte(`{"event":"route-changed"}`)))
+	sseEvents <- `{"event":"route-changed"}`
 
 	sc := bufio.NewScanner(sseResp.Body)
 	var sseLine string

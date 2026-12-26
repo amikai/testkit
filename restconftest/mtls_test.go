@@ -48,14 +48,30 @@ func makeSelfSignedRESTCONFClientCert(t *testing.T, cn string) tls.Certificate {
 func TestRESTCONFMTLSClientCertAuthSSEAndTLSRecording(t *testing.T) {
 	t.Parallel()
 
-	if NewServer(t).CertPool() != nil {
+	if NewServer(t, nil).CertPool() != nil {
 		t.Fatal("plaintext HTTP server must return nil CertPool")
 	}
-	srv := NewMTLSServer(t)
+
+	sseEventCh := make(chan string, 1)
+	srv := NewMTLSServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/restconf/streams/NETCONF" {
+			w.Header().Set("Content-Type", MediaTypeEventStream)
+			w.WriteHeader(http.StatusOK)
+			w.(http.Flusher).Flush()
+			select {
+			case ev := <-sseEventCh:
+				_, _ = w.Write([]byte("data: " + ev + "\n\n"))
+				w.(http.Flusher).Flush()
+			case <-r.Context().Done():
+			}
+			return
+		}
+		w.Header().Set("Content-Type", MediaTypeJSON)
+		_, _ = w.Write([]byte(`{"hostname":"mtls-core"}`))
+	}))
 	if srv.CertPool() == nil {
 		t.Fatal("NewMTLSServer CertPool() returned nil")
 	}
-	srv.SetResource("ietf-system:system", []byte(`{"hostname":"mtls-core"}`))
 	srv.SetClientCertUser("alice")
 
 	srv.SetOnRequest(func(ex *Exchange) {
@@ -84,7 +100,7 @@ func TestRESTCONFMTLSClientCertAuthSSEAndTLSRecording(t *testing.T) {
 			respDefault.StatusCode, respDefault.Header.Get("WWW-Authenticate"))
 	}
 
-	sseUnauthReq, _ := http.NewRequest("GET", srv.URL+"/restconf/streams/NETCONF", nil)
+	sseUnauthReq, _ := http.NewRequest(http.MethodGet, srv.URL+"/restconf/streams/NETCONF", nil)
 	sseUnauthReq.Header.Set("Accept", MediaTypeEventStream)
 	sseUnauthResp, err := srv.Client().Do(sseUnauthReq)
 	if err != nil {
@@ -123,7 +139,7 @@ func TestRESTCONFMTLSClientCertAuthSSEAndTLSRecording(t *testing.T) {
 		t.Fatalf("alice GET = (%d, %q)", respAlice.StatusCode, bodyAlice)
 	}
 
-	sseGetReq, _ := http.NewRequestWithContext(t.Context(), "GET", srv.URL+"/restconf/streams/NETCONF", nil)
+	sseGetReq, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL+"/restconf/streams/NETCONF", nil)
 	sseGetReq.Header.Set("Accept", MediaTypeEventStream)
 	sseGetResp, err := aliceCli.Do(sseGetReq)
 	if err != nil {
@@ -133,10 +149,7 @@ func TestRESTCONFMTLSClientCertAuthSSEAndTLSRecording(t *testing.T) {
 		sseGetResp.Body.Close()
 		t.Fatalf("alice SSE GET status = %d, want 200", sseGetResp.StatusCode)
 	}
-	if n := srv.Notify([]byte(`{"example:alarm":{"id":"mtls-sse"}}`)); n != 1 {
-		sseGetResp.Body.Close()
-		t.Fatalf("Notify delivered to %d subscribers, want 1", n)
-	}
+	sseEventCh <- `{"example:alarm":{"id":"mtls-sse"}}`
 	br := bufio.NewReader(sseGetResp.Body)
 	var sseLines strings.Builder
 	for range 4 {
@@ -169,7 +182,7 @@ func TestRESTCONFMTLSClientCertAuthSSEAndTLSRecording(t *testing.T) {
 		t.Fatalf("reqs[2] (empty CN) = %+v", reqs[2])
 	}
 	if !reqs[3].Authenticated || reqs[3].TLS == nil || reqs[3].TLS.PeerCertificates[0].Subject.CommonName != "alice" {
-		t.Fatalf("reqs[3] (alice CRUD) = %+v", reqs[3])
+		t.Fatalf("reqs[3] (alice GET) = %+v", reqs[3])
 	}
 	if !reqs[4].Authenticated || reqs[4].TLS == nil || reqs[4].TLS.PeerCertificates[0].Subject.CommonName != "alice" {
 		t.Fatalf("reqs[4] (alice SSE GET) = %+v", reqs[4])
@@ -197,7 +210,7 @@ func TestRESTCONFMTLSClientCertAuthSSEAndTLSRecording(t *testing.T) {
 		r.Body.Close()
 		t.Fatal("expected mTLS GET without client cert to fail handshake")
 	}
-	otherSrv := NewMTLSServer(t)
+	otherSrv := NewMTLSServer(t, nil)
 	badCACfg := srv.ClientTLSConfig()
 	badCACfg.Certificates = []tls.Certificate{otherSrv.IssueClientCert("bob")}
 	if r, err := makeClient(badCACfg).Get(srv.URL + "/restconf/data"); err == nil {
@@ -209,19 +222,15 @@ func TestRESTCONFMTLSClientCertAuthSSEAndTLSRecording(t *testing.T) {
 func TestRESTCONFRequireAnyAndRequestClientCertSelfSignedAndVerifyIfGiven(t *testing.T) {
 	t.Parallel()
 
-	// Truly self-signed client certificate whose Issuer DN is NOT "testkit client CA":
-	// verifies that RequestClientCert and RequireAnyClientCert do NOT inject ClientCAs
-	// into AcceptableCAs, while RESTCONF checkAuth still rejects empty VerifiedChains.
 	selfSignedAlice := makeSelfSignedRESTCONFClientCert(t, "alice")
 
 	synctest.Test(t, func(t *testing.T) {
 		for _, mode := range []tls.ClientAuthType{tls.RequestClientCert, tls.RequireAnyClientCert} {
 			ln := wiretest.NewPipeListener()
-			anySrv := NewUnstartedServer(t)
+			anySrv := NewUnstartedServer(t, okJSONHandler(`{"ok":true}`))
 			anySrv.Listener = ln
 			anySrv.TLS = &tls.Config{ClientAuth: mode}
 			anySrv.SetClientCertUser("alice")
-			anySrv.SetResource("example:sec", []byte(`{"ok":true}`))
 			anySrv.Start()
 
 			spoofTr := anySrv.Client().Transport.(*http.Transport).Clone()
@@ -252,12 +261,11 @@ func TestRESTCONFRequireAnyAndRequestClientCertSelfSignedAndVerifyIfGiven(t *tes
 		}
 
 		ln2 := wiretest.NewPipeListener()
-		optSrv := NewUnstartedServer(t)
+		optSrv := NewUnstartedServer(t, okJSONHandler(`{"v":1}`))
 		optSrv.Listener = ln2
 		optSrv.TLS = &tls.Config{ClientAuth: tls.VerifyClientCertIfGiven}
 		optSrv.SetClientCertUser("cert-admin")
 		optSrv.SetToken("fallback-tok")
-		optSrv.SetResource("example:opt", []byte(`{"v":1}`))
 		optSrv.Start()
 		defer optSrv.Close()
 
@@ -275,7 +283,7 @@ func TestRESTCONFRequireAnyAndRequestClientCertSelfSignedAndVerifyIfGiven(t *tes
 			t.Fatalf("no-cert without token = (%d, %q), want (401, Bearer)", rNoAuth.StatusCode, rNoAuth.Header.Get("WWW-Authenticate"))
 		}
 
-		tokReq, _ := http.NewRequest("GET", optSrv.URL+"/restconf/data/example:opt", nil)
+		tokReq, _ := http.NewRequest(http.MethodGet, optSrv.URL+"/restconf/data/example:opt", nil)
 		tokReq.Header.Set("Authorization", "Bearer fallback-tok")
 		rTok, err := noCertCli.Do(tokReq)
 		if err != nil {
@@ -309,7 +317,7 @@ func TestRESTCONFIssueClientCertCustomServerCertAndPanicGuards(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	customMTLS := NewUnstartedServer(t)
+	customMTLS := NewUnstartedServer(t, okJSONHandler(`{"ok":true}`))
 	customMTLS.TLS = &tls.Config{
 		Certificates: []tls.Certificate{customSrvCert},
 		ClientAuth:   tls.RequireAndVerifyClientCert,
@@ -331,7 +339,7 @@ func TestRESTCONFIssueClientCertCustomServerCertAndPanicGuards(t *testing.T) {
 		},
 	}
 	t.Cleanup(tr.CloseIdleConnections)
-	resp, err := (&http.Client{Transport: tr}).Get(customMTLS.URL + "/restconf/yang-library-version")
+	resp, err := (&http.Client{Transport: tr}).Get(customMTLS.URL + "/restconf/data")
 	if err != nil {
 		t.Fatalf("custom server cert + IssueClientCert HTTPS GET failed: %v", err)
 	}
@@ -352,21 +360,21 @@ func TestRESTCONFIssueClientCertCustomServerCertAndPanicGuards(t *testing.T) {
 
 	assertPanics("empty_client_cert_user", func() { customMTLS.SetClientCertUser("") })
 
-	unstarted := NewUnstartedServer(t)
+	unstarted := NewUnstartedServer(t, nil)
 	assertPanics("unstarted", func() { _ = unstarted.IssueClientCert("x") })
 
-	httpSrv := NewServer(t)
+	httpSrv := NewServer(t, nil)
 	assertPanics("plaintext_http", func() { _ = httpSrv.IssueClientCert("x") })
 
-	oneWay := NewTLSServer(t)
+	oneWay := NewTLSServer(t, nil)
 	assertPanics("one_way_https", func() { _ = oneWay.IssueClientCert("x") })
 
-	anyAuth := NewUnstartedServer(t)
+	anyAuth := NewUnstartedServer(t, nil)
 	anyAuth.TLS = &tls.Config{ClientAuth: tls.RequireAnyClientCert}
 	anyAuth.Start()
 	assertPanics("require_any_client_cert", func() { _ = anyAuth.IssueClientCert("x") })
 
-	customCA := NewUnstartedServer(t)
+	customCA := NewUnstartedServer(t, nil)
 	customCA.TLS = &tls.Config{
 		ClientAuth: tls.RequireAndVerifyClientCert,
 		ClientCAs:  rootPool,
