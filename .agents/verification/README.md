@@ -3,7 +3,7 @@
 The two checkers extract facts from Go syntax and run TLC on bounded models.
 A digest tracks source changes. An AST fact describes a specific code pattern.
 A counterexample shows how the model can fail when that fact changes.
-The checks cover 21 state invariants, four conditional liveness properties, one action property and
+The checks cover 23 state invariants, four conditional liveness properties, one action property and
 a bounded comparison of NETCONF executions. They do not cover every Go execution.
 
 ## Running the checks
@@ -128,11 +128,13 @@ See [wiretest bounds](../skills/wiretest-synchronization/SKILL.md). Paths are re
 
 | Invariant | Go implementation | AST facts | Mutations | Related Go tests |
 |---|---|---|---|---|
-| NoLockOrderCycle | pipe.go PipeConn.lockHalves, pairCloseTracker.fire | LockHalvesOrdersByHalfOrder, CloseTrackerFiresOutsideHalfMu | half-lock-order | TestPipeConnConcurrentBidirectionalDeadlineAndReset |
-| NoSynctestBusySpin | pipe.go pipeHalf.read, acquireWrite, write | BlockedWaitOmitsPeerCloseAndReadable | busy-reader | TestNetPartitionedTCPPeerCloseAndResetNoBusySpin |
-| PartitionBlackholeIsolation | pipe.go pipeHalf.writeErrLocked, read | PartitionGatesPeerObservations | partition-leak | TestNetPartitionedTCPPeerCloseAndResetNoBusySpin |
-| NoStrandedWaiterAfterHealOrClose | net.go Net.syncActiveStreamsLocked, pipe.go pipeHalf.setBlocked, packet.go notifyChan, fault.go faultGate.closeLocked | UnblockNotifiesReadAndWriteWake, NotifyChanClosesBeforeReplace, FaultCloseClosesGateChannels | heal-wake, heal-reverse, rejoin-wake | TestNetStdlibHTTPKeepAliveIsolateFailoverAndHeal, TestNetBlockedOperationsCloseNoLeak, TestNetHoldReleaseMicroburstAndStall, TestNetPartialHealAndValidationPanics |
-| HalfCloseAndResetSemantics | pipe.go pipeHalf.closeWrite, resetWriteLocked | HalfClosePreservesAndResetDiscards | reset-buffer | TestPipeConnHalfClose, TestPipeConnReset |
+| NoLockOrderCycle | pipe.go PipeConn.lockHalves, pairCloseTracker.fire, net.go Net.dialTCP, dialFailure | LockHalvesOrdersByHalfOrder, CloseTrackerFiresOutsideHalfMu, ContextsCalledOutsideNetMu | half-lock-order, context-under-lock | TestPipeConnConcurrentBidirectionalDeadlineAndReset, TestNetDialTCPCancelThenHoldNoDeadlock, TestNetDialHostNameWithReentrantContext |
+| NoSynctestBusySpin | pipe.go pipeHalf.read, acquireWrite, write | BlockedWaitOmitsPeerCloseAndReadable | busy-reader, busy-writer | TestNetPartitionedTCPPeerCloseAndResetNoBusySpin, TestNetOneWayHoldWakesFullWriter |
+| PartitionBlackholeIsolation | pipe.go pipeHalf.writeErrLocked, read, net.go Net.dialTCP, tcpDialQueue.refuseLocked, StreamListener.acceptFromNet | PartitionGatesPeerObservations | partition-leak, reset-direction, refusal-leak | TestNetPartitionedTCPPeerCloseAndResetNoBusySpin, TestNetOneWayBlockGatesPeerSignalsByDirection, TestNetDialTCPBlockedWhileParkedOnAccept, TestNetBlockHidesRefusalFromPendingDial |
+| ObservedSignalPersists | pipe.go PipeConn.Read, PipeConn.Write, pipeHalf.read, writeErrLocked, noteReadReset, noteWriteReset | ObservedPeerSignalsStick, ResetCarriedToOtherHalf | forgotten-eof, one-sided-reset | TestNetPartitionKeepsObservedPeerSignals |
+| AcceptClaimsLiveDial | net.go StreamListener.acceptFromNet, pendingTCPDial.ended, Net.syncPendingDialsLocked | AcceptSkipsEndedDials | ended-dial | TestNetDialTCPCancelBeforeAcceptSkipsCanceledDial, TestNetDialTCPHoldAfterTimeoutDoesNotCountHeld |
+| NoStrandedWaiterAfterHealOrClose | net.go Net.syncActiveStreamsLocked, Net.syncPendingDialsLocked, Net.unregisterListenerLocked, Net.dialTCP, StreamListener.acceptFromNet, pipe.go pipeHalf.setBlocked, resetReadLocked, packet.go notifyChan, fault.go faultGate.closeLocked | UnblockNotifiesReadAndWriteWake, BlockWakesPendingDial, RulesReachOrphanedDials, QueuedDialWakesAccept, NotifyChanClosesBeforeReplace, FaultCloseClosesGateChannels | heal-wake, heal-reverse, late-reset-wake, rejoin-wake, pending-dial-wake, orphaned-dial, accept-wake | TestNetOneWayHoldWakesFullWriter, TestNetDialTriesNextAddressWhenFirstIsBlocked, TestNetBlockHidesRefusalFromPendingDial, TestNetDialTCPBlockedWhileParkedOnAccept, TestNetStdlibHTTPKeepAliveIsolateFailoverAndHeal, TestNetBlockedOperationsCloseNoLeak, TestNetHoldReleaseMicroburstAndStall, TestNetPartialHealAndValidationPanics |
+| HalfCloseAndResetSemantics | pipe.go pipeHalf.closeWrite, resetWriteLocked, PipeConn.Reset | HalfClosePreservesAndResetDiscards, ResetAfterCloseIsNoOp | reset-buffer, reset-after-close | TestPipeConnHalfClose, TestPipeConnReset, TestResetAfterCloseKeepsUnreadPeerData |
 | StreamRegistryCleanOnTeardown | net.go Net.removeStream, Close | StreamTeardownUnregistersFromNet | port-leak | TestNetTCPClientPortReusableAfterClose, TestNetAddressErrorsRebindAndIPv6 |
 
 ## WiretestScheduler
@@ -141,10 +143,10 @@ See [wiretest bounds](../skills/wiretest-synchronization/SKILL.md). Paths are re
 |---|---|---|---|---|
 | NoSchedulerCloseDeadlock | net.go Net.Close, runScheduler | NetCloseAndSchedulerExitCleanly | close-under-lock | TestNetCloseDuringSchedulerWake, TestNetZeroVirtualTimeCloseAndLazyScheduler |
 | NoSchedulerBusySpin | net.go Net.runScheduler | SchedulerSelectsWithoutDefaultSpin | scheduler-spin | TestNetGenuinePacketReordering |
-| LazySchedulerOnlyForDelayedPackets | net.go PacketEndpoint.WriteTo, Net.scheduleReleasedLocked, Net.flushDueLocked | SchedulerFlushesBeforeLazyStart, ReleaseFlushesBeforeLazyStart | lazy-start, release-lazy-start | TestNetZeroVirtualTimeCloseAndLazyScheduler |
-| NoMissedTimerPreemption | net.go PacketEndpoint.WriteTo, Net.scheduleReleasedLocked, Net.runScheduler, packet.go notifyChan | SchedulerWakesOnEmptyOrEarlierHead, ReleaseWakesOnEmptyOrEarlierHead, NotifyChanClosesBeforeReplace | timer-wake, release-timer-wake | TestNetEarlierPacketPreemptsSchedulerTimer |
+| LazySchedulerOnlyForDelayedPackets | net.go PacketEndpoint.writeTo, Net.scheduleReleasedLocked, Net.flushDueLocked | SchedulerFlushesBeforeLazyStart, ReleaseFlushesBeforeLazyStart | lazy-start, release-lazy-start | TestNetZeroVirtualTimeCloseAndLazyScheduler |
+| NoMissedTimerPreemption | net.go PacketEndpoint.writeTo, Net.scheduleReleasedLocked, Net.runScheduler, packet.go notifyChan | SchedulerWakesOnEmptyOrEarlierHead, ReleaseWakesOnEmptyOrEarlierHead, NotifyChanClosesBeforeReplace | timer-wake, release-timer-wake | TestNetEarlierPacketPreemptsSchedulerTimer |
 | NoStrandedPacketOrReader | net.go Net.deliverLocked, PacketEndpoint.ReadFrom, packet.go notifyChan | DeliverNotifiesReadable, NotifyChanClosesBeforeReplace, PacketReadFromSnapshotsUnderMuAndFlushesDue | reader-wake, notify-close, notify-order | TestNetPacketQueueOverflowAndShortenedDeadline |
-| QueueBoundAndDeliveryAccounting | net.go Net.deliverLocked, PacketEndpoint.WriteTo, Net.Release, Net.ReleaseAll, Net.scheduleReleasedLocked | DeliverEnforcesQueueCap, HoldReleaseConservesAccounting, ReleaseForwardsHeldPackets, ReleaseDrainsHeldPackets | queue-cap, release-partition-drop, release-empty, release-all-empty, release-all-retained, release-retained, release-untrimmed | TestNetReleaseRemovesOnlyCoveredHolds, TestNetPacketQueueOverflowAndShortenedDeadline, TestNetQueueCapAtDelivery, TestNetHoldReleaseMicroburstAndStall |
+| QueueBoundAndDeliveryAccounting | net.go Net.deliverLocked, PacketEndpoint.writeTo, Net.Release, Net.ReleaseAll, Net.scheduleReleasedLocked | DeliverEnforcesQueueCap, HoldReleaseConservesAccounting, ReleaseForwardsHeldPackets, ReleaseDrainsHeldPackets | queue-cap, release-partition-drop, release-empty, release-all-empty, release-all-retained, release-retained, release-untrimmed | TestNetReleaseRemovesOnlyCoveredHolds, TestNetPacketQueueOverflowAndShortenedDeadline, TestNetQueueCapAtDelivery, TestNetHoldReleaseMicroburstAndStall |
 
 ## NetconfSessionProtocol
 

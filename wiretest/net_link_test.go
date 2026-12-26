@@ -1512,3 +1512,341 @@ func TestNetDialTCPDeadlineBeforeNetClose(t *testing.T) {
 		}
 	}
 }
+
+// dialNetPair returns the two ends of one TCP connection between 10.0.0.1 and
+// 10.0.0.2 on a new Net.
+func dialNetPair(t *testing.T, cfg wiretest.StreamConfig) (vnet *wiretest.Net, srv, cli *wiretest.PipeConn) {
+	t.Helper()
+	vnet = wiretest.NewNet(1)
+	t.Cleanup(func() { _ = vnet.Close() })
+	vnet.SetStreamConfig(cfg)
+	ln := vnet.MustListen("tcp", "10.0.0.2:80")
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			t.Errorf("Accept: %v", err)
+		}
+		accepted <- c
+	}()
+	c, err := vnet.DialFromContext(t.Context(), "tcp", "10.0.0.1:0", "10.0.0.2:80")
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	return vnet, (<-accepted).(*wiretest.PipeConn), c.(*wiretest.PipeConn)
+}
+
+// checkConnErrs sets a deadline a second ahead and checks what a one-byte Read
+// and Write on c report. A nil wantWrite means that Write only buffers.
+func checkConnErrs(t *testing.T, step string, c net.Conn, wantRead, wantWrite error) {
+	t.Helper()
+	_ = c.SetDeadline(time.Now().Add(time.Second))
+	if _, err := c.Write([]byte("x")); !errors.Is(err, wantWrite) {
+		t.Errorf("%s: Write err = %v, want %v", step, err, wantWrite)
+	}
+	if _, err := c.Read(make([]byte, 1)); !errors.Is(err, wantRead) {
+		t.Errorf("%s: Read err = %v, want %v", step, err, wantRead)
+	}
+}
+
+func TestNetOneWayBlockGatesPeerSignalsByDirection(t *testing.T) {
+	timeout := os.ErrDeadlineExceeded
+	type outcome struct{ read, write error }
+	for _, tc := range []struct {
+		name            string
+		fromPeer, reset bool
+		blocked, opened outcome
+	}{
+		{"peer Reset cannot arrive", true, true, outcome{timeout, nil}, outcome{syscall.ECONNRESET, syscall.ECONNRESET}},
+		{"peer Close cannot arrive", true, false, outcome{timeout, nil}, outcome{io.EOF, io.ErrClosedPipe}},
+		{"peer Reset arrives", false, true, outcome{syscall.ECONNRESET, syscall.ECONNRESET}, outcome{syscall.ECONNRESET, syscall.ECONNRESET}},
+		{"peer Close arrives", false, false, outcome{io.EOF, nil}, outcome{io.EOF, io.ErrClosedPipe}},
+	} {
+		for _, rule := range []string{"Hold", "SetPartition"} {
+			t.Run(tc.name+"/"+rule, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					vnet, srv, cli := dialNetPair(t, wiretest.StreamConfig{})
+					from, to := cli.LocalAddr(), srv.LocalAddr()
+					if tc.fromPeer {
+						from, to = to, from
+					}
+					if rule == "Hold" {
+						vnet.Hold(from, to)
+					} else {
+						vnet.SetPartition(from, to, true)
+					}
+					if tc.reset {
+						_ = srv.Reset()
+					} else {
+						_ = srv.Close()
+					}
+					checkConnErrs(t, "blocked", cli, tc.blocked.read, tc.blocked.write)
+					vnet.ReleaseAll()
+					vnet.HealAll()
+					checkConnErrs(t, "opened", cli, tc.opened.read, tc.opened.write)
+				})
+			})
+		}
+	}
+}
+
+func TestNetOneWayHoldWakesFullWriter(t *testing.T) {
+	startFullWrite := func(cli net.Conn) <-chan error {
+		done := make(chan error, 1)
+		go func() {
+			_, err := cli.Write([]byte("12345678"))
+			done <- err
+		}()
+		synctest.Wait()
+		return done
+	}
+	stillBlocked := func(t *testing.T, step string, done <-chan error) {
+		t.Helper()
+		// The sleep returns only if the writer waits without spinning.
+		time.Sleep(time.Second)
+		select {
+		case err := <-done:
+			t.Fatalf("%s: Write returned early: %v", step, err)
+		default:
+		}
+	}
+	cfg := wiretest.StreamConfig{ReadBufferSize: 4}
+
+	t.Run("reset after a hidden CloseRead", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			vnet, srv, cli := dialNetPair(t, cfg)
+			vnet.Hold(cli.LocalAddr(), srv.LocalAddr())
+			done := startFullWrite(cli)
+			_ = srv.CloseRead()
+			stillBlocked(t, "after CloseRead", done)
+			_ = srv.Reset()
+			synctest.Wait()
+			select {
+			case err := <-done:
+				if !errors.Is(err, syscall.ECONNRESET) {
+					t.Fatalf("Write err = %v, want ECONNRESET", err)
+				}
+			default:
+				t.Fatal("Reset did not wake the writer")
+			}
+		})
+	})
+
+	t.Run("close hidden until release", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			vnet, srv, cli := dialNetPair(t, cfg)
+			vnet.Hold(srv.LocalAddr(), cli.LocalAddr())
+			done := startFullWrite(cli)
+			_ = srv.Close()
+			stillBlocked(t, "after Close", done)
+			// A rule for another host must not free buffer space.
+			vnet.Isolate(&net.IPAddr{IP: net.IPv4(10, 9, 9, 9)})
+			stillBlocked(t, "after an unrelated rule", done)
+			vnet.ReleaseAll()
+			if err := <-done; !errors.Is(err, io.ErrClosedPipe) {
+				t.Fatalf("Write err = %v, want io.ErrClosedPipe", err)
+			}
+		})
+	})
+}
+
+func TestNetPartitionKeepsObservedPeerSignals(t *testing.T) {
+	isolate := func(vnet *wiretest.Net, c net.Conn) { vnet.Isolate(c.LocalAddr()) }
+
+	t.Run("EOF and closed pipe", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			vnet, srv, cli := dialNetPair(t, wiretest.StreamConfig{})
+			_ = srv.Close()
+			checkConnErrs(t, "open", cli, io.EOF, io.ErrClosedPipe)
+			isolate(vnet, cli)
+			checkConnErrs(t, "isolated", cli, io.EOF, io.ErrClosedPipe)
+		})
+	})
+
+	for _, observer := range []string{"Read", "Write"} {
+		t.Run("reset seen by "+observer, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				vnet, srv, cli := dialNetPair(t, wiretest.StreamConfig{})
+				_ = srv.Reset()
+				var err error
+				if observer == "Read" {
+					_, err = cli.Read(make([]byte, 1))
+				} else {
+					_, err = cli.Write([]byte("x"))
+				}
+				if !errors.Is(err, syscall.ECONNRESET) {
+					t.Fatalf("%s err = %v, want ECONNRESET", observer, err)
+				}
+				isolate(vnet, cli)
+				checkConnErrs(t, "isolated", cli, syscall.ECONNRESET, syscall.ECONNRESET)
+			})
+		})
+	}
+
+	t.Run("reset after observed EOF stays hidden", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			vnet, srv, cli := dialNetPair(t, wiretest.StreamConfig{})
+			_ = srv.CloseWrite()
+			if _, err := cli.Read(make([]byte, 1)); err != io.EOF {
+				t.Fatalf("Read err = %v, want io.EOF", err)
+			}
+			isolate(vnet, cli)
+			_ = srv.Reset()
+			checkConnErrs(t, "isolated", cli, io.EOF, nil)
+			vnet.HealAll()
+			checkConnErrs(t, "healed", cli, syscall.ECONNRESET, syscall.ECONNRESET)
+		})
+	})
+
+	t.Run("unread signals stay hidden", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			vnet, srv, cli := dialNetPair(t, wiretest.StreamConfig{})
+			_ = srv.Reset()
+			isolate(vnet, cli)
+			checkConnErrs(t, "isolated", cli, os.ErrDeadlineExceeded, nil)
+		})
+	})
+}
+
+func TestNetBlockHidesRefusalFromPendingDial(t *testing.T) {
+	type dialResult struct {
+		conn net.Conn
+		err  error
+	}
+	startDial := func(ctx context.Context, vnet *wiretest.Net, ln *wiretest.StreamListener) <-chan dialResult {
+		done := make(chan dialResult, 1)
+		go func() {
+			c, err := vnet.DialFromContext(ctx, "tcp", "10.0.0.1:0", ln.Addr().String())
+			done <- dialResult{c, err}
+		}()
+		synctest.Wait()
+		return done
+	}
+	cliHost := &net.IPAddr{IP: net.IPv4(10, 0, 0, 1)}
+
+	for _, tc := range []struct {
+		name  string
+		block func(vnet *wiretest.Net, srv net.Addr)
+	}{
+		{"Isolate", func(vnet *wiretest.Net, srv net.Addr) { vnet.Isolate(srv) }},
+		{"SetPartition", func(vnet *wiretest.Net, srv net.Addr) { vnet.SetPartition(srv, cliHost, true) }},
+		{"Hold", func(vnet *wiretest.Net, srv net.Addr) { vnet.Hold(cliHost, srv) }},
+	} {
+		t.Run(tc.name+"/does not count a cancel", func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				vnet := wiretest.NewNet(1)
+				defer vnet.Close()
+				ln := vnet.MustListen("tcp", "10.0.0.2:80")
+				ctx, cancel := context.WithCancel(t.Context())
+				dialed := startDial(ctx, vnet, ln)
+				tc.block(vnet, ln.Addr())
+				cancel()
+				if got := <-dialed; !errors.Is(got.err, context.Canceled) {
+					t.Fatalf("dial err = %v, want context.Canceled", got.err)
+				}
+				if got := vnet.StreamStats(); got != (wiretest.StreamStats{}) {
+					t.Errorf("Net stats = %+v, want zero", got)
+				}
+			})
+		})
+
+		t.Run(tc.name+"/hides a refusal", func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				vnet := wiretest.NewNet(1)
+				defer vnet.Close()
+				ln := vnet.MustListen("tcp", "10.0.0.2:80")
+				dialed := startDial(t.Context(), vnet, ln)
+				tc.block(vnet, ln.Addr())
+				_ = ln.Close()
+				synctest.Wait()
+				select {
+				case got := <-dialed:
+					t.Fatalf("dial returned across a blocked path: %+v", got)
+				default:
+				}
+				vnet.HealAll()
+				vnet.ReleaseAll()
+				if got := <-dialed; !errors.Is(got.err, syscall.ECONNREFUSED) {
+					t.Fatalf("dial err = %v, want ECONNREFUSED", got.err)
+				}
+			})
+		})
+	}
+
+	t.Run("rule after the close sets the timeout reason", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			vnet := wiretest.NewNet(1)
+			defer vnet.Close()
+			ln := vnet.MustListen("tcp", "10.0.0.2:80")
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			dialed := startDial(ctx, vnet, ln)
+			vnet.Hold(cliHost, ln.Addr())
+			_ = ln.Close()
+			fresh := vnet.MustListen("tcp", "10.0.0.2:80")
+			synctest.Wait() // The dial waits again before the next rule.
+			vnet.Isolate(ln.Addr())
+			if got := <-dialed; !errors.Is(got.err, context.DeadlineExceeded) {
+				t.Fatalf("dial err = %v, want context.DeadlineExceeded", got.err)
+			}
+			want := wiretest.StreamStats{Partitioned: 1}
+			if got := vnet.StreamStats(); got != want {
+				t.Errorf("Net stats = %+v, want %+v", got, want)
+			}
+			if got := ln.Stats(); got != want {
+				t.Errorf("closed listener stats = %+v, want %+v", got, want)
+			}
+			if got := fresh.Stats(); got != (wiretest.StreamStats{}) {
+				t.Errorf("new listener stats = %+v, want zero", got)
+			}
+		})
+	})
+
+	t.Run("Net.Close wakes a dial waiting for refusal", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			vnet := wiretest.NewNet(1)
+			defer vnet.Close()
+			ln := vnet.MustListen("tcp", "10.0.0.2:80")
+			dialed := startDial(t.Context(), vnet, ln)
+			vnet.Isolate(ln.Addr())
+			_ = ln.Close()
+			synctest.Wait()
+			if err := vnet.Close(); err != nil {
+				t.Fatalf("Net.Close: %v", err)
+			}
+			if got := <-dialed; !errors.Is(got.err, net.ErrClosed) {
+				t.Fatalf("dial err = %v, want net.ErrClosed", got.err)
+			}
+		})
+	})
+
+	t.Run("unrelated rule keeps the dial order", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			vnet := wiretest.NewNet(1)
+			defer vnet.Close()
+			ln := vnet.MustListen("tcp", "10.0.0.2:80")
+			dials := make([]<-chan dialResult, 4)
+			for i := range dials {
+				dials[i] = startDial(t.Context(), vnet, ln)
+			}
+			vnet.Isolate(&net.IPAddr{IP: net.IPv4(10, 9, 9, 9)})
+			vnet.HealAll()
+			synctest.Wait()
+			for i, dialed := range dials {
+				srv, err := ln.Accept()
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer srv.Close()
+				got := <-dialed
+				if got.err != nil {
+					t.Fatal(got.err)
+				}
+				defer got.conn.Close()
+				if a, b := srv.RemoteAddr().String(), got.conn.LocalAddr().String(); a != b {
+					t.Fatalf("Accept %d took %s, want %s", i, a, b)
+				}
+			}
+		})
+	})
+}
