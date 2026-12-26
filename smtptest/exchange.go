@@ -129,7 +129,13 @@ type Exchange struct {
 	// Reply is the structured reply to send. A 4xx or 5xx code vetoes the
 	// pending state change, and a 421 reply closes the connection after it is
 	// sent. A positive code outside the codes the command expects is sent and
-	// then the connection is closed.
+	// then the connection is closed. The same applies to every positive code
+	// when the server itself would have rejected the command, because it has no
+	// state change to apply: answering 250 to an unsupported RCPT parameter or
+	// to an unknown verb therefore ends the session.
+	//
+	// Any greeting other than 220, including 554, also closes the connection at
+	// once. The server does not wait for QUIT as RFC 5321 §3.1 describes.
 	Reply Reply
 
 	// Delay postpones the reply (and any fault) for this exchange.
