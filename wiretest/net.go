@@ -218,11 +218,14 @@ type activeStream struct {
 }
 
 type pendingTCPDial struct {
-	cliAP    netip.AddrPort
-	srvAP    netip.AddrPort
-	srvConn  *PipeConn
-	accepted chan struct{}
-	claimed  bool
+	cliAP         netip.AddrPort
+	srvAP         netip.AddrPort
+	ctx           context.Context
+	srvConn       *PipeConn
+	accepted      chan struct{}
+	claimed       bool
+	blocked       bool
+	blockedByPart bool
 }
 
 // Net is a deterministic in-memory virtual IPv4 and IPv6 switch for TCP and UDP
@@ -930,6 +933,7 @@ func (n *Net) dialTCP(ctx context.Context, fam addrFamily, localAddr, remoteAddr
 	pd := &pendingTCPDial{
 		cliAP:    localAP,
 		srvAP:    remoteAP,
+		ctx:      ctx,
 		srvConn:  srvConn,
 		accepted: make(chan struct{}),
 	}
@@ -961,12 +965,8 @@ func (n *Net) dialTCP(ctx context.Context, fam addrFamily, localAddr, remoteAddr
 	}
 	if !pd.claimed {
 		ln.removePendingLocked(pd)
-		if dialErr == context.DeadlineExceeded {
-			nowPart := n.isPartitionedLocked(localAP, remoteAP) || n.isPartitionedLocked(remoteAP, localAP)
-			nowHeld := n.isHeldLocked(localAP, remoteAP) || n.isHeldLocked(remoteAP, localAP)
-			if nowPart || nowHeld {
-				n.recordTCPBlockedTimeoutLocked(remoteAP, nowPart)
-			}
+		if dialErr == context.DeadlineExceeded && pd.blocked {
+			n.recordTCPBlockedTimeoutLocked(remoteAP, pd.blockedByPart)
 		}
 	}
 	n.mu.Unlock()
@@ -1391,6 +1391,21 @@ func (n *Net) syncActiveStreamsLocked() {
 	for _, st := range n.streams {
 		st.cliToSrv.setBlocked(n.isBlockedLocked(st.cliAP, st.srvAP))
 		st.srvToCli.setBlocked(n.isBlockedLocked(st.srvAP, st.cliAP))
+	}
+	n.syncPendingDialsLocked()
+}
+
+func (n *Net) syncPendingDialsLocked() {
+	for _, ln := range n.tcpListeners {
+		for _, pd := range ln.pending {
+			if pd.ctx.Err() != nil {
+				continue
+			}
+			part := n.isPartitionedLocked(pd.cliAP, pd.srvAP) || n.isPartitionedLocked(pd.srvAP, pd.cliAP)
+			held := n.isHeldLocked(pd.cliAP, pd.srvAP) || n.isHeldLocked(pd.srvAP, pd.cliAP)
+			pd.blocked = part || held
+			pd.blockedByPart = part
+		}
 	}
 }
 
@@ -2029,6 +2044,9 @@ func (l *StreamListener) acceptFromNet() (net.Conn, error) {
 			return nil, net.ErrClosed
 		}
 		for i, pd := range l.pending {
+			if pd.ctx.Err() != nil {
+				continue
+			}
 			if !n.isBlockedLocked(pd.cliAP, pd.srvAP) && !n.isBlockedLocked(pd.srvAP, pd.cliAP) {
 				copy(l.pending[i:], l.pending[i+1:])
 				l.pending[len(l.pending)-1] = nil

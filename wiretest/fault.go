@@ -819,16 +819,24 @@ func (f *FaultConn) SetFault(fault StreamFault) {
 	f.mu.Unlock()
 }
 
-func (f *FaultConn) clampLenLocked(bufLen int) int {
+func (f *FaultConn) clampDisconnectLocked(bufLen int) int {
 	limit := bufLen
-	if f.fault.MaxSegment > 0 && limit > f.fault.MaxSegment {
-		limit = f.fault.MaxSegment
-	}
 	if f.fault.DisconnectAfterBytes > 0 {
 		rem := f.fault.DisconnectAfterBytes - f.transferred
+		if rem < 0 {
+			rem = 0
+		}
 		if int64(limit) > rem {
 			limit = int(rem)
 		}
+	}
+	return limit
+}
+
+func (f *FaultConn) clampLenLocked(bufLen int) int {
+	limit := f.clampDisconnectLocked(bufLen)
+	if f.fault.MaxSegment > 0 && limit > f.fault.MaxSegment {
+		limit = f.fault.MaxSegment
 	}
 	return limit
 }
@@ -913,7 +921,11 @@ func (f *FaultConn) drainPending(b []byte) (int, error) {
 		return 0, err
 	}
 	f.deliverAt = time.Time{}
-	k := copy(b, f.pending)
+	maxCopy := len(b)
+	if f.fault.Direction.inbound() && maxCopy > 0 {
+		maxCopy = f.clampDisconnectLocked(maxCopy)
+	}
+	k := copy(b[:maxCopy], f.pending)
 	f.pending = f.pending[k:]
 	var err error
 	if len(f.pending) == 0 {

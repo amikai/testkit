@@ -1195,15 +1195,24 @@ type fconnModel struct {
 
 func (m *fconnModel) pipeClosed() bool { return m.underlyingClosed || m.peerReallyClosed }
 
-func (m *fconnModel) clampLen(bufLen int) int {
+func (m *fconnModel) clampDisconnect(bufLen int) int {
 	limit := bufLen
-	if m.fault.MaxSegment > 0 && limit > m.fault.MaxSegment {
-		limit = m.fault.MaxSegment
-	}
 	if m.fault.DisconnectAfterBytes > 0 {
-		if rem := m.fault.DisconnectAfterBytes - m.transferred; int64(limit) > rem {
+		rem := m.fault.DisconnectAfterBytes - m.transferred
+		if rem < 0 {
+			rem = 0
+		}
+		if int64(limit) > rem {
 			limit = int(rem)
 		}
+	}
+	return limit
+}
+
+func (m *fconnModel) clampLen(bufLen int) int {
+	limit := m.clampDisconnect(bufLen)
+	if m.fault.MaxSegment > 0 && limit > m.fault.MaxSegment {
+		limit = m.fault.MaxSegment
 	}
 	return limit
 }
@@ -1223,7 +1232,11 @@ func (m *fconnModel) recordTransferred(inbound bool, n int) {
 
 func (m *fconnModel) drainPending(bufLen int) []byte {
 	m.deliverAt = time.Time{}
-	k := min(bufLen, len(m.pending))
+	maxCopy := bufLen
+	if dirInbound(m.fault.Direction) && maxCopy > 0 {
+		maxCopy = m.clampDisconnect(maxCopy)
+	}
+	k := min(maxCopy, len(m.pending))
 	out := slices.Clone(m.pending[:k])
 	m.pending = m.pending[k:]
 	if len(m.pending) == 0 {
