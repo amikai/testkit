@@ -110,7 +110,7 @@ rollback image. A rejected request leaves the old deadline unchanged.
 | Property | Go implementation | AST facts | Mutations | Related Go tests |
 |---|---|---|---|---|
 | ConfirmedCommitEventuallyResolves | server.go Server.startConfirmTimerLocked, rollbackConfirmedLocked | ConfirmTimerCallsRollback | timer-no-rollback | TestSynctestConfirmedCommitDefaultTimeoutRollback, TestSynctestRejectedRenewalKeepsOriginalTimeout, TestSynctestConfirmedCommitPersistLifecycle |
-| TimeoutEffects | server.go Server.startConfirmTimerLocked | ConfirmTimerChecksIdentity | timer-stale | TestConfirmTimerIgnoresSupersededCommit, TestSynctestConfirmedCommitFollowUpPreservesInitialRollback, TestSynctestConfirmedCommitConfirmStopsTimer, TestSynctestRollbackKeepsCandidateEdits |
+| TimeoutEffects | server.go Server.startConfirmTimerLocked, rollbackConfirmedLocked | ConfirmTimerChecksIdentity, RollbackPreservesCandidate | timer-stale, rollback-candidate | TestConfirmTimerIgnoresSupersededCommit, TestSynctestConfirmedCommitFollowUpPreservesInitialRollback, TestSynctestConfirmedCommitConfirmStopsTimer, TestSynctestRollbackKeepsCandidateEdits |
 
 Weak fairness applies to ticks and dispatch of expired callbacks. There is
 no fairness assumption that a client sends another RPC or that rollback succeeds.
@@ -162,10 +162,10 @@ See [NETCONF bounds](../skills/netconftest-session-protocol/SKILL.md). Paths are
 | RPCEffectAtomicity | session.go session.respond, handleParseError, abortWith, Server.recordLocked | RespondChecksCtxUnderSrvMu, RespondRecordsUnderSrvMu, ParseErrLocksWmuAndChecksCtx | cancelled-rpc, missing-record | TestKillSessionAbortsPendingWork, TestWaitForRPCReturnsAfterStateApplied |
 | NotificationFramingOrder | session.go session.respond, deliverNotifications | RespondLockOrder | notification-order | TestNotificationNeverPrecedesSubscriptionReply |
 | SynctestWmuDurableBlocking | session.go Server.runSession, chanMutex.Lock, Unlock | WmuIsChannelMutex | sync-mutex | TestSynctestOutboundFaultDelayWithConcurrentNotify |
-| ConfirmedCommitSafety | session.go session.teardownLocked, server.go Server.rollbackConfirmedLocked | TeardownRollsBackConfirmed | no-rollback, rollback-helper, rollback-candidate | TestSynctestConfirmedCommitSessionTerminationRollback, TestTLAReplay |
+| ConfirmedCommitSafety | session.go session.teardownLocked, server.go Server.rollbackConfirmedLocked | TeardownRollsBackConfirmed | no-rollback, rollback-helper | TestSynctestConfirmedCommitSessionTerminationRollback, TestTLAReplay |
 
 The rollback fact groups owner checks, persistent detachment, clearing the pending
-commit, restoring running configuration and leaving the candidate alone. The model treats failure of this pattern
+commit and restoring running configuration. The model treats failure of this pattern
 as a missing teardown rollback. The invariant checks ownership, not byte-for-byte
 configuration equality. Review syntax changes and the corresponding model together
 before updating digests.

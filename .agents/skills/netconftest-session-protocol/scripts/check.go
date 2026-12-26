@@ -37,7 +37,7 @@ type coveredFile struct {
 var coveredFiles = []coveredFile{
 	{path: "netconftest/server.go", sha256: "1aaacb0edab81f88fa04ba0640dc1401246631d5d8c8bcc667dd734958c64e3a"},
 	{path: "netconftest/session.go", sha256: "d000beedc88e9f1061186a4e572f5e74b074816901ab6778aaa5b10ecedc9471"},
-	{path: "netconftest/ops.go", sha256: "eb7e385a5b9f261d122b1580ef7013b4a9d95431a27fd3ab2794b29fccceb5ee"},
+	{path: "netconftest/ops.go", sha256: "33b91821857d14453019d1a815b723c0133976063ce5cd289d7dccc646d5e122"},
 }
 
 type extractedFacts struct {
@@ -55,6 +55,7 @@ type extractedFacts struct {
 	TeardownReleasesLocks                bool
 	ConfirmTimerCallsRollback            bool
 	ConfirmTimerChecksIdentity           bool
+	RollbackPreservesCandidate           bool
 }
 
 func (f extractedFacts) renderTLA() string {
@@ -79,6 +80,7 @@ RespondRecordsUnderSrvMu == %s
 TeardownReleasesLocks == %s
 ConfirmTimerCallsRollback == %s
 ConfirmTimerChecksIdentity == %s
+RollbackPreservesCandidate == %s
 ====
 `,
 		b(f.WmuIsChannelMutex),
@@ -95,6 +97,7 @@ ConfirmTimerChecksIdentity == %s
 		b(f.TeardownReleasesLocks),
 		b(f.ConfirmTimerCallsRollback),
 		b(f.ConfirmTimerChecksIdentity),
+		b(f.RollbackPreservesCandidate),
 	)
 }
 
@@ -142,6 +145,7 @@ func run() int {
 	fmt.Printf("  TeardownReleasesLocks                = %v\n", facts.TeardownReleasesLocks)
 	fmt.Printf("  ConfirmTimerCallsRollback            = %v\n", facts.ConfirmTimerCallsRollback)
 	fmt.Printf("  ConfirmTimerChecksIdentity           = %v\n", facts.ConfirmTimerChecksIdentity)
+	fmt.Printf("  RollbackPreservesCandidate           = %v\n", facts.RollbackPreservesCandidate)
 
 	stageDir := *exportDir
 	cleanup := func() {}
@@ -457,11 +461,12 @@ func extractCodeFacts(repoRoot string) (extractedFacts, error) {
 	facts.RespondLockOrder, facts.RespondChecksCtxUnderSrvMu, facts.RespondRecordsUnderSrvMu = checkRespondMethod(sessFile)
 	facts.ParseErrLocksWmuAndChecksCtx = checkHandleParseError(sessFile)
 	facts.UnlockCandidateClearsDirty = checkUnlockLocked(sessFile)
-	rollback := checkRollbackHelper(serverFile)
+	rollback, preservesCandidate := checkRollbackHelper(serverFile)
 	facts.TeardownRollsBackConfirmed = rollback && checkTeardownConfirmed(sessFile)
 	callsRollback, checksIdentity := checkConfirmTimer(serverFile)
 	facts.ConfirmTimerCallsRollback = rollback && callsRollback
 	facts.ConfirmTimerChecksIdentity = checksIdentity
+	facts.RollbackPreservesCandidate = preservesCandidate
 	facts.TeardownReleasesLocks = checkTeardownLocks(sessFile)
 	facts.LockRejectsDirtyCandidate, facts.LockRejectsForeignConfirmedCommit, facts.CommitChecksRunningAndCandidateLocks, facts.CancelCommitChecksLocks = checkBuiltinOps(opsFile)
 	if !checkForeignLockGuard(opsFile) {
@@ -745,16 +750,15 @@ func checkConfirmTimer(server *ast.File) (callsRollback, checksIdentity bool) {
 	return false, false
 }
 
-func checkRollbackHelper(server *ast.File) bool {
+func checkRollbackHelper(server *ast.File) (restores, preservesCandidate bool) {
 	rollback := body(server, "Server", "rollbackConfirmedLocked")
 	if len(rollback) == 0 || syntax(rollback[0]) != "cc := s.confirmed" {
-		return false
+		return false, false
 	}
-	cleared, restored := false, false
+	cleared, restored, touchesCandidate := false, false, false
 	for _, stmt := range rollback {
-		// The model keeps candidate edits through a rollback.
-		if stmtMutatesField(stmt, "candidate") {
-			return false
+		if stmtMutatesField(stmt, "candidate") || stmtCallsMethod(stmt, "setConfigLocked") || stmtCallsMethod(stmt, "unlockLocked") {
+			touchesCandidate = true
 		}
 		switch syntax(stmt) {
 		case "s.confirmed = nil":
@@ -763,7 +767,7 @@ func checkRollbackHelper(server *ast.File) bool {
 			restored = true
 		}
 	}
-	return cleared && restored
+	return cleared && restored, cleared && restored && !touchesCandidate
 }
 
 func checkTeardownConfirmed(file *ast.File) bool {
