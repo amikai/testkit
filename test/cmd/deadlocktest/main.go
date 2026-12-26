@@ -8,9 +8,12 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
+	"time"
 	"unicode"
 )
 
@@ -64,7 +67,10 @@ var goTestValueFlags = map[string]bool{
 }
 
 func main() {
-	os.Exit(run(context.Background(), os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	code := run(ctx, os.Args[1:], os.Stdin, os.Stdout, os.Stderr)
+	stop()
+	os.Exit(code)
 }
 
 func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
@@ -126,15 +132,35 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	cmd.Stdin = stdin
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
+	cmd.Cancel = func() error {
+		if err := cmd.Process.Signal(os.Interrupt); err != nil {
+			return cmd.Process.Kill()
+		}
+		return nil
+	}
+	cmd.WaitDelay = 5 * time.Second
 	if err := cmd.Run(); err != nil {
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) {
-			return exitErr.ExitCode()
+			return exitCodeFromError(exitErr)
 		}
 		fmt.Fprintf(stderr, "deadlocktest: run go test: %v\n", err)
 		return 1
 	}
 	return 0
+}
+
+func exitCodeFromError(exitErr *exec.ExitError) int {
+	if code := exitErr.ExitCode(); code >= 0 {
+		return code
+	}
+	if ws, ok := exitErr.Sys().(interface {
+		Signaled() bool
+		Signal() syscall.Signal
+	}); ok && ws.Signaled() {
+		return 128 + int(ws.Signal())
+	}
+	return 1
 }
 
 func parseArgs(args []string) (string, []string, error) {
@@ -177,18 +203,31 @@ func mergeDeadlockTag(args []string) ([]string, error) {
 	out := make([]string, len(args))
 	copy(out, args)
 	found := false
+	inPkgList := false
+	seenPkgList := false
 	for i := 0; i < len(out); i++ {
 		arg := out[i]
 		if arg == "--" || arg == "-args" || arg == "--args" {
 			break
 		}
 		if !strings.HasPrefix(arg, "-") || arg == "-" {
+			if !seenPkgList {
+				inPkgList = true
+				seenPkgList = true
+				continue
+			}
+			if inPkgList {
+				continue
+			}
+			// A positional argument after flags following the package list
+			// belongs to the test binary, matching cmd/go's testflag parser.
 			break
 		}
+		inPkgList = false
 
 		name, hasValue := parseFlagToken(arg)
 		switch name {
-		case "overlay", "modfile":
+		case "overlay", "modfile", "C":
 			return nil, fmt.Errorf("flag -%s is managed by deadlocktest", name)
 		case "tags":
 			if hasValue {

@@ -1,5 +1,3 @@
-//go:build testkit_deadlock
-
 package lock
 
 import deadlock "github.com/sasha-s/go-deadlock"

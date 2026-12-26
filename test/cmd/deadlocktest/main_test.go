@@ -127,9 +127,19 @@ func TestMergeDeadlockTag(t *testing.T) {
 			want: []string{"-tags=testkit_deadlock,deadlock", "./internal/lock"},
 		},
 		{
-			name: "stops at first package argument",
-			in:   []string{"./internal/lock", "-tags=ignored"},
-			want: []string{"-tags=testkit_deadlock", "./internal/lock", "-tags=ignored"},
+			name: "merges tags after package argument",
+			in:   []string{"./internal/lock", "-tags=tlareplay"},
+			want: []string{"./internal/lock", "-tags=testkit_deadlock,tlareplay"},
+		},
+		{
+			name: "merges tags after multiple package arguments and flags",
+			in:   []string{"./internal/lock", "./netconftest", "-v", "-tags", "tlareplay"},
+			want: []string{"./internal/lock", "./netconftest", "-v", "-tags", "testkit_deadlock,tlareplay"},
+		},
+		{
+			name: "stops at positional binary arg after post-package flags",
+			in:   []string{"./internal/lock", "-v", "extra", "-tags=ignored"},
+			want: []string{"-tags=testkit_deadlock", "./internal/lock", "-v", "extra", "-tags=ignored"},
 		},
 		{
 			name: "stops before binary args separator",
@@ -147,6 +157,11 @@ func TestMergeDeadlockTag(t *testing.T) {
 			wantErr: "-overlay",
 		},
 		{
+			name:    "rejects -overlay after package argument",
+			in:      []string{"./internal/lock", "-overlay=/tmp/other.json"},
+			wantErr: "-overlay",
+		},
+		{
 			name:    "rejects --overlay space",
 			in:      []string{"-count", "1", "--overlay", "/tmp/other.json", "./internal/lock"},
 			wantErr: "-overlay",
@@ -160,6 +175,16 @@ func TestMergeDeadlockTag(t *testing.T) {
 			name:    "rejects --modfile space",
 			in:      []string{"--modfile", "other.mod", "./internal/lock"},
 			wantErr: "-modfile",
+		},
+		{
+			name:    "rejects -C",
+			in:      []string{"-C", "test", "./internal/lock"},
+			wantErr: "-C",
+		},
+		{
+			name:    "rejects -C after package argument",
+			in:      []string{"./internal/lock", "-C=test"},
+			wantErr: "-C",
 		},
 		{
 			name:    "rejects missing -tags value",
@@ -213,6 +238,14 @@ func TestDeadlockRunnerInternalLock(t *testing.T) {
 	}
 }
 
+func TestDeadlockRunnerTagsAfterPackageStaysEnabled(t *testing.T) {
+	var buf bytes.Buffer
+	code := run(t.Context(), []string{"--", "./internal/lock", "-count=1", "-tags=deadlock", "-run", "^TestDeadlockEnabled$"}, nil, &buf, &buf)
+	if code != 0 {
+		t.Fatalf("deadlocktest ./internal/lock -tags=deadlock exited %d; want 0\n%s", code, buf.String())
+	}
+}
+
 func TestDeadlockRunnerIgnoresAmbientGoWorkAndSymlinkedPWD(t *testing.T) {
 	repoRoot, err := resolveRepoRoot()
 	if err != nil {
@@ -244,6 +277,12 @@ func TestDeadlockRunnerIgnoresAmbientGoWorkAndSymlinkedPWD(t *testing.T) {
 	code := run(t.Context(), []string{"--", "-count=1", "-run", "^TestDeadlockEnabled$", "./internal/lock"}, nil, &buf, &buf)
 	if code != 0 {
 		t.Fatalf("deadlocktest under symlinked PWD and invalid ambient GOWORK exited %d; want 0\n%s", code, buf.String())
+	}
+
+	buf.Reset()
+	code = run(t.Context(), []string{"-module=test", "--", "-count=1", "-run", "^TestParseArgs$", "./cmd/deadlocktest"}, nil, &buf, &buf)
+	if code != 0 {
+		t.Fatalf("deadlocktest -module=test under symlinked PWD and invalid ambient GOWORK exited %d; want 0\n%s", code, buf.String())
 	}
 }
 
