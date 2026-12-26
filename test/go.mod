@@ -64,6 +64,7 @@ require (
 	github.com/prometheus/snmp_exporter v0.31.0
 	github.com/rabbitmq/amqp091-go v1.17.0
 	github.com/redis/go-redis/v9 v9.24.1
+	github.com/redis/rueidis v1.0.81
 	github.com/rs/zerolog v1.35.1
 	github.com/rumblefrog/go-a2s v1.0.3
 	github.com/sasha-s/go-deadlock v0.3.9
