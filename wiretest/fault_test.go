@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -2216,6 +2217,417 @@ func TestFaultConnDelayedReadWithDataAndEOF(t *testing.T) {
 		}
 		if d := time.Since(start); d != 25*time.Millisecond {
 			t.Fatalf("elapsed = %v, want 25ms", d)
+		}
+	})
+}
+
+type slowCloseConn struct {
+	net.Conn
+	delay      time.Duration
+	entered    chan struct{}
+	closeErr   error
+	closeCalls atomic.Int32
+}
+
+func (c *slowCloseConn) Close() error {
+	if c.closeCalls.Add(1) == 1 && c.entered != nil {
+		close(c.entered)
+	}
+	time.Sleep(c.delay)
+	_ = c.Conn.Close()
+	return c.closeErr
+}
+
+type slowResetUnsupportedConn struct {
+	net.Conn
+	resetDelay time.Duration
+	entered    chan struct{}
+	closeErr   error
+	resetCalls atomic.Int32
+	closeCalls atomic.Int32
+}
+
+func (c *slowResetUnsupportedConn) Reset() error {
+	if c.resetCalls.Add(1) == 1 && c.entered != nil {
+		close(c.entered)
+	}
+	time.Sleep(c.resetDelay)
+	return errors.ErrUnsupported
+}
+
+func (c *slowResetUnsupportedConn) Close() error {
+	c.closeCalls.Add(1)
+	_ = c.Conn.Close()
+	return c.closeErr
+}
+
+type slowClosePacketConn struct {
+	net.PacketConn
+	delay      time.Duration
+	entered    chan struct{}
+	closeErr   error
+	closeCalls atomic.Int32
+}
+
+func (c *slowClosePacketConn) Close() error {
+	if c.closeCalls.Add(1) == 1 && c.entered != nil {
+		close(c.entered)
+	}
+	time.Sleep(c.delay)
+	_ = c.PacketConn.Close()
+	return c.closeErr
+}
+
+type slowCloseListener struct {
+	net.Listener
+	delay      time.Duration
+	entered    chan struct{}
+	closeErr   error
+	closeCalls atomic.Int32
+}
+
+func (l *slowCloseListener) Close() error {
+	if l.closeCalls.Add(1) == 1 && l.entered != nil {
+		close(l.entered)
+	}
+	time.Sleep(l.delay)
+	_ = l.Listener.Close()
+	return l.closeErr
+}
+
+func TestFaultConcurrentCloseSynctestProgress(t *testing.T) {
+	t.Run("FaultConn", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			srv, cli := wiretest.NewPipePair()
+			defer srv.Close()
+
+			wantErr := errors.New("conn close sentinel")
+			raw := &slowCloseConn{
+				Conn:     cli,
+				delay:    100 * time.Millisecond,
+				entered:  make(chan struct{}),
+				closeErr: wantErr,
+			}
+			fc := wiretest.WrapConn(raw, wiretest.StreamFault{})
+
+			start := time.Now()
+			errCh := make(chan error, 1)
+			go func() {
+				errCh <- fc.Close()
+			}()
+
+			<-raw.entered
+			err2 := fc.Close()
+			err1 := <-errCh
+
+			if !errors.Is(err1, wantErr) || !errors.Is(err2, wantErr) {
+				t.Fatalf("concurrent Close errs = (%v, %v), want (%v, %v)", err1, err2, wantErr, wantErr)
+			}
+			if got := raw.closeCalls.Load(); got != 1 {
+				t.Fatalf("underlying Close calls = %d, want 1", got)
+			}
+			if elapsed := time.Since(start); elapsed != 100*time.Millisecond {
+				t.Fatalf("elapsed = %v, want 100ms", elapsed)
+			}
+		})
+	})
+
+	t.Run("FaultPacketConn", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			srv, cli := wiretest.NewPacketPair(30201, 30202)
+			defer srv.Close()
+
+			wantErr := errors.New("packet close sentinel")
+			raw := &slowClosePacketConn{
+				PacketConn: cli,
+				delay:      100 * time.Millisecond,
+				entered:    make(chan struct{}),
+				closeErr:   wantErr,
+			}
+			fpc := wiretest.WrapPacketConn(raw, wiretest.PacketFault{})
+
+			start := time.Now()
+			errCh := make(chan error, 1)
+			go func() {
+				errCh <- fpc.Close()
+			}()
+
+			<-raw.entered
+			err2 := fpc.Close()
+			err1 := <-errCh
+
+			if !errors.Is(err1, wantErr) || !errors.Is(err2, wantErr) {
+				t.Fatalf("concurrent Close errs = (%v, %v), want (%v, %v)", err1, err2, wantErr, wantErr)
+			}
+			if got := raw.closeCalls.Load(); got != 1 {
+				t.Fatalf("underlying Close calls = %d, want 1", got)
+			}
+			if elapsed := time.Since(start); elapsed != 100*time.Millisecond {
+				t.Fatalf("elapsed = %v, want 100ms", elapsed)
+			}
+		})
+	})
+
+	t.Run("FaultListener", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ln := wiretest.NewPipeListener()
+
+			wantErr := errors.New("listener close sentinel")
+			raw := &slowCloseListener{
+				Listener: ln,
+				delay:    100 * time.Millisecond,
+				entered:  make(chan struct{}),
+				closeErr: wantErr,
+			}
+			fln := wiretest.WrapListener(raw, wiretest.StreamFault{})
+
+			start := time.Now()
+			errCh := make(chan error, 1)
+			go func() {
+				errCh <- fln.Close()
+			}()
+
+			<-raw.entered
+			err2 := fln.Close()
+			err1 := <-errCh
+
+			if !errors.Is(err1, wantErr) || !errors.Is(err2, wantErr) {
+				t.Fatalf("concurrent Close errs = (%v, %v), want (%v, %v)", err1, err2, wantErr, wantErr)
+			}
+			if got := raw.closeCalls.Load(); got != 1 {
+				t.Fatalf("underlying Close calls = %d, want 1", got)
+			}
+			if elapsed := time.Since(start); elapsed != 100*time.Millisecond {
+				t.Fatalf("elapsed = %v, want 100ms", elapsed)
+			}
+		})
+	})
+
+	t.Run("FaultConnResetUnsupportedConcurrentClose", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			srv, cli := wiretest.NewPipePair()
+			defer srv.Close()
+
+			wantCloseErr := errors.New("fallback close sentinel")
+			raw := &slowResetUnsupportedConn{
+				Conn:       cli,
+				resetDelay: 100 * time.Millisecond,
+				entered:    make(chan struct{}),
+				closeErr:   wantCloseErr,
+			}
+			fc := wiretest.WrapConn(raw, wiretest.StreamFault{})
+
+			start := time.Now()
+			resetCh := make(chan error, 1)
+			go func() {
+				resetCh <- fc.Reset()
+			}()
+
+			<-raw.entered
+			closeErr := fc.Close()
+			resetErr := <-resetCh
+
+			if !errors.Is(resetErr, errors.ErrUnsupported) {
+				t.Fatalf("Reset err = %v, want errors.ErrUnsupported", resetErr)
+			}
+			if !errors.Is(closeErr, wantCloseErr) {
+				t.Fatalf("Close err = %v, want %v", closeErr, wantCloseErr)
+			}
+			if got := raw.closeCalls.Load(); got != 1 {
+				t.Fatalf("underlying Close calls = %d, want 1", got)
+			}
+			if elapsed := time.Since(start); elapsed != 100*time.Millisecond {
+				t.Fatalf("elapsed = %v, want 100ms", elapsed)
+			}
+		})
+	})
+}
+
+func TestFaultConnSetFaultDoesNotResegmentPendingRead(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		srv, cli := wiretest.NewPipePair()
+		defer srv.Close()
+		defer cli.Close()
+
+		fc := wiretest.WrapConn(cli, wiretest.StreamFault{
+			Delay:     50 * time.Millisecond,
+			Direction: wiretest.DirInbound,
+		})
+
+		if _, err := srv.Write([]byte("abcd")); err != nil {
+			t.Fatalf("srv.Write: %v", err)
+		}
+
+		start := time.Now()
+		if err := fc.SetReadDeadline(start.Add(10 * time.Millisecond)); err != nil {
+			t.Fatalf("SetReadDeadline: %v", err)
+		}
+		buf := make([]byte, 4)
+		if n, err := fc.Read(buf); n != 0 || !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("timed-out Read = (%d, %v), want (0, os.ErrDeadlineExceeded)", n, err)
+		}
+
+		if err := fc.SetReadDeadline(time.Time{}); err != nil {
+			t.Fatalf("clear SetReadDeadline: %v", err)
+		}
+		fc.SetFault(wiretest.StreamFault{
+			MaxSegment: 1,
+			Direction:  wiretest.DirInbound,
+		})
+
+		n, err := fc.Read(buf)
+		if err != nil || string(buf[:n]) != "abcd" {
+			t.Fatalf("Read after SetFault = (%d, %q, %v), want (4, \"abcd\", nil)", n, buf[:n], err)
+		}
+		if elapsed := time.Since(start); elapsed != 50*time.Millisecond {
+			t.Fatalf("elapsed = %v, want 50ms", elapsed)
+		}
+	})
+}
+
+func TestFaultSetFaultMidFlightCountsTowardDisconnect(t *testing.T) {
+	t.Run("Stream", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			srv, cli := wiretest.NewPipePair()
+			defer srv.Close()
+			defer cli.Close()
+
+			if err := srv.SetReadBufferSize(0); err != nil {
+				t.Fatalf("SetReadBufferSize(0): %v", err)
+			}
+			fc := wiretest.WrapConn(cli, wiretest.StreamFault{
+				Direction: wiretest.DirInbound,
+			})
+
+			type writeRes struct {
+				n   int
+				err error
+			}
+			writeDone := make(chan writeRes, 1)
+			go func() {
+				n, err := fc.Write([]byte("abcd"))
+				writeDone <- writeRes{n: n, err: err}
+			}()
+
+			synctest.Wait()
+
+			fc.SetFault(wiretest.StreamFault{
+				Direction:            wiretest.DirOutbound,
+				DisconnectAfterBytes: 4,
+			})
+
+			if err := srv.SetReadBufferSize(16); err != nil {
+				t.Fatalf("SetReadBufferSize(16): %v", err)
+			}
+			got := make([]byte, 4)
+			if _, err := io.ReadFull(srv, got); err != nil || string(got) != "abcd" {
+				t.Fatalf("srv ReadFull = (%q, %v), want (\"abcd\", nil)", got, err)
+			}
+
+			res := <-writeDone
+			if res.n != 4 || res.err != nil {
+				t.Fatalf("in-flight Write = (%d, %v), want (4, nil)", res.n, res.err)
+			}
+
+			if n, err := fc.Write([]byte("x")); !errors.Is(err, wiretest.ErrDisconnected) {
+				t.Fatalf("subsequent Write = (%d, %v), want ErrDisconnected", n, err)
+			}
+		})
+	})
+
+	t.Run("Packet", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			srv, cli := wiretest.NewPacketPair(30211, 30212)
+			defer srv.Close()
+			defer cli.Close()
+
+			for i := range 64 {
+				if _, err := cli.WriteTo([]byte{byte(i)}, srv.LocalAddr()); err != nil {
+					t.Fatalf("fill WriteTo[%d]: %v", i, err)
+				}
+			}
+
+			fpc := wiretest.WrapPacketConn(cli, wiretest.PacketFault{
+				Direction: wiretest.DirInbound,
+			})
+
+			type writeRes struct {
+				n   int
+				err error
+			}
+			writeDone := make(chan writeRes, 1)
+			go func() {
+				n, err := fpc.WriteTo([]byte("last"), srv.LocalAddr())
+				writeDone <- writeRes{n: n, err: err}
+			}()
+
+			synctest.Wait()
+
+			fpc.SetFault(wiretest.PacketFault{
+				Direction:       wiretest.DirOutbound,
+				DisconnectAfter: 1,
+			})
+
+			var buf [16]byte
+			if _, _, err := srv.ReadFrom(buf[:]); err != nil {
+				t.Fatalf("drain 1: %v", err)
+			}
+			res := <-writeDone
+			if res.n != 4 || res.err != nil {
+				t.Fatalf("in-flight WriteTo = (%d, %v), want (4, nil)", res.n, res.err)
+			}
+			if _, _, err := srv.ReadFrom(buf[:]); err != nil {
+				t.Fatalf("drain 2: %v", err)
+			}
+
+			if n, err := fpc.WriteTo([]byte("after"), srv.LocalAddr()); !errors.Is(err, wiretest.ErrDisconnected) {
+				t.Fatalf("subsequent WriteTo = (%d, %v), want ErrDisconnected", n, err)
+			}
+		})
+	})
+}
+
+func TestFaultConnStagedInboundReadDrainsBeforePeerReset(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		srv, cli := wiretest.NewPipePair()
+		defer srv.Close()
+		defer cli.Close()
+
+		fc := wiretest.WrapConn(cli, wiretest.StreamFault{
+			Delay:     50 * time.Millisecond,
+			Direction: wiretest.DirInbound,
+		})
+
+		if _, err := srv.Write([]byte("staged")); err != nil {
+			t.Fatalf("srv.Write: %v", err)
+		}
+
+		start := time.Now()
+		if err := fc.SetReadDeadline(start.Add(10 * time.Millisecond)); err != nil {
+			t.Fatalf("SetReadDeadline: %v", err)
+		}
+		buf := make([]byte, 16)
+		if n, err := fc.Read(buf); n != 0 || !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("staging Read = (%d, %v), want (0, os.ErrDeadlineExceeded)", n, err)
+		}
+		if err := fc.SetReadDeadline(time.Time{}); err != nil {
+			t.Fatalf("clear SetReadDeadline: %v", err)
+		}
+
+		if err := srv.Reset(); err != nil {
+			t.Fatalf("srv.Reset: %v", err)
+		}
+
+		n, err := fc.Read(buf)
+		if err != nil || string(buf[:n]) != "staged" {
+			t.Fatalf("Read staged bytes after peer Reset = (%q, %v), want (\"staged\", nil)", buf[:n], err)
+		}
+		if elapsed := time.Since(start); elapsed != 50*time.Millisecond {
+			t.Fatalf("staged Read elapsed = %v, want 50ms", elapsed)
+		}
+
+		if n, err := fc.Read(buf); n != 0 || !errors.Is(err, syscall.ECONNRESET) {
+			t.Fatalf("subsequent Read after peer Reset = (%d, %v), want (0, syscall.ECONNRESET)", n, err)
 		}
 	})
 }

@@ -2205,3 +2205,142 @@ func TestNetVirtualHostnameResolutionAndEndpointDialers(t *testing.T) {
 		}
 	})
 }
+
+type reentrantAddr struct {
+	network string
+	text    string
+	onStr   func()
+}
+
+func (a reentrantAddr) Network() string { return a.network }
+
+func (a reentrantAddr) String() string {
+	if a.onStr != nil {
+		a.onStr()
+	}
+	return a.text
+}
+
+func TestNetWriteToReentrantAddrNoDeadlock(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		vnet := wiretest.NewNet(11)
+		defer vnet.Close()
+
+		src := vnet.MustListenPacket("udp", "127.0.0.1:41101")
+		dst := vnet.MustListenPacket("udp", "127.0.0.1:41102")
+
+		statsCalled := false
+		addr := reentrantAddr{
+			network: "udp",
+			text:    dst.LocalAddr().String(),
+			onStr: func() {
+				_ = vnet.PacketStats()
+				statsCalled = true
+			},
+		}
+
+		n, err := src.WriteTo([]byte("reentrant"), addr)
+		if err != nil || n != len("reentrant") {
+			t.Fatalf("WriteTo reentrant addr = (%d, %v), want (%d, nil)", n, err, len("reentrant"))
+		}
+		if !statsCalled {
+			t.Fatal("reentrant addr String() was not called")
+		}
+		var buf [32]byte
+		rn, _, ok := dst.TryReadFrom(buf[:])
+		if !ok || string(buf[:rn]) != "reentrant" {
+			t.Fatalf("dst.TryReadFrom = (%q, %v), want (\"reentrant\", true)", buf[:rn], ok)
+		}
+
+		badAddr := reentrantAddr{
+			network: "udp",
+			text:    "not-a-valid-addr",
+			onStr: func() {
+				_ = vnet.PacketStats()
+			},
+		}
+		var invalidAddrErr net.InvalidAddrError
+		if _, err := src.WriteTo([]byte("bad"), badAddr); !errors.As(err, &invalidAddrErr) {
+			t.Fatalf("open WriteTo invalid addr err = %v, want net.InvalidAddrError", err)
+		}
+		if err := src.SetWriteDeadline(time.Now().Add(-time.Second)); err != nil {
+			t.Fatalf("SetWriteDeadline: %v", err)
+		}
+		if _, err := src.WriteTo([]byte("expired"), badAddr); !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("expired deadline WriteTo invalid addr err = %v, want os.ErrDeadlineExceeded", err)
+		}
+		if err := src.Close(); err != nil {
+			t.Fatalf("src.Close: %v", err)
+		}
+		if _, err := src.WriteTo([]byte("closed"), badAddr); !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("closed WriteTo invalid addr err = %v, want net.ErrClosed", err)
+		}
+	})
+}
+
+func TestNetDialUDPAddrInUseReturnsNilConn(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		vnet := wiretest.NewNet(12)
+		defer vnet.Close()
+
+		_ = vnet.MustListenPacket("udp", "127.0.0.1:41000")
+
+		conn, err := vnet.DialFromContext(t.Context(), "udp", "127.0.0.1:41000", "127.0.0.1:41001")
+		if !errors.Is(err, syscall.EADDRINUSE) {
+			t.Fatalf("DialFromContext err = %v, want EADDRINUSE", err)
+		}
+		if conn != nil {
+			t.Fatalf("DialFromContext returned non-nil net.Conn (%T) on error", conn)
+		}
+	})
+}
+
+func TestNetDialResolveWakesOnNetClose(t *testing.T) {
+	for _, proto := range []string{"tcp", "udp"} {
+		t.Run(proto, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				vnet := wiretest.NewNet(13)
+				entered := make(chan struct{})
+				var once sync.Once
+				vnet.SetResolver(&net.Resolver{
+					PreferGo: true,
+					Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
+						once.Do(func() { close(entered) })
+						<-ctx.Done()
+						return nil, ctx.Err()
+					},
+				})
+
+				type dialResult struct {
+					conn net.Conn
+					err  error
+				}
+				done := make(chan dialResult, 1)
+				go func() {
+					c, err := vnet.DialContext(context.Background(), proto, "slow.example:80")
+					done <- dialResult{conn: c, err: err}
+				}()
+
+				<-entered
+				synctest.Wait()
+
+				closeStart := time.Now()
+				if err := vnet.Close(); err != nil {
+					t.Fatalf("vnet.Close: %v", err)
+				}
+
+				res := <-done
+				if elapsed := time.Since(closeStart); elapsed != 0 {
+					t.Fatalf("DialContext took %v after Net.Close, want 0", elapsed)
+				}
+				if res.conn != nil {
+					_ = res.conn.Close()
+					t.Fatalf("DialContext returned non-nil conn after Net.Close")
+				}
+				if !errors.Is(res.err, net.ErrClosed) {
+					t.Fatalf("DialContext err = %v, want net.ErrClosed", res.err)
+				}
+			})
+		})
+	}
+}

@@ -894,3 +894,314 @@ func TestNetRejoinKeepsPartitions(t *testing.T) {
 		}
 	})
 }
+
+func TestNetDialTCPBlockedWhileParkedOnAccept(t *testing.T) {
+	cliTCP := &net.TCPAddr{IP: net.ParseIP("10.0.0.1"), Port: 42001}
+
+	type blockCase struct {
+		name            string
+		block           func(vnet *wiretest.Net, ln *wiretest.StreamListener)
+		unblock         func(vnet *wiretest.Net, ln *wiretest.StreamListener)
+		wantHeld        uint64
+		wantPartitioned uint64
+	}
+	cases := []blockCase{
+		{
+			name:            "Hold",
+			block:           func(vnet *wiretest.Net, ln *wiretest.StreamListener) { vnet.Hold(cliTCP, ln.Addr()) },
+			unblock:         func(vnet *wiretest.Net, ln *wiretest.StreamListener) { vnet.Release(cliTCP, ln.Addr()) },
+			wantHeld:        1,
+			wantPartitioned: 0,
+		},
+		{
+			name:            "Partition",
+			block:           func(vnet *wiretest.Net, ln *wiretest.StreamListener) { vnet.SetPartition(cliTCP, ln.Addr(), true) },
+			unblock:         func(vnet *wiretest.Net, ln *wiretest.StreamListener) { vnet.SetPartition(cliTCP, ln.Addr(), false) },
+			wantHeld:        0,
+			wantPartitioned: 1,
+		},
+		{
+			name:            "Isolate",
+			block:           func(vnet *wiretest.Net, ln *wiretest.StreamListener) { vnet.Isolate(ln.Addr()) },
+			unblock:         func(vnet *wiretest.Net, ln *wiretest.StreamListener) { vnet.Rejoin(ln.Addr()) },
+			wantHeld:        0,
+			wantPartitioned: 1,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name+"/TimeoutWhileBlocked", func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				vnet := wiretest.NewNet(21)
+				defer vnet.Close()
+
+				ln := vnet.MustListen("tcp", "10.0.0.2:8080")
+
+				ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+				defer cancel()
+
+				type dialRes struct {
+					conn net.Conn
+					err  error
+				}
+				dialDone := make(chan dialRes, 1)
+				start := time.Now()
+				go func() {
+					c, err := vnet.DialFromContext(ctx, "tcp", cliTCP.String(), "10.0.0.2:8080")
+					dialDone <- dialRes{conn: c, err: err}
+				}()
+
+				synctest.Wait()
+
+				tc.block(vnet, ln)
+
+				acceptDone := make(chan dialRes, 1)
+				go func() {
+					c, err := ln.Accept()
+					acceptDone <- dialRes{conn: c, err: err}
+				}()
+
+				res := <-dialDone
+				if res.conn != nil {
+					_ = res.conn.Close()
+					t.Fatalf("DialFromContext succeeded while link was blocked (%s)", tc.name)
+				}
+				if !errors.Is(res.err, context.DeadlineExceeded) {
+					t.Fatalf("DialFromContext err = %v, want context.DeadlineExceeded", res.err)
+				}
+				if elapsed := time.Since(start); elapsed != 50*time.Millisecond {
+					t.Fatalf("DialFromContext elapsed = %v, want 50ms", elapsed)
+				}
+
+				_ = ln.Close()
+				ares := <-acceptDone
+				if ares.conn != nil {
+					_ = ares.conn.Close()
+					t.Fatalf("Accept succeeded while link was blocked (%s)", tc.name)
+				}
+				if !errors.Is(ares.err, net.ErrClosed) {
+					t.Fatalf("Accept err after Close = %v, want net.ErrClosed", ares.err)
+				}
+
+				stats := vnet.StreamStats()
+				if stats.Held != tc.wantHeld || stats.Partitioned != tc.wantPartitioned || stats.Dialed != 0 || stats.Accepted != 0 {
+					t.Fatalf("StreamStats = %+v, want Held=%d Partitioned=%d Dialed=0 Accepted=0", stats, tc.wantHeld, tc.wantPartitioned)
+				}
+			})
+		})
+
+		t.Run(tc.name+"/UnblockSucceeds", func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				vnet := wiretest.NewNet(22)
+				defer vnet.Close()
+
+				ln := vnet.MustListen("tcp", "10.0.0.2:8080")
+
+				ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+				defer cancel()
+
+				type dialRes struct {
+					conn net.Conn
+					err  error
+				}
+				dialDone := make(chan dialRes, 1)
+				start := time.Now()
+				go func() {
+					c, err := vnet.DialFromContext(ctx, "tcp", cliTCP.String(), "10.0.0.2:8080")
+					dialDone <- dialRes{conn: c, err: err}
+				}()
+
+				synctest.Wait()
+
+				tc.block(vnet, ln)
+
+				acceptDone := make(chan dialRes, 1)
+				go func() {
+					c, err := ln.Accept()
+					acceptDone <- dialRes{conn: c, err: err}
+				}()
+
+				time.Sleep(30 * time.Millisecond)
+				synctest.Wait()
+
+				select {
+				case res := <-dialDone:
+					if res.conn != nil {
+						_ = res.conn.Close()
+					}
+					t.Fatalf("DialFromContext returned early while blocked: err=%v", res.err)
+				case ares := <-acceptDone:
+					if ares.conn != nil {
+						_ = ares.conn.Close()
+					}
+					t.Fatalf("Accept returned early while blocked: err=%v", ares.err)
+				default:
+				}
+
+				tc.unblock(vnet, ln)
+
+				dres := <-dialDone
+				ares := <-acceptDone
+				if dres.err != nil || ares.err != nil {
+					t.Fatalf("post-unblock dial/accept errs = (%v, %v), want (nil, nil)", dres.err, ares.err)
+				}
+				defer dres.conn.Close()
+				defer ares.conn.Close()
+				if elapsed := time.Since(start); elapsed != 30*time.Millisecond {
+					t.Fatalf("handshake completed at %v, want 30ms", elapsed)
+				}
+
+				if _, err := dres.conn.Write([]byte("hi")); err != nil {
+					t.Fatalf("client Write: %v", err)
+				}
+				buf := make([]byte, 2)
+				if _, err := io.ReadFull(ares.conn, buf); err != nil || string(buf) != "hi" {
+					t.Fatalf("server ReadFull = (%q, %v), want (\"hi\", nil)", buf, err)
+				}
+				stats := vnet.StreamStats()
+				if stats.Dialed != 1 || stats.Accepted != 1 || stats.Held != 0 || stats.Partitioned != 0 {
+					t.Fatalf("StreamStats = %+v, want Dialed=1 Accepted=1 Held=0 Partitioned=0", stats)
+				}
+			})
+		})
+	}
+}
+
+func TestNetIsolationTimingInFlightUDPAndStagedTCP(t *testing.T) {
+	t.Run("InFlightUDP", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			vnet := wiretest.NewNet(31)
+			defer vnet.Close()
+
+			cli := vnet.MustListenPacket("udp", "10.0.0.1:44001")
+			srv := vnet.MustListenPacket("udp", "10.0.0.2:44002")
+			vnet.SetPacketConfig(wiretest.PacketConfig{
+				MinDelay: 50 * time.Millisecond,
+				MaxDelay: 50 * time.Millisecond,
+			})
+
+			if _, err := cli.WriteTo([]byte("in-flight-iso"), srv.LocalAddr()); err != nil {
+				t.Fatalf("WriteTo in-flight-iso: %v", err)
+			}
+			vnet.Isolate(srv.LocalAddr())
+			if _, err := cli.WriteTo([]byte("dropped-iso"), srv.LocalAddr()); err != nil {
+				t.Fatalf("WriteTo dropped-iso: %v", err)
+			}
+			if got := vnet.InFlightPackets(); got != 1 {
+				t.Fatalf("InFlightPackets = %d, want 1", got)
+			}
+
+			time.Sleep(50 * time.Millisecond)
+			synctest.Wait()
+
+			var buf [32]byte
+			if n, _, ok := srv.TryReadFrom(buf[:]); !ok || string(buf[:n]) != "in-flight-iso" {
+				t.Fatalf("TryReadFrom after Isolate = (%q, %v), want (\"in-flight-iso\", true)", buf[:n], ok)
+			}
+			if n, _, ok := srv.TryReadFrom(buf[:]); ok {
+				t.Fatalf("unexpected second datagram %q delivered while isolated", buf[:n])
+			}
+
+			vnet.Rejoin(srv.LocalAddr())
+			if _, err := cli.WriteTo([]byte("in-flight-part"), srv.LocalAddr()); err != nil {
+				t.Fatalf("WriteTo in-flight-part: %v", err)
+			}
+			vnet.SetPartition(cli.LocalAddr(), srv.LocalAddr(), true)
+			if _, err := cli.WriteTo([]byte("dropped-part"), srv.LocalAddr()); err != nil {
+				t.Fatalf("WriteTo dropped-part: %v", err)
+			}
+
+			time.Sleep(50 * time.Millisecond)
+			synctest.Wait()
+
+			if n, _, ok := srv.TryReadFrom(buf[:]); !ok || string(buf[:n]) != "in-flight-part" {
+				t.Fatalf("TryReadFrom after SetPartition = (%q, %v), want (\"in-flight-part\", true)", buf[:n], ok)
+			}
+			if n, _, ok := srv.TryReadFrom(buf[:]); ok {
+				t.Fatalf("unexpected second datagram %q delivered while partitioned", buf[:n])
+			}
+			if st := vnet.PacketStats(); st.Delivered != 2 || st.Partitioned != 2 {
+				t.Fatalf("PacketStats = %+v, want Delivered=2 Partitioned=2", st)
+			}
+		})
+	})
+
+	t.Run("StagedTCP", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			vnet := wiretest.NewNet(32)
+			defer vnet.Close()
+
+			vnet.SetStreamConfig(wiretest.StreamConfig{
+				MinDelay:  50 * time.Millisecond,
+				MaxDelay:  50 * time.Millisecond,
+				Direction: wiretest.DirInbound,
+			})
+			ln := vnet.MustListen("tcp", "10.0.0.2:8090")
+
+			srvCh := make(chan net.Conn, 1)
+			go func() {
+				sc, err := ln.Accept()
+				if err == nil {
+					srvCh <- sc
+				}
+			}()
+
+			cli, err := vnet.DialFromContext(t.Context(), "tcp", "10.0.0.1:0", ln.Addr().String())
+			if err != nil {
+				t.Fatalf("DialFromContext: %v", err)
+			}
+			defer cli.Close()
+			srv := <-srvCh
+			defer srv.Close()
+
+			if _, err := io.WriteString(cli, "first"); err != nil {
+				t.Fatalf("cli.Write first: %v", err)
+			}
+
+			start := time.Now()
+			if err := srv.SetReadDeadline(start.Add(10 * time.Millisecond)); err != nil {
+				t.Fatalf("SetReadDeadline: %v", err)
+			}
+			buf := make([]byte, 16)
+			if n, err := srv.Read(buf); n != 0 || !errors.Is(err, os.ErrDeadlineExceeded) {
+				t.Fatalf("staging Read = (%d, %v), want (0, os.ErrDeadlineExceeded)", n, err)
+			}
+			if err := srv.SetReadDeadline(time.Time{}); err != nil {
+				t.Fatalf("clear SetReadDeadline: %v", err)
+			}
+
+			vnet.Isolate(ln.Addr())
+			if _, err := io.WriteString(cli, "second"); err != nil {
+				t.Fatalf("cli.Write second: %v", err)
+			}
+
+			n, err := srv.Read(buf)
+			if err != nil || string(buf[:n]) != "first" {
+				t.Fatalf("staged Read after Isolate = (%q, %v), want (\"first\", nil)", buf[:n], err)
+			}
+			if elapsed := time.Since(start); elapsed != 50*time.Millisecond {
+				t.Fatalf("staged Read elapsed = %v, want 50ms", elapsed)
+			}
+
+			if err := srv.SetReadDeadline(time.Now().Add(20 * time.Millisecond)); err != nil {
+				t.Fatalf("SetReadDeadline while isolated: %v", err)
+			}
+			if n, err := srv.Read(buf); n != 0 || !errors.Is(err, os.ErrDeadlineExceeded) {
+				t.Fatalf("Read while isolated = (%d, %v), want (0, os.ErrDeadlineExceeded)", n, err)
+			}
+			if err := srv.SetReadDeadline(time.Time{}); err != nil {
+				t.Fatalf("clear SetReadDeadline before Rejoin: %v", err)
+			}
+
+			rejoinAt := time.Now()
+			vnet.Rejoin(ln.Addr())
+			n, err = srv.Read(buf)
+			if err != nil || string(buf[:n]) != "second" {
+				t.Fatalf("Read after Rejoin = (%q, %v), want (\"second\", nil)", buf[:n], err)
+			}
+			if elapsed := time.Since(rejoinAt); elapsed != 50*time.Millisecond {
+				t.Fatalf("Read after Rejoin elapsed = %v, want 50ms", elapsed)
+			}
+		})
+	})
+}
