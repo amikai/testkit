@@ -94,8 +94,13 @@ type Exchange struct {
 	ResponseHeader Header
 	ResponseSecret string
 	Delay          time.Duration
-	CloseConn      bool
+	// CloseConn starts as whether the planned reply ends the connection. If the
+	// hook leaves it at that value, the server decides again from the final
+	// reply, so assigning the same value has no effect. Use
+	// [Exchange.SetCloseConn] to force either outcome.
+	CloseConn bool
 
+	closeSet   bool
 	action     exchangeAction
 	authenResp *AuthenReply
 	authorResp *AuthorResponse
@@ -243,12 +248,21 @@ func (e *Exchange) SetAcctReply(r AcctReply) {
 	e.action = actionReply
 }
 
+// SetCloseConn sets CloseConn and makes it final: the connection is closed
+// after the reply, or kept open, whatever reply the hook chooses.
+func (e *Exchange) SetCloseConn(closeConn bool) {
+	e.CloseConn = closeConn
+	e.closeSet = true
+}
+
 // Drop silently discards the packet without replying and skips delays.
-// It leaves the connection open unless the hook explicitly sets CloseConn = true.
+// It leaves the connection open unless the hook sets CloseConn = true or calls
+// SetCloseConn(true) after Drop.
 func (e *Exchange) Drop() {
 	e.clearReplies()
 	e.action = actionDrop
 	e.CloseConn = false
+	e.closeSet = false
 }
 
 // SendRaw transmits a copy of b verbatim instead of encoding a structured reply.
@@ -750,7 +764,7 @@ func (c *coreConfig) commitPlan(conn *connState, plan packetPlan, defaultClose b
 		}
 
 		// Both structured and raw replies may change the negotiated flag.
-		if closeConn == defaultClose {
+		if !ex.closeSet && closeConn == defaultClose {
 			closeConn = seqExhausted || (sess.phase == phaseDone && !conn.singleConnect)
 		}
 	}

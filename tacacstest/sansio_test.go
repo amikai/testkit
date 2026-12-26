@@ -419,3 +419,42 @@ func TestSansIOAuthenActionOtherThanLoginFails(t *testing.T) {
 		})
 	}
 }
+
+func TestSansIOSetCloseConnIsFinal(t *testing.T) {
+	t.Parallel()
+	cfg := &coreConfig{
+		secret:             "k",
+		allowSingleConnect: true,
+		users:              map[string]userRecord{"alice": {Password: "pw"}},
+	}
+	for _, tc := range []struct {
+		name  string
+		typ   AuthenType
+		flags uint8
+		hook  func(*Exchange)
+		want  bool
+	}{
+		// The default is to close after a PAP reply.
+		{"PromptStaysOpen", AuthenTypePAP, 0, func(ex *Exchange) { ex.GetPass("again: ", true) }, false},
+		{"PromptForcedClose", AuthenTypePAP, 0, func(ex *Exchange) { ex.GetPass("again: ", true); ex.SetCloseConn(true) }, true},
+		{"ForcedCloseBeforePrompt", AuthenTypePAP, 0, func(ex *Exchange) { ex.SetCloseConn(true); ex.GetPass("again: ", true) }, true},
+		// The default is to stay open after an ASCII prompt.
+		{"PassCloses", AuthenTypeASCII, 0, func(ex *Exchange) { ex.Pass("") }, true},
+		{"PassForcedOpen", AuthenTypeASCII, 0, func(ex *Exchange) { ex.Pass(""); ex.SetCloseConn(false) }, false},
+		{"SingleConnectForcedClose", AuthenTypeASCII, FlagSingleConnect, func(ex *Exchange) { ex.SetCloseConn(true) }, true},
+		{"DropResets", AuthenTypePAP, 0, func(ex *Exchange) { ex.SetCloseConn(true); ex.Drop() }, false},
+		{"DropThenForcedClose", AuthenTypePAP, 0, func(ex *Exchange) { ex.Drop(); ex.SetCloseConn(true) }, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body, _ := (AuthenStart{Action: AuthenActionLogin, Type: tc.typ, Service: AuthenServiceLogin, User: "alice", Data: []byte("pw")}).MarshalBinary()
+			hdr := Header{Version: VersionByte(MajorVersion, MinorVersionDefault), Type: TypeAuthentication, SeqNo: 1, Flags: tc.flags, SessionID: 61}
+			_, _, closeConn, err := runStep(t, cfg, newConnState(), 1, hdr, body, false, tc.hook)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if closeConn != tc.want {
+				t.Fatalf("close = %v, want %v", closeConn, tc.want)
+			}
+		})
+	}
+}

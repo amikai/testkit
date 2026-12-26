@@ -23,7 +23,8 @@
 //     [Server.ClientTLSConfig], [Server.IssueClientCert], [Server.SetDelay],
 //     [Server.SetOnRequest] ([Exchange.Drop],
 //     [Exchange.SendRaw], typed reply helpers, [Exchange.Delay],
-//     [Exchange.CloseConn]), [Server.RequestCount], [Server.Requests],
+//     [Exchange.CloseConn], [Exchange.SetCloseConn]), [Server.RequestCount],
+//     [Server.Requests],
 //     [Server.ResetRequests], and [Server.WaitForRequest].
 //
 // # Out of Scope
