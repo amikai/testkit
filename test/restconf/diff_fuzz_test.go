@@ -1162,7 +1162,12 @@ func (o *refOracle) step(method, path, rawQuery string, hdr http.Header, body []
 			return res
 		}
 	default:
-		return errResp(http.StatusMethodNotAllowed, outMedia, "operation-not-supported", "unsupported HTTP method")
+		res := errResp(http.StatusMethodNotAllowed, outMedia, "operation-not-supported", "unsupported HTTP method")
+		res.allow = "GET, HEAD, OPTIONS, POST, PUT, PATCH, DELETE"
+		if ds == restconftest.DatastoreOperational || ds == restconftest.DatastoreIntended {
+			res.allow = "GET, HEAD, OPTIONS"
+		}
+		return res
 	}
 
 	if ifMatch != "" && (!exists || !refStrongETagMatch(ifMatch, existing.etag)) {
@@ -1357,6 +1362,7 @@ func FuzzRestconfDifferentialOracle(f *testing.F) {
 	f.Add([]byte("host-meta-yang-library-operations-readonly-nmda-seed"))
 	f.Add(bytes.Repeat([]byte{0x05, 0x02, 0x09, 0x01, 0x04}, 10))
 	f.Add([]byte{})
+	f.Add([]byte("c7")) // TRACE on a datastore.
 
 	methods := []string{"GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE", "TRACE"}
 	rootPaths := []string{"/restconf", "/api/restconf", "/"}
