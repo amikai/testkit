@@ -1084,7 +1084,7 @@ func (c *serverCore) mergePlainPatch(existing storedResource, path, ct string, p
 		return nil, false
 	}
 	if existing.format == formatXML {
-		return plainPatchMode.mergeXMLResourceBytes(existing.data, patch)
+		return plainPatchMode.mergeXMLResourceBytes(c, existing.data, patch)
 	}
 	if !validJSONText(patch) {
 		return nil, false
@@ -1100,7 +1100,7 @@ func (c *serverCore) mergePlainPatch(existing storedResource, path, ct string, p
 	res := classifyJSONResource(baseMap, path)
 	switch res.kind {
 	case jsonResourceUnwrapped:
-		return encodeNode(plainPatchMode.deepMergeJSONValues(baseMap, patchMap)), true
+		return encodeNode(plainPatchMode.deepMergeJSONValues(c, "", baseMap, patchMap)), true
 	case jsonResourceCollection:
 		pr := classifyJSONResource(patchMap, path)
 		if pr.kind != jsonResourceCollection {
@@ -1123,7 +1123,7 @@ func (c *serverCore) mergePlainPatch(existing storedResource, path, ct string, p
 			}
 			patchMap = pm
 		}
-		merged := plainPatchMode.deepMergeJSONValues(res.value, patchMap)
+		merged := plainPatchMode.deepMergeJSONValues(c, "", res.value, patchMap)
 		if res.kind == jsonResourceListEntry {
 			leaf, _ := parseResourcePath(path).leaf()
 			if origKeys, origOK := c.extractListKeys(leaf.qualifiedName(), res.value); origOK && slices.Equal(origKeys, leaf.keys) {

@@ -6,6 +6,7 @@ import (
 	"encoding/xml"
 	"fmt"
 	"maps"
+	"reflect"
 	"slices"
 	"strings"
 )
@@ -175,7 +176,7 @@ func (c *serverCore) applySingleYANGPatchEdit(
 	if basePath != "" {
 		if baseRes, ok := working[basePath]; ok {
 			if len(relPath) == 0 {
-				return applyWholeResourceEdit(working, changes, basePath, ed, true, baseRes)
+				return c.applyWholeResourceEdit(working, changes, basePath, ed, true, baseRes)
 			}
 			return c.applyIntraJSONEdit(working, changes, basePath, baseRes, fullPath[len(base):], base, ed)
 		}
@@ -185,7 +186,7 @@ func (c *serverCore) applySingleYANGPatchEdit(
 	if basePath == "" {
 		if rootRes, ok := working[""]; ok {
 			if len(relPath) == 0 {
-				return applyWholeResourceEdit(working, changes, "", ed, true, rootRes)
+				return c.applyWholeResourceEdit(working, changes, "", ed, true, rootRes)
 			}
 			return c.applyIntraJSONEdit(working, changes, "", rootRes, relPath, nil, ed)
 		}
@@ -202,7 +203,7 @@ func (c *serverCore) applySingleYANGPatchEdit(
 	}
 	resKey, subStr, found := findLongestContainingResource(working, fullTarget)
 	if found && subStr == "" {
-		return applyWholeResourceEdit(working, changes, resKey, ed, true, working[resKey])
+		return c.applyWholeResourceEdit(working, changes, resKey, ed, true, working[resKey])
 	}
 	if found && subStr != "" {
 		ownerPath := parseResourcePath(resKey)
@@ -218,7 +219,7 @@ func (c *serverCore) applySingleYANGPatchEdit(
 		return c.applyIntraJSONEdit(working, changes, resKey, working[resKey], subPath, ownerPath, ed)
 	}
 	// Target does not match any existing stored resource or prefix container.
-	return applyWholeResourceEdit(working, changes, fullTarget, ed, false, storedResource{})
+	return c.applyWholeResourceEdit(working, changes, fullTarget, ed, false, storedResource{})
 }
 
 type jsonResourceKind uint8
@@ -274,7 +275,7 @@ func detectJSONResourceWrapper(raw []byte, key string) (wrapperKey string, inner
 	return res.key, res.value, res.kind == jsonResourceListEntry, true
 }
 
-func applyWholeResourceEdit(
+func (c *serverCore) applyWholeResourceEdit(
 	working map[string]storedResource,
 	changes map[string]yangPatchResourceChange,
 	key string,
@@ -348,7 +349,7 @@ func applyWholeResourceEdit(
 		// the YANG Patch request itself used application/yang-patch+xml) and
 		// preserves any RFC 7951 top-level container/list wrapper on cur.data.
 		if cur.format == formatJSON {
-			merged, ok := mergeWholeJSONResource(cur.data, key, ed.Value)
+			merged, ok := c.mergeWholeJSONResource(cur.data, key, ed.Value)
 			if !ok {
 				return &Error{
 					ErrorType:    "protocol",
@@ -379,7 +380,7 @@ func applyWholeResourceEdit(
 				ErrorMessage: "XML resource merge requires a single root element",
 			}
 		}
-		mergedXML, ok := yangPatchMode.mergeXMLResourceBytes(cur.data, ed.RawXML)
+		mergedXML, ok := yangPatchMode.mergeXMLResourceBytes(c, cur.data, ed.RawXML)
 		if !ok {
 			return &Error{
 				ErrorType:    "protocol",
@@ -456,7 +457,7 @@ func encodeEditWholeValueWithShape(key string, ed yangPatchEdit, preserveWrapper
 	return b, formatJSON, true
 }
 
-func mergeWholeJSONResource(curRaw []byte, key string, editVal any) ([]byte, bool) {
+func (c *serverCore) mergeWholeJSONResource(curRaw []byte, key string, editVal any) ([]byte, bool) {
 	leaf, _ := parseResourcePath(key).leaf()
 	patchInner := unwrapYANGPatchValue(editVal, leaf.qualifiedName(), leaf.keyed)
 	patchMap, ok := patchInner.(map[string]any)
@@ -469,7 +470,7 @@ func mergeWholeJSONResource(curRaw []byte, key string, editVal any) ([]byte, boo
 		if !ok {
 			return nil, false
 		}
-		mergedInner := yangPatchMode.deepMergeJSONValues(curInnerMap, patchMap)
+		mergedInner := yangPatchMode.deepMergeJSONValues(c, leaf.qualifiedName(), curInnerMap, patchMap)
 		var outVal any
 		if isList {
 			outVal = map[string]any{wrapKey: []any{mergedInner}}
@@ -484,13 +485,14 @@ func mergeWholeJSONResource(curRaw []byte, key string, editVal any) ([]byte, boo
 	if !ok {
 		return nil, false
 	}
-	merged := yangPatchMode.deepMergeJSONValues(curMap, patchMap)
+	merged := yangPatchMode.deepMergeJSONValues(c, leaf.qualifiedName(), curMap, patchMap)
 	b, err := json.Marshal(merged)
 	return b, err == nil
 }
 
-// Plain PATCH matches exact JSON keys and XML qualified names. YANG Patch
-// edits retain local-name matching for values inside the edit envelope.
+// Plain PATCH matches exact JSON keys and XML qualified names, and replaces
+// JSON arrays. YANG Patch edits retain local-name matching for values inside
+// the edit envelope, and merge list entries by key.
 type patchMode uint8
 
 const (
@@ -498,7 +500,7 @@ const (
 	yangPatchMode
 )
 
-func (mode patchMode) mergeXMLResourceBytes(baseRaw, patchRaw []byte) ([]byte, bool) {
+func (mode patchMode) mergeXMLResourceBytes(c *serverCore, baseRaw, patchRaw []byte) ([]byte, bool) {
 	baseRoot, ok1 := parseXMLTree(baseRaw)
 	patchRoot, ok2 := parseXMLTree(patchRaw)
 	if !ok1 || !ok2 {
@@ -508,7 +510,7 @@ func (mode patchMode) mergeXMLResourceBytes(baseRaw, patchRaw []byte) ([]byte, b
 		(mode == plainPatchMode && baseRoot.start.Name.Space != patchRoot.start.Name.Space) {
 		return nil, false
 	}
-	mode.mergeXMLTreeNodes(baseRoot, patchRoot)
+	mode.mergeXMLTreeNodes(c, xmlNodeName(baseRoot), baseRoot, patchRoot)
 	return encodeXMLTree(baseRoot), true
 }
 
@@ -516,7 +518,7 @@ func xmlNamespaceCompatible(a, b string) bool {
 	return a == "" || b == "" || a == b
 }
 
-func (mode patchMode) mergeXMLTreeNodes(dst, src *xmlTreeNode) {
+func (mode patchMode) mergeXMLTreeNodes(c *serverCore, name string, dst, src *xmlTreeNode) {
 	if len(src.children) == 0 {
 		// An empty container in a patch has no children to update.
 		if len(dst.children) > 0 && strings.TrimSpace(src.text) == "" {
@@ -540,17 +542,32 @@ func (mode patchMode) mergeXMLTreeNodes(dst, src *xmlTreeNode) {
 	}
 
 	for _, sch := range src.children {
-		matched := -1
+		childName := qualifiedChildName(name, xmlNodeName(sch))
+		var keys, want []string
+		if mode == yangPatchMode {
+			keys = c.listKeyNames(childName, sch)
+			want, _ = listKeyValues(childName, sch, keys)
+		}
+		matched, sameEntry := -1, -1
 		dstCount := 0
 		for i, dch := range dst.children {
 			d, s := dch.start.Name, sch.start.Name
 			if d == s || (mode == yangPatchMode && d.Local == s.Local && xmlNamespaceCompatible(d.Space, s.Space)) {
 				matched = i
 				dstCount++
+				if got, ok := listKeyValues(childName, dch, keys); ok && len(want) > 0 && slices.Equal(got, want) {
+					sameEntry = i
+				}
 			}
 		}
-		if srcCounts[countKey(sch.start.Name)] == 1 && dstCount == 1 {
-			mode.mergeXMLTreeNodes(dst.children[matched], sch)
+		if sameEntry < 0 && srcCounts[countKey(sch.start.Name)] == 1 && dstCount == 1 {
+			// A sole sibling is the same node unless its key says otherwise.
+			if _, keyed := listKeyValues(childName, dst.children[matched], keys); len(want) == 0 || !keyed {
+				sameEntry = matched
+			}
+		}
+		if sameEntry >= 0 {
+			mode.mergeXMLTreeNodes(c, childName, dst.children[sameEntry], sch)
 			continue
 		}
 		// Multi-element list / leaf-list siblings: preserve existing siblings and
@@ -584,9 +601,18 @@ func equalXMLValue(a, b *xmlTreeNode) bool {
 	return maps.Equal(attrs(a), attrs(b)) && slices.EqualFunc(a.children, b.children, equalXMLValue)
 }
 
-func (mode patchMode) deepMergeJSONValues(dst, src any) any {
+func (mode patchMode) deepMergeJSONValues(c *serverCore, name string, dst, src any) any {
+	if mode == yangPatchMode {
+		if arr, ok := dst.([]any); ok && src != nil {
+			return mode.mergeJSONEntries(c, name, arr, src)
+		}
+	}
 	dstMap, dstOK := dst.(map[string]any)
 	srcMap, srcOK := src.(map[string]any)
+	if mode == yangPatchMode && dstOK && src == "" {
+		// An empty XML container has no children to update.
+		return dst
+	}
 	if !dstOK || !srcOK {
 		return src
 	}
@@ -599,7 +625,41 @@ func (mode patchMode) deepMergeJSONValues(dst, src any) any {
 				k, dv = key, value
 			}
 		}
-		out[k] = mode.deepMergeJSONValues(dv, sv)
+		out[k] = mode.deepMergeJSONValues(c, qualifiedChildName(name, k), dv, sv)
+	}
+	return out
+}
+
+// mergeJSONEntries merges list or leaf-list entries into dst. Entries with the
+// same key merge; others are appended (RFC 7950 §7.7.9 and §7.8.6).
+func (mode patchMode) mergeJSONEntries(c *serverCore, name string, dst []any, src any) []any {
+	if len(dst) == 1 && dst[0] == nil {
+		return dst // [null] is a leaf of type empty, not a list.
+	}
+	entries, ok := src.([]any)
+	if !ok {
+		if src == "" && slices.ContainsFunc(dst, func(e any) bool { return listEntryFields(e) != nil }) {
+			return dst // An empty XML list entry has nothing to merge.
+		}
+		// XML cannot tell a list with one entry from a container or leaf.
+		entries = []any{src}
+	}
+	out := slices.Clone(dst)
+	for _, entry := range entries {
+		keys := c.listKeyNames(name, entry)
+		want, keyed := listKeyValues(name, entry, keys)
+		i := slices.IndexFunc(out, func(cur any) bool {
+			if !keyed {
+				return reflect.DeepEqual(cur, entry)
+			}
+			got, ok := listKeyValues(name, cur, keys)
+			return ok && slices.Equal(got, want)
+		})
+		if i < 0 {
+			out = append(out, entry)
+		} else if _, isMap := entry.(map[string]any); isMap {
+			out[i] = mode.deepMergeJSONValues(c, name, out[i], entry)
+		}
 	}
 	return out
 }
@@ -751,7 +811,7 @@ func (c *serverCore) applyIntraJSONEdit(
 				ErrorMessage: ed.Operation + " requires a keyed list or leaf-list entry target",
 			}
 		}
-		if err := applyObjectMemberEdit(parentObj, last, parentMod, ed); err != nil {
+		if err := c.applyObjectMemberEdit(parentObj, last, parentMod, ed); err != nil {
 			return err
 		}
 	}
@@ -779,7 +839,7 @@ func (c *serverCore) applyIntraJSONEdit(
 	return nil
 }
 
-func applyObjectMemberEdit(parent map[string]any, member pathSegment, parentMod string, ed yangPatchEdit) *Error {
+func (c *serverCore) applyObjectMemberEdit(parent map[string]any, member pathSegment, parentMod string, ed yangPatchEdit) *Error {
 	actualKey, existingVal, exists := lookupJSONMember(parent, member, parentMod)
 	if !exists {
 		actualKey = member.wireName(parentMod)
@@ -805,7 +865,7 @@ func applyObjectMemberEdit(parent map[string]any, member pathSegment, parentMod 
 
 	case "merge":
 		if exists {
-			parent[actualKey] = yangPatchMode.deepMergeJSONValues(existingVal, val)
+			parent[actualKey] = yangPatchMode.deepMergeJSONValues(c, member.qualifiedName(), existingVal, val)
 		} else {
 			parent[actualKey] = val
 		}
@@ -892,7 +952,7 @@ func (c *serverCore) applyListEntryEdit(
 
 	case "merge":
 		if idx >= 0 {
-			arr[idx] = yangPatchMode.deepMergeJSONValues(arr[idx], val)
+			arr[idx] = yangPatchMode.deepMergeJSONValues(c, listName, arr[idx], val)
 			parent[actualKey] = arr
 		} else {
 			parent[actualKey] = append(arr, val)

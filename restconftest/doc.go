@@ -45,7 +45,11 @@
 //     resolution.
 //   - RFC 8072 YANG Patch in JSON/XML supports whole-resource edits for
 //     both encodings. Sub-resource targets operate on stored JSON resources.
-//     List targets and insertion points honor [Server.SetListKeys].
+//     List targets and insertion points honor [Server.SetListKeys]. A merge
+//     updates list entries with the same key and appends other list and
+//     leaf-list entries, with the key rules above: without
+//     [Server.SetListKeys], an XML container with a leaf such as name counts
+//     as a list entry, and a sole XML leaf is replaced, not appended.
 //   - Query parameters (RFC 8040 §4.8): content (config, nonconfig, all),
 //     depth (1..65535 or unbounded), and fields filtering on JSON and XML.
 //   - Event notifications (RFC 8040 §6.2–§6.4): Server-Sent Events (SSE) at

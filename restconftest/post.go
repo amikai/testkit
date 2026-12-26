@@ -33,54 +33,75 @@ func (c *serverCore) configuredListKeys(name string) ([]string, bool) {
 	return keys, configured
 }
 
-// extractListKeys returns the decoded list key values for item under list name.
-// For an XML container with no configured or inferred keys, it returns (nil, true).
-// For a JSON object with no usable key (or any item missing a configured key), it
-// returns (nil, false).
-func (c *serverCore) extractListKeys(name string, item any) ([]string, bool) {
-	var fields map[string]any
+// qualifiedChildName returns the module-qualified name of a member of node,
+// where both follow RFC 7951 §4: an unprefixed member inherits node's module.
+func qualifiedChildName(node, member string) string {
+	if mod, _, ok := strings.Cut(node, ":"); ok && !strings.Contains(member, ":") {
+		return mod + ":" + member
+	}
+	return member
+}
+
+// listEntryFields returns the leaves that can serve as list keys of item.
+func listEntryFields(item any) map[string]any {
 	switch v := item.(type) {
 	case map[string]any:
-		fields = v
+		return v
 	case *xmlTreeNode:
-		fields = make(map[string]any)
+		fields := make(map[string]any)
 		for _, ch := range v.children {
 			if len(ch.children) == 0 && ch.start.Name.Space == v.start.Name.Space {
 				fields[ch.start.Name.Local] = ch.text
 			}
 		}
+		return fields
 	default:
-		value := stringifyJSONScalar(v)
+		return nil
+	}
+}
+
+func lookupListKey(fields map[string]any, name, key string) (any, bool) {
+	listMod, _, ok := strings.Cut(name, ":")
+	if !ok {
+		listMod = ""
+	}
+	seg, _ := parseSegment(key, listMod, false)
+	_, v, found := lookupJSONMember(fields, seg, listMod)
+	return v, found
+}
+
+// listKeyNames returns the key leaf names of item under list name: the
+// configured ones, or else the first usable preferred key.
+func (c *serverCore) listKeyNames(name string, item any) []string {
+	if keys, configured := c.configuredListKeys(name); configured {
+		return keys
+	}
+	fields := listEntryFields(item)
+	for _, key := range preferredYANGListKeys {
+		if v, ok := lookupListKey(fields, name, key); ok && stringifyJSONScalar(v) != "" {
+			return []string{key}
+		}
+	}
+	return nil
+}
+
+// listKeyValues returns item's values for the key leaves keys. A scalar is a
+// leaf-list entry and is its own key.
+func listKeyValues(name string, item any, keys []string) ([]string, bool) {
+	fields := listEntryFields(item)
+	if fields == nil {
+		value := stringifyJSONScalar(item)
 		if value == "" {
 			return nil, false
 		}
 		return []string{value}, true
 	}
-	listMod, _, _ := strings.Cut(name, ":")
-	if !strings.Contains(name, ":") {
-		listMod = ""
-	}
-	lookupKey := func(key string) (any, bool) {
-		seg, _ := parseSegment(key, listMod, false)
-		_, v, ok := lookupJSONMember(fields, seg, listMod)
-		return v, ok
-	}
-	keys, configured := c.configuredListKeys(name)
-	if !configured {
-		for _, key := range preferredYANGListKeys {
-			if v, ok := lookupKey(key); ok && stringifyJSONScalar(v) != "" {
-				keys = []string{key}
-				break
-			}
-		}
-	}
 	if len(keys) == 0 {
-		_, isXML := item.(*xmlTreeNode)
-		return nil, isXML
+		return nil, false
 	}
 	values := make([]string, len(keys))
 	for i, key := range keys {
-		v, _ := lookupKey(key)
+		v, _ := lookupListKey(fields, name, key)
 		value := stringifyJSONScalar(v)
 		if value == "" {
 			return nil, false
@@ -88,6 +109,18 @@ func (c *serverCore) extractListKeys(name string, item any) ([]string, bool) {
 		values[i] = value
 	}
 	return values, true
+}
+
+// extractListKeys returns the decoded list key values for item under list name.
+// For an XML container with no configured or inferred keys, it returns (nil, true).
+// For a JSON object with no usable key (or any item missing a configured key), it
+// returns (nil, false).
+func (c *serverCore) extractListKeys(name string, item any) ([]string, bool) {
+	keys := c.listKeyNames(name, item)
+	if _, isXML := item.(*xmlTreeNode); isXML && len(keys) == 0 {
+		return nil, true
+	}
+	return listKeyValues(name, item, keys)
 }
 
 // matchListEntry locates the entry matching wantKeys using extractListKeys so
