@@ -2,12 +2,15 @@ package restconftest_test
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/tls"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -368,37 +371,329 @@ type spyTB struct {
 
 func (s *spyTB) Errorf(format string, args ...any) {
 	s.mu.Lock()
-	s.errors = append(s.errors, format)
+	s.errors = append(s.errors, fmt.Sprintf(format, args...))
 	s.mu.Unlock()
 }
 
 func (s *spyTB) Cleanup(fn func()) { s.TB.Cleanup(fn) }
 
-func TestSetHandlerPanicAndGoexitRecovery(t *testing.T) {
+func TestSetHandlerPanicGoexitAbortAndInvalidStatus(t *testing.T) {
 	t.Parallel()
 
 	spy := &spyTB{TB: t}
 	srv := restconftest.NewServer(spy)
 
 	srv.SetHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/panic" {
+		switch r.URL.Path {
+		case "/panic":
 			panic("boom")
+		case "/goexit":
+			runtime.Goexit()
+		case "/abort":
+			panic(http.ErrAbortHandler)
+		case "/bad-status":
+			w.WriteHeader(9999)
 		}
-		runtime.Goexit()
 	}))
 
-	if _, err := srv.Client().Get(srv.URL + "/panic"); err == nil {
-		t.Fatal("expected error after handler panic")
-	}
-	if _, err := srv.Client().Get(srv.URL + "/goexit"); err == nil {
-		t.Fatal("expected error after handler runtime.Goexit")
+	for _, p := range []string{"/panic", "/goexit", "/abort", "/bad-status"} {
+		if _, err := srv.Client().Get(srv.URL + p); err == nil {
+			t.Fatalf("expected connection error on %s", p)
+		}
 	}
 
 	spy.mu.Lock()
-	got := len(spy.errors)
+	errs := append([]string(nil), spy.errors...)
 	spy.mu.Unlock()
-	if got != 2 {
-		t.Fatalf("reported errors = %d, want 2", got)
+	if len(errs) != 3 {
+		t.Fatalf("reported errors = %q (len %d), want 3 (panic, goexit, invalid status; not ErrAbortHandler)", errs, len(errs))
+	}
+	joined := strings.Join(errs, "\n")
+	for _, want := range []string{"boom", "runtime.Goexit", "invalid WriteHeader code 9999"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("reported errors %q missing %q", joined, want)
+		}
+	}
+}
+
+func TestSetHandlerDefaultHandlerEdgeCases(t *testing.T) {
+	t.Parallel()
+
+	srv := restconftest.NewServer(t)
+	srv.SetResource("example:item", []byte(`{"example:item":"ok"}`))
+	builtin := srv.DefaultHandler()
+
+	srv.SetHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/capture-builtin":
+			// Calling DefaultHandler with a ResponseRecorder must write into rec,
+			// not hijack the live connection.
+			rec := httptest.NewRecorder()
+			innerReq := httptest.NewRequest(http.MethodGet, "/restconf/data/example:item", nil)
+			innerReq = innerReq.WithContext(r.Context())
+			builtin.ServeHTTP(rec, innerReq)
+			w.Header().Set("Content-Type", restconftest.MediaTypeJSON)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"captured":` + rec.Body.String() + `}`))
+		case "/double-delegate":
+			innerReq := r.Clone(r.Context())
+			innerReq.URL.Path = "/restconf/data/example:item"
+			builtin.ServeHTTP(w, innerReq)
+			// Second delegation on the same request must be a no-op.
+			builtin.ServeHTTP(w, innerReq)
+		case "/after-commit":
+			w.Header().Set("Content-Type", restconftest.MediaTypeJSON)
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = w.Write([]byte(`{"committed":true}`))
+			// Delegating after WriteHeader must not fall through or duplicate records.
+			builtin.ServeHTTP(w, r)
+		}
+	}))
+
+	cli := srv.Client()
+
+	resp, err := cli.Get(srv.URL + "/capture-builtin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(body) != `{"captured":{"example:item":"ok"}}` {
+		t.Fatalf("capture-builtin: status=%d body=%q", resp.StatusCode, string(body))
+	}
+
+	srv.ResetRequests()
+
+	resp, err = cli.Get(srv.URL + "/double-delegate")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(body) != `{"example:item":"ok"}` {
+		t.Fatalf("double-delegate: status=%d body=%q", resp.StatusCode, string(body))
+	}
+	if reqs := srv.Requests(); len(reqs) != 1 {
+		t.Fatalf("double-delegate recorded %d requests, want 1", len(reqs))
+	}
+
+	srv.ResetRequests()
+
+	resp, err = cli.Get(srv.URL + "/after-commit")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusAccepted || string(body) != `{"committed":true}` {
+		t.Fatalf("after-commit: status=%d body=%q", resp.StatusCode, string(body))
+	}
+	if reqs := srv.Requests(); len(reqs) != 1 {
+		t.Fatalf("after-commit recorded %d requests, want 1", len(reqs))
+	}
+
+	// Standalone DefaultHandler on an unstarted server honors custom RootPath.
+	unstarted := restconftest.NewUnstartedServer(t)
+	unstarted.RootPath = "/api"
+	unstarted.SetResource("example:a", []byte(`{"example:a":1}`))
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/data/example:a", nil)
+	unstarted.DefaultHandler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || rec.Body.String() != `{"example:a":1}` {
+		t.Fatalf("unstarted custom RootPath: code=%d body=%q", rec.Code, rec.Body.String())
+	}
+}
+
+func TestSetHandlerContentLengthOverrideByOnRequest(t *testing.T) {
+	t.Parallel()
+
+	srv := restconftest.NewServer(t)
+	srv.SetHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		payload := []byte(`{"ok":true}`)
+		if r.URL.Path == "/long" {
+			payload = bytes.Repeat([]byte("a"), 512)
+		}
+		w.Header().Set("Content-Type", restconftest.MediaTypeJSON)
+		w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(payload)
+	}))
+
+	srv.SetOnRequest(func(ex *restconftest.Exchange) {
+		switch ex.Path {
+		case "/short":
+			// Replacement is longer than original Content-Length (11 bytes).
+			ex.RespondError(http.StatusBadGateway, restconftest.Error{
+				ErrorType:    "application",
+				ErrorTag:     "operation-failed",
+				ErrorMessage: "replacement error body much longer than eleven bytes",
+			})
+		case "/long":
+			// Replacement is shorter than original Content-Length (512 bytes).
+			ex.SendRaw(http.StatusTeapot, restconftest.MediaTypeJSON, []byte(`{"x":1}`))
+		}
+	})
+
+	cli := srv.Client()
+
+	resp, err := cli.Get(srv.URL + "/short")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		t.Fatalf("read /short: %v", err)
+	}
+	if resp.StatusCode != http.StatusBadGateway || !strings.Contains(string(body), "much longer than eleven bytes") {
+		t.Fatalf("/short: status=%d body=%q", resp.StatusCode, string(body))
+	}
+
+	resp, err = cli.Get(srv.URL + "/long")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		t.Fatalf("read /long: %v", err)
+	}
+	if resp.StatusCode != http.StatusTeapot || string(body) != `{"x":1}` {
+		t.Fatalf("/long: status=%d body=%q", resp.StatusCode, string(body))
+	}
+}
+
+func TestSetHandlerHeadAndFlushOverrides(t *testing.T) {
+	t.Parallel()
+
+	srv := restconftest.NewServer(t)
+	secondWriteFailed := make(chan bool, 1)
+
+	srv.SetHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/buffered":
+			w.Header().Set("Content-Type", restconftest.MediaTypeJSON)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"hello":"world"}`))
+		case "/stream-head":
+			w.Header().Set("Content-Type", restconftest.MediaTypeEventStream)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("data: one\n\n"))
+			w.(http.Flusher).Flush()
+			_, _ = w.Write([]byte("data: two\n\n"))
+			w.(http.Flusher).Flush()
+		case "/stream-status-override":
+			w.Header().Set("Content-Type", restconftest.MediaTypeEventStream)
+			w.WriteHeader(http.StatusOK)
+			w.(http.Flusher).Flush()
+			_, err := w.Write([]byte("data: should-not-send\n\n"))
+			secondWriteFailed <- (err != nil)
+		}
+	}))
+
+	srv.SetOnRequest(func(ex *restconftest.Exchange) {
+		if ex.Path == "/stream-status-override" {
+			ex.StatusCode = http.StatusForbidden
+			ex.ResponseBody = []byte(`{"denied":true}`)
+		}
+	})
+
+	cli := srv.Client()
+
+	for _, p := range []string{"/buffered", "/stream-head"} {
+		resp, err := cli.Head(srv.URL + p)
+		if err != nil {
+			t.Fatalf("HEAD %s: %v", p, err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || len(body) != 0 {
+			t.Fatalf("HEAD %s: status=%d body=%q", p, resp.StatusCode, string(body))
+		}
+	}
+
+	resp, err := cli.Get(srv.URL + "/stream-status-override")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden || string(body) != `{"denied":true}` {
+		t.Fatalf("stream-status-override: status=%d body=%q", resp.StatusCode, string(body))
+	}
+	if !<-secondWriteFailed {
+		t.Fatal("expected subsequent Write after status override during Flush to fail")
+	}
+}
+
+func TestSetHandlerMTLSAndBodyLimit(t *testing.T) {
+	t.Parallel()
+
+	srv := restconftest.NewMTLSServer(t)
+	srv.SetClientCertUser("ops-admin")
+
+	var handlerCalls int
+	var mu sync.Mutex
+	srv.SetHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		handlerCalls++
+		mu.Unlock()
+		w.Header().Set("Content-Type", restconftest.MediaTypeJSON)
+		_, _ = w.Write([]byte(`{"user":"ops-admin"}`))
+	}))
+
+	makeClient := func(cn string) *http.Client {
+		cfg := srv.ClientTLSConfig()
+		cfg.Certificates = []tls.Certificate{srv.IssueClientCert(cn)}
+		tr := &http.Transport{TLSClientConfig: cfg}
+		t.Cleanup(tr.CloseIdleConnections)
+		return &http.Client{Transport: tr}
+	}
+
+	// Untrusted CN gets 401 before handler runs.
+	resp, err := makeClient("guest").Get(srv.URL + "/restconf/data/example:x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("guest status = %d, want 401", resp.StatusCode)
+	}
+
+	// Authorized CN reaches handler and records TLS state.
+	adminCli := makeClient("ops-admin")
+	resp, err = adminCli.Get(srv.URL + "/restconf/data/example:x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(body) != `{"user":"ops-admin"}` {
+		t.Fatalf("admin resp: status=%d body=%q", resp.StatusCode, string(body))
+	}
+
+	// Body > 10 MiB is rejected with 413 before handler runs.
+	oversized := bytes.NewReader(bytes.Repeat([]byte("x"), (10<<20)+1))
+	resp, err = adminCli.Post(srv.URL+"/restconf/data/example:x", restconftest.MediaTypeJSON, oversized)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized status = %d, want 413", resp.StatusCode)
+	}
+
+	mu.Lock()
+	calls := handlerCalls
+	mu.Unlock()
+	if calls != 1 {
+		t.Fatalf("handlerCalls = %d, want 1", calls)
+	}
+
+	reqs := srv.Requests()
+	if len(reqs) < 2 || reqs[1].TLS == nil || len(reqs[1].TLS.PeerCertificates) == 0 ||
+		reqs[1].TLS.PeerCertificates[0].Subject.CommonName != "ops-admin" {
+		t.Fatalf("recorded TLS state missing ops-admin peer cert: %+v", reqs)
 	}
 }
 

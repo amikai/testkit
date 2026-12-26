@@ -63,9 +63,10 @@ type ncRouterConfig struct {
 // lets an external YANG parser validate <edit-config> payloads and handle custom
 // YANG RPCs while leaving SSH, framing, locks, candidate/commit, and get-config
 // to netconftest.
+//
+// Note: freeconf/yang's meta.Builder.Uses mutates package-global state during
+// parser.LoadModule, so tests calling it do not use t.Parallel().
 func TestNetconfWithFreeconfYangViaSetOnRPC(t *testing.T) {
-	t.Parallel()
-
 	mod, err := parser.LoadModuleFromString(nil, netconfRouterYANG)
 	require.NoError(t, err)
 

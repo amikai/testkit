@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -29,10 +30,12 @@ import (
 //
 // Each invocation receives a cloned [*http.Request] whose Body contains the
 // raw request bytes, so mutating r.URL or draining r.Body inside h does not
-// affect recorded requests. The server does not hold its lock while h runs, so
-// h may call other [Server] methods except [Server.Close]. To handle only a
-// subset of paths and leave discovery, SSE streams, or fixture resources to
-// the built-in server, delegate unmatched requests to [Server.DefaultHandler].
+// affect requests recorded when h answers directly. When h delegates to
+// [Server.DefaultHandler], the built-in server handles and records r as passed
+// to DefaultHandler. The server does not hold its lock while h runs, so h may
+// call other [Server] methods except [Server.Close]. To handle only a subset
+// of paths and leave discovery, SSE streams, or fixture resources to the
+// built-in server, delegate unmatched requests to [Server.DefaultHandler].
 func (s *Server) SetHandler(h http.Handler) {
 	s.mu.Lock()
 	s.handler = h
@@ -42,10 +45,12 @@ func (s *Server) SetHandler(h http.Handler) {
 // DefaultHandler returns an [http.Handler] that runs the server's built-in
 // RESTCONF router, SSE streams, operations, and schemaless datastore.
 //
-// When called from inside a handler installed with [Server.SetHandler], it
-// delegates directly to the built-in pipeline without repeating
-// authentication, [Server.SetOnRequest], [Server.SetDelay], or request
-// recording.
+// When called from inside a handler installed with [Server.SetHandler] using
+// the handler's unchanged [http.ResponseWriter], it delegates directly to the
+// built-in pipeline without repeating [Server.SetOnRequest], [Server.SetDelay],
+// or request recording. Passing a different [http.ResponseWriter] (such as an
+// [net/http/httptest.ResponseRecorder]) writes the built-in response to that
+// writer instead.
 func (s *Server) DefaultHandler() http.Handler {
 	return http.HandlerFunc(s.serveDefaultHandler)
 }
@@ -62,27 +67,19 @@ type handlerDispatch struct {
 func (s *Server) serveDefaultHandler(w http.ResponseWriter, r *http.Request) {
 	if disp, ok := r.Context().Value(handlerDispatchKey{}).(*handlerDispatch); ok &&
 		disp.srv == s &&
-		!disp.capture.wroteHeader &&
-		!disp.capture.streaming &&
-		!disp.capture.aborted {
+		w == disp.capture {
+		if disp.capture.delegated || disp.capture.wroteHeader || disp.capture.streaming || disp.capture.aborted {
+			return
+		}
 		disp.capture.delegated = true
 		for k, vals := range disp.capture.hdr {
 			for _, v := range vals {
 				disp.rawWriter.Header().Add(k, v)
 			}
 		}
-		var body []byte
-		if r.Body != nil {
-			var err error
-			body, err = io.ReadAll(io.LimitReader(r.Body, maxRequestBodyBytes+1))
-			if err != nil {
-				abortHTTPConn(disp.rawWriter)
-				return
-			}
-			if len(body) > maxRequestBodyBytes {
-				writeTooLarge(disp.rawWriter, r)
-				return
-			}
+		body, ok := readHandlerBody(disp.rawWriter, r)
+		if !ok {
+			return
 		}
 		s.serveBuiltin(disp.rawWriter, r, body, disp.seq)
 		return
@@ -93,24 +90,34 @@ func (s *Server) serveDefaultHandler(w http.ResponseWriter, r *http.Request) {
 		s.mu.Unlock()
 		return
 	}
+	if !s.started {
+		s.core.rootPath = normalizeRootPath(s.RootPath)
+	}
 	s.wg.Add(1)
 	s.mu.Unlock()
 	defer s.wg.Done()
 
-	var body []byte
-	if r.Body != nil {
-		var err error
-		body, err = io.ReadAll(io.LimitReader(r.Body, maxRequestBodyBytes+1))
-		if err != nil {
-			abortHTTPConn(w)
-			return
-		}
-		if len(body) > maxRequestBodyBytes {
-			writeTooLarge(w, r)
-			return
-		}
+	body, ok := readHandlerBody(w, r)
+	if !ok {
+		return
 	}
 	s.serveBuiltin(w, r, body, 0)
+}
+
+func readHandlerBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
+	if r.Body == nil {
+		return nil, true
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxRequestBodyBytes+1))
+	if err != nil {
+		abortHTTPConn(w)
+		return nil, false
+	}
+	if len(body) > maxRequestBodyBytes {
+		writeTooLarge(w, r)
+		return nil, false
+	}
+	return body, true
 }
 
 func writeTooLarge(w http.ResponseWriter, r *http.Request) {
@@ -235,7 +242,9 @@ func (s *Server) invokeHandler(h http.Handler, w http.ResponseWriter, r *http.Re
 	normalReturn := false
 	defer func() {
 		if rec := recover(); rec != nil {
-			s.reportError("restconftest: panic in Handler: %v", rec)
+			if rec != http.ErrAbortHandler {
+				s.reportError("restconftest: panic in Handler: %v", rec)
+			}
 			ok = false
 		} else if !normalReturn {
 			s.reportError("restconftest: Handler exited via runtime.Goexit")
@@ -301,6 +310,9 @@ func (c *responseCapture) WriteHeader(code int) {
 	if c.aborted || c.delegated || c.streaming || c.wroteHeader {
 		return
 	}
+	if code < 100 || code > 999 {
+		panic(fmt.Sprintf("invalid WriteHeader code %v", code))
+	}
 	if code >= 100 && code <= 199 && code != http.StatusSwitchingProtocols {
 		return
 	}
@@ -353,6 +365,8 @@ func (c *responseCapture) Flush() {
 	}
 	if !c.streaming {
 		c.populateExchange()
+		origStatus := c.ex.StatusCode
+		origBody := bytes.Clone(c.ex.ResponseBody)
 		if c.onReq != nil && !c.srv.invokeOnRequest(c.onReq, c.ex) {
 			c.aborted = true
 			abortHTTPConn(c.raw)
@@ -371,7 +385,7 @@ func (c *responseCapture) Flush() {
 		}
 		writeExchangeResponse(c.raw, c.req.Method, c.ex)
 		c.buf.Reset()
-		if c.ex.skipMutate {
+		if c.ex.skipMutate || c.ex.StatusCode != origStatus || !bytes.Equal(c.ex.ResponseBody, origBody) {
 			c.aborted = true
 			if fl, ok := c.raw.(http.Flusher); ok {
 				fl.Flush()

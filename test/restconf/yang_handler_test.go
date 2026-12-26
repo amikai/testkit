@@ -182,13 +182,17 @@ func TestFreeconfRestconfServerViaSetHandler(t *testing.T) {
 	// Schema-driven range constraint (68..9000) rejects out-of-range mtu.
 	resp, _ = do(http.MethodPatch, "/restconf/data/example-router:router", "yang-secret", `{"hostname":"core-1","mtu":50}`)
 	assert.GreaterOrEqual(t, resp.StatusCode, 400)
-	assert.Equal(t, uint16(1500), model.Router.Mtu)
+	resp, body = do(http.MethodGet, "/restconf/data/example-router:router?content=config", "yang-secret", "")
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Contains(t, body, `"mtu":1500`)
 
 	// Valid schema-compliant edit updates the model.
 	resp, _ = do(http.MethodPatch, "/restconf/data/example-router:router", "yang-secret", `{"hostname":"core-2","mtu":4096}`)
 	assert.Equal(t, http.StatusOK, resp.StatusCode)
-	assert.Equal(t, "core-2", model.Router.Hostname)
-	assert.Equal(t, uint16(4096), model.Router.Mtu)
+	resp, body = do(http.MethodGet, "/restconf/data/example-router:router?content=config", "yang-secret", "")
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Contains(t, body, `"hostname":"core-2"`)
+	assert.Contains(t, body, `"mtu":4096`)
 
 	// Schema-validated RPC handled by freeconf/restconf (RFC 8040 input/output envelopes).
 	resp, body = do(http.MethodPost, "/restconf/operations/example-router:ping", "yang-secret", `{"example-router:input":{"target":"192.0.2.1"}}`)

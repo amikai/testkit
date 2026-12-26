@@ -195,7 +195,6 @@ func (s *Server) Close() {
 		}
 		return
 	}
-	wasStarted := s.started
 	s.closed = true
 	done := make(chan struct{})
 	s.closeDone = done
@@ -227,9 +226,7 @@ func (s *Server) Close() {
 	for _, tr := range transports {
 		tr.CloseIdleConnections()
 	}
-	if wasStarted {
-		s.wg.Wait()
-	}
+	s.wg.Wait()
 }
 
 // Certificate returns a fresh copy of the generated self-signed certificate, or

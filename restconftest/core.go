@@ -129,7 +129,11 @@ func (e *Exchange) SendRaw(status int, contentType string, body []byte) {
 	if e.ResponseHeaders == nil {
 		e.ResponseHeaders = make(map[string][]string)
 	}
+	deleteHeaderCaseInsensitive(e.ResponseHeaders, "Content-Length")
+	deleteHeaderCaseInsensitive(e.ResponseHeaders, "Content-Encoding")
+	deleteHeaderCaseInsensitive(e.ResponseHeaders, "Transfer-Encoding")
 	if contentType != "" {
+		deleteHeaderCaseInsensitive(e.ResponseHeaders, "Content-Type")
 		e.ResponseHeaders["Content-Type"] = []string{contentType}
 	}
 	e.ResponseBody = bytes.Clone(body)
@@ -144,6 +148,10 @@ func (e *Exchange) RespondError(status int, err Error) {
 	if e.ResponseHeaders == nil {
 		e.ResponseHeaders = make(map[string][]string)
 	}
+	deleteHeaderCaseInsensitive(e.ResponseHeaders, "Content-Length")
+	deleteHeaderCaseInsensitive(e.ResponseHeaders, "Content-Encoding")
+	deleteHeaderCaseInsensitive(e.ResponseHeaders, "Transfer-Encoding")
+	deleteHeaderCaseInsensitive(e.ResponseHeaders, "Content-Type")
 	e.ResponseHeaders["Content-Type"] = []string{e.format.mediaType()}
 	e.ResponseBody = marshalErrors(e.format, err)
 }
