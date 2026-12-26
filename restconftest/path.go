@@ -44,12 +44,6 @@ func (s pathSegment) canonical(parentMod string) string {
 	return out + "=" + strings.Join(encoded, ",")
 }
 
-func (s pathSegment) unkeyed() pathSegment {
-	s.keys = nil
-	s.keyed = false
-	return s
-}
-
 func (s pathSegment) matchesStep(other pathSegment) bool {
 	return fieldKeyMatches(s.qualifiedName(), other.qualifiedName()) &&
 		s.keyed == other.keyed &&
