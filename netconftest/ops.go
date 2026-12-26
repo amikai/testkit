@@ -263,7 +263,7 @@ func (s *Server) parseCommitParamsLocked(params opParams) (commitParams, *RPCErr
 		}
 	}
 	if len(params.Confirmed) > 0 || len(params.ConfirmTimeout) > 0 {
-		if !slices.Contains(s.caps, CapConfirmedCommit) && !slices.Contains(s.caps, CapConfirmedCommit10) {
+		if !hasCap(s.caps, CapConfirmedCommit) && !hasCap(s.caps, CapConfirmedCommit10) {
 			return commitParams{}, &RPCError{
 				Type: ErrorTypeProtocol, Tag: ErrorTagOperationNotSupported,
 				Message: "confirmed commit needs " + CapConfirmedCommit,
@@ -663,8 +663,8 @@ func (s *Server) readableLocked(ref *datastoreRef, elem string) (Datastore, *RPC
 	ds := Datastore(name)
 	switch {
 	case ds == Running:
-	case ds == Candidate && slices.Contains(s.caps, CapCandidate):
-	case ds == Startup && slices.Contains(s.caps, CapStartup):
+	case ds == Candidate && hasCap(s.caps, CapCandidate):
+	case ds == Startup && hasCap(s.caps, CapStartup):
 	default:
 		return "", &RPCError{
 			Type: ErrorTypeProtocol, Tag: ErrorTagInvalidValue,
@@ -683,7 +683,7 @@ func (se *session) writableLocked(ref *datastoreRef, allowed ...Datastore) (Data
 	if rerr != nil {
 		return "", rerr
 	}
-	if !slices.Contains(allowed, ds) || (ds == Running && !slices.Contains(s.caps, CapWritableRunning)) {
+	if !slices.Contains(allowed, ds) || (ds == Running && !hasCap(s.caps, CapWritableRunning)) {
 		return "", &RPCError{
 			Type: ErrorTypeProtocol, Tag: ErrorTagInvalidValue,
 			Message: "the " + string(ds) + " datastore is not a valid target here",
@@ -725,7 +725,7 @@ func (s *Server) copySourceLocked(p *parsedRPC, ref *datastoreRef) (string, *RPC
 }
 
 func (s *Server) needCapLocked(capability, op string) *RPCError {
-	if slices.Contains(s.caps, capability) {
+	if hasCap(s.caps, capability) {
 		return nil
 	}
 	return &RPCError{
@@ -785,6 +785,9 @@ func (s *Server) supportedLocked(op xml.Name) *RPCError {
 			}
 			return s.needCapLocked(CapConfirmedCommit, op.Local)
 		case "validate":
+			if hasCap(s.caps, capValidate10) {
+				return nil
+			}
 			return s.needCapLocked(CapValidate, op.Local)
 		}
 	}

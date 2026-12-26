@@ -70,13 +70,15 @@ type Server struct {
 
 	// Capabilities lists the capability URIs sent in the server hello. Nil
 	// means [DefaultCapabilities]. It must contain [CapBase10] or [CapBase11],
-	// optionally with parameters after '?', or [Server.Start] panics. Candidate
+	// or [Server.Start] panics. Every URI may carry parameters after '?', which
+	// the server advertises and otherwise ignores. Candidate
 	// exists only with [CapCandidate], startup only with [CapStartup],
 	// edit-config and copy-config may target running only with
 	// [CapWritableRunning], commit and discard-changes need [CapCandidate],
 	// confirmed commit and cancel-commit need [CapCandidate] plus
 	// [CapConfirmedCommit] (or [CapConfirmedCommit10] for basic confirmed
-	// commit), validate needs [CapValidate], create-subscription needs
+	// commit), validate needs [CapValidate] or its version 1.0,
+	// urn:ietf:params:netconf:capability:validate:1.0, create-subscription needs
 	// [CapNotification],
 	// and subscribed sessions accept RPCs other than close-session only with
 	// [CapInterleave].

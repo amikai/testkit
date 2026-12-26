@@ -395,7 +395,7 @@ func (se *session) interleaveCheck(p *parsedRPC) *RPCError {
 	s := se.srv
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !se.subscribed || slices.Contains(s.caps, CapInterleave) ||
+	if !se.subscribed || hasCap(s.caps, CapInterleave) ||
 		(p.op.Space == baseNS && p.op.Local == "close-session") {
 		return nil
 	}

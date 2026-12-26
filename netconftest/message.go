@@ -17,6 +17,10 @@ const (
 	baseNS  = "urn:ietf:params:xml:ns:netconf:base:1.0"
 	notifNS = "urn:ietf:params:xml:ns:netconf:notification:1.0"
 
+	// capValidate10 is the RFC 4741 version of CapValidate. It has the same
+	// <validate> operation.
+	capValidate10 = "urn:ietf:params:netconf:capability:validate:1.0"
+
 	withDefaultsNS  = "urn:ietf:params:xml:ns:yang:ietf-netconf-with-defaults"
 	capWithDefaults = "urn:ietf:params:netconf:capability:with-defaults:1.0"
 )
