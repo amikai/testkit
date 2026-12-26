@@ -531,18 +531,41 @@ func TestHandlerOnRequestGoexitDuringFlushReportsOnce(t *testing.T) {
 	t.Parallel()
 
 	spy := &spyTB{TB: t}
+	deferSawCancel := make(chan bool, 1)
+	var onReqCalls int
+	var callMu sync.Mutex
+
 	srv := restconftest.NewServer(spy, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			deferSawCancel <- (r.Context().Err() != nil)
+			// Deferred Flush after OnRequest Goexit must not re-invoke OnRequest.
+			w.(http.Flusher).Flush()
+		}()
 		w.Header().Set("Content-Type", restconftest.MediaTypeEventStream)
 		w.WriteHeader(http.StatusOK)
 		w.(http.Flusher).Flush()
 		<-r.Context().Done()
 	}))
 	srv.SetOnRequest(func(_ *restconftest.Exchange) {
+		callMu.Lock()
+		onReqCalls++
+		callMu.Unlock()
 		runtime.Goexit()
 	})
 
 	if _, err := srv.Client().Get(srv.URL + "/restconf/streams/NETCONF"); err == nil {
 		t.Fatal("expected connection error when OnRequest calls runtime.Goexit during Flush")
+	}
+
+	if !<-deferSawCancel {
+		t.Fatal("expected handler defer to observe canceled r.Context() after OnRequest runtime.Goexit")
+	}
+
+	callMu.Lock()
+	calls := onReqCalls
+	callMu.Unlock()
+	if calls != 1 {
+		t.Fatalf("onReqCalls = %d, want 1", calls)
 	}
 
 	spy.mu.Lock()

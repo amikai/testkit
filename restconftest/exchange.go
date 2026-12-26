@@ -270,7 +270,14 @@ func (c *responseCapture) Flush() {
 		origBody := bytes.Clone(c.ex.ResponseBody)
 		if c.onReq != nil {
 			c.inOnReq = true
+			onReqReturned := false
+			defer func() {
+				if !onReqReturned {
+					c.abortStream()
+				}
+			}()
 			ok := c.srv.invokeOnRequest(c.onReq, c.ex)
+			onReqReturned = true
 			c.inOnReq = false
 			if !ok {
 				c.abortStream()
