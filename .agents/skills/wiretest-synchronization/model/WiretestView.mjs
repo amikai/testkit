@@ -30,6 +30,11 @@ export const state = (v) => {
   if (v.dialPC === "wait_part") {
     return "TCP dial blocked on partition";
   }
+  if (v.dialPC === "wait_accept") {
+    return partitioned
+      ? "TCP dial blocked on partition"
+      : "TCP dial waiting for Accept";
+  }
   if (allClosed && !v.pendingTrackerFire && !v.netStreamRegistered) {
     return "Stream closed and unregistered from Net";
   }
@@ -53,7 +58,8 @@ export const group = (v) => {
   if (
     s === "Switch idle" ||
     s === "Link partitioned before dial" ||
-    s === "TCP dial blocked on partition"
+    s === "TCP dial blocked on partition" ||
+    s === "TCP dial waiting for Accept"
   ) {
     return "Dialing";
   }
@@ -81,9 +87,22 @@ export const step = (action, from, to) => {
       if (to.dialPC === "wait_part") {
         return "client dials across partition";
       }
-      return "client connects stream";
+      return "client queues dial for Accept";
     case "DialRetryAfterWake":
-      return "healed dial completes handshake";
+    case "DialWaitStep":
+      return to.dialPC === "aborted"
+        ? "queued dial fails"
+        : "woken dial reads the path again";
+    case "DialShareEnds":
+      return "dial share of the deadline ends";
+    case "DialCtxEnds":
+      return "dial context ends";
+    case "ListenerClose":
+      return "listener closes";
+    case "AcceptStep":
+      return to.dialPC === "connected"
+        ? "Accept claims the dial"
+        : "Accept waits for a dial";
     case "DialCancel":
       return "dial context cancels";
     case "NetPartitionBegin":
@@ -94,7 +113,7 @@ export const step = (action, from, to) => {
         return "switch blocks stream half";
       }
       return "switch heals partition and wakes waiters";
-    case "NetHealAllBegin":
+    case "NetHealBegin":
       return "switch heals partition and wakes waiters";
     case "Writer1Start":
     case "Writer1Step":
