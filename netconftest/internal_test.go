@@ -268,3 +268,29 @@ func TestDeepNestingIsLinear(t *testing.T) {
 		}
 	}
 }
+
+// The match callback stores the wanted RPC and cancels ctx, so both are ready
+// when WaitForRPC waits. The select then picks at random, hence the repeats.
+func TestWaitForRPCPrefersRecordedRPCOverCanceledContext(t *testing.T) {
+	for i := range 100 {
+		srv := NewUnstartedServer(t)
+		record := func(op string) {
+			srv.mu.Lock()
+			srv.recordLocked(RPC{Operation: op})
+			srv.mu.Unlock()
+		}
+		record("first")
+		ctx, cancel := context.WithCancel(t.Context())
+		got, err := srv.WaitForRPC(ctx, func(r RPC) bool {
+			if r.Operation == "first" {
+				record("second")
+				cancel()
+				return false
+			}
+			return true
+		})
+		if err != nil || got.Operation != "second" {
+			t.Fatalf("attempt %d: WaitForRPC = %q, %v; want the recorded RPC", i, got.Operation, err)
+		}
+	}
+}

@@ -495,6 +495,7 @@ func (s *Server) WaitForRPC(ctx context.Context, match func(RPC) bool) (RPC, err
 		panic("netconftest: WaitForRPC match is nil")
 	}
 	next := 0
+	var ctxErr error
 	var gen uint64
 	haveGen := false
 	for {
@@ -523,13 +524,18 @@ func (s *Server) WaitForRPC(ctx context.Context, match func(RPC) bool) (RPC, err
 				return r, nil
 			}
 		}
+		if ctxErr != nil {
+			return RPC{}, fmt.Errorf("netconftest: WaitForRPC: %w", ctxErr)
+		}
 		if closed {
 			return RPC{}, fmt.Errorf("netconftest: WaitForRPC: %w", net.ErrClosed)
 		}
 		select {
 		case <-ch:
 		case <-ctx.Done():
-			return RPC{}, fmt.Errorf("netconftest: WaitForRPC: %w", ctx.Err())
+			// An RPC may have been recorded at the same moment. Scan once more
+			// so that a stored match always wins.
+			ctxErr = ctx.Err()
 		}
 	}
 }
