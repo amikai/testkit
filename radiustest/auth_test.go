@@ -306,3 +306,31 @@ func TestAuthenticateRequestPAPCHAPAndEdgeCases(t *testing.T) {
 		t.Fatalf("AuthNone = %+v", res)
 	}
 }
+
+func TestMSCHAPv1RequestIsNotReportedAsMSCHAPv2(t *testing.T) {
+	const secret = "secret"
+	reqAuth := [16]byte{1, 2, 3}
+	u := user{Password: "hunter2"}
+	// RFC 2548 §2.1.3: vendor type 1 is the MS-CHAP (v1) MS-CHAP-Response.
+	v1 := VSA(VendorMicrosoft,
+		VendorAttribute{Type: msAttrCHAPChallenge, Value: make([]byte, 8)},
+		VendorAttribute{Type: 1, Value: make([]byte, 50)},
+	)
+
+	alone := Packet{Code: CodeAccessRequest, Authenticator: reqAuth, Attributes: []Attribute{v1}}
+	if res := authenticateRequest(alone, secret, "alice", u, true); res.method != AuthNone || res.authenticated {
+		t.Errorf("MS-CHAPv1 = (%v, authenticated=%v), want (None, false)", res.method, res.authenticated)
+	}
+
+	// A correct PAP password next to MS-CHAPv1 credentials is still a conflict.
+	enc, err := EncryptUserPassword("hunter2", reqAuth, secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	withPAP := Packet{Code: CodeAccessRequest, Authenticator: reqAuth, Attributes: []Attribute{
+		{Type: AttrUserPassword, Value: enc}, v1,
+	}}
+	if res := authenticateRequest(withPAP, secret, "alice", u, true); res.method != AuthPAP || res.authenticated {
+		t.Errorf("MS-CHAPv1+PAP = (%v, authenticated=%v), want (PAP, false)", res.method, res.authenticated)
+	}
+}

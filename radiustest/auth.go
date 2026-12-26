@@ -25,6 +25,8 @@ var (
 )
 
 // AuthMethod identifies the authentication mechanism carried in an Access-Request.
+// Mechanisms that [Server] does not support, such as MS-CHAPv1 and EAP, are
+// reported as [AuthNone].
 type AuthMethod uint8
 
 const (
@@ -83,12 +85,15 @@ func authenticateRequest(req Packet, secret, userName string, u user, hasUser bo
 	chapPasswords := req.GetAll(AttrCHAPPassword)
 	papPasswords := req.GetAll(AttrUserPassword)
 
-	hasMSCHAPv2 := len(msChallenges) > 0 || len(msResponses) > 0
+	// MS-CHAPv1 sends the same MS-CHAP-Challenge attribute, so only an
+	// MS-CHAP2-Response identifies v2. A challenge alone still counts as a method
+	// below, so that it conflicts with PAP or CHAP credentials.
+	hasMSCHAPv2 := len(msResponses) > 0
 	hasCHAP := len(chapPasswords) > 0
 	hasPAP := len(papPasswords) > 0
 
 	methodsPresent := 0
-	if hasMSCHAPv2 {
+	if hasMSCHAPv2 || len(msChallenges) > 0 {
 		methodsPresent++
 	}
 	if hasCHAP {
