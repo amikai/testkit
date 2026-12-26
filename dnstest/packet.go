@@ -571,6 +571,11 @@ func buildSVCBRData(priority uint16, target string, params []SvcParam) []byte {
 
 // RecordSVCB constructs an SVCB resource record (RFC 9460). Parameters are
 // automatically sorted by SvcParamKey into strictly ascending wire order.
+//
+// Panics on SvcParams that a server should not publish: any SvcParam in
+// AliasMode (priority 0), duplicate keys, a mandatory key that is missing, or
+// no-default-alpn without alpn. To test how a client handles such a record, build
+// a [Record] with [TypeSVCB] or [TypeHTTPS] and the RDATA in Data.
 func RecordSVCB(name string, priority uint16, target string, ttl uint32, params ...SvcParam) Record {
 	return Record{
 		Name:  NormalizeName(name),
@@ -583,7 +588,7 @@ func RecordSVCB(name string, priority uint16, target string, ttl uint32, params 
 
 // RecordHTTPS constructs an HTTPS service-binding resource record (RFC 9460).
 // Parameters are automatically sorted by SvcParamKey into strictly ascending
-// wire order.
+// wire order. Panics on the same SvcParams as [RecordSVCB].
 func RecordHTTPS(name string, priority uint16, target string, ttl uint32, params ...SvcParam) Record {
 	return Record{
 		Name:  NormalizeName(name),

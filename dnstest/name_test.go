@@ -1,6 +1,7 @@
 package dnstest
 
 import (
+	"bytes"
 	"strings"
 	"testing"
 	"time"
@@ -105,5 +106,32 @@ func TestEmptyNonTerminalIsNoData(t *testing.T) {
 	core.deleteRecords("a.b.example")
 	if resp := stepQuery(t, &core, Question{Name: "b.example.", Type: TypeA, Class: ClassIN}); resp.Header.RCode != RCodeNXDomain {
 		t.Errorf("after deleting the only descendant: RCode %d, want NXDOMAIN", resp.Header.RCode)
+	}
+}
+
+func TestZeroTTLDefaultAndHookOverride(t *testing.T) {
+	t.Parallel()
+
+	core := newServerCore()
+	core.addRecord(RecordA("a.test", "192.0.2.1", 0))
+	q := Question{Name: "a.test.", Type: TypeA, Class: ClassIN}
+	if got := stepQuery(t, &core, q).Answers[0].TTL; got != 60 {
+		t.Errorf("stored TTL 0 was served as %d, want 60", got)
+	}
+	core.onQuery = func(ex *Exchange) { ex.Response.Answers[0].TTL = 0 }
+	if got := stepQuery(t, &core, q).Answers[0].TTL; got != 0 {
+		t.Errorf("hook TTL 0 was served as %d", got)
+	}
+}
+
+func TestHandBuiltAliasModeRecordWithParams(t *testing.T) {
+	t.Parallel()
+
+	data := append(RecordHTTPS("a.test", 0, "b.test", 60).Data, 0, 3, 0, 2, 0x01, 0xBB) // port=443
+	core := newServerCore()
+	core.addRecord(Record{Name: "a.test", Type: TypeHTTPS, TTL: 60, Data: data})
+	resp := stepQuery(t, &core, Question{Name: "a.test.", Type: TypeHTTPS, Class: ClassIN})
+	if len(resp.Answers) != 1 || !bytes.Equal(resp.Answers[0].Data, data) {
+		t.Errorf("answers = %+v, want RDATA %x", resp.Answers, data)
 	}
 }

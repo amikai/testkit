@@ -539,7 +539,9 @@ func (s *Server) Resolver() *net.Resolver {
 	}
 }
 
-// AddRecord appends a resource record to the server's zone table.
+// AddRecord appends a resource record to the server's zone table. A zero Class
+// becomes [ClassIN] and a zero TTL becomes 60. To send a TTL of 0, set it on
+// [Exchange.Response] in a [Server.SetOnQuery] hook.
 func (s *Server) AddRecord(r Record) {
 	s.mu.Lock()
 	s.core.addRecord(r)
@@ -547,6 +549,7 @@ func (s *Server) AddRecord(r Record) {
 }
 
 // SetRecords replaces all resource records for name (empty slice deletes name).
+// Zero Class and TTL values change as in [Server.AddRecord].
 func (s *Server) SetRecords(name string, recs ...Record) {
 	s.mu.Lock()
 	s.core.setRecords(name, recs)
@@ -606,10 +609,10 @@ func (s *Server) ResetQueries() {
 // WaitForQuery blocks until a recorded query satisfies pred, or until ctx is
 // canceled, the server is closed, or the server fails. Already-recorded queries
 // are checked first in arrival order; queries whose [Server.SetOnQuery] hook
-// finishes while WaitForQuery is waiting are checked as they are recorded. Calling [Server.ResetQueries]
-// concurrently with WaitForQuery may still return a query snapshotted before
-// the reset; call [Server.ResetQueries] before starting the next WaitForQuery
-// to separate test phases.
+// finishes while WaitForQuery is waiting are checked as they are recorded.
+// Calling [Server.ResetQueries] concurrently with WaitForQuery may still return a
+// query snapshotted before the reset; call [Server.ResetQueries] before starting
+// the next WaitForQuery to separate test phases.
 func (s *Server) WaitForQuery(ctx context.Context, pred func(RecordedQuery) bool) (RecordedQuery, error) {
 	if pred == nil {
 		panic("dnstest: WaitForQuery predicate is nil")
