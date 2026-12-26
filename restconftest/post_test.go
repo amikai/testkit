@@ -745,3 +745,28 @@ func TestDepthQueryPreservesRFC7951Wrapper(t *testing.T) {
 	do("GET", "/restconf/data/example:box?depth=3", MediaTypeJSON, "", 200, `{"example:box":{"player":{"gap":"0.5"}}}`)
 	do("GET", "/restconf/data/example:box/player/gap?depth=1", MediaTypeJSON, "", 200, `{"example:gap":"0.5"}`)
 }
+
+func TestEmptyCompositeKeyValue(t *testing.T) {
+	t.Parallel()
+	const root = "/restconf/data"
+	const box = root + "/example:box"
+	for _, tc := range []struct{ media, box, entry, incomplete string }{
+		{MediaTypeJSON, `{"example:box":{}}`, `{"list1":[{"a":"foo","b":"","c":"baz"}]}`, `{"list1":[{"a":"foo","c":"baz"}]}`},
+		{
+			MediaTypeXML, `<box xmlns="urn:example"/>`,
+			`<list1 xmlns="urn:example"><a>foo</a><b/><c>baz</c></list1>`, `<list1 xmlns="urn:example"><a>foo</a><c>baz</c></list1>`,
+		},
+	} {
+		t.Run(tc.media, func(t *testing.T) {
+			srv := NewServer(t)
+			srv.SetListKeys("example:list1", "a", "b", "c")
+			do := datastoreRequest(t, srv)
+			do("POST", root, tc.media, tc.box, 201, box)
+			do("POST", box, tc.media, tc.incomplete, 400, "malformed-message")
+			do("POST", box, tc.media, tc.entry, 201, box+"/list1=foo,,baz")
+			do("GET", box+"/list1=foo,,baz", tc.media, "", 200, "foo")
+			do("DELETE", box+"/list1=foo,,baz", tc.media, "", 204, "")
+			do("GET", box+"/list1=foo,,baz", tc.media, "", 404, "data-missing")
+		})
+	}
+}

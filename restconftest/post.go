@@ -86,7 +86,9 @@ func (c *serverCore) listKeyNames(name string, item any) []string {
 }
 
 // listKeyValues returns item's values for the key leaves keys. A scalar is a
-// leaf-list entry and is its own key.
+// leaf-list entry and is its own key. One of several keys may be the empty
+// string (RFC 8040 §3.5.3); a sole empty key has no URI that the server
+// accepts.
 func listKeyValues(name string, item any, keys []string) ([]string, bool) {
 	fields := listEntryFields(item)
 	if fields == nil {
@@ -102,11 +104,10 @@ func listKeyValues(name string, item any, keys []string) ([]string, bool) {
 	values := make([]string, len(keys))
 	for i, key := range keys {
 		v, _ := lookupListKey(fields, name, key)
-		value := stringifyJSONScalar(v)
-		if value == "" {
+		values[i] = stringifyJSONScalar(v)
+		if values[i] == "" && (v != "" || len(keys) == 1) {
 			return nil, false
 		}
-		values[i] = value
 	}
 	return values, true
 }
