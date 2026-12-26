@@ -9,14 +9,14 @@ This skill checks the concurrent synchronization and virtual-clock packet schedu
 
 ## Coverage and sync record
 
-The last confirmed sync commit is `466e73c`. Advance the sync commit and pinned digests only after `WiretestSync.tla` and `WiretestScheduler.tla` match the updated Go critical sections and pass `--thorough`. When covered files change without a recheck, run `/maintain-formal-verification-skill`.
+The last confirmed sync commit is `dd87419`. Advance the sync commit and pinned digests only after `WiretestSync.tla` and `WiretestScheduler.tla` match the updated Go critical sections and pass `--thorough`. When covered files change without a recheck, run `/maintain-formal-verification-skill`.
 
 CI enforces these LF-normalized SHA-256 digests with `--strict-drift`:
 
 - `wiretest/packet.go` has digest `01effbb2d3a3c535bd27fcaae98644f080ace0ddedee9ee1821a5ab6bf0a1fdc`. Covered functions are `notifyChan` and the blocking select in `waitDeadline`.
 - `wiretest/pipe.go` has digest `18024f0934a93e439ac219224391f15197fa0b97919bfb440ad94f76cf03ae31`. Covered functions are `newAddressedPipePair`, `newPairCloseTracker`, `(*PipeConn).lockHalves`, `(*PipeConn).Reset`, `(*PipeConn).SetDeadline`, `(*pipeHalf).setBlocked`, `(*pipeHalf).localReadErrLocked`, `(*pipeHalf).writeErrLocked`, `(*pipeHalf).acquireWrite`, `(*pipeHalf).read`, `(*pipeHalf).write`, `(*pipeHalf).closeRead`, `(*pipeHalf).closeWrite`, `(*pipeHalf).resetReadLocked`, and `(*pipeHalf).resetWriteLocked`.
 - `wiretest/fault.go` has digest `9f385dff7dcdaa69de98665050ced0ea9d72af321d4c654328494c9ab72647c8`. Covered functions are `(*faultGate).closeLocked`, `(*faultGate).closeReadLocked`, `(*faultGate).closeWriteLocked`, `(*faultGate).disconnectLocked`, `(*faultGate).acquireDir`, `(*faultGate).waitUntil`, `(*FaultPacketConn).Close`, `(*FaultConn).Close`, and `(*FaultConn).Reset`.
-- `wiretest/net.go` has digest `34120c033185c144eb4ffe7ad74d246d1863b980f71cbe536e0e9f8d463c4f61`. Covered functions are `(*Net).dialTCP`, `(*Net).removeStream`, `(*Net).SetPartition`, `(*Net).Isolate`, `(*Net).Rejoin`, `(*Net).Hold`, `(*Net).holdPacketLocked`, `(*Net).Release`, `(*Net).ReleaseAll`, `(*Net).Heal`, `(*Net).HealAll`, `(*Net).scheduleReleasedLocked`, `(*Net).syncActiveStreamsLocked`, `(*Net).Close`, `(*Net).runScheduler`, `(*Net).flushDueLocked`, `(*Net).deliverLocked`, `(*PacketEndpoint).TryReadFrom`, `(*PacketEndpoint).ReadFrom`, `(*PacketEndpoint).WriteTo`, `(*PacketEndpoint).Close`, `(*PacketEndpoint).closeLocked`, `(*PacketEndpoint).SetDeadline`, and `(*PacketEndpoint).SetReadDeadline`.
+- `wiretest/net.go` has digest `a0c9ad8617e63b8a5e20ab30e414e98f29e8c1c4afe7cee71c56b534aca60f0f`. Covered functions are `(*Net).dialTCP`, `(*Net).removeStream`, `(*Net).SetPartition`, `(*Net).Isolate`, `(*Net).Rejoin`, `(*Net).Hold`, `(*Net).holdPacketLocked`, `(*Net).Release`, `(*Net).ReleaseAll`, `(*Net).Heal`, `(*Net).HealAll`, `(*Net).scheduleReleasedLocked`, `(*Net).syncActiveStreamsLocked`, `(*Net).Close`, `(*Net).runScheduler`, `(*Net).flushDueLocked`, `(*Net).deliverLocked`, `(*PacketEndpoint).TryReadFrom`, `(*PacketEndpoint).ReadFrom`, `(*PacketEndpoint).WriteTo`, `(*PacketEndpoint).Close`, `(*PacketEndpoint).closeLocked`, `(*PacketEndpoint).SetDeadline`, and `(*PacketEndpoint).SetReadDeadline`.
 
 Check whether covered files or `SKILL.md` drifted from the pinned digests:
 
