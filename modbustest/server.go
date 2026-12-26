@@ -124,6 +124,9 @@ type Server struct {
 
 	// MaxPDULength caps accepted Modbus PDU sizes in bytes. Zero defaults to
 	// [MaxPDULength] (253). Values above 65534 clamp to 65534.
+	//
+	// It also sets the page size of Read Device Identification responses, so a
+	// value above 253 can produce responses that a conforming client rejects.
 	MaxPDULength int
 
 	t testing.TB
@@ -488,7 +491,9 @@ func (s *Server) SetDelay(d time.Duration) {
 }
 
 // SetOnRequest registers a per-request hook invoked without holding the server
-// mutex. Pass nil to restore default Modbus execution.
+// mutex. Pass nil to restore default Modbus execution. Hooks must not call
+// [Server.Close], which waits for running hooks and would deadlock; set
+// [Exchange.CloseConn] to drop the client connection.
 func (s *Server) SetOnRequest(fn func(*Exchange)) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -497,8 +502,8 @@ func (s *Server) SetOnRequest(fn func(*Exchange)) {
 
 // RequestCount returns the total number of Modbus TCP frames received,
 // including malformed frames that closed a connection before producing a
-// [RecordedRequest]. Clean idle connection closes (EOF at a frame boundary) do
-// not increment RequestCount.
+// [RecordedRequest]. A connection that ends at a frame boundary, by a clean
+// close or a reset, does not increment RequestCount.
 func (s *Server) RequestCount() int {
 	return int(s.reqCount.Load())
 }
@@ -536,6 +541,7 @@ func (s *Server) WaitForRequest(ctx context.Context, pred func(RecordedRequest) 
 	var seen map[int]struct{}
 	var gen uint64
 	haveGen := false
+	var ctxErr error
 
 	for {
 		s.mu.Lock()
@@ -567,6 +573,9 @@ func (s *Server) WaitForRequest(ctx context.Context, pred func(RecordedRequest) 
 				return r, nil
 			}
 		}
+		if ctxErr != nil {
+			return RecordedRequest{}, fmt.Errorf("modbustest: WaitForRequest failed: %w", ctxErr)
+		}
 		if closed {
 			return RecordedRequest{}, fmt.Errorf("modbustest: WaitForRequest aborted: %w", net.ErrClosed)
 		}
@@ -576,7 +585,8 @@ func (s *Server) WaitForRequest(ctx context.Context, pred func(RecordedRequest) 
 		select {
 		case <-ch:
 		case <-ctx.Done():
-			return RecordedRequest{}, fmt.Errorf("modbustest: WaitForRequest failed: %w", ctx.Err())
+			// Scan once more: ch may be ready too, and select picks at random.
+			ctxErr = ctx.Err()
 		}
 	}
 }
@@ -660,7 +670,9 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn, maxPDU int) {
 		req, wireRaw, err := ReadFrame(conn, maxPDU)
 		if err != nil {
 			if !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
-				s.reqCount.Add(1)
+				if isFramingError(err) {
+					s.reqCount.Add(1)
+				}
 				if ctx.Err() == nil {
 					s.logDebug("modbustest: frame read from %v ended: %v", conn.RemoteAddr(), err)
 				}
@@ -713,6 +725,13 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn, maxPDU int) {
 			return
 		}
 	}
+}
+
+// isFramingError reports whether ReadFrame got at least part of a frame, as
+// opposed to a connection error between frames.
+func isFramingError(err error) bool {
+	return errors.Is(err, ErrTruncatedFrame) || errors.Is(err, ErrInvalidProtocolID) ||
+		errors.Is(err, ErrInvalidLength) || errors.Is(err, ErrFrameTooLarge)
 }
 
 func (s *Server) invokeOnRequest(fn func(*Exchange), ex *Exchange) (ok bool) {

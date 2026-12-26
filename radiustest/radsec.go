@@ -249,6 +249,9 @@ func (s *Server) serveStreamConn(ctx context.Context, conn net.Conn, secret, net
 	var tlsState *tls.ConnectionState
 	if tc, ok := conn.(*tls.Conn); ok {
 		if err := tc.HandshakeContext(connCtx); err != nil {
+			if s.t != nil && ctx.Err() == nil && !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
+				s.t.Logf("radiustest: TLS handshake from %v failed: %v", conn.RemoteAddr(), err)
+			}
 			return
 		}
 		st := tc.ConnectionState()
@@ -276,16 +279,18 @@ func (s *Server) serveStreamConn(ctx context.Context, conn net.Conn, secret, net
 			return
 		}
 
-		seq := int(s.reqCount.Add(1))
 		parsed, err := parseRadiusDatagram(raw, secret)
 		if err != nil {
 			// Per RFC 6614 §2.4 / RFC 6613, framing or authenticator errors on a
 			// stream connection close the transport connection.
+			seq := int(s.reqCount.Add(1))
 			s.logDiscard("seq=%d stream from=%v: %v", seq, remoteAddr, err)
 			return
 		}
 
 		s.mu.Lock()
+		receivedAt := time.Now()
+		seq := int(s.reqCount.Add(1))
 		snap := s.core.snapshotFor(parsed.userName)
 		s.mu.Unlock()
 
@@ -304,6 +309,7 @@ func (s *Server) serveStreamConn(ctx context.Context, conn net.Conn, secret, net
 				secret:   secret,
 				snap:     snap,
 			},
+			receivedAt: receivedAt,
 			writer:     writer,
 			remoteAddr: remoteAddr,
 			tlsState:   tlsState,
@@ -319,6 +325,7 @@ func (s *Server) serveStreamConn(ctx context.Context, conn net.Conn, secret, net
 
 type streamPacketInput struct {
 	radiusInput
+	receivedAt time.Time
 	writer     *chanWriter
 	remoteAddr net.Addr
 	tlsState   *tls.ConnectionState
@@ -327,7 +334,6 @@ type streamPacketInput struct {
 func (s *Server) handleStreamPacket(ctx context.Context, in streamPacketInput) {
 	defer s.wg.Done()
 
-	now := time.Now()
 	origReq := in.parsed.req
 	origRaw := in.raw
 	if in.snap.onPacket != nil {
@@ -344,7 +350,7 @@ func (s *Server) handleStreamPacket(ctx context.Context, in streamPacketInput) {
 	}
 	orig := radiusOrigRequest{
 		seq:           in.seq,
-		receivedAt:    now,
+		receivedAt:    in.receivedAt,
 		remoteAddr:    in.remoteAP,
 		network:       ex.Network,
 		tls:           tlstest.CloneConnectionState(in.tlsState),

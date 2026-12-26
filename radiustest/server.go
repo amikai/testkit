@@ -536,7 +536,9 @@ func (s *Server) SetOnPacket(fn func(*Exchange)) {
 func (s *Server) RequestCount() int { return int(s.reqCount.Load()) }
 
 // Requests returns a deep-copied snapshot of all verified requests handled
-// since [Server.Start] or the last [Server.ResetRequests].
+// since [Server.Start] or the last [Server.ResetRequests], ordered by arrival
+// sequence ([RecordedRequest.Seq]). A request is recorded when its
+// [Server.SetOnPacket] hook returns.
 func (s *Server) Requests() []RecordedRequest {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -555,20 +557,24 @@ func (s *Server) ResetRequests() {
 
 // WaitForRequest blocks until a recorded request satisfies pred, or until ctx
 // is canceled, the [Server] is closed, or a receive/accept loop fails.
-// Already-recorded requests are checked first in arrival order. pred is
-// evaluated outside the server mutex on detached copies. Calling
-// [Server.ResetRequests] concurrently with WaitForRequest may still return a
-// request snapshotted before the reset; call [Server.ResetRequests] before
-// starting the next WaitForRequest to separate test phases. Panics if pred is
-// nil.
+// Already-recorded requests are checked first in arrival order
+// ([RecordedRequest.Seq]); requests whose [Server.SetOnPacket] hook finishes
+// later are checked as they are recorded. pred is evaluated outside the server
+// mutex on detached copies. Calling [Server.ResetRequests] concurrently with
+// WaitForRequest may still return a request snapshotted before the reset; call
+// [Server.ResetRequests] before starting the next WaitForRequest to separate
+// test phases. Panics if pred is nil.
 func (s *Server) WaitForRequest(ctx context.Context, pred func(RecordedRequest) bool) (RecordedRequest, error) {
 	if pred == nil {
 		panic("radiustest: WaitForRequest predicate is nil")
 	}
 
-	scannedIdx := 0
+	// Records can be inserted before ones already examined, so track Seqs, not
+	// an index.
+	seen := make(map[int]struct{})
 	var gen uint64
 	haveGen := false
+	var ctxErr error
 
 	for {
 		s.mu.Lock()
@@ -577,16 +583,16 @@ func (s *Server) WaitForRequest(ctx context.Context, pred func(RecordedRequest) 
 			haveGen = true
 		} else if s.core.reqGen != gen {
 			gen = s.core.reqGen
-			scannedIdx = 0
+			clear(seen)
 		}
 
 		var batch []RecordedRequest
-		if scannedIdx < len(s.core.requests) {
-			batch = make([]RecordedRequest, len(s.core.requests)-scannedIdx)
-			for i, r := range s.core.requests[scannedIdx:] {
-				batch[i] = cloneRecordedRequest(r)
+		for _, r := range s.core.requests {
+			if _, ok := seen[r.Seq]; ok {
+				continue
 			}
-			scannedIdx = len(s.core.requests)
+			seen[r.Seq] = struct{}{}
+			batch = append(batch, cloneRecordedRequest(r))
 		}
 		closed := s.closed
 		serveErr := s.serveErr
@@ -599,6 +605,9 @@ func (s *Server) WaitForRequest(ctx context.Context, pred func(RecordedRequest) 
 			}
 		}
 
+		if ctxErr != nil {
+			return RecordedRequest{}, fmt.Errorf("radiustest: WaitForRequest failed: %w", ctxErr)
+		}
 		if closed {
 			return RecordedRequest{}, fmt.Errorf("radiustest: WaitForRequest aborted: %w", net.ErrClosed)
 		}
@@ -609,7 +618,8 @@ func (s *Server) WaitForRequest(ctx context.Context, pred func(RecordedRequest) 
 		select {
 		case <-ch:
 		case <-ctx.Done():
-			return RecordedRequest{}, fmt.Errorf("radiustest: WaitForRequest failed: %w", ctx.Err())
+			// Scan once more: ch may be ready too, and select picks at random.
+			ctxErr = ctx.Err()
 		}
 	}
 }
@@ -666,14 +676,16 @@ func (s *Server) serve(ctx context.Context, conn net.PacketConn, secret string) 
 }
 
 func (s *Server) dispatch(ctx context.Context, conn net.PacketConn, secret string, data []byte, addr net.Addr) {
-	seq := int(s.reqCount.Add(1))
 	parsed, err := parseRadiusDatagram(data, secret)
 	if err != nil {
+		seq := int(s.reqCount.Add(1))
 		s.logDiscard("seq=%d from=%v: %v", seq, addr, err)
 		return
 	}
 
 	s.mu.Lock()
+	receivedAt := time.Now()
+	seq := int(s.reqCount.Add(1))
 	snap := s.core.snapshotFor(parsed.userName)
 	s.mu.Unlock()
 
@@ -693,8 +705,9 @@ func (s *Server) dispatch(ctx context.Context, conn net.PacketConn, secret strin
 			secret:   secret,
 			snap:     snap,
 		},
-		conn: conn,
-		addr: addr,
+		receivedAt: receivedAt,
+		conn:       conn,
+		addr:       addr,
 	}
 	s.wg.Add(1)
 	go s.handlePacket(ctx, in)
@@ -702,14 +715,14 @@ func (s *Server) dispatch(ctx context.Context, conn net.PacketConn, secret strin
 
 type packetInput struct {
 	radiusInput
-	conn net.PacketConn
-	addr net.Addr
+	receivedAt time.Time
+	conn       net.PacketConn
+	addr       net.Addr
 }
 
 func (s *Server) handlePacket(ctx context.Context, in packetInput) {
 	defer s.wg.Done()
 
-	now := time.Now()
 	origReq := in.parsed.req
 	origRaw := in.raw
 	if in.snap.onPacket != nil {
@@ -723,7 +736,7 @@ func (s *Server) handlePacket(ctx context.Context, in packetInput) {
 	}
 	orig := radiusOrigRequest{
 		seq:           in.seq,
-		receivedAt:    now,
+		receivedAt:    in.receivedAt,
 		remoteAddr:    in.remoteAP,
 		network:       ex.Network,
 		packet:        origReq,

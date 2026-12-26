@@ -90,7 +90,8 @@ func writeAll(w io.Writer, b []byte) error {
 // When r hits a clean EOF before reading any byte of the next frame, ReadFrame
 // returns [io.EOF]. Any partial frame or invalid MBAP header returns a framing
 // error ([ErrTruncatedFrame], [ErrInvalidProtocolID], [ErrInvalidLength], or
-// [ErrFrameTooLarge]).
+// [ErrFrameTooLarge]). A read error other than EOF is returned as is before the
+// first byte of a frame, and wrapped with [ErrTruncatedFrame] after it.
 func ReadFrame(r io.Reader, maxPDU int) (Frame, []byte, error) {
 	if maxPDU <= 0 {
 		maxPDU = MaxPDULength
@@ -107,6 +108,9 @@ func ReadFrame(r io.Reader, maxPDU int) (Frame, []byte, error) {
 		}
 		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 			return Frame{}, nil, ErrTruncatedFrame
+		}
+		if n > 0 {
+			err = fmt.Errorf("%w: %w", ErrTruncatedFrame, err)
 		}
 		return Frame{}, nil, err
 	}
@@ -127,7 +131,7 @@ func ReadFrame(r io.Reader, maxPDU int) (Frame, []byte, error) {
 			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 				return Frame{}, nil, ErrTruncatedFrame
 			}
-			return Frame{}, nil, err
+			return Frame{}, nil, fmt.Errorf("%w: %w", ErrTruncatedFrame, err)
 		}
 		return Frame{
 			Header:   hdr,
@@ -154,7 +158,7 @@ func ReadFrame(r io.Reader, maxPDU int) (Frame, []byte, error) {
 			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 				return Frame{}, nil, ErrTruncatedFrame
 			}
-			return Frame{}, nil, err
+			return Frame{}, nil, fmt.Errorf("%w: %w", ErrTruncatedFrame, err)
 		}
 		rem -= step
 	}

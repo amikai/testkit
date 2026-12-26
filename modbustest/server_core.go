@@ -47,7 +47,10 @@ const (
 // overrides default handling and suppresses any register/coil write that the
 // request would otherwise perform. Adjusting Delay, CloseConn, or
 // Response.Header (for example, to inject a mismatched TransactionID) while
-// keeping default handling still commits register writes atomically.
+// keeping default handling still commits register writes atomically. The server
+// sends Response.Header.TransactionID, ProtocolID, and UnitID as set, but always
+// computes Length from Response.Data; use [Exchange.SendRaw] to send a wrong
+// Length.
 type Exchange struct {
 	Seq        int                  // 1-based monotonic request sequence
 	RemoteAddr netip.AddrPort       // unmapped client address and port
@@ -103,7 +106,9 @@ func (e *Exchange) ReplyException(code ExceptionCode) {
 	e.action = actionException
 	e.excCode = code
 	e.rawResp = nil
+	protoID := e.Response.Header.ProtocolID
 	e.Response = makeExceptionFrame(e.Response.Header, e.Request.Function, code)
+	e.Response.Header.ProtocolID = protoID
 }
 
 // ReplyPDU overrides the response PDU function code and data payload and skips
@@ -964,7 +969,7 @@ func (c *serverCore) commit(prep preparedModbus) modbusCommitResult {
 			finalResp = makeExceptionFrame(ex.Response.Header, prep.orig.request.Function, ex.excCode)
 			finalResp.Header.ProtocolID = ex.Response.Header.ProtocolID
 		}
-		wire, err := finalResp.MarshalBinary()
+		wire, err := finalResp.marshalAnyProtocol()
 		if err == nil {
 			finalResp.Header.Length = uint16(2 + len(finalResp.Data))
 		}
@@ -993,7 +998,7 @@ func (c *serverCore) commit(prep preparedModbus) modbusCommitResult {
 		if ex.Response.Header.UnitID != ex.defaultHeader.UnitID {
 			finalResp.Header.UnitID = ex.Response.Header.UnitID
 		}
-		wire, err := finalResp.MarshalBinary()
+		wire, err := finalResp.marshalAnyProtocol()
 		rec.Response = cloneFrame(finalResp)
 		rec.Exception = finalResp.Exception()
 		c.recordCommitted(rec)

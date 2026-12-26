@@ -306,3 +306,59 @@ func TestAuthenticateRequestPAPCHAPAndEdgeCases(t *testing.T) {
 		t.Fatalf("AuthNone = %+v", res)
 	}
 }
+
+func TestMSCHAPv1RequestIsNotReportedAsMSCHAPv2(t *testing.T) {
+	const secret = "secret"
+	reqAuth := [16]byte{1, 2, 3}
+	u := user{Password: "hunter2"}
+	// RFC 2548 §2.1.3: vendor type 1 is the MS-CHAP (v1) MS-CHAP-Response.
+	v1 := VSA(VendorMicrosoft,
+		VendorAttribute{Type: msAttrCHAPChallenge, Value: make([]byte, 8)},
+		VendorAttribute{Type: 1, Value: make([]byte, 50)},
+	)
+
+	alone := Packet{Code: CodeAccessRequest, Authenticator: reqAuth, Attributes: []Attribute{v1}}
+	if res := authenticateRequest(alone, secret, "alice", u, true); res.method != AuthNone || res.authenticated {
+		t.Errorf("MS-CHAPv1 = (%v, authenticated=%v), want (None, false)", res.method, res.authenticated)
+	}
+
+	// A correct PAP password next to MS-CHAPv1 credentials is still a conflict.
+	enc, err := EncryptUserPassword("hunter2", reqAuth, secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	withPAP := Packet{Code: CodeAccessRequest, Authenticator: reqAuth, Attributes: []Attribute{
+		{Type: AttrUserPassword, Value: enc}, v1,
+	}}
+	if res := authenticateRequest(withPAP, secret, "alice", u, true); res.method != AuthPAP || res.authenticated {
+		t.Errorf("MS-CHAPv1+PAP = (%v, authenticated=%v), want (PAP, false)", res.method, res.authenticated)
+	}
+
+	// MS-CHAP-Response (Type 1) without MS-CHAP-Challenge still conflicts with PAP.
+	v1RespOnly := VSA(VendorMicrosoft, VendorAttribute{Type: msAttrCHAPResponse, Value: make([]byte, 50)})
+	withPAPRespOnly := Packet{Code: CodeAccessRequest, Authenticator: reqAuth, Attributes: []Attribute{
+		{Type: AttrUserPassword, Value: enc}, v1RespOnly,
+	}}
+	if res := authenticateRequest(withPAPRespOnly, secret, "alice", u, true); res.method != AuthPAP || res.authenticated {
+		t.Errorf("MS-CHAPv1(resp-only)+PAP = (%v, authenticated=%v), want (PAP, false)", res.method, res.authenticated)
+	}
+
+	// MS-CHAP-Response (Type 1) also conflicts with valid MS-CHAPv2 credentials.
+	authCh := []byte("0123456789abcdef")
+	peerCh := []byte("fedcba9876543210")
+	ntResp := generateNTResponse(authCh, peerCh, []byte("alice"), []byte("hunter2"))
+	validMSResp := make([]byte, 50)
+	validMSResp[0] = 1
+	copy(validMSResp[2:18], peerCh)
+	copy(validMSResp[26:50], ntResp[:])
+	withV2 := Packet{Code: CodeAccessRequest, Authenticator: reqAuth, Attributes: []Attribute{
+		VSA(VendorMicrosoft,
+			VendorAttribute{Type: msAttrCHAPChallenge, Value: authCh},
+			VendorAttribute{Type: msAttrCHAP2Response, Value: validMSResp},
+			VendorAttribute{Type: msAttrCHAPResponse, Value: make([]byte, 50)},
+		),
+	}}
+	if res := authenticateRequest(withV2, secret, "alice", u, true); res.method != AuthMSCHAPv2 || res.authenticated {
+		t.Errorf("MS-CHAPv1+MS-CHAPv2 = (%v, authenticated=%v), want (MS-CHAPv2, false)", res.method, res.authenticated)
+	}
+}

@@ -807,3 +807,170 @@ func TestStandaloneOnRequestPanicLogsToDefaultLogger(t *testing.T) {
 		}
 	})
 }
+
+func TestWaitForRequestPrefersStoredRecordOverContextError(t *testing.T) {
+	// Each iteration leaves both the record and the canceled context ready when
+	// WaitForRequest selects; repeating covers select's random choice.
+	for range 64 {
+		srv := NewUnstartedServer(t)
+		record := func(seq int) {
+			srv.mu.Lock()
+			defer srv.mu.Unlock()
+			srv.core.recordCommitted(RecordedRequest{Seq: seq})
+			srv.broadcastLocked()
+		}
+		record(1)
+		ctx, cancel := context.WithCancel(t.Context())
+		got, err := srv.WaitForRequest(ctx, func(r RecordedRequest) bool {
+			if r.Seq == 1 {
+				record(2)
+				cancel()
+			}
+			return r.Seq == 2
+		})
+		if err != nil || got.Seq != 2 {
+			t.Fatalf("WaitForRequest = (Seq %d, %v), want the stored Seq 2", got.Seq, err)
+		}
+	}
+}
+
+func TestConnectionResetIsNotCountedAsRequest(t *testing.T) {
+	t.Parallel()
+	srv := NewServer(t)
+
+	dial := func() *net.TCPConn {
+		t.Helper()
+		conn, err := net.Dial("tcp", srv.Addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return conn.(*net.TCPConn)
+	}
+	// reset sends a TCP RST and waits until the server has handled it.
+	reset := func(conn *net.TCPConn) {
+		t.Helper()
+		if err := conn.SetLinger(0); err != nil {
+			t.Fatal(err)
+		}
+		_ = conn.Close()
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			srv.mu.Lock()
+			open := len(srv.conns)
+			srv.mu.Unlock()
+			if open == 0 {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("server kept the reset connection")
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+
+	conn := dial()
+	exchangeModbusFrame(t, conn, 1, 1, FuncReadHoldingRegisters, u16Pair(0, 1))
+	reset(conn)
+	if got := srv.RequestCount(); got != 1 {
+		t.Fatalf("RequestCount after one request and a reset = %d, want 1", got)
+	}
+
+	conn = dial()
+	defer conn.Close()
+	exchangeModbusFrame(t, conn, 2, 1, FuncReadHoldingRegisters, u16Pair(0, 1))
+	reqs := srv.Requests()
+	if len(reqs) != 2 || reqs[1].Seq != 2 {
+		t.Fatalf("Requests() = %+v, want 2 records ending at Seq 2", reqs)
+	}
+}
+
+func TestHookResponseProtocolIDIsSent(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		hook    func(*Exchange)
+		wantPDU []byte
+		wantReg uint16
+	}{
+		{
+			name:    "default reply",
+			hook:    func(ex *Exchange) { ex.Response.Header.ProtocolID = 7 },
+			wantPDU: []byte{byte(FuncWriteSingleRegister), 0, 0, 0, 9},
+			wantReg: 9,
+		},
+		{
+			name: "ReplyPDU",
+			hook: func(ex *Exchange) {
+				ex.ReplyPDU(0x41, []byte{1})
+				ex.Response.Header.ProtocolID = 7
+			},
+			wantPDU: []byte{0x41, 1},
+		},
+		{
+			name: "ProtocolID before ReplyPDU",
+			hook: func(ex *Exchange) {
+				ex.Response.Header.ProtocolID = 7
+				ex.ReplyPDU(0x41, []byte{1})
+			},
+			wantPDU: []byte{0x41, 1},
+		},
+		{
+			name: "ReplyException",
+			hook: func(ex *Exchange) {
+				ex.ReplyException(ExceptionServerDeviceBusy)
+				ex.Response.Header.ProtocolID = 7
+			},
+			wantPDU: []byte{byte(FuncWriteSingleRegister | ExceptionBit), byte(ExceptionServerDeviceBusy)},
+		},
+		{
+			name: "ProtocolID before ReplyException",
+			hook: func(ex *Exchange) {
+				ex.Response.Header.ProtocolID = 7
+				ex.ReplyException(ExceptionServerDeviceBusy)
+			},
+			wantPDU: []byte{byte(FuncWriteSingleRegister | ExceptionBit), byte(ExceptionServerDeviceBusy)},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			srv := NewServer(t)
+			srv.SetOnRequest(func(ex *Exchange) {
+				tc.hook(ex)
+				ex.Response.Header.Length = 99 // always recomputed
+			})
+			conn, err := net.Dial("tcp", srv.Addr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+			req, err := (Frame{
+				Header:   MBAPHeader{TransactionID: 3, UnitID: 1},
+				Function: FuncWriteSingleRegister,
+				Data:     u16Pair(0, 9),
+			}).MarshalBinary()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := conn.Write(req); err != nil {
+				t.Fatal(err)
+			}
+
+			wantHdr := MBAPHeader{TransactionID: 3, ProtocolID: 7, Length: uint16(1 + len(tc.wantPDU)), UnitID: 1}
+			want := append(wantHdr.Bytes(), tc.wantPDU...)
+			got := make([]byte, len(want))
+			if n, err := io.ReadFull(conn, got); err != nil {
+				t.Fatalf("read reply: n=%d err=%v", n, err)
+			}
+			if !bytes.Equal(got, want) {
+				t.Fatalf("reply = % x, want % x", got, want)
+			}
+			if reg := srv.HoldingRegisters(0, 1)[0]; reg != tc.wantReg {
+				t.Fatalf("register = %d, want %d", reg, tc.wantReg)
+			}
+			if rec := srv.Requests()[0]; rec.Response.Header != wantHdr {
+				t.Fatalf("recorded header = %+v, want %+v", rec.Response.Header, wantHdr)
+			}
+		})
+	}
+}
