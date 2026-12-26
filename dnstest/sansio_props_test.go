@@ -367,10 +367,12 @@ func TestDNSCodecBoundaryAndPanicGuards(t *testing.T) {
 	}
 
 	wire := make([]byte, 12)
-	binary.BigEndian.PutUint16(wire[4:6], 1)
-	wire = append(wire, 0xC0, 18, 0, 1, 0, 1, 0xC0, 20, 9, 'l', 'o', 'c', 'a', 'l', 'h', 'o', 's', 't', 0)
+	binary.BigEndian.PutUint16(wire[4:6], 3)
+	wire = append(wire, 9, 'l', 'o', 'c', 'a', 'l', 'h', 'o', 's', 't', 0, 0, 1, 0, 1)
+	wire = append(wire, 0xC0, 12, 0, 1, 0, 1) // offset 27
+	wire = append(wire, 0xC0, 27, 0, 1, 0, 1)
 	msg, err := ParseMessage(wire)
-	if err != nil || len(msg.Questions) != 1 || msg.Questions[0].Name != "localhost." {
+	if err != nil || len(msg.Questions) != 3 || msg.Questions[2].Name != "localhost." {
 		t.Fatalf("double pointer ParseMessage = (%+v, %v)", msg, err)
 	}
 

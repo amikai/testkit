@@ -73,7 +73,9 @@ const (
 var (
 	ErrTruncatedPacket = errors.New("dnstest: truncated DNS message")
 	ErrInvalidName     = errors.New("dnstest: invalid DNS domain name")
-	ErrPointerLoop     = errors.New("dnstest: DNS name compression pointer loop")
+	// ErrPointerLoop reports a compression pointer that does not point to an
+	// earlier part of the message (RFC 1035 §4.1.4), and so could loop.
+	ErrPointerLoop = errors.New("dnstest: DNS name compression pointer loop")
 )
 
 const (
@@ -738,6 +740,7 @@ func decodeNameBounded(wire []byte, off, bound int) (string, int, error) {
 	}
 	var labels []string
 	cur := off
+	segStart := off // where the labels being read began
 	limit := bound
 	endOff := -1
 	jumps := 0
@@ -785,11 +788,15 @@ func decodeNameBounded(wire []byte, off, bound int) (string, int, error) {
 			if endOff < 0 {
 				endOff = cur + 2
 			}
+			if ptr >= segStart {
+				return "", 0, ErrPointerLoop
+			}
 			jumps++
 			if jumps > maxPointerJumps {
 				return "", 0, ErrPointerLoop
 			}
 			cur = ptr
+			segStart = ptr
 			limit = len(wire)
 
 		default:
