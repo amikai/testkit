@@ -661,13 +661,16 @@ func (c *serverCore) prepareDatastoreOp(
 	ifMatch := firstHeader(req.Headers, "If-Match")
 	ifNoneMatch := firstHeader(req.Headers, "If-None-Match")
 
+	allow := "GET, HEAD, OPTIONS, POST, PUT, PATCH, DELETE"
+	if ds.readOnly() {
+		allow = "GET, HEAD, OPTIONS"
+	}
+
 	switch req.Method {
 	case "OPTIONS":
 		ex.StatusCode = 200
-		if ds.readOnly() {
-			ex.ResponseHeaders["Allow"] = []string{"GET, HEAD, OPTIONS"}
-		} else {
-			ex.ResponseHeaders["Allow"] = []string{"GET, HEAD, OPTIONS, POST, PUT, PATCH, DELETE"}
+		ex.ResponseHeaders["Allow"] = []string{allow}
+		if !ds.readOnly() {
 			ex.ResponseHeaders["Accept-Patch"] = []string{
 				MediaTypeJSON + ", " + MediaTypeXML + ", " + MediaTypeYANGPatchJSON + ", " + MediaTypeYANGPatchXML,
 			}
@@ -726,11 +729,12 @@ func (c *serverCore) prepareDatastoreOp(
 	case "POST", "PUT", "PATCH", "DELETE":
 		if ds.readOnly() {
 			setErrorResp(ex, 405, format, protocolError("operation-not-supported", "datastore is read-only"))
-			ex.ResponseHeaders["Allow"] = []string{"GET, HEAD, OPTIONS"}
+			ex.ResponseHeaders["Allow"] = []string{allow}
 			return
 		}
 	default:
 		setErrorResp(ex, 405, format, protocolError("operation-not-supported", "unsupported HTTP method"))
+		ex.ResponseHeaders["Allow"] = []string{allow}
 		return
 	}
 
