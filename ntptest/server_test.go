@@ -1433,3 +1433,23 @@ func TestRequestsOrderedByArrivalWhenHooksFinishOutOfOrder(t *testing.T) {
 		t.Fatalf("WaitForRequest(any) = (Seq %d, %v), want Seq 1", first.Seq, err)
 	}
 }
+
+func TestWaitForRequestPrefersStoredRecordOverContextError(t *testing.T) {
+	// Each iteration leaves both the record and the canceled context ready when
+	// WaitForRequest selects; repeating covers select's random choice.
+	for range 64 {
+		srv := NewUnstartedServer(t)
+		srv.recordRequest(RecordedRequest{Seq: 1})
+		ctx, cancel := context.WithCancel(t.Context())
+		got, err := srv.WaitForRequest(ctx, func(r RecordedRequest) bool {
+			if r.Seq == 1 {
+				srv.recordRequest(RecordedRequest{Seq: 2})
+				cancel()
+			}
+			return r.Seq == 2
+		})
+		if err != nil || got.Seq != 2 {
+			t.Fatalf("WaitForRequest = (Seq %d, %v), want the stored Seq 2", got.Seq, err)
+		}
+	}
+}
