@@ -11,6 +11,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"github.com/amikai/testkit/internal/lock"
 )
 
 // DefaultPipeBufferSize is the default per-direction read buffer capacity in
@@ -383,7 +385,7 @@ func (c *PipeConn) SetReadBufferSize(size int) error {
 type pipeHalf struct {
 	order         uint8
 	tracker       *pairCloseTracker
-	mu            sync.Mutex
+	mu            lock.Mutex
 	buf           bytes.Buffer
 	bufMax        int
 	deadBytes     int

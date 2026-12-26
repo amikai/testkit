@@ -3,8 +3,9 @@ package wiretest
 import (
 	"net"
 	"os"
-	"sync"
 	"time"
+
+	"github.com/amikai/testkit/internal/lock"
 )
 
 const queueCap = 64
@@ -24,7 +25,7 @@ type datagram struct {
 // [testing/synctest]. Each endpoint buffers up to 64 datagrams in a ring buffer
 // before writes block.
 type PacketConn struct {
-	mu                  *sync.Mutex
+	mu                  *lock.Mutex
 	localAddr           *net.UDPAddr
 	peer                *PacketConn
 	closedCh            chan struct{}
@@ -52,7 +53,7 @@ func NewPacketPairWithAddrs(srvAddr, cliAddr *net.UDPAddr) (srv, cli *PacketConn
 	if srvAddr == nil || cliAddr == nil {
 		panic("wiretest: NewPacketPairWithAddrs requires non-nil addresses")
 	}
-	mu := &sync.Mutex{}
+	mu := &lock.Mutex{}
 	newEnd := func(addr *net.UDPAddr) *PacketConn {
 		return &PacketConn{
 			mu:        mu,

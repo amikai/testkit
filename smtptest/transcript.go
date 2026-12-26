@@ -5,8 +5,9 @@ import (
 	"cmp"
 	"slices"
 	"strings"
-	"sync"
 	"testing"
+
+	"github.com/amikai/testkit/internal/lock"
 )
 
 const (
@@ -18,7 +19,7 @@ const (
 // transcriptStore records per-connection transcripts. A nil store is
 // disabled: every method is a no-op.
 type transcriptStore struct {
-	mu    sync.Mutex
+	mu    lock.Mutex
 	slots []transcript
 }
 

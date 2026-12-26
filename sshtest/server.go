@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/amikai/testkit/internal/lock"
 	"golang.org/x/crypto/ssh"
 )
 
@@ -43,7 +44,7 @@ type Server struct {
 
 	t testing.TB
 
-	mu        sync.Mutex
+	mu        lock.Mutex
 	started   bool
 	closed    bool
 	closeDone chan struct{} // closed when the first Close finishes

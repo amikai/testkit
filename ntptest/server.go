@@ -12,6 +12,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/amikai/testkit/internal/lock"
 )
 
 const defaultPrecision = int8(-20)
@@ -142,7 +144,7 @@ type Server struct {
 
 	t testing.TB
 
-	mu        sync.Mutex
+	mu        lock.Mutex
 	started   bool
 	closed    bool
 	serveErr  error

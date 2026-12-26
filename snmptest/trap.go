@@ -11,6 +11,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/amikai/testkit/internal/lock"
 )
 
 var (
@@ -121,7 +123,7 @@ type TrapReceiver struct {
 
 	t testing.TB
 
-	mu        sync.Mutex
+	mu        lock.Mutex
 	started   bool
 	closed    bool
 	serveErr  error

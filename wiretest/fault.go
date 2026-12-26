@@ -8,8 +8,9 @@ import (
 	"math/rand/v2"
 	"net"
 	"os"
-	"sync"
 	"time"
+
+	"github.com/amikai/testkit/internal/lock"
 )
 
 // ErrDisconnected is returned by [FaultPacketConn] and [FaultConn] operations
@@ -194,7 +195,7 @@ const (
 )
 
 type faultGate struct {
-	mu            sync.Mutex
+	mu            lock.Mutex
 	state         gateState
 	closedCh      chan struct{}
 	readClosed    bool
@@ -450,7 +451,7 @@ func (g *faultGate) waitUntil(target time.Time, isRead bool) error {
 }
 
 type closeOnce struct {
-	mu   sync.Mutex
+	mu   lock.Mutex
 	done chan struct{}
 	err  error
 }
@@ -772,7 +773,7 @@ type FaultConn struct {
 	baseStream       uint64
 	transferred      int64
 	disconnectReset  bool
-	closeMu          sync.Mutex
+	closeMu          lock.Mutex
 	closeInFlight    chan struct{}
 	closedUnderlying bool
 	closeErr         error
@@ -1198,7 +1199,7 @@ type contextDialer interface {
 // derived from Seed and the connection sequence number.
 type FaultListener struct {
 	ln        net.Listener
-	mu        sync.Mutex
+	mu        lock.Mutex
 	fault     StreamFault
 	connSeq   uint64
 	closeOnce closeOnce
