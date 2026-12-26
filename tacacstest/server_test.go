@@ -1069,3 +1069,69 @@ func TestServerWrongSecretGetsErrorReply(t *testing.T) {
 		})
 	}
 }
+
+func TestRecordedAuthenticatedFollowsFinalReply(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name     string
+		password string
+		hook     func(*tacacstest.Exchange)
+		want     bool
+	}{
+		{"DefaultPass", "pw", func(*tacacstest.Exchange) {}, true},
+		{"DefaultFail", "bad", func(*tacacstest.Exchange) {}, false},
+		{"PassTurnedIntoFail", "pw", func(ex *tacacstest.Exchange) { ex.Fail("injected") }, false},
+		{"PassTurnedIntoError", "pw", func(ex *tacacstest.Exchange) { ex.AuthenError("injected") }, false},
+		{"FailTurnedIntoPass", "bad", func(ex *tacacstest.Exchange) { ex.Pass("injected") }, true},
+		{"ReplyWinsOverField", "pw", func(ex *tacacstest.Exchange) {
+			ex.Fail("injected")
+			ex.Authenticated = true
+		}, false},
+		{"DropKeepsField", "pw", func(ex *tacacstest.Exchange) {
+			ex.Drop()
+			ex.CloseConn = true
+		}, true},
+		{"SendRawKeepsField", "pw", func(ex *tacacstest.Exchange) {
+			ex.SendRaw([]byte{0})
+			ex.Authenticated = false
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := tacacstest.NewServer(t, "k")
+			srv.SetUser("alice", "pw")
+			srv.SetOnRequest(tc.hook)
+			body, _ := (tacacstest.AuthenStart{
+				Action:  tacacstest.AuthenActionLogin,
+				Type:    tacacstest.AuthenTypePAP,
+				Service: tacacstest.AuthenServiceLogin,
+				User:    "alice",
+				Data:    []byte(tc.password),
+			}).MarshalBinary()
+			wire, err := tacacstest.MarshalPacket(tacacstest.Header{
+				Version:   tacacstest.VersionByte(tacacstest.MajorVersion, tacacstest.MinorVersionOne),
+				Type:      tacacstest.TypeAuthentication,
+				SeqNo:     1,
+				SessionID: 71,
+			}, "k", body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			conn, err := net.DialTimeout("tcp", srv.Addr, time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+			if _, err := conn.Write(wire); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := io.Copy(io.Discard, conn); err != nil {
+				t.Fatal(err)
+			}
+			reqs := srv.Requests()
+			if len(reqs) != 1 || reqs[0].Authenticated != tc.want {
+				t.Fatalf("requests = %+v, want one with Authenticated=%v", reqs, tc.want)
+			}
+		})
+	}
+}

@@ -86,8 +86,10 @@ type Exchange struct {
 	AuthorRequest  *AuthorRequest
 	AcctRequest    *AcctRequest
 	User           string
-	Authenticated  bool
-	TLS            *tls.ConnectionState // non-nil on TLS connections
+	// Authenticated is the server's own verdict on the request. Changing the
+	// reply does not update it. See [RecordedRequest.Authenticated].
+	Authenticated bool
+	TLS           *tls.ConnectionState // non-nil on TLS connections
 
 	ResponseHeader Header
 	ResponseSecret string
@@ -271,6 +273,11 @@ type RecordedRequest struct {
 	AcctFlags     AcctFlags
 	AuthenType    AuthenType
 	AuthenService AuthenService
+	// Authenticated reports whether a structured authentication reply had
+	// status PASS. The reply wins over a value the hook assigns to
+	// [Exchange.Authenticated]. That field is copied unchanged for
+	// [Exchange.Drop], [Exchange.SendRaw], authorization (where the default is
+	// whether the user is registered), and accounting.
 	Authenticated bool
 	Status        uint8
 	Dropped       bool // true if [Exchange.Drop] suppressed the reply
@@ -757,6 +764,7 @@ func (c *coreConfig) commitPlan(conn *connState, plan packetPlan, defaultClose b
 	switch {
 	case ex.authenResp != nil:
 		rec.Status = uint8(ex.authenResp.Status)
+		rec.Authenticated = ex.authenResp.Status == AuthenStatusPass
 		body, err = ex.authenResp.MarshalBinary()
 	case ex.authorResp != nil:
 		rec.Status = uint8(ex.authorResp.Status)
