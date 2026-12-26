@@ -377,6 +377,7 @@ func (s *Server) WaitForRequest(ctx context.Context, pred func(RecordedRequest) 
 	scanned := 0
 	var gen uint64
 	haveGen := false
+	var ctxErr error
 
 	for {
 		s.mu.Lock()
@@ -405,6 +406,9 @@ func (s *Server) WaitForRequest(ctx context.Context, pred func(RecordedRequest) 
 				return r, nil
 			}
 		}
+		if ctxErr != nil {
+			return RecordedRequest{}, fmt.Errorf("tacacstest: WaitForRequest failed: %w", ctxErr)
+		}
 		if closed {
 			return RecordedRequest{}, fmt.Errorf("tacacstest: WaitForRequest aborted: %w", net.ErrClosed)
 		}
@@ -414,7 +418,8 @@ func (s *Server) WaitForRequest(ctx context.Context, pred func(RecordedRequest) 
 		select {
 		case <-ch:
 		case <-ctx.Done():
-			return RecordedRequest{}, fmt.Errorf("tacacstest: WaitForRequest failed: %w", ctx.Err())
+			// Scan once more: a request recorded by now must win over ctx.
+			ctxErr = ctx.Err()
 		}
 	}
 }
