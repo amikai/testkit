@@ -106,7 +106,9 @@ func (e *Exchange) ReplyException(code ExceptionCode) {
 	e.action = actionException
 	e.excCode = code
 	e.rawResp = nil
+	protoID := e.Response.Header.ProtocolID
 	e.Response = makeExceptionFrame(e.Response.Header, e.Request.Function, code)
+	e.Response.Header.ProtocolID = protoID
 }
 
 // ReplyPDU overrides the response PDU function code and data payload and skips

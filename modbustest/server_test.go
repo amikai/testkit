@@ -880,7 +880,7 @@ func TestConnectionResetIsNotCountedAsRequest(t *testing.T) {
 	exchangeModbusFrame(t, conn, 2, 1, FuncReadHoldingRegisters, u16Pair(0, 1))
 	reqs := srv.Requests()
 	if len(reqs) != 2 || reqs[1].Seq != 2 {
-		t.Fatalf("second request = %+v, want Seq 2", reqs[len(reqs)-1])
+		t.Fatalf("Requests() = %+v, want 2 records ending at Seq 2", reqs)
 	}
 }
 
@@ -894,18 +894,40 @@ func TestHookResponseProtocolIDIsSent(t *testing.T) {
 	}{
 		{
 			name:    "default reply",
-			hook:    func(*Exchange) {},
+			hook:    func(ex *Exchange) { ex.Response.Header.ProtocolID = 7 },
 			wantPDU: []byte{byte(FuncWriteSingleRegister), 0, 0, 0, 9},
 			wantReg: 9,
 		},
 		{
-			name:    "ReplyPDU",
-			hook:    func(ex *Exchange) { ex.ReplyPDU(0x41, []byte{1}) },
+			name: "ReplyPDU",
+			hook: func(ex *Exchange) {
+				ex.ReplyPDU(0x41, []byte{1})
+				ex.Response.Header.ProtocolID = 7
+			},
 			wantPDU: []byte{0x41, 1},
 		},
 		{
-			name:    "ReplyException",
-			hook:    func(ex *Exchange) { ex.ReplyException(ExceptionServerDeviceBusy) },
+			name: "ProtocolID before ReplyPDU",
+			hook: func(ex *Exchange) {
+				ex.Response.Header.ProtocolID = 7
+				ex.ReplyPDU(0x41, []byte{1})
+			},
+			wantPDU: []byte{0x41, 1},
+		},
+		{
+			name: "ReplyException",
+			hook: func(ex *Exchange) {
+				ex.ReplyException(ExceptionServerDeviceBusy)
+				ex.Response.Header.ProtocolID = 7
+			},
+			wantPDU: []byte{byte(FuncWriteSingleRegister | ExceptionBit), byte(ExceptionServerDeviceBusy)},
+		},
+		{
+			name: "ProtocolID before ReplyException",
+			hook: func(ex *Exchange) {
+				ex.Response.Header.ProtocolID = 7
+				ex.ReplyException(ExceptionServerDeviceBusy)
+			},
 			wantPDU: []byte{byte(FuncWriteSingleRegister | ExceptionBit), byte(ExceptionServerDeviceBusy)},
 		},
 	} {
@@ -914,7 +936,6 @@ func TestHookResponseProtocolIDIsSent(t *testing.T) {
 			srv := NewServer(t)
 			srv.SetOnRequest(func(ex *Exchange) {
 				tc.hook(ex)
-				ex.Response.Header.ProtocolID = 7
 				ex.Response.Header.Length = 99 // always recomputed
 			})
 			conn, err := net.Dial("tcp", srv.Addr)

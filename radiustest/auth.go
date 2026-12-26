@@ -14,6 +14,7 @@ import (
 )
 
 const (
+	msAttrCHAPResponse  uint8 = 1
 	msAttrCHAPChallenge uint8 = 11
 	msAttrCHAP2Response uint8 = 25
 	msAttrCHAP2Success  uint8 = 26
@@ -61,6 +62,7 @@ type authResult struct {
 
 func authenticateRequest(req Packet, secret, userName string, u user, hasUser bool) authResult {
 	var (
+		hasMSCHAPv1  bool
 		msChallenges [][]byte
 		msResponses  [][]byte
 	)
@@ -74,6 +76,8 @@ func authenticateRequest(req Packet, secret, userName string, u user, hasUser bo
 		}
 		for _, sa := range subs {
 			switch sa.Type {
+			case msAttrCHAPResponse:
+				hasMSCHAPv1 = true
 			case msAttrCHAPChallenge:
 				msChallenges = append(msChallenges, sa.Value)
 			case msAttrCHAP2Response:
@@ -86,14 +90,17 @@ func authenticateRequest(req Packet, secret, userName string, u user, hasUser bo
 	papPasswords := req.GetAll(AttrUserPassword)
 
 	// MS-CHAPv1 sends the same MS-CHAP-Challenge attribute, so only an
-	// MS-CHAP2-Response identifies v2. A challenge alone still counts as a method
-	// below, so that it conflicts with PAP or CHAP credentials.
+	// MS-CHAP2-Response identifies v2. A v1 response or a bare challenge still
+	// counts as a method below, so that it conflicts with other credentials.
 	hasMSCHAPv2 := len(msResponses) > 0
 	hasCHAP := len(chapPasswords) > 0
 	hasPAP := len(papPasswords) > 0
 
 	methodsPresent := 0
-	if hasMSCHAPv2 || len(msChallenges) > 0 {
+	if hasMSCHAPv1 {
+		methodsPresent++
+	}
+	if hasMSCHAPv2 || (!hasMSCHAPv1 && len(msChallenges) > 0) {
 		methodsPresent++
 	}
 	if hasCHAP {

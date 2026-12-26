@@ -676,15 +676,16 @@ func (s *Server) serve(ctx context.Context, conn net.PacketConn, secret string) 
 }
 
 func (s *Server) dispatch(ctx context.Context, conn net.PacketConn, secret string, data []byte, addr net.Addr) {
-	receivedAt := time.Now()
-	seq := int(s.reqCount.Add(1))
 	parsed, err := parseRadiusDatagram(data, secret)
 	if err != nil {
+		seq := int(s.reqCount.Add(1))
 		s.logDiscard("seq=%d from=%v: %v", seq, addr, err)
 		return
 	}
 
 	s.mu.Lock()
+	receivedAt := time.Now()
+	seq := int(s.reqCount.Add(1))
 	snap := s.core.snapshotFor(parsed.userName)
 	s.mu.Unlock()
 

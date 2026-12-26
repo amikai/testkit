@@ -1706,7 +1706,7 @@ func TestRequestsOrderedByArrivalWhenHooksFinishOutOfOrder(t *testing.T) {
 
 			reqs := srv.Requests()
 			if len(reqs) != 2 || reqs[0].Seq != 1 || reqs[1].Seq != 2 {
-				t.Fatalf("Requests() = %d records, first Seq %d, want Seqs [1 2]", len(reqs), reqs[0].Seq)
+				t.Fatalf("Requests() = %+v, want Seqs [1 2]", reqs)
 			}
 			if reqs[1].ReceivedAt.Before(reqs[0].ReceivedAt) {
 				t.Fatalf("ReceivedAt goes backwards: %v then %v", reqs[0].ReceivedAt, reqs[1].ReceivedAt)

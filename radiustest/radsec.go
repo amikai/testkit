@@ -279,17 +279,18 @@ func (s *Server) serveStreamConn(ctx context.Context, conn net.Conn, secret, net
 			return
 		}
 
-		receivedAt := time.Now()
-		seq := int(s.reqCount.Add(1))
 		parsed, err := parseRadiusDatagram(raw, secret)
 		if err != nil {
 			// Per RFC 6614 §2.4 / RFC 6613, framing or authenticator errors on a
 			// stream connection close the transport connection.
+			seq := int(s.reqCount.Add(1))
 			s.logDiscard("seq=%d stream from=%v: %v", seq, remoteAddr, err)
 			return
 		}
 
 		s.mu.Lock()
+		receivedAt := time.Now()
+		seq := int(s.reqCount.Add(1))
 		snap := s.core.snapshotFor(parsed.userName)
 		s.mu.Unlock()
 
