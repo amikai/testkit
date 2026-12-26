@@ -17,6 +17,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/amikai/testkit/internal/lock"
 )
 
 // DefaultPacketQueueCap is the per-endpoint UDP receive queue capacity in
@@ -359,7 +361,7 @@ func chanClosed(ch <-chan struct{}) bool {
 // single goroutine that calls [StreamListener.Accept] on each listener. The
 // order in which traffic from different clients arrives is not part of it.
 type Net struct {
-	mu           sync.Mutex
+	mu           lock.Mutex
 	seed         uint64
 	pktCfg       PacketConfig
 	streamCfg    StreamConfig
@@ -2177,7 +2179,7 @@ type StreamListener struct {
 	pending    tcpDialQueue
 	acceptWake chan struct{}
 
-	mu               sync.Mutex
+	mu               lock.Mutex
 	cfg              StreamConfig
 	acceptedByClient map[netip.AddrPort]uint64
 	faults           []StreamFault

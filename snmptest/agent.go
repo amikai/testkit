@@ -11,6 +11,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/amikai/testkit/internal/lock"
 )
 
 // Exchange describes a received SNMP request and its mutable reply plan passed
@@ -102,7 +104,7 @@ type Agent struct {
 
 	t testing.TB
 
-	mu        sync.Mutex
+	mu        lock.Mutex
 	started   bool
 	closed    bool
 	serveErr  error

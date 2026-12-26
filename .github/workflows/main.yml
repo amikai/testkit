@@ -23,6 +23,10 @@ jobs:
         run: |
           go run gotest.tools/gotestsum@v1.13.0 --format testname -- -v -count=1 -race -vet=all ./...
 
+      - name: Detect lock-order deadlocks (root module)
+        run: |
+          go -C test run ./cmd/deadlocktest -- -count=1 -vet=all ./...
+
       - name: Install external interop clients
         run: |
           sudo apt-get update
@@ -43,6 +47,10 @@ jobs:
         working-directory: test
         run: |
           go run gotest.tools/gotestsum@v1.13.0 --format testname -- -v -count=1 -race -vet=all ./...
+
+      - name: Detect lock-order deadlocks (test module)
+        run: |
+          go -C test run ./cmd/deadlocktest -module=test -- -count=1 -vet=all ./...
 
   lint:
     runs-on: ubuntu-latest

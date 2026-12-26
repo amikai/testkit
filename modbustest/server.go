@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/amikai/testkit/internal/lock"
 	"github.com/amikai/testkit/internal/tlstest"
 )
 
@@ -131,7 +132,7 @@ type Server struct {
 
 	t testing.TB
 
-	mu        sync.Mutex
+	mu        lock.Mutex
 	started   bool
 	closed    bool
 	serveErr  error

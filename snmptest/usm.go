@@ -15,8 +15,9 @@ import (
 	"errors"
 	"fmt"
 	"hash"
-	"sync"
 	"sync/atomic"
+
+	"github.com/amikai/testkit/internal/lock"
 )
 
 // AuthProtocol identifies an SNMPv3 USM authentication protocol (RFC 3414, RFC 7860).
@@ -265,7 +266,7 @@ type privCacheKey struct {
 }
 
 type usmProcessor struct {
-	mu        sync.RWMutex
+	mu        lock.RWMutex
 	kuCache   map[kuCacheKey][]byte
 	kulCache  map[kulCacheKey][]byte
 	privCache map[privCacheKey][]byte
