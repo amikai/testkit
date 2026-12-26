@@ -222,6 +222,24 @@ func (c *serverCore) applySingleYANGPatchEdit(
 	return c.applyWholeResourceEdit(working, changes, fullTarget, ed, false, storedResource{})
 }
 
+// namesOtherNode reports whether the edit value is wrapped in a node name that
+// is not the name of target.
+func (ed yangPatchEdit) namesOtherNode(target pathSegment) bool {
+	if root, ok := parseXMLTree(ed.RawXML); ok {
+		return root.start.Name.Local != target.name
+	}
+	return namesSibling(ed.Value, target)
+}
+
+func valueMismatchError(target string) *Error {
+	return &Error{
+		ErrorType:    "protocol",
+		ErrorTag:     "invalid-value",
+		ErrorPath:    target,
+		ErrorMessage: "value name or list keys do not match the target",
+	}
+}
+
 type jsonResourceKind uint8
 
 const (
@@ -284,6 +302,18 @@ func (c *serverCore) applyWholeResourceEdit(
 	cur storedResource,
 ) *Error {
 	errPath := "/" + key
+	store := func(data []byte, format wireFormat) *Error {
+		var old *storedResource
+		if exists {
+			old = &cur
+		}
+		if c.rejectsPayload(key, data, format, old) {
+			return valueMismatchError(errPath)
+		}
+		working[key] = storedResource{data: data, format: format, class: cur.class}
+		changes[key] = yangPatchResourceChange{data: data, format: format, class: cur.class}
+		return nil
+	}
 	switch ed.Operation {
 	case "create":
 		if exists {
@@ -303,9 +333,7 @@ func (c *serverCore) applyWholeResourceEdit(
 				ErrorMessage: "invalid resource value",
 			}
 		}
-		working[key] = storedResource{data: data, format: fmtType}
-		changes[key] = yangPatchResourceChange{data: data, format: fmtType}
-		return nil
+		return store(data, fmtType)
 
 	case "replace":
 		preserveWrap := ""
@@ -325,9 +353,7 @@ func (c *serverCore) applyWholeResourceEdit(
 				ErrorMessage: "invalid resource value",
 			}
 		}
-		working[key] = storedResource{data: data, format: fmtType, class: cur.class}
-		changes[key] = yangPatchResourceChange{data: data, format: fmtType, class: cur.class}
-		return nil
+		return store(data, fmtType)
 
 	case "merge":
 		if !exists {
@@ -340,15 +366,16 @@ func (c *serverCore) applyWholeResourceEdit(
 					ErrorMessage: "invalid resource value",
 				}
 			}
-			working[key] = storedResource{data: data, format: fmtType}
-			changes[key] = yangPatchResourceChange{data: data, format: fmtType}
-			return nil
+			return store(data, fmtType)
 		}
 
 		// Merging into an existing JSON resource always merges into JSON (even if
 		// the YANG Patch request itself used application/yang-patch+xml) and
 		// preserves any RFC 7951 top-level container/list wrapper on cur.data.
 		if cur.format == formatJSON {
+			if leaf, ok := parseResourcePath(key).leaf(); ok && ed.namesOtherNode(leaf) && !c.contradictsPath(key, cur.data, cur.format) {
+				return valueMismatchError(errPath)
+			}
 			merged, ok := c.mergeWholeJSONResource(cur.data, key, ed.Value)
 			if !ok {
 				return &Error{
@@ -358,9 +385,7 @@ func (c *serverCore) applyWholeResourceEdit(
 					ErrorMessage: "merge requires JSON objects",
 				}
 			}
-			working[key] = storedResource{data: merged, format: formatJSON, class: cur.class}
-			changes[key] = yangPatchResourceChange{data: merged, format: formatJSON, class: cur.class}
-			return nil
+			return store(merged, formatJSON)
 		}
 
 		// Existing resource is XML.
@@ -389,9 +414,7 @@ func (c *serverCore) applyWholeResourceEdit(
 				ErrorMessage: "XML patch root does not match target resource",
 			}
 		}
-		working[key] = storedResource{data: mergedXML, format: formatXML, class: cur.class}
-		changes[key] = yangPatchResourceChange{data: mergedXML, format: formatXML, class: cur.class}
-		return nil
+		return store(mergedXML, formatXML)
 
 	case "delete":
 		if !exists {
@@ -727,6 +750,10 @@ func (c *serverCore) applyIntraJSONEdit(
 		}
 	}
 
+	if ed.HasValue && ed.namesOtherNode(steps[len(steps)-1]) {
+		return valueMismatchError(errPath)
+	}
+
 	parentMod := ownerPath.effectiveModule()
 	for i := 0; i < len(steps)-1; i++ {
 		st := steps[i]
@@ -922,6 +949,13 @@ func (c *serverCore) applyListEntryEdit(
 	listName := last.qualifiedName()
 	idx := c.matchListEntry(arr, listName, last.keys, true)
 	val := unwrapYANGPatchValue(ed.Value, listName, true)
+	if ed.Operation == "merge" && idx >= 0 {
+		val = yangPatchMode.deepMergeJSONValues(c, listName, arr[idx], val)
+	}
+	entryExists := idx >= 0 && (ed.Operation == "create" || ed.Operation == "insert")
+	if ed.HasValue && !entryExists && !c.identifiesEntry(last, val) {
+		return valueMismatchError(ed.Target)
+	}
 
 	switch ed.Operation {
 	case "create":
@@ -947,7 +981,7 @@ func (c *serverCore) applyListEntryEdit(
 
 	case "merge":
 		if idx >= 0 {
-			arr[idx] = yangPatchMode.deepMergeJSONValues(c, listName, arr[idx], val)
+			arr[idx] = val
 			parent[actualKey] = arr
 		} else {
 			parent[actualKey] = append(arr, val)
@@ -1032,6 +1066,16 @@ func (c *serverCore) applyListEntryEdit(
 		ErrorPath:    ed.Target,
 		ErrorMessage: "unsupported list operation",
 	}
+}
+
+// identifiesEntry reports whether the keys in seg can find entry in a list.
+func (c *serverCore) identifiesEntry(seg pathSegment, entry any) bool {
+	if c.matchListEntry([]any{entry}, seg.qualifiedName(), seg.keys, true) == 0 {
+		return true
+	}
+	_, configured := c.configuredListKeys(seg.qualifiedName())
+	fields := listEntryFields(entry)
+	return !configured && fields != nil && hasLeafValues(fields, seg.keys)
 }
 
 func (c *serverCore) resolveListPosition(

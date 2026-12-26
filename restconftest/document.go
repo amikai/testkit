@@ -250,6 +250,99 @@ func (d resourceDocument) mutation(ds Datastore) *pendingMutation {
 	return &pendingMutation{kind: "put", ds: ds, path: d.path, data: data, format: d.format, class: d.class}
 }
 
+// rejectsPayload reports whether a client payload for path names another
+// resource (RFC 8040 §4.5). A fixture seeded with a name or key that differs
+// from its path keeps accepting such payloads.
+func (c *serverCore) rejectsPayload(path string, data []byte, format wireFormat, cur *storedResource) bool {
+	return c.contradictsPath(path, data, format) &&
+		(cur == nil || !c.contradictsPath(path, cur.data, cur.format))
+}
+
+// contradictsPath reports whether data cannot represent the resource at path.
+// Unwrapped JSON values and entries without a recognizable key are fine: the
+// server has no schema to judge them.
+func (c *serverCore) contradictsPath(path string, data []byte, format wireFormat) bool {
+	leaf, hasLeaf := parseResourcePath(path).leaf()
+	if format == formatXML {
+		root, ok := parseXMLTree(data)
+		if !ok || !hasLeaf {
+			return false
+		}
+		return root.start.Name.Local != leaf.name || leaf.keyed && c.contradictsKeys(leaf, root)
+	}
+	doc, ok := decodeDocument(data)
+	if !ok || !hasLeaf {
+		return false
+	}
+	if namesSibling(doc, leaf) {
+		return true
+	}
+	if !leaf.keyed {
+		return false
+	}
+	switch res := classifyJSONResource(doc, path); res.kind {
+	case jsonResourceCollection:
+		return true // Not exactly one entry.
+	case jsonResourceLeaf:
+		return c.contradictsKeys(leaf, doc)
+	default:
+		return c.contradictsKeys(leaf, res.value)
+	}
+}
+
+// namesSibling reports whether value is wrapped in the name of another node of
+// seg's module. It is then not an unwrapped seg, because a child from the same
+// module has no prefix (RFC 7951 §4).
+func namesSibling(value any, seg pathSegment) bool {
+	obj, _ := value.(map[string]any)
+	if len(obj) != 1 {
+		return false
+	}
+	for k := range obj {
+		mod, local, qualified := strings.Cut(k, ":")
+		return qualified && mod == seg.module && local != seg.name
+	}
+	return false
+}
+
+// contradictsKeys reports whether entry has key leaves that differ from the
+// keys in seg.
+func (c *serverCore) contradictsKeys(seg pathSegment, entry any) bool {
+	name := seg.qualifiedName()
+	fields := listEntryFields(entry)
+	if fields == nil {
+		return !slices.Equal([]string{stringifyJSONScalar(entry)}, seg.keys)
+	}
+	if keys, _ := c.configuredListKeys(name); len(keys) > 0 {
+		if len(keys) != len(seg.keys) {
+			return true
+		}
+		for i, key := range keys {
+			if v, ok := lookupListKey(fields, name, key); ok && stringifyJSONScalar(v) != seg.keys[i] {
+				return true
+			}
+		}
+		return false
+	}
+	got, ok := listKeyValues(name, entry, c.listKeyNames(name, entry))
+	return ok && !slices.Equal(got, seg.keys) && !hasLeafValues(fields, seg.keys)
+}
+
+// hasLeafValues reports whether each value is the value of some leaf, so that
+// values may be the list keys even though key inference picks another leaf.
+func hasLeafValues(fields map[string]any, values []string) bool {
+	for _, want := range values {
+		found := false
+		for _, v := range fields {
+			found = found || stringifyJSONScalar(v) == want
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
+}
+
 type nestedEditMode uint8
 
 const (

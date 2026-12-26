@@ -2,6 +2,7 @@ package restconftest
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -501,17 +502,23 @@ func TestRestconfCoreStatefulNMDARandomWalk(t *testing.T) {
 						rawQuery = ""
 					}
 				}
+				// PUT bodies carry the name and key of their target.
+				leaf, _ := parseResourcePath(targetKey).leaf()
+				entryName := fmt.Sprintf("item-%d", stepIdx%5)
+				if leaf.keyed {
+					entryName = leaf.keys[0]
+				}
 				var body []byte
 				switch method {
 				case "POST", "PUT":
 					switch rng.IntN(10) {
 					case 0, 1, 2, 3, 4:
 						headers["Content-Type"] = []string{MediaTypeJSON}
-						body = fmt.Appendf(nil, `{"id":%d,"name":"item-%d","enabled":true}`, stepIdx, stepIdx%5)
+						body = fmt.Appendf(nil, `{"id":%d,"name":%q,"enabled":true}`, stepIdx, entryName)
 						payloadKind, payloadFormat, payloadValid = "json-obj", formatJSON, true
 					case 5, 6:
 						headers["Content-Type"] = []string{MediaTypeXML}
-						body = fmt.Appendf(nil, `<item xmlns="urn:example"><id>%d</id></item>`, stepIdx)
+						body = fmt.Appendf(nil, `<%[1]s xmlns="urn:example"><seq>%[2]d</seq></%[1]s>`, cmp.Or(leaf.name, "data"), stepIdx)
 						payloadKind, payloadFormat, payloadValid = "xml", formatXML, true
 					case 7:
 						headers["Content-Type"] = []string{MediaTypeJSON}

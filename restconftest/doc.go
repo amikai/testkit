@@ -33,6 +33,12 @@
 //     elements without a recognized key are treated as unkeyed nodes. The last
 //     URI component of an XML namespace supplies the module name when it is a
 //     valid YANG identifier.
+//   - PUT and YANG Patch values that name another node, or whose list keys
+//     differ from the target, get 400 invalid-value (RFC 8040 §4.5). The
+//     server has no schema, so it accepts unwrapped JSON values, entries
+//     without a recognizable key, and, without [Server.SetListKeys], entries
+//     that hold the wanted key value in another leaf. Resources stored
+//     through the Go API are not checked.
 //   - Plain PATCH uses the stored encoding. For wrapped JSON containers and
 //     individual list entries, PATCH merges the inner object and preserves
 //     the wrapper. Object members merge recursively by exact name and array

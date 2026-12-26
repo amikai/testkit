@@ -383,6 +383,81 @@ func refValidateJSONPayload(raw []byte) bool {
 	return json.Valid(raw)
 }
 
+// refNamesOtherResource reports whether a PUT body carries a node name or list
+// key that differs from resKey (RFC 8040 section 4.5). No list keys are
+// configured for the fuzzed paths, so a key counts as different only when the
+// inferred key differs and no other leaf holds the wanted value.
+func refNamesOtherResource(resKey string, body []byte, media string) bool {
+	last := resKey[strings.LastIndexByte(resKey, '/')+1:]
+	qualified, key, keyed := strings.Cut(last, "=")
+	if qualified == "" {
+		return false
+	}
+	mod, name, hasMod := strings.Cut(qualified, ":")
+	if !hasMod {
+		mod, name = "ietf-interfaces", qualified // The only nested key.
+	}
+	leaves := make(map[string]string)
+	if media == restconftest.MediaTypeXML {
+		root := refParseXML(body)
+		if root.XMLName.Local != name {
+			return true
+		}
+		for _, ch := range root.Children {
+			if len(ch.Children) == 0 && ch.XMLName.Space == root.XMLName.Space {
+				leaves[ch.XMLName.Local] = ch.Text
+			}
+		}
+	} else {
+		dec := json.NewDecoder(bytes.NewReader(body))
+		dec.UseNumber()
+		var obj map[string]any
+		if dec.Decode(&obj) != nil {
+			return false
+		}
+		if len(obj) == 1 {
+			for k, v := range obj {
+				if m, local, ok := strings.Cut(k, ":"); ok && m == mod && local != name {
+					return true
+				}
+				if k != name && k != mod+":"+name {
+					continue
+				}
+				switch v := v.(type) {
+				case map[string]any:
+					obj = v
+				case []any:
+					if keyed && len(v) != 1 {
+						return true
+					}
+				}
+			}
+		}
+		for k, v := range obj {
+			switch v := v.(type) {
+			case string:
+				leaves[k] = v
+			case json.Number:
+				leaves[k] = v.String()
+			}
+		}
+	}
+	if !keyed {
+		return false
+	}
+	for _, v := range leaves {
+		if v == key {
+			return false
+		}
+	}
+	for _, k := range []string{"name", "id", "index", "key", "ip", "prefix"} {
+		if leaves[k] != "" {
+			return true
+		}
+	}
+	return false
+}
+
 func refIsCanonicalDecimalInt(s string) bool {
 	if s == "" {
 		return false
@@ -1160,6 +1235,9 @@ func (o *refOracle) step(method, path, rawQuery string, hdr http.Header, body []
 		if !ok {
 			return errResp(http.StatusBadRequest, outMedia, "malformed-message", "invalid request payload")
 		}
+		if refNamesOtherResource(resKey, body, bodyMedia) && !(exists && existing.mergedXML == nil && refNamesOtherResource(resKey, existing.payload, existing.mediaType)) {
+			return errResp(http.StatusBadRequest, outMedia, "invalid-value", "payload name or list keys do not match the target resource")
+		}
 		status := http.StatusCreated
 		if exists {
 			status = http.StatusNoContent
@@ -1258,13 +1336,13 @@ func FuzzRestconfDifferentialOracle(f *testing.F) {
 	pair(0, 7, 2, `{"n":1.0,"id":18446744073709551615,"nested":{"x":1}}`, "")
 	pair(0, 7, 2, `{"n":1.0,"id":18446744073709551615}`, "")
 	pair(2, 3, 3, "", "")
-	pair(2, 7, 7, "<a/>", "<a/>")
-	pair(2, 7, 7, `<a xmlns="u"><b>1</b><b>2</b></a>`, `<a xmlns="u"><s:b xmlns:s="u">2</s:b><b>3</b></a>`)
-	pair(2, 7, 7, `<a xmlns="u"/>`, `<x:a xmlns:x="u" xmlns:e="ext"><e:b xmlns="inner" e:id="7"><c>1</c></e:b></x:a>`)
-	pair(2, 7, 7, "<a><b>1</b><c>2</c></a>", "<a><b>3</b></a>")
+	pair(2, 7, 7, "<interface/>", "<interface/>")
+	pair(2, 7, 7, `<interface xmlns="u"><b>1</b><b>2</b></interface>`, `<interface xmlns="u"><s:b xmlns:s="u">2</s:b><b>3</b></interface>`)
+	pair(2, 7, 7, `<interface xmlns="u"/>`, `<x:interface xmlns:x="u" xmlns:e="ext"><e:b xmlns="inner" e:id="7"><c>1</c></e:b></x:interface>`)
+	pair(2, 7, 7, "<interface><b>1</b><c>2</c></interface>", "<interface><b>3</b></interface>")
 	pair(2, 7, 7, `<interface xmlns="urn:example:if"><step>9</step></interface>`, `<interface xmlns="urn:example:if"/>`)
 	pair(2, 3, 7, "", `<interface xmlns="urn:example:if"><step>1</step></interface>x`)
-	pair(2, 7, 7, "<a/>trailing", "<a/>")
+	pair(2, 7, 7, "<interface/>trailing", "<interface/>")
 	// JSON bodies must be UTF-8, in member names and in string values.
 	pair(0, 7, 7, `{"a":1}`, "{\"\x9a\":0}")
 	pair(0, 7, 7, `{"a":1}`, "{\"a\":\"\x9a\"}")

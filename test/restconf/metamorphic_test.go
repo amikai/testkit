@@ -72,6 +72,16 @@ func metaRestconfDrawLogicalMap(rt *rapid.T, label string) map[string]string {
 	return out
 }
 
+// metaRestconfNameEntry returns the node name of resource path key, and sets
+// the "name" leaf of entry to the list key if there is one.
+func metaRestconfNameEntry(key string, entry map[string]string) string {
+	node, value, keyed := strings.Cut(key[strings.LastIndexByte(key, '/')+1:], "=")
+	if keyed {
+		entry["name"] = value
+	}
+	return node[strings.IndexByte(node, ':')+1:]
+}
+
 func metaRestconfEncodeJSONMap(m map[string]string) []byte {
 	if m == nil {
 		m = map[string]string{}
@@ -397,6 +407,7 @@ func TestMetamorphicRestconfJSONVsXMLEquivalence(t *testing.T) {
 				kind := rapid.IntRange(0, 9).Draw(rt, fmt.Sprintf("kind.%d", step))
 				var method, path, targetID string
 				var logicalPayload map[string]string
+				rootElem := "item"
 				hasPayload := false
 
 				switch kind {
@@ -438,6 +449,9 @@ func TestMetamorphicRestconfJSONVsXMLEquivalence(t *testing.T) {
 					if method == "POST" || method == "PUT" {
 						logicalPayload = metaRestconfDrawLogicalMap(rt, fmt.Sprintf("crudBody.%d", step))
 						hasPayload = true
+						if method == "PUT" {
+							rootElem = metaRestconfNameEntry(key, logicalPayload)
+						}
 					}
 				}
 
@@ -496,7 +510,7 @@ func TestMetamorphicRestconfJSONVsXMLEquivalence(t *testing.T) {
 					hdrA.Set("Content-Type", restconftest.MediaTypeJSON)
 					hdrB.Set("Content-Type", restconftest.MediaTypeXML)
 					bodyA = metaRestconfEncodeJSONMap(logicalPayload)
-					bodyB = metaRestconfEncodeXMLMap("item", logicalPayload)
+					bodyB = metaRestconfEncodeXMLMap(rootElem, logicalPayload)
 					if kind >= 3 && method == "POST" {
 						bodyA = []byte(`{"meta:item":` + string(bodyA) + "}")
 					}
@@ -859,7 +873,9 @@ func TestMetamorphicRestconfStreamSegmentationInvariance(t *testing.T) {
 			entry["name"] = key
 			postJSONBody, _ := json.Marshal(map[string]any{name: []any{entry}})
 			patchJSONBody := metaRestconfEncodeJSONMap(metaRestconfDrawLogicalMap(rt, "patchJSON"))
-			putXMLBody := metaRestconfEncodeXMLMap("config", metaRestconfDrawLogicalMap(rt, "putXML"))
+			putXMLMap := metaRestconfDrawLogicalMap(rt, "putXML")
+			putXMLRoot := metaRestconfNameEntry(xmlKey, putXMLMap)
+			putXMLBody := metaRestconfEncodeXMLMap(putXMLRoot, putXMLMap)
 			echoBody := metaRestconfEncodeJSONMap(metaRestconfDrawLogicalMap(rt, "echoJSON"))
 			inmMatches := rapid.Bool().Draw(rt, "inmMatches")
 			imMatches := rapid.Bool().Draw(rt, "imMatches")

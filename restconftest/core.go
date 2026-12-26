@@ -812,6 +812,14 @@ func (c *serverCore) prepareDatastoreOp(
 			setErrorResp(ex, 400, format, protocolError("malformed-message", "invalid request payload"))
 			return
 		}
+		var cur *storedResource
+		if exists {
+			cur = &existing
+		}
+		if c.rejectsPayload(resPath, req.Body, bodyFmt, cur) {
+			setErrorResp(ex, 400, format, protocolError("invalid-value", "payload name or list keys do not match the target resource"))
+			return
+		}
 		preservedClass := resourceUnclassified
 		if exists {
 			ex.StatusCode = 204

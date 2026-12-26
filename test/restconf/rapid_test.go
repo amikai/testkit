@@ -333,12 +333,18 @@ func (m *rapidRestconfModel) writableRoute(rt *rapid.T) (restconftest.Datastore,
 	return ds, key, joinRestconfRoot(m.rootPath, "/ds/"+string(ds)+"/"+key)
 }
 
-func (m *rapidRestconfModel) drawWritePayload(rt *rapid.T) (payload []byte, contentType, storedMedia string) {
+// rapidRestconfNodeName returns the XML element name of the resource at key.
+func rapidRestconfNodeName(key string) string {
+	node, _, _ := strings.Cut(key[strings.LastIndexByte(key, '/')+1:], "=")
+	return node[strings.IndexByte(node, ':')+1:]
+}
+
+func (m *rapidRestconfModel) drawWritePayload(rt *rapid.T, xmlName string) (payload []byte, contentType, storedMedia string) {
 	tag := rapid.SampledFrom([]string{"eth0", "eth1", "wan0", "mgmt"}).Draw(rt, "payloadTag")
 	num := rapid.IntRange(1, 9000).Draw(rt, "payloadNum")
 	if rapid.Bool().Draw(rt, "writeXML") {
 		ct := rapid.SampledFrom(rapidRestconfXMLContentTypes).Draw(rt, "xmlCT")
-		raw := fmt.Sprintf(`<entry xmlns="urn:example:rc"><tag>%s</tag><mtu>%d</mtu><seq>%d</seq></entry>`, tag, num, m.expectedSeq+1)
+		raw := fmt.Sprintf(`<%[1]s xmlns="urn:example:rc"><tag>%[2]s</tag><mtu>%[3]d</mtu><seq>%[4]d</seq></%[1]s>`, xmlName, tag, num, m.expectedSeq+1)
 		return []byte(raw), ct, restconftest.MediaTypeXML
 	}
 	ct := rapid.SampledFrom(rapidRestconfJSONContentTypes).Draw(rt, "jsonCT")
@@ -477,7 +483,7 @@ func (m *rapidRestconfModel) newRequest(rt *rapid.T, method, pathWithQuery strin
 
 func (m *rapidRestconfModel) putResource(rt *rapid.T) {
 	ds, key, path := m.writableRoute(rt)
-	payload, ct, storedMedia := m.drawWritePayload(rt)
+	payload, ct, storedMedia := m.drawWritePayload(rt, rapidRestconfNodeName(key))
 	prev, existed := m.datastores[ds][key]
 
 	req := m.newRequest(rt, http.MethodPut, path, payload)
@@ -511,7 +517,7 @@ func (m *rapidRestconfModel) putResource(rt *rapid.T) {
 
 func (m *rapidRestconfModel) postCreateAndConflict(rt *rapid.T) {
 	ds, original, path := m.writableRoute(rt)
-	payload, ct, storedMedia := m.drawWritePayload(rt)
+	payload, ct, storedMedia := m.drawWritePayload(rt, "entry")
 	key, child := "example:store/json", "entry"
 	var updated []byte
 	if storedMedia == restconftest.MediaTypeXML {
@@ -655,7 +661,7 @@ func (m *rapidRestconfModel) optimisticLockCAS(rt *rapid.T) {
 
 	if rapid.Bool().Draw(rt, "useIfNoneMatchStar") {
 		method := rapid.SampledFrom([]string{http.MethodPut, http.MethodPost}).Draw(rt, "inmMethod")
-		payload, ct, storedMedia := m.drawWritePayload(rt)
+		payload, ct, storedMedia := m.drawWritePayload(rt, rapidRestconfNodeName(key))
 
 		if method == http.MethodPost && storedMedia == restconftest.MediaTypeJSON {
 			payload = []byte(`{"entry":` + string(payload) + "}")
@@ -738,7 +744,7 @@ func (m *rapidRestconfModel) optimisticLockCAS(rt *rapid.T) {
 	)
 	switch method {
 	case http.MethodPut:
-		payload, ct, storedMedia = m.drawWritePayload(rt)
+		payload, ct, storedMedia = m.drawWritePayload(rt, rapidRestconfNodeName(key))
 	case http.MethodPatch:
 		payload = []byte(fmt.Sprintf(`{"casSeq":%d}`, m.expectedSeq+1))
 		ct = restconftest.MediaTypeJSON
