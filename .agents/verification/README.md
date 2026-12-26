@@ -160,7 +160,7 @@ See [wiretest bounds](../skills/wiretest-synchronization/SKILL.md). Paths are re
 ## WiretestNetDial
 
 See [wiretest FizzBee bounds](../skills/wiretest-fizzbee-mbt/SKILL.md). Paths are relative to `wiretest/`.
-[WiretestNetDial.fizz](../skills/wiretest-fizzbee-mbt/model/WiretestNetDial.fizz) explores 5,406 unique states for one `NetSwitch` role over fixed client and server addresses, directional partitions, client isolation, directional holds, listener lifecycle, and up to two dials.
+[WiretestNetDial.fizz](../skills/wiretest-fizzbee-mbt/model/WiretestNetDial.fizz) explores 6,026 unique states for one `NetSwitch` role over fixed client and server addresses, directional partitions, client isolation, directional holds, listener lifecycle, and up to two dials.
 The Go adapter drives `wiretest.Net` inside `testing/synctest` bubbles and compares state snapshots after every action.
 `TestFizzBeeMBTDetectsMutations` mutates `wiretest/net.go` through a Go build overlay, including `cancel-port-leak` to check client port release on blocked-dial cancellation.
 `TestFizzBeeModelDetectsInvariantViolation` removes `maybe_unblock_dial` from `HealAll` in a temporary copy of the model.
@@ -169,8 +169,8 @@ The Go adapter drives `wiretest.Net` inside `testing/synctest` bubbles and compa
 |---|---|---|---|
 | BlockedDialRequiresBlocker | net.go Net.dialTCP, SetPartition, Isolate, Rejoin, HealAll, Hold, Release, ReleaseAll | fizzbee-unblock-guard, bypass-block-guard | TestNetHoldReleaseMicroburstAndStall, TestNetPartialHealAndValidationPanics, TestNetRejoinKeepsPartitions |
 | OpenListenerStatsParity | net.go Net.recordTCPBlockedTimeoutLocked, Net.StreamStats, StreamListener.Stats | hold-counts-as-partition | TestNetHoldReleaseMicroburstAndStall, TestNetCanceledDialDoesNotCountAsTimeout |
-| DialedEqualsAccepted | net.go Net.dialTCP, Net.recordTCPDialed, Net.registerAcceptedStream, StreamListener.Accept | - | TestNetMultiClientUDPRoutingAndDial, TestNetTCPClientPortReusableAfterClose |
-| NetStatsGeListenerStats | net.go Net.recordTCPBlockedTimeoutLocked, Net.unregisterListener, StreamListener.Close | - | TestNetHoldReleaseMicroburstAndStall, TestNetBlockedOperationsCloseNoLeak |
+| DialedEqualsAccepted | net.go Net.dialTCP, StreamListener.acceptFromNet, Net.registerAcceptedStream, StreamListener.Accept | - | TestNetMultiClientUDPRoutingAndDial, TestNetTCPClientPortReusableAfterClose |
+| NetStatsGeListenerStats | net.go Net.recordTCPBlockedTimeoutLocked, Net.dialFailure, Net.syncPendingDialsLocked, Net.unregisterListenerLocked, StreamListener.Close | - | TestNetHoldReleaseMicroburstAndStall, TestNetBlockedOperationsCloseNoLeak |
 | NoAwaitAcceptWithoutListener | net.go Net.dialTCP, StreamListener.Close | - | TestNetBlockedOperationsCloseNoLeak, TestNetAddressErrorsRebindAndIPv6 |
 | NoAcceptWaitingWhenAwaitAcceptOrClosed | net.go Net.dialTCP, StreamListener.Accept, StreamListener.Close | - | TestNetBlockedOperationsCloseNoLeak, TestNetAddressErrorsRebindAndIPv6 |
 | OpenConnRequiresAccepted | net.go Net.dialTCP, StreamListener.Accept, Net.registerAcceptedStream | - | TestNetMultiClientUDPRoutingAndDial, TestNetPendingDialKeepsStreamConfig |

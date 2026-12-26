@@ -40,7 +40,7 @@ type coveredFile struct {
 }
 
 var coveredFiles = []coveredFile{
-	{path: "wiretest/net.go", sha256: "79fb3d5ffe4f14f1073892d9fd3f08a1401427236e6a45a52fc94884b93fdd73"},
+	{path: "wiretest/net.go", sha256: "89285c76b44597295295749ac9e8c2bb7ca71f6b48632b300494fdb4e7255acd"},
 }
 
 type archiveSpec struct {
@@ -661,7 +661,32 @@ func readLogTail(path string, maxBytes int) string {
 	return strings.TrimSpace(string(raw))
 }
 
+func acquireMBTLock() (func(), error) {
+	dir := cacheDir()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(filepath.Join(dir, "mbt-server.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	return func() {
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		_ = f.Close()
+	}, nil
+}
+
 func runMBTSuite(ctx context.Context, skillDir, serverBin, runnerBin, outDir, absOverlay string, seqRuns, parRuns, actions int, seqSeed, parSeed int64) error {
+	unlock, err := acquireMBTLock()
+	if err != nil {
+		return fmt.Errorf("acquire MBT server lock: %w", err)
+	}
+	defer unlock()
+
 	if err := checkPortAvailable(); err != nil {
 		return err
 	}

@@ -165,7 +165,11 @@ func (s *bubbleState) settle() error {
 				s.lastErr = "none"
 			}
 		default:
-			if s.dialWaitStage == "blocked" && !s.isBlocked() {
+			if s.isBlocked() {
+				if s.dialWaitStage == "await_accept" {
+					s.dialWaitStage = "queued_blocked"
+				}
+			} else if s.dialWaitStage == "blocked" || s.dialWaitStage == "queued_blocked" {
 				s.dialWaitStage = "await_accept"
 			}
 		}

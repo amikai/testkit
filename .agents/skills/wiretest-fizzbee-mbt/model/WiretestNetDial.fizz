@@ -50,14 +50,19 @@ role NetSwitch:
         else:
             self.dial_state = "await_accept"
 
+    atomic func maybe_block_dial():
+        if self.dial_state == "await_accept":
+            self.dial_state = "queued_blocked"
+
     atomic func maybe_unblock_dial():
         blocked = self.is_blocked()
-        if self.dial_state == "blocked" and not blocked:
+        if (self.dial_state == "blocked" or self.dial_state == "queued_blocked") and not blocked:
             self.complete_unblocked_dial()
 
     atomic action SetPartC2S:
         if not self.part_c2s:
             self.part_c2s = True
+            self.maybe_block_dial()
         else:
             pass
 
@@ -71,6 +76,7 @@ role NetSwitch:
     atomic action SetPartS2C:
         if not self.part_s2c:
             self.part_s2c = True
+            self.maybe_block_dial()
         else:
             pass
 
@@ -84,6 +90,7 @@ role NetSwitch:
     atomic action IsolateCli:
         if not self.isolated_cli:
             self.isolated_cli = True
+            self.maybe_block_dial()
         else:
             pass
 
@@ -106,6 +113,7 @@ role NetSwitch:
     atomic action HoldC2S:
         if not self.hold_c2s:
             self.hold_c2s = True
+            self.maybe_block_dial()
         else:
             pass
 
@@ -119,6 +127,7 @@ role NetSwitch:
     atomic action HoldS2C:
         if not self.hold_s2c:
             self.hold_s2c = True
+            self.maybe_block_dial()
         else:
             pass
 
@@ -168,23 +177,24 @@ role NetSwitch:
             pass
 
     atomic action CancelDial:
-        if self.dial_state == "blocked" or self.dial_state == "await_accept":
+        if self.dial_state == "blocked" or self.dial_state == "await_accept" or self.dial_state == "queued_blocked":
             self.dial_state = "idle"
             self.last_err = "canceled"
         else:
             pass
 
     atomic action TimeoutDial:
-        if self.dial_state == "blocked" or self.dial_state == "await_accept":
-            if self.dial_state == "blocked":
+        if self.dial_state == "blocked" or self.dial_state == "await_accept" or self.dial_state == "queued_blocked":
+            if self.dial_state == "blocked" or self.dial_state == "queued_blocked":
                 part = self.is_partitioned()
+                count_ln = self.listener_open or self.dial_state == "queued_blocked"
                 if part:
                     self.net_partitioned += 1
-                    if self.listener_open:
+                    if count_ln:
                         self.ln_partitioned += 1
                 else:
                     self.net_held += 1
-                    if self.listener_open:
+                    if count_ln:
                         self.ln_held += 1
             self.dial_state = "idle"
             self.last_err = "deadline"
@@ -214,7 +224,7 @@ action Init:
 
 always assertion BlockedDialRequiresBlocker:
     return (
-        net.dial_state != "blocked"
+        (net.dial_state != "blocked" and net.dial_state != "queued_blocked")
         or net.part_c2s
         or net.part_s2c
         or net.isolated_cli

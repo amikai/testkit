@@ -118,11 +118,11 @@ var fizzbeeGoMutations = []fizzbeeMutation{
 		name: "cancel-port-leak",
 		file: "wiretest/net.go",
 		edits: []edit{{
-			"case <-ctx.Done():\n\t\t\tn.mu.Lock()\n\t\t\tdelete(n.tcpClientPorts, localAP)",
-			"case <-ctx.Done():\n\t\t\tn.mu.Lock()",
+			"if pd.ended() {\n\t\tdelete(n.tcpClientPorts, localAP)",
+			"if pd.ended() {",
 		}},
 		property: "PortReservationAndReuse",
-		wantAny:  []string{"accept_waiting", "accepted", "dial_state", "dialed", "last_err"},
+		wantAny:  []string{"addr_in_use"},
 	},
 	{
 		name: "bypass-block-guard",
@@ -132,7 +132,7 @@ var fizzbeeGoMutations = []fizzbeeMutation{
 			"for false && (n.isBlockedLocked(localAP, remoteAP) || n.isBlockedLocked(remoteAP, localAP)) {",
 		}},
 		property: "BlockedDialRequiresBlocker",
-		wantAny:  []string{"accept_waiting", "accepted", "dial_state", "dialed", "last_err", "ln_held", "ln_partitioned", "net_held", "net_partitioned"},
+		wantAny:  []string{"dial_state", "ln_held", "ln_partitioned", "net_held", "net_partitioned"},
 	},
 }
 
@@ -141,6 +141,8 @@ func TestMutations(t *testing.T) {
 	t.Run("netconftest", func(t *testing.T) { sweep(t, "netconftest", "netconftest-session-protocol", netconf) })
 }
 
+// TestFizzBeeMBTDetectsMutations runs serially (no t.Parallel) because
+// fizzbee-mbt-server binds fixed localhost port 50051.
 func TestFizzBeeMBTDetectsMutations(t *testing.T) {
 	root := filepath.Join("..", "..")
 	absRoot, err := filepath.Abs(root)
