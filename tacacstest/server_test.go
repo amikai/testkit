@@ -995,3 +995,77 @@ func TestRejectedPacketReasonIsLogged(t *testing.T) {
 		t.Fatalf("logs = %q, want the reason %q", logs, tacacstest.ErrSessionNotFound)
 	}
 }
+
+func TestServerWrongSecretGetsErrorReply(t *testing.T) {
+	t.Parallel()
+	authen, _ := (tacacstest.AuthenStart{
+		Action:  tacacstest.AuthenActionLogin,
+		Type:    tacacstest.AuthenTypePAP,
+		Service: tacacstest.AuthenServiceLogin,
+		User:    "alice",
+		Data:    []byte("pw"),
+	}).MarshalBinary()
+	author, _ := (tacacstest.AuthorRequest{User: "alice", Args: []string{"service=shell"}}).MarshalBinary()
+	acct, _ := (tacacstest.AcctRequest{Flags: tacacstest.AcctFlagStart, User: "alice", Args: []string{"task_id=1"}}).MarshalBinary()
+
+	for _, tc := range []struct {
+		name   string
+		typ    tacacstest.PacketType
+		body   []byte
+		status func([]byte) (uint8, error)
+		want   uint8
+	}{
+		{"Authentication", tacacstest.TypeAuthentication, authen, func(b []byte) (uint8, error) {
+			r, err := tacacstest.ParseAuthenReply(b)
+			return uint8(r.Status), err
+		}, uint8(tacacstest.AuthenStatusError)},
+		{"Authorization", tacacstest.TypeAuthorization, author, func(b []byte) (uint8, error) {
+			r, err := tacacstest.ParseAuthorResponse(b)
+			return uint8(r.Status), err
+		}, uint8(tacacstest.AuthorStatusError)},
+		{"Accounting", tacacstest.TypeAccounting, acct, func(b []byte) (uint8, error) {
+			r, err := tacacstest.ParseAcctReply(b)
+			return uint8(r.Status), err
+		}, uint8(tacacstest.AcctStatusError)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := tacacstest.NewServer(t, "server-secret")
+			conn, err := net.DialTimeout("tcp", srv.Addr, time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+
+			wire, err := tacacstest.MarshalPacket(tacacstest.Header{
+				Version:   tacacstest.VersionByte(tacacstest.MajorVersion, tacacstest.MinorVersionDefault),
+				Type:      tc.typ,
+				SeqNo:     1,
+				Flags:     tacacstest.FlagSingleConnect,
+				SessionID: 0x5e55,
+			}, "client-secret", tc.body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := conn.Write(wire); err != nil {
+				t.Fatal(err)
+			}
+			rh, frame, err := tacacstest.ReadPacketFrame(conn, 0)
+			if err != nil {
+				t.Fatalf("read reply = %v, want an ERROR reply", err)
+			}
+			got, err := tc.status(tacacstest.CryptBody(rh, "server-secret", frame[tacacstest.HeaderLength:]))
+			if err != nil || got != tc.want {
+				t.Fatalf("reply status = (%#x, %v), want %#x", got, err, tc.want)
+			}
+			// RFC 8907 §10.5.1: no new session may start on this connection.
+			if n, err := conn.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+				t.Fatalf("read after ERROR = (%d, %v), want EOF", n, err)
+			}
+			reqs := srv.Requests()
+			if len(reqs) != 1 || reqs[0].Status != tc.want {
+				t.Fatalf("requests = %+v, want one with status %#x", reqs, tc.want)
+			}
+		})
+	}
+}

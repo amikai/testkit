@@ -69,6 +69,10 @@ const (
 // Exchange describes a received TACACS+ request and its mutable reply plan
 // passed to the hook registered with [Server.SetOnRequest].
 //
+// AuthenStart, AuthenContinue, AuthorRequest, and AcctRequest are nil unless
+// the body was decoded as that type. All four are nil when the planned reply is
+// a protocol ERROR, for example because the client used a different secret.
+//
 // Hooks must not block, must not call [Server.Close], and must not retain
 // [*Exchange] after returning.
 type Exchange struct {
@@ -446,7 +450,7 @@ func (c *coreConfig) processPacket(
 		if hdr.SeqNo == 1 {
 			start, err := ParseAuthenStart(bodyRaw)
 			if err != nil {
-				return packetPlan{request: rec, err: err}
+				return rejectBody(ex, rec, err)
 			}
 			ex.AuthenStart = &start
 			ex.User = start.User
@@ -466,7 +470,7 @@ func (c *coreConfig) processPacket(
 		} else {
 			cont, err := ParseAuthenContinue(bodyRaw)
 			if err != nil {
-				return packetPlan{request: rec, err: err}
+				return rejectBody(ex, rec, err)
 			}
 			ex.AuthenContinue = &cont
 			ex.User = sess.user
@@ -486,7 +490,7 @@ func (c *coreConfig) processPacket(
 		}
 		req, err := ParseAuthorRequest(bodyRaw)
 		if err != nil {
-			return packetPlan{request: rec, err: err}
+			return rejectBody(ex, rec, err)
 		}
 		ex.AuthorRequest = &req
 		ex.User = req.User
@@ -517,7 +521,7 @@ func (c *coreConfig) processPacket(
 		}
 		req, err := ParseAcctRequest(bodyRaw)
 		if err != nil {
-			return packetPlan{request: rec, err: err}
+			return rejectBody(ex, rec, err)
 		}
 		ex.AcctRequest = &req
 		ex.User = req.User
@@ -551,6 +555,15 @@ func (c *coreConfig) processPacket(
 		request:  rec,
 		sess:     sess,
 	}
+}
+
+// rejectBody answers a body that does not parse, which usually means the client
+// uses a different secret, with ERROR and closes the connection (RFC 8907 §4.5
+// and §10.5.1).
+func rejectBody(ex *Exchange, rec RecordedRequest, err error) packetPlan {
+	setProtocolError(ex, ex.Header.Type, err.Error())
+	ex.CloseConn = true
+	return packetPlan{exchange: ex, request: rec, err: err}
 }
 
 func setProtocolError(ex *Exchange, typ PacketType, msg string) {
