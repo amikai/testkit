@@ -807,3 +807,29 @@ func TestStandaloneOnRequestPanicLogsToDefaultLogger(t *testing.T) {
 		}
 	})
 }
+
+func TestWaitForRequestPrefersStoredRecordOverContextError(t *testing.T) {
+	// Each iteration leaves both the record and the canceled context ready when
+	// WaitForRequest selects; repeating covers select's random choice.
+	for range 64 {
+		srv := NewUnstartedServer(t)
+		record := func(seq int) {
+			srv.mu.Lock()
+			defer srv.mu.Unlock()
+			srv.core.recordCommitted(RecordedRequest{Seq: seq})
+			srv.broadcastLocked()
+		}
+		record(1)
+		ctx, cancel := context.WithCancel(t.Context())
+		got, err := srv.WaitForRequest(ctx, func(r RecordedRequest) bool {
+			if r.Seq == 1 {
+				record(2)
+				cancel()
+			}
+			return r.Seq == 2
+		})
+		if err != nil || got.Seq != 2 {
+			t.Fatalf("WaitForRequest = (Seq %d, %v), want the stored Seq 2", got.Seq, err)
+		}
+	}
+}

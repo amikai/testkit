@@ -536,6 +536,7 @@ func (s *Server) WaitForRequest(ctx context.Context, pred func(RecordedRequest) 
 	var seen map[int]struct{}
 	var gen uint64
 	haveGen := false
+	var ctxErr error
 
 	for {
 		s.mu.Lock()
@@ -567,6 +568,9 @@ func (s *Server) WaitForRequest(ctx context.Context, pred func(RecordedRequest) 
 				return r, nil
 			}
 		}
+		if ctxErr != nil {
+			return RecordedRequest{}, fmt.Errorf("modbustest: WaitForRequest failed: %w", ctxErr)
+		}
 		if closed {
 			return RecordedRequest{}, fmt.Errorf("modbustest: WaitForRequest aborted: %w", net.ErrClosed)
 		}
@@ -576,7 +580,8 @@ func (s *Server) WaitForRequest(ctx context.Context, pred func(RecordedRequest) 
 		select {
 		case <-ch:
 		case <-ctx.Done():
-			return RecordedRequest{}, fmt.Errorf("modbustest: WaitForRequest failed: %w", ctx.Err())
+			// Scan once more: ch may be ready too, and select picks at random.
+			ctxErr = ctx.Err()
 		}
 	}
 }
