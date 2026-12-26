@@ -42,3 +42,38 @@ func TestHookClearsResponseHeaders(t *testing.T) {
 		t.Fatalf("Resource = %s, %v", got, ok)
 	}
 }
+
+func TestHookResponseSurvivesUnrelatedWrite(t *testing.T) {
+	t.Parallel()
+	const body = `{"injected":true}`
+	for _, sideWrite := range []bool{false, true} {
+		srv := NewServer(t)
+		srv.SetOnRequest(func(ex *Exchange) {
+			if sideWrite {
+				srv.SetResource("example:side", []byte(`{}`))
+			}
+			ex.StatusCode = 503
+			ex.ResponseHeaders["Content-Type"] = []string{"text/plain"}
+			ex.ResponseBody = []byte(body)
+		})
+		resp, got := doRequest(t, srv, "DELETE", "/restconf/data/example:missing", "", "")
+		if resp.StatusCode != 503 || got != body || resp.Header.Get("Content-Type") != "text/plain" {
+			t.Errorf("side write %v: DELETE = %d %q %s, want the hook's 503", sideWrite, resp.StatusCode, resp.Header.Get("Content-Type"), got)
+		}
+	}
+}
+
+func TestHookErrorResponseReplacedByNewError(t *testing.T) {
+	t.Parallel()
+	srv := NewServer(t)
+	srv.SetResource("example:box", []byte(`{"example:box":{}}`))
+	srv.SetOnRequest(func(ex *Exchange) {
+		srv.SetResource("example:box", []byte(`{"example:box":{"child":1}}`))
+		ex.StatusCode = 503
+	})
+	// 400 before the hook, 409 once the hook has created the child.
+	resp, body := doRequest(t, srv, "POST", "/restconf/data/example:box", MediaTypeXML, `<child xmlns="urn:example">1</child>`)
+	if resp.StatusCode != 409 {
+		t.Fatalf("POST = %d %s, want 409", resp.StatusCode, body)
+	}
+}

@@ -1016,11 +1016,14 @@ func noteHookHeaderOverrides(m *pendingMutation, ex *Exchange, snap hookExchange
 // reprepareDatastoreWrite re-evaluates preconditions and datastore deltas under
 // the server lock if c.datastores changed while an OnRequest hook was running.
 // If the re-evaluated write still succeeds (prep.mutation != nil), any status,
-// body, or header edits made by the hook relative to snap are re-applied; if it
-// turns into an error (prep.mutation == nil), the new error response is used
-// while keeping custom non-standard headers added by the hook.
+// body, or header edits made by the hook relative to snap are re-applied. If it
+// fails with the error that the hook already saw, the hook's response stands.
+// If it turns into another error, the new error response is used while keeping
+// custom non-standard headers added by the hook.
 func (c *serverCore) reprepareDatastoreWrite(now time.Time, req coreRequest, prep *preparedRestconf, snap hookExchangeSnapshot) {
 	ex := prep.ex
+	wasError := prep.mutation == nil
+	hookResponseHeaders := ex.ResponseHeaders
 	hookStatus := ex.StatusCode
 	statusChanged := hookStatus != snap.statusCode
 	hookBody := bytes.Clone(ex.ResponseBody)
@@ -1042,6 +1045,9 @@ func (c *serverCore) reprepareDatastoreWrite(now time.Time, req coreRequest, pre
 	c.prepareDatastoreOp(now, req, prep.writeDS, prep.writePath, ex.format, prep.writeQuery, prep)
 
 	if prep.mutation == nil {
+		if wasError && ex.StatusCode == snap.statusCode && bytes.Equal(ex.ResponseBody, snap.body) {
+			ex.StatusCode, ex.ResponseBody, ex.ResponseHeaders = hookStatus, hookBody, hookResponseHeaders
+		}
 		return
 	}
 	if statusChanged {
