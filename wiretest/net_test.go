@@ -12,6 +12,7 @@ import (
 	"math/rand/v2"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"runtime"
 	"slices"
@@ -2067,6 +2068,212 @@ func buildHostDNSReply(query []byte) ([]byte, bool) {
 		resp = append(resp, rdata...)
 	}
 	return resp, true
+}
+
+const dualHost = "dual.internal.test."
+
+// resolveDualHost installs a resolver on vnet and returns the two addresses of
+// dualHost in dial order. The resolver sorts them by the routes of the machine
+// that runs the test, so the order is not fixed.
+func resolveDualHost(t *testing.T, vnet *wiretest.Net) [2]netip.Addr {
+	t.Helper()
+	dns := vnet.MustListenPacket("udp", "10.9.9.9:53")
+	go func() {
+		buf := make([]byte, 512)
+		for {
+			n, from, err := dns.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			if reply, ok := buildHostDNSReply(buf[:n]); ok {
+				_, _ = dns.WriteTo(reply, from)
+			}
+		}
+	}()
+	res := &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return vnet.DialContext(ctx, network, "10.9.9.9:53")
+	}}
+	vnet.SetResolver(res)
+	ips, err := res.LookupNetIP(t.Context(), "ip", dualHost)
+	if err != nil || len(ips) != 2 {
+		t.Fatalf("LookupNetIP = %v, %v, want two addresses", ips, err)
+	}
+	return [2]netip.Addr{ips[0].Unmap(), ips[1].Unmap()}
+}
+
+func isolateServer(n *wiretest.Net, _, srv net.Addr) { n.Isolate(srv) }
+
+func holdServer(n *wiretest.Net, cli, srv net.Addr) { n.Hold(srv, cli) }
+
+func TestNetDialTriesNextAddressWhenFirstIsBlocked(t *testing.T) {
+	const dialTimeout = 10 * time.Second
+	accepted := wiretest.StreamStats{Dialed: 1, Accepted: 1}
+	partitioned, held := accepted, accepted
+	partitioned.Partitioned = 1
+	held.Held = 1
+	for _, tc := range []struct {
+		name        string
+		blockAfter  time.Duration // Zero blocks the first address before the dial.
+		block       func(n *wiretest.Net, cli, srv net.Addr)
+		healAfter   time.Duration // Zero never heals.
+		acceptAfter time.Duration
+		wantFirst   bool
+		wantTook    time.Duration
+		stats       wiretest.StreamStats
+	}{
+		{name: "isolated", block: isolateServer, wantTook: dialTimeout / 2, stats: partitioned},
+		{name: "held", block: holdServer, wantTook: dialTimeout / 2, stats: held},
+		{name: "slow accept is not blocked", acceptAfter: 8 * time.Second, wantFirst: true, wantTook: 8 * time.Second, stats: accepted},
+		{name: "isolated while pending", blockAfter: time.Second, block: isolateServer, acceptAfter: 2 * time.Second, wantTook: dialTimeout / 2, stats: partitioned},
+		{name: "held while pending", blockAfter: time.Second, block: holdServer, acceptAfter: 2 * time.Second, wantTook: dialTimeout / 2, stats: held},
+		{name: "isolated after its share", blockAfter: 6 * time.Second, block: isolateServer, acceptAfter: 7 * time.Second, wantTook: 7 * time.Second, stats: partitioned},
+		{name: "healed while pending", blockAfter: time.Second, block: isolateServer, healAfter: 2 * time.Second, acceptAfter: 8 * time.Second, wantFirst: true, wantTook: 8 * time.Second, stats: accepted},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				vnet := wiretest.NewNet(1)
+				defer vnet.Close()
+				ips := resolveDualHost(t, vnet)
+				want := ips[1]
+				if tc.wantFirst {
+					want = ips[0]
+				}
+				srv := &net.IPAddr{IP: ips[0].AsSlice()}
+				cli := &net.IPAddr{IP: loopbackFor(ips[0])}
+				if tc.block != nil && tc.blockAfter == 0 {
+					tc.block(vnet, cli, srv)
+				} else if tc.block != nil {
+					time.AfterFunc(tc.blockAfter, func() { tc.block(vnet, cli, srv) })
+				}
+				if tc.healAfter != 0 {
+					time.AfterFunc(tc.healAfter, vnet.HealAll)
+				}
+				for _, ip := range ips {
+					ln := vnet.MustListen("tcp", netip.AddrPortFrom(ip, 80).String())
+					go func() {
+						time.Sleep(tc.acceptAfter)
+						if c, err := ln.Accept(); err == nil {
+							defer c.Close()
+							_, _ = io.Copy(io.Discard, c)
+						}
+					}()
+				}
+
+				ctx, cancel := context.WithTimeout(t.Context(), dialTimeout)
+				defer cancel()
+				start := time.Now()
+				conn, err := vnet.DialContext(ctx, "tcp", dualHost+":80")
+				if err != nil {
+					t.Fatalf("DialContext after %v: %v", time.Since(start), err)
+				}
+				defer conn.Close()
+				if got := conn.RemoteAddr().(*net.TCPAddr).AddrPort().Addr().Unmap(); got != want {
+					t.Errorf("connected to %v, want %v", got, want)
+				}
+				if took := time.Since(start); took != tc.wantTook {
+					t.Errorf("DialContext took %v, want %v", took, tc.wantTook)
+				}
+				synctest.Wait()
+				if got := vnet.StreamStats(); got != tc.stats {
+					t.Errorf("StreamStats = %+v, want %+v", got, tc.stats)
+				}
+			})
+		})
+	}
+}
+
+// reentrantContext calls back into the Net from Done and Err, which deadlocks
+// when Net calls either of them under its own lock.
+type reentrantContext struct {
+	context.Context
+	vnet *wiretest.Net
+}
+
+func (c reentrantContext) Done() <-chan struct{} {
+	_ = c.vnet.StreamStats()
+	return c.Context.Done()
+}
+
+func (c reentrantContext) Err() error {
+	_ = c.vnet.StreamStats()
+	return c.Context.Err()
+}
+
+func TestNetDialHostNameWithReentrantContext(t *testing.T) {
+	const dialTimeout = 10 * time.Second
+	for _, tc := range []struct {
+		name    string
+		finish  func(vnet *wiretest.Net, second *wiretest.StreamListener, ctx context.Context, cancel func())
+		wantErr error
+		stats   wiretest.StreamStats
+	}{
+		{
+			name: "accepted",
+			finish: func(_ *wiretest.Net, second *wiretest.StreamListener, _ context.Context, _ func()) {
+				_, _ = second.Accept()
+			},
+			stats: wiretest.StreamStats{Partitioned: 1, Dialed: 1, Accepted: 1},
+		},
+		{
+			name: "isolated after a cancel",
+			finish: func(vnet *wiretest.Net, second *wiretest.StreamListener, _ context.Context, cancel func()) {
+				cancel()
+				vnet.Isolate(second.Addr())
+			},
+			wantErr: context.Canceled,
+			stats:   wiretest.StreamStats{Partitioned: 1},
+		},
+		{
+			name: "isolated after a held timeout",
+			finish: func(vnet *wiretest.Net, second *wiretest.StreamListener, ctx context.Context, _ func()) {
+				vnet.Hold(second.Addr(), &net.IPAddr{IP: loopbackFor(second.Addr().(*net.TCPAddr).AddrPort().Addr().Unmap())})
+				<-ctx.Done()
+				vnet.Isolate(second.Addr())
+			},
+			wantErr: context.DeadlineExceeded,
+			stats:   wiretest.StreamStats{Partitioned: 1, Held: 1},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				vnet := wiretest.NewNet(1)
+				defer vnet.Close()
+				ips := resolveDualHost(t, vnet)
+				first := vnet.MustListen("tcp", netip.AddrPortFrom(ips[0], 80).String())
+				second := vnet.MustListen("tcp", netip.AddrPortFrom(ips[1], 80).String())
+				ctx, cancel := context.WithTimeout(t.Context(), dialTimeout)
+				defer cancel()
+
+				vnet.Isolate(first.Addr())
+				done := make(chan error, 1)
+				go func() {
+					c, err := vnet.DialContext(reentrantContext{ctx, vnet}, "tcp", dualHost+":80")
+					if err == nil {
+						defer c.Close()
+					}
+					done <- err
+				}()
+
+				// The first address uses its half of the time, then the dial waits
+				// for Accept on the second one.
+				time.Sleep(dialTimeout/2 + time.Second)
+				tc.finish(vnet, second, ctx, cancel)
+				if err := <-done; !errors.Is(err, tc.wantErr) {
+					t.Fatalf("DialContext err = %v, want %v", err, tc.wantErr)
+				}
+				if got := vnet.StreamStats(); got != tc.stats {
+					t.Errorf("StreamStats = %+v, want %+v", got, tc.stats)
+				}
+			})
+		})
+	}
+}
+
+func loopbackFor(srv netip.Addr) net.IP {
+	if srv.Is6() {
+		return net.IPv6loopback
+	}
+	return net.IPv4(127, 0, 0, 1)
 }
 
 func TestNetVirtualHostnameResolutionAndEndpointDialers(t *testing.T) {

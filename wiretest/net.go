@@ -141,7 +141,8 @@ func validateStreamConfig(cfg StreamConfig) {
 // StreamStats records TCP connection and fault counters on a [Net] or
 // [StreamListener]. Partitioned counts TCP dials that timed out while blocked
 // by [Net.SetPartition] or [Net.Isolate]; Held counts TCP dials that timed out
-// while stalled solely by [Net.Hold].
+// while stalled solely by [Net.Hold]. A dial to a host name counts once for each
+// resolved address that timed out.
 type StreamStats struct {
 	Accepted       uint64
 	Dialed         uint64
@@ -222,15 +223,24 @@ type pendingTCPDial struct {
 	cliAP         netip.AddrPort
 	srvAP         netip.AddrPort
 	ctxDone       <-chan struct{}
+	blockedDone   <-chan struct{} // Ends the dial only while blocked is set.
 	ln            *StreamListener
 	blocked       bool
 	blockedByPart bool
+	blockWake     chan struct{} // Closed when blocked becomes true.
 	closeErr      error
 
 	// Set when the dial joins a listener's accept queue.
 	srvConn  *PipeConn
 	accepted chan struct{}
 	claimed  bool
+}
+
+// ended reports whether the dial already failed. An ended dial keeps its state,
+// which decides whether its timeout counts as blocked. Under Net.mu only the
+// Done channels are safe to use, because a Context can call back into Net.
+func (d *pendingTCPDial) ended() bool {
+	return d.closeErr != nil || chanClosed(d.ctxDone) || d.blocked && chanClosed(d.blockedDone)
 }
 
 type tcpDialQueue []*pendingTCPDial
@@ -246,7 +256,7 @@ func (q *tcpDialQueue) removeLocked(d *pendingTCPDial) {
 // override a listener or network close.
 func (q *tcpDialQueue) closeLocked(err error) {
 	for _, d := range *q {
-		if !chanClosed(d.ctxDone) {
+		if !d.ended() {
 			d.closeErr = err
 		}
 	}
@@ -549,7 +559,7 @@ func (n *Net) Listen(network, address string) (*StreamListener, error) {
 	ln := newStreamListener(subSeed, n.streamCfg, n, ap, tcpAddr)
 	n.tcpListeners[ap] = ln
 	for _, bd := range n.blockedDials {
-		if bd.srvAP == ap && (bd.ln == nil || bd.ln.isClosed()) && !chanClosed(bd.ctxDone) {
+		if bd.srvAP == ap && (bd.ln == nil || bd.ln.isClosed()) && !bd.ended() {
 			bd.ln = ln
 		}
 	}
@@ -616,10 +626,13 @@ func (n *Net) DialContext(ctx context.Context, network, address string) (net.Con
 // address matches the remote address family; an explicit IPv4 or IPv6 localAddr
 // restricts name resolution and dialing to that family. When [Net.SetResolver]
 // is configured and remoteAddr contains a non-literal host name other than
-// "localhost", DialFromContext resolves the host name first. An empty or zero
-// local port allocates the next free port of the local host IP. Give concurrent
-// clients distinct host IPs or fixed ports to keep their seeded faults
-// reproducible.
+// "localhost", DialFromContext resolves the host name first. A TCP dial tries
+// the resolved addresses in order. Like [net.Dialer], it gives a partitioned or
+// held address only a share of the time left before the ctx deadline, then tries
+// the next one. Without a ctx deadline it waits on such an address until the
+// path opens. An empty or zero local port allocates the next free port of the
+// local host IP. Give concurrent clients distinct host IPs or fixed ports to
+// keep their seeded faults reproducible.
 func (n *Net) DialFromContext(ctx context.Context, network, localAddr, remoteAddr string) (net.Conn, error) {
 	if ctx == nil {
 		panic("wiretest: nil Context")
@@ -630,11 +643,13 @@ func (n *Net) DialFromContext(ctx context.Context, network, localAddr, remoteAdd
 			return nil, err
 		}
 		if !resolved {
-			return n.dialTCP(ctx, fam, localAddr, remoteAddr)
+			return n.dialTCP(ctx, ctx, fam, localAddr, remoteAddr)
 		}
 		var firstErr error
-		for _, target := range targets {
-			conn, dialErr := n.dialTCP(ctx, fam, localAddr, target)
+		for i, target := range targets {
+			blockedCtx, cancel := withPartialDeadline(ctx, len(targets)-i)
+			conn, dialErr := n.dialTCP(ctx, blockedCtx, fam, localAddr, target)
+			cancel()
 			if dialErr == nil {
 				return conn, nil
 			}
@@ -658,6 +673,22 @@ func (n *Net) DialFromContext(ctx context.Context, network, localAddr, remoteAdd
 		return n.dialUDP(ctx, fam, localAddr, targets[0])
 	}
 	return nil, &net.OpError{Op: "dial", Net: network, Err: net.UnknownNetworkError(network)}
+}
+
+// withPartialDeadline gives one of the remaining addresses its share of the time
+// left on ctx, with the same split as [net.Dialer].
+func withPartialDeadline(ctx context.Context, remaining int) (context.Context, context.CancelFunc) {
+	deadline, ok := ctx.Deadline()
+	if !ok || remaining <= 1 {
+		return ctx, func() {}
+	}
+	const saneMinimum = 2 * time.Second
+	left := time.Until(deadline)
+	share := max(left/time.Duration(remaining), saneMinimum)
+	if share >= left {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, share)
 }
 
 func (n *Net) resolveDialTargets(ctx context.Context, proto string, fam addrFamily, localAddr, remoteAddr string) ([]string, bool, error) {
@@ -794,7 +825,10 @@ func (n *Net) dialUDP(ctx context.Context, fam addrFamily, localAddr, remoteAddr
 	return ep, nil
 }
 
-func (n *Net) dialTCP(ctx context.Context, fam addrFamily, localAddr, remoteAddr string) (net.Conn, error) {
+// dialTCP bounds waits on a partitioned or held path by blockedCtx, which is ctx
+// or a child of it. A dial that only waits for Accept keeps the whole of ctx:
+// real TCP would already have connected through the listen backlog.
+func (n *Net) dialTCP(ctx, blockedCtx context.Context, fam addrFamily, localAddr, remoteAddr string) (net.Conn, error) {
 	remIP, remPort, err := parseVirtualHostPort(remoteAddr, fam, false, false)
 	if err != nil {
 		return nil, &net.OpError{Op: "dial", Net: "tcp", Err: err}
@@ -821,7 +855,7 @@ func (n *Net) dialTCP(ctx context.Context, fam addrFamily, localAddr, remoteAddr
 		}
 	}
 
-	ctxDone := ctx.Done()
+	ctxDone, blockedDone := ctx.Done(), blockedCtx.Done()
 
 	n.mu.Lock()
 	if n.closed {
@@ -856,7 +890,13 @@ func (n *Net) dialTCP(ctx context.Context, fam addrFamily, localAddr, remoteAddr
 	}
 	n.tcpClientPorts[localAP] = true
 
-	pd := &pendingTCPDial{cliAP: localAP, srvAP: remoteAP, ctxDone: ctxDone}
+	pd := &pendingTCPDial{
+		cliAP:       localAP,
+		srvAP:       remoteAP,
+		ctxDone:     ctxDone,
+		blockedDone: blockedDone,
+		blockWake:   make(chan struct{}),
+	}
 	waiting := false
 	for n.isBlockedLocked(localAP, remoteAP) || n.isBlockedLocked(remoteAP, localAP) {
 		if !waiting {
@@ -866,7 +906,7 @@ func (n *Net) dialTCP(ctx context.Context, fam addrFamily, localAddr, remoteAddr
 			n.blockedDials = append(n.blockedDials, pd)
 			waiting = true
 		}
-		if pd.closeErr != nil || chanClosed(ctxDone) {
+		if pd.ended() {
 			break
 		}
 		wake := n.partWake
@@ -875,13 +915,14 @@ func (n *Net) dialTCP(ctx context.Context, fam addrFamily, localAddr, remoteAddr
 		case <-wake:
 		case <-n.closedCh:
 		case <-ctxDone:
+		case <-blockedDone:
 		}
 		n.mu.Lock()
 	}
 	if waiting {
 		n.blockedDials.removeLocked(pd)
 	}
-	if pd.closeErr != nil || chanClosed(ctxDone) {
+	if pd.ended() {
 		delete(n.tcpClientPorts, localAP)
 		n.mu.Unlock()
 		return nil, &net.OpError{
@@ -889,7 +930,7 @@ func (n *Net) dialTCP(ctx context.Context, fam addrFamily, localAddr, remoteAddr
 			Net:    "tcp",
 			Source: cloneTCPAddr(localTCP),
 			Addr:   cloneTCPAddr(remoteTCP),
-			Err:    n.dialFailure(ctx, pd),
+			Err:    n.dialFailure(ctx, blockedCtx, pd),
 		}
 	}
 
@@ -939,17 +980,28 @@ func (n *Net) dialTCP(ctx context.Context, fam addrFamily, localAddr, remoteAddr
 	pd.accepted = make(chan struct{})
 	ln.pending = append(ln.pending, pd)
 	notifyChan(&ln.acceptWake)
-	n.mu.Unlock()
 
-	select {
-	case <-pd.accepted:
-		return cliConn, nil
-	case <-ln.pipe.closed:
-	case <-n.closedCh:
-	case <-ctxDone:
+	// The state under the lock decides, because a rule, Accept, or Close can land
+	// between a wake and the next turn of the loop.
+	for !pd.claimed && !pd.ended() {
+		var shareDone <-chan struct{}
+		if pd.blocked {
+			shareDone = blockedDone
+		}
+		blockWake, partWake := pd.blockWake, n.partWake
+		n.mu.Unlock()
+		select {
+		case <-pd.accepted:
+			return cliConn, nil
+		case <-blockWake:
+		case <-partWake:
+		case <-ln.pipe.closed:
+		case <-n.closedCh:
+		case <-ctxDone:
+		case <-shareDone:
+		}
+		n.mu.Lock()
 	}
-
-	n.mu.Lock()
 	if pd.claimed {
 		n.mu.Unlock()
 		return cliConn, nil
@@ -964,17 +1016,24 @@ func (n *Net) dialTCP(ctx context.Context, fam addrFamily, localAddr, remoteAddr
 		Net:    "tcp",
 		Source: cloneTCPAddr(localTCP),
 		Addr:   cloneTCPAddr(remoteTCP),
-		Err:    n.dialFailure(ctx, pd),
+		Err:    n.dialFailure(ctx, blockedCtx, pd),
 	}
 }
 
-// Once removed from its queue, pd belongs to the dialer. Read ctx.Err
-// outside Net.mu because a caller-supplied context can call back into n.
-func (n *Net) dialFailure(ctx context.Context, pd *pendingTCPDial) error {
+// Once removed from its queue, pd belongs to the dialer. Read Err outside
+// Net.mu because a caller-supplied context can call back into n.
+func (n *Net) dialFailure(ctx, blockedCtx context.Context, pd *pendingTCPDial) error {
 	if pd.closeErr != nil {
 		return pd.closeErr
 	}
-	err := ctx.Err()
+	var err error
+	if pd.blocked {
+		err = blockedCtx.Err()
+	}
+	if err == nil {
+		// The end of ctx can reach blockedCtx late.
+		err = ctx.Err()
+	}
 	if err == context.DeadlineExceeded && pd.blocked {
 		n.mu.Lock()
 		n.recordTCPBlockedTimeoutLocked(pd.ln, pd.blockedByPart)
@@ -1115,7 +1174,7 @@ func (n *Net) unregisterListenerLocked(ln *StreamListener) {
 	}
 	ln.pending.closeLocked(syscall.ECONNREFUSED)
 	for _, bd := range n.blockedDials {
-		if bd.ln == ln && !chanClosed(bd.ctxDone) {
+		if bd.ln == ln && !bd.ended() {
 			bd.ln = n.openTCPListenerLocked(bd.srvAP)
 		}
 	}
@@ -1405,11 +1464,14 @@ func (n *Net) syncActiveStreamsLocked() {
 
 func (n *Net) syncPendingDialsLocked(dials tcpDialQueue) {
 	for _, pd := range dials {
-		if chanClosed(pd.ctxDone) {
+		if pd.ended() {
 			continue
 		}
 		part := n.isPartitionedLocked(pd.cliAP, pd.srvAP) || n.isPartitionedLocked(pd.srvAP, pd.cliAP)
 		held := n.isHeldLocked(pd.cliAP, pd.srvAP) || n.isHeldLocked(pd.srvAP, pd.cliAP)
+		if (part || held) && !pd.blocked {
+			notifyChan(&pd.blockWake)
+		}
 		pd.blocked = part || held
 		pd.blockedByPart = part
 	}
@@ -2055,7 +2117,7 @@ func (l *StreamListener) acceptFromNet() (net.Conn, error) {
 			return nil, net.ErrClosed
 		}
 		for i, pd := range l.pending {
-			if chanClosed(pd.ctxDone) {
+			if pd.ended() {
 				continue
 			}
 			if !n.isBlockedLocked(pd.cliAP, pd.srvAP) && !n.isBlockedLocked(pd.srvAP, pd.cliAP) {
