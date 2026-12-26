@@ -59,12 +59,15 @@ func (f *framer) writeMsg(msg []byte) error {
 	return err
 }
 
+// readEOM reads one message up to its delimiter. Clients such as scrapligo
+// send a newline after the delimiter, so an EOF after nothing but white space
+// is a clean end, returned as io.EOF.
 func readEOM(r *bufio.Reader) ([]byte, error) {
 	var msg []byte
 	for {
 		b, err := r.ReadByte()
 		if err != nil {
-			if errors.Is(err, io.EOF) && len(msg) > 0 {
+			if errors.Is(err, io.EOF) && !isXMLSpace(msg) {
 				err = io.ErrUnexpectedEOF
 			}
 			return nil, err

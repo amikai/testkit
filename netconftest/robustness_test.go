@@ -950,3 +950,47 @@ func TestKnownParametersAndExtensionsAreAccepted(t *testing.T) {
 	c.rpc(`<commit><confirmed xmlns="urn:vendor:commit"/></commit>`).err(t, "unknown-namespace")
 	c.rpc(`<commit><confirmed xmlns=""/></commit>`).err(t, "unknown-namespace")
 }
+
+// A client may send a newline after its last end-of-message delimiter and
+// then close its side. That is a clean end, reported with exit-status 0.
+func TestTrailingWhiteSpaceBeforeEOFIsCleanEnd(t *testing.T) {
+	for _, tc := range []struct {
+		name, tail string
+		want       bool
+	}{
+		{"nothing", "", true},
+		{"white space", "\r\n \t\n", true},
+		{"cut message", "\n<rpc", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := netconftest.NewServer(t)
+			conn, err := ssh.Dial("tcp", srv.Addr, srv.ClientConfig("admin", "admin"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			ch, reqs, err := conn.OpenChannel("session", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ok, err := ch.SendRequest("subsystem", true, ssh.Marshal(struct{ Name string }{"netconf"})); !ok || err != nil {
+				t.Fatalf("subsystem request: %v, %v", ok, err)
+			}
+			hello := `<hello xmlns="` + baseNS + `"><capabilities><capability>` + netconftest.CapBase10 + `</capability></capabilities></hello>]]>]]>`
+			if _, err := io.WriteString(ch, hello+`<rpc xmlns="`+baseNS+`" message-id="1"><get/></rpc>]]>]]>`+tc.tail); err != nil {
+				t.Fatal(err)
+			}
+			if err := ch.CloseWrite(); err != nil {
+				t.Fatal(err)
+			}
+			go func() { _, _ = io.Copy(io.Discard, ch) }()
+			got := false
+			for r := range reqs {
+				got = got || r.Type == "exit-status"
+			}
+			if got != tc.want {
+				t.Errorf("exit-status sent = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
