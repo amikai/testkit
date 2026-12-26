@@ -2,8 +2,10 @@ package ntptest
 
 import (
 	"bytes"
+	"cmp"
 	"fmt"
 	"net/netip"
+	"slices"
 	"time"
 )
 
@@ -114,8 +116,17 @@ func finishRecordedNTPRequest(orig ntpOrigRequest, ex *Exchange) RecordedRequest
 	return rec
 }
 
+// recordRequest inserts rec by Seq because concurrent hooks finish in any order.
 func (c *serverCore) recordRequest(rec RecordedRequest) {
-	c.requests = append(c.requests, rec)
+	n := len(c.requests)
+	if n == 0 || c.requests[n-1].Seq <= rec.Seq {
+		c.requests = append(c.requests, rec)
+		return
+	}
+	idx, _ := slices.BinarySearchFunc(c.requests, rec.Seq, func(elem RecordedRequest, target int) int {
+		return cmp.Compare(elem.Seq, target)
+	})
+	c.requests = slices.Insert(c.requests, idx, rec)
 }
 
 func (c *serverCore) setKey(keyID uint32, algo AuthAlgorithm, secret []byte) {

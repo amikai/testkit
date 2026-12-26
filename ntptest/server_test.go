@@ -1257,8 +1257,8 @@ func TestRequestsResetAndWaitForRequest(t *testing.T) {
 			srv.SetNetworkDelay(0, 0)
 			srv.SetOnPacket(nil)
 
-			// Start a blocked WaitForRequest that scans existing index 0, then call ResetRequests
-			// and verify reqGen resets scannedIdx to 0 so the next arrival at index 0 matches.
+			// Start a blocked WaitForRequest that scans the existing record, then call ResetRequests
+			// and verify that the next arrival still matches.
 			matchCh := make(chan RecordedRequest, 1)
 			go func() {
 				r, err := srv.WaitForRequest(t.Context(), func(r RecordedRequest) bool {
@@ -1359,4 +1359,77 @@ func TestRequestsResetAndWaitForRequest(t *testing.T) {
 			t.Fatalf("WaitForRequest on ReadFrom error = %v, want %v", err, readBoom)
 		}
 	})
+}
+
+func TestRequestsOrderedByArrivalWhenHooksFinishOutOfOrder(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	srv := NewServer(t)
+	firstEntered := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseFirst) }) }
+	t.Cleanup(release)
+	srv.SetOnPacket(func(ex *Exchange) {
+		if ex.Seq == 1 {
+			close(firstEntered)
+			<-releaseFirst
+		}
+	})
+
+	conn, err := net.Dial("udp", srv.Addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	send := func() {
+		t.Helper()
+		wire, err := (Packet{Version: 4, Mode: ModeClient, TransmitTime: 1}).MarshalBinary()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := conn.Write(wire); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// The waiter sees Seq 2 first, then Seq 1 inserted before it.
+	seq2Seen := make(chan struct{})
+	waited := make(chan error, 1)
+	go func() {
+		_, err := srv.WaitForRequest(ctx, func(r RecordedRequest) bool {
+			if r.Seq == 2 {
+				close(seq2Seen)
+			}
+			return r.Seq == 1
+		})
+		waited <- err
+	}()
+
+	send()
+	select {
+	case <-firstEntered:
+	case <-ctx.Done():
+		t.Fatal("hook never saw Seq 1")
+	}
+	send()
+	select {
+	case <-seq2Seen:
+	case <-ctx.Done():
+		t.Fatal("waiter never saw Seq 2")
+	}
+	release()
+	if err := <-waited; err != nil {
+		t.Fatalf("WaitForRequest(Seq 1): %v", err)
+	}
+
+	reqs := srv.Requests()
+	if len(reqs) != 2 || reqs[0].Seq != 1 || reqs[1].Seq != 2 {
+		t.Fatalf("Requests() = %d records, first Seq %d, want Seqs [1 2]", len(reqs), reqs[0].Seq)
+	}
+	first, err := srv.WaitForRequest(ctx, func(RecordedRequest) bool { return true })
+	if err != nil || first.Seq != 1 {
+		t.Fatalf("WaitForRequest(any) = (Seq %d, %v), want Seq 1", first.Seq, err)
+	}
 }

@@ -321,7 +321,9 @@ func (s *Server) SetOnPacket(fn func(*Exchange)) {
 func (s *Server) RequestCount() int { return int(s.reqCount.Load()) }
 
 // Requests returns a deep-copied snapshot of all valid client requests handled
-// since [Server.Start] or the last [Server.ResetRequests].
+// since [Server.Start] or the last [Server.ResetRequests], ordered by arrival
+// sequence ([RecordedRequest.Seq]). A request is recorded when its
+// [Server.SetOnPacket] hook returns.
 func (s *Server) Requests() []RecordedRequest {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -340,18 +342,21 @@ func (s *Server) ResetRequests() {
 
 // WaitForRequest blocks until a recorded request satisfies pred, or until ctx
 // is canceled, the [Server] is closed, or the receive loop fails.
-// Already-recorded requests are checked first in arrival order. pred is
-// evaluated outside the server mutex on detached copies. Calling
-// [Server.ResetRequests] concurrently with WaitForRequest may still return a
-// request snapshotted before the reset; call [Server.ResetRequests] before
-// starting the next WaitForRequest to separate test phases. Panics if pred is
-// nil.
+// Already-recorded requests are checked first in arrival order
+// ([RecordedRequest.Seq]); requests whose [Server.SetOnPacket] hook finishes
+// later are checked as they are recorded. pred is evaluated outside the server
+// mutex on detached copies. Calling [Server.ResetRequests] concurrently with
+// WaitForRequest may still return a request snapshotted before the reset; call
+// [Server.ResetRequests] before starting the next WaitForRequest to separate
+// test phases. Panics if pred is nil.
 func (s *Server) WaitForRequest(ctx context.Context, pred func(RecordedRequest) bool) (RecordedRequest, error) {
 	if pred == nil {
 		panic("ntptest: WaitForRequest predicate is nil")
 	}
 
-	scannedIdx := 0
+	// Records can be inserted before ones already examined, so track Seqs, not
+	// an index.
+	seen := make(map[int]struct{})
 	var gen uint64
 	haveGen := false
 
@@ -362,16 +367,16 @@ func (s *Server) WaitForRequest(ctx context.Context, pred func(RecordedRequest) 
 			haveGen = true
 		} else if s.core.reqGen != gen {
 			gen = s.core.reqGen
-			scannedIdx = 0
+			clear(seen)
 		}
 
 		var batch []RecordedRequest
-		if scannedIdx < len(s.core.requests) {
-			batch = make([]RecordedRequest, len(s.core.requests)-scannedIdx)
-			for i, r := range s.core.requests[scannedIdx:] {
-				batch[i] = cloneRecordedRequest(r)
+		for _, r := range s.core.requests {
+			if _, ok := seen[r.Seq]; ok {
+				continue
 			}
-			scannedIdx = len(s.core.requests)
+			seen[r.Seq] = struct{}{}
+			batch = append(batch, cloneRecordedRequest(r))
 		}
 		closed := s.closed
 		serveErr := s.serveErr
