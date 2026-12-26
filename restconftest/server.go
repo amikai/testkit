@@ -660,20 +660,8 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	now := time.Now()
-	s.mu.Lock()
-	prep := s.core.prepare(now, req)
-	if prep.opFn == nil && prep.onRequest == nil {
-		if !prep.ex.dropConn {
-			s.core.commitMutation(now, prep.mutation, prep.ex)
-		}
-		if !s.closed {
-			s.core.recordRequest(now, prep.ex)
-			s.broadcastLocked()
-		}
-		s.mu.Unlock()
-	} else {
-		s.mu.Unlock()
-
+	prep, committed := s.prepareRequest(now, req)
+	if !committed {
 		if prep.opFn != nil {
 			out, ok, err := s.invokeOperation(prep.opFn, prep.opBody)
 			if !ok {
@@ -690,23 +678,7 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-
-		s.mu.Lock()
-		if prep.onRequest != nil && !prep.ex.dropConn && !prep.ex.skipMutate && prep.isWrite {
-			if s.core.writeGen != prep.writeGen {
-				s.core.reprepareDatastoreWrite(now, req, &prep, hookSnap)
-			} else {
-				noteHookHeaderOverrides(prep.mutation, prep.ex, hookSnap)
-			}
-		}
-		if !prep.ex.dropConn {
-			s.core.commitMutation(now, prep.mutation, prep.ex)
-		}
-		if !s.closed {
-			s.core.recordRequest(now, prep.ex)
-			s.broadcastLocked()
-		}
-		s.mu.Unlock()
+		s.commitRequest(now, req, &prep, hookSnap)
 	}
 
 	if prep.ex.dropConn {
@@ -727,6 +699,43 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(prep.ex.StatusCode)
 	if len(prep.ex.ResponseBody) > 0 && r.Method != "HEAD" {
 		_, _ = w.Write(prep.ex.ResponseBody)
+	}
+}
+
+// prepareRequest evaluates req and, when no user callback has to run first,
+// commits and records it in the same critical section.
+func (s *Server) prepareRequest(now time.Time, req coreRequest) (prep preparedRestconf, committed bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	prep = s.core.prepare(now, req)
+	if prep.opFn != nil || prep.onRequest != nil {
+		return prep, false
+	}
+	s.commitLocked(now, prep)
+	return prep, true
+}
+
+// commitRequest commits and records a request after its callbacks returned.
+func (s *Server) commitRequest(now time.Time, req coreRequest, prep *preparedRestconf, hookSnap hookExchangeSnapshot) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if prep.onRequest != nil && !prep.ex.dropConn && !prep.ex.skipMutate && prep.isWrite {
+		if s.core.writeGen != prep.writeGen {
+			s.core.reprepareDatastoreWrite(now, req, prep, hookSnap)
+		} else {
+			noteHookHeaderOverrides(prep.mutation, prep.ex, hookSnap)
+		}
+	}
+	s.commitLocked(now, *prep)
+}
+
+func (s *Server) commitLocked(now time.Time, prep preparedRestconf) {
+	if !prep.ex.dropConn {
+		s.core.commitMutation(now, prep.mutation, prep.ex)
+	}
+	if !s.closed {
+		s.core.recordRequest(now, prep.ex)
+		s.broadcastLocked()
 	}
 }
 

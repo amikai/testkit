@@ -1193,6 +1193,10 @@ func (c *serverCore) commitMutation(now time.Time, m *pendingMutation, ex *Excha
 	if m == nil || ex.skipMutate || ex.dropConn {
 		return
 	}
+	if ex.ResponseHeaders == nil {
+		// An OnRequest hook may have replaced the map with nil.
+		ex.ResponseHeaders = make(map[string][]string)
+	}
 	setCommitHeaders := func(etag string) {
 		if !m.keepHookETag {
 			deleteHeaderCaseInsensitive(ex.ResponseHeaders, "ETag")
