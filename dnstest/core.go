@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"crypto/tls"
 	"encoding/binary"
+	"fmt"
 	"math"
 	"slices"
 	"strings"
@@ -17,6 +18,10 @@ const (
 	defaultServerTTL     uint32 = 60
 	defaultServerUDPSize uint16 = 4096
 	maxCNAMEHops                = 8
+
+	// maxStreamMessageSize is the largest message that the 2-byte TCP length
+	// prefix can frame (RFC 1035 §4.2.2) and that RFC 8484 §6 allows over DoH.
+	maxStreamMessageSize = 65535
 )
 
 // RecordedQuery captures one DNS query received by a [Server].
@@ -63,7 +68,9 @@ func (e *Exchange) Drop() {
 	e.rawWire = nil
 }
 
-// SendRaw replaces the encoded DNS response with a defensive copy of wire.
+// SendRaw replaces the encoded DNS response with a defensive copy of wire. Over
+// TCP and DoT, a wire longer than 65535 bytes cannot be framed: it is reported as
+// an error and the connection is closed.
 func (e *Exchange) SendRaw(wire []byte) {
 	e.dropConn = false
 	e.rawSet = true
@@ -359,6 +366,12 @@ func encodeDNSReply(prep preparedDNS) (coreReply, error) {
 	}
 	delay := responseDelay(prep.serverDelay, ex.Delay)
 	if ex.rawSet {
+		// HTTP can carry an oversized body, so DoH sends it as the hook asked.
+		if ex.Network == "tcp" || ex.Network == "tls" {
+			if err := checkStreamSize(ex.rawWire); err != nil {
+				return coreReply{Drop: true}, err
+			}
+		}
 		rc := ex.Response.Header.RCode
 		trunc := ex.Response.Header.Truncated
 		if parsed, err := ParseMessage(ex.rawWire); err == nil {
@@ -388,12 +401,24 @@ func encodeDNSReply(prep preparedDNS) (coreReply, error) {
 	if err != nil {
 		return coreReply{Drop: true}, err
 	}
+	if ex.Network != "udp" {
+		if err := checkStreamSize(wire); err != nil {
+			return coreReply{Drop: true}, err
+		}
+	}
 	return coreReply{
 		Wire:      wire,
 		Delay:     delay,
 		Truncated: truncated,
 		RCode:     ex.Response.Header.RCode,
 	}, nil
+}
+
+func checkStreamSize(wire []byte) error {
+	if len(wire) > maxStreamMessageSize {
+		return fmt.Errorf("dnstest: DNS message length %d exceeds %d", len(wire), maxStreamMessageSize)
+	}
+	return nil
 }
 
 // recordQuery inserts the completed query by Seq, because concurrent queries can

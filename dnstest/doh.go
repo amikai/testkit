@@ -13,7 +13,7 @@ import (
 // MediaTypeDNSMessage is the RFC 8484 DNS-over-HTTPS media type.
 const MediaTypeDNSMessage = "application/dns-message"
 
-const maxDoHMessageBytes = 65535
+const maxDoHMessageBytes = maxStreamMessageSize
 
 func normalizeDoHPath(p string) string {
 	p = strings.TrimSpace(p)
