@@ -40,10 +40,11 @@ func listenLoopbackUDP() net.PacketConn {
 }
 
 // allowMaxDatagram lets conn send datagrams up to the UDP limit. macOS rejects
-// datagrams larger than the send buffer, which holds 9216 bytes by default.
+// datagrams larger than the send buffer, which holds 9216 bytes by default. The
+// size is above the Linux default, so it does not shrink the buffer there.
 func allowMaxDatagram(conn net.PacketConn) net.PacketConn {
 	if c, ok := conn.(*net.UDPConn); ok {
-		_ = c.SetWriteBuffer(readBufferSize)
+		_ = c.SetWriteBuffer(256 << 10)
 	}
 	return conn
 }
