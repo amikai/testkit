@@ -116,6 +116,9 @@ var (
 	ErrUnsupportedSecurityLevel = errors.New("snmptest: unsupported SNMPv3 security level")
 	// ErrAuthenticationFailure indicates an SNMPv3 USM HMAC verification failure.
 	ErrAuthenticationFailure = errors.New("snmptest: SNMPv3 authentication failure")
+	// ErrNotInTimeWindow indicates an authentic SNMPv3 message whose engine boots
+	// or engine time are too old (RFC 3414 section 3.2 step 7).
+	ErrNotInTimeWindow = errors.New("snmptest: SNMPv3 message not in time window")
 	// ErrDecryptionFailure indicates an SNMPv3 USM decryption or ScopedPDU decode failure.
 	ErrDecryptionFailure = errors.New("snmptest: SNMPv3 decryption failure")
 )

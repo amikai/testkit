@@ -5,7 +5,10 @@ import (
 	"errors"
 	"net/netip"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"github.com/amikai/testkit/wiretest"
 )
 
 // waitTrap returns the trap with the given Seq.
@@ -92,6 +95,88 @@ func TestTrapReceiverIgnoresReportableFlagOfTrap(t *testing.T) {
 			if tr := waitTrap(t, recv, 2); !errors.Is(tr.ParseErr, ErrAuthenticationFailure) {
 				t.Errorf("ParseErr = %v, want ErrAuthenticationFailure", tr.ParseErr)
 			}
+		})
+	}
+}
+
+// RFC 3414 section 3.2 step 7b.
+func TestTrapReceiverChecksSenderTimeWindow(t *testing.T) {
+	const maxInt32 = 1<<31 - 1
+	type step struct {
+		wait        time.Duration
+		engine      byte
+		boots, time int32
+		noAuth      bool
+		wrongPass   bool
+		inform      bool
+		stale       bool
+	}
+	for _, tc := range []struct {
+		name  string
+		steps []step
+	}{
+		{"time goes back", []step{{boots: 5, time: 1000}, {boots: 5, time: 850}, {boots: 5, time: 849, stale: true}, {boots: 5, time: 1001}}},
+		{"restart without a new boots value", []step{{boots: 5, time: 1000}, {boots: 5, time: 1, stale: true}, {boots: 6, time: 1}}},
+		{"boots go back", []step{{boots: 5, time: 10}, {boots: 4, time: 5000, stale: true}}},
+		{"time stands still", []step{{boots: 1, time: 10}, {wait: 150 * time.Second, boots: 1, time: 10}, {wait: time.Second, boots: 1, time: 10, stale: true}, {boots: 1, time: 11}}},
+		{"boots at the maximum", []step{{boots: maxInt32, stale: true}, {boots: 1, stale: true}}},
+		{"engines are independent", []step{{engine: 1, boots: 5, time: 1000}, {engine: 2, boots: 1, time: 1}}},
+		{"stale inform", []step{{boots: 5, time: 10}, {boots: 4, time: 10, inform: true, stale: true}}},
+		{"unauthenticated trap", []step{{boots: 5, time: 1000}, {boots: 1, noAuth: true}, {boots: 9, time: 9000, wrongPass: true}, {boots: 5, time: 1000}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				srv, cli := wiretest.NewPacketPair(16162, 16163)
+				defer cli.Close()
+				recv := NewUnstartedTrapReceiver(t)
+				recv.Conn = srv
+				user := V3User{Name: "auth", AuthProtocol: AuthSHA1, AuthPass: "authpass123"}
+				recv.SetUser(user)
+				recv.SetUser(V3User{Name: "plain"})
+				recv.Start()
+
+				for i, st := range tc.steps {
+					time.Sleep(st.wait)
+					sender, pduType := user, PDUTrapV2
+					if st.noAuth {
+						sender = V3User{Name: "plain"}
+					}
+					if st.wrongPass {
+						sender.AuthPass = "wrongpass123"
+					}
+					if st.inform {
+						pduType = PDUInformRequest
+					}
+					wire, err := encodeV3Message(Packet{
+						Version: Version3, PDUType: pduType, RequestID: int32(i),
+						V3: &V3Header{
+							MsgID: int32(i), Flags: byte(sender.SecurityLevel()), UserName: sender.Name,
+							EngineID: []byte{0x80, 0, 0, 1, st.engine}, EngineBoots: st.boots, EngineTime: st.time,
+						},
+					}, &sender)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if _, err := cli.Write(wire); err != nil {
+						t.Fatal(err)
+					}
+					var want error
+					if st.stale {
+						want = ErrNotInTimeWindow
+					}
+					if st.wrongPass {
+						want = ErrAuthenticationFailure
+					}
+					if tr := waitTrap(t, recv, i+1); !errors.Is(tr.ParseErr, want) {
+						t.Errorf("step %d: ParseErr = %v, want %v", i+1, tr.ParseErr, want)
+					}
+				}
+				synctest.Wait()
+				_ = cli.SetReadDeadline(time.Now().Add(time.Second))
+				if n, err := cli.Read(make([]byte, 1500)); err == nil {
+					t.Errorf("receiver answered with %d bytes", n)
+				}
+			})
 		})
 	}
 }

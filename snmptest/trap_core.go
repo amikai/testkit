@@ -15,6 +15,7 @@ type trapCore struct {
 	users       map[string][]V3User
 	usm         *usmProcessor
 	stats       usmStats
+	senders     engineClocks // used only on the receive loop
 
 	onTrap func(*TrapExchange)
 
@@ -28,12 +29,16 @@ func newTrapCore(usm *usmProcessor) trapCore {
 		engineID:    bytes.Clone(defaultTrapEngineID),
 		engineBoots: 1,
 		usm:         usm,
+		senders:     make(engineClocks),
 	}
 }
 
 func (c *trapCore) ensureDefaults(usm *usmProcessor) {
 	if c.usm == nil {
 		c.usm = usm
+	}
+	if c.senders == nil {
+		c.senders = make(engineClocks)
 	}
 	if len(c.engineID) == 0 {
 		c.engineID = bytes.Clone(defaultTrapEngineID)
@@ -157,22 +162,22 @@ func parseTrapDatagram(raw []byte) trapParsedDatagram {
 }
 
 type trapSnapshot struct {
-	engine usmEngine
-	user   *V3User // nil when no registered user matches
-	usm    *usmProcessor
+	now     time.Time
+	engine  usmEngine
+	user    *V3User // nil when no registered user matches
+	usm     *usmProcessor
+	senders engineClocks
 }
 
 func (c *trapCore) snapshotFor(now time.Time, p trapParsedDatagram) trapSnapshot {
-	snap := trapSnapshot{usm: c.usm}
+	snap := trapSnapshot{now: now, usm: c.usm, senders: c.senders}
 	switch p.kind {
-	case trapKindV3Reportable:
+	case trapKindV3Reportable, trapKindV3NonReportable:
 		snap.engine = usmEngine{
 			id:    bytes.Clone(c.engineID),
 			boots: c.engineBoots,
 			time:  elapsedEngineTime(c.startTime, now),
 		}
-		fallthrough
-	case trapKindV3NonReportable:
 		// If the engine in the message is not the receiver, only a trap gets as
 		// far as the user check, and its user belongs to the sender's engine.
 		if u, ok := c.lookupUser(p.v3.header.UserName, p.v3.header.EngineID); ok {
@@ -295,9 +300,13 @@ func evalTrapV3NonReportable(parsed parsedV3Raw, snap trapSnapshot, remoteAP net
 
 	trap := trapFromPacket(remoteAP, pkt, raw)
 	trap.ParseErr = checkNotification(pkt)
+	if h.Flags&v3FlagAuth != 0 && !bytes.Equal(h.EngineID, snap.engine.id) &&
+		!snap.senders.check(snap.now, h.EngineID, h.EngineBoots, h.EngineTime) {
+		trap.ParseErr = ErrNotInTimeWindow
+	}
 	ex := &TrapExchange{action: actionDrop}
 	var respUser *V3User
-	if pkt.PDUType == PDUInformRequest {
+	if trap.ParseErr == nil && pkt.PDUType == PDUInformRequest {
 		ex.action = actionReply
 		ctxEngineID := pkt.V3.ContextEngineID
 		if len(ctxEngineID) == 0 {
