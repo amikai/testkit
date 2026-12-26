@@ -95,3 +95,31 @@ func TestYANGPatchMergeKeepsListEntries(t *testing.T) {
 		})
 	}
 }
+
+func TestChildNamedLikeItsResource(t *testing.T) {
+	t.Parallel()
+	const url = "/restconf/data/example:g"
+	for _, tc := range []struct{ name, seed, want, fields string }{
+		{"wrapped", `{"example:g":{"g":1,"other":2}}`, `{"example:g":{"other":2}}`, `{"example:g":{"g":1}}`},
+		{"unwrapped", `{"g":1,"other":2}`, `{"other":2}`, `{"g":1}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := NewServer(t)
+			srv.SetResource("example:g", []byte(tc.seed))
+			if _, body := doRequest(t, srv, "GET", url+"?fields=g", "", ""); body != tc.fields {
+				t.Errorf("GET ?fields=g = %s, want %s", body, tc.fields)
+			}
+			resp, body := doRequest(t, srv, "PATCH", url, MediaTypeYANGPatchJSON, yangPatchJSON("delete", "/g", ""))
+			if got, _ := srv.Resource("example:g"); resp.StatusCode != 200 || string(got) != tc.want {
+				t.Errorf("delete /g = %d %s, stored %s, want %s", resp.StatusCode, body, got, tc.want)
+			}
+		})
+	}
+	t.Run("own name without such a child", func(t *testing.T) {
+		srv := NewServer(t)
+		srv.SetResource("example:g", []byte(`{"example:g":{"other":2}}`))
+		if _, body := doRequest(t, srv, "GET", url+"?fields=g", "", ""); body != `{"example:g":{"other":2}}` {
+			t.Errorf("GET ?fields=g = %s", body)
+		}
+	})
+}

@@ -6,6 +6,7 @@ import (
 	"encoding/xml"
 	"maps"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -350,6 +351,21 @@ func (f *fieldSel) matchChild(dataKey string) (*fieldSel, bool) {
 	return mergeFieldSels(matches), true
 }
 
+// matchesMember reports whether f selects a member of v or of its entries.
+func (f *fieldSel) matchesMember(v any) bool {
+	switch node := v.(type) {
+	case map[string]any:
+		for k := range node {
+			if _, ok := f.matchChild(k); ok {
+				return true
+			}
+		}
+	case []any:
+		return slices.ContainsFunc(node, f.matchesMember)
+	}
+	return false
+}
+
 func applyQueryTransforms(raw []byte, resPath string, format wireFormat, q restconfQuery) []byte {
 	if q.fields == nil && q.depth == 0 {
 		return bytes.Clone(raw)
@@ -399,13 +415,14 @@ func filterJSONFields(raw []byte, resPath string, sel *fieldSel) []byte {
 	// If root is a 1-key RFC 7951 top-level container/list wrapper matching the
 	// target resource's own node name (e.g. {"ietf-restconf-monitoring:streams": ...}
 	// for GET .../restconf-state/streams?fields=stream(name)), apply sel to the
-	// inner target resource while preserving the RFC 7951 outer wrapper.
+	// inner target resource while preserving the RFC 7951 outer wrapper. The
+	// resource's own name is accepted in sel only when it names no child.
 	if topMap, isMap := root.(map[string]any); isMap && len(topMap) == 1 {
 		resNode := resourceLeafNodeName(resPath)
 		if resNode != "" {
 			for k, inner := range topMap {
 				if fieldKeyMatches(k, resNode) {
-					if _, directMatch := sel.matchChild(k); !directMatch {
+					if _, ownName := sel.matchChild(k); !ownName || sel.matchesMember(inner) {
 						wrapped := map[string]any{k: filterJSONValue(inner, sel)}
 						if b, err := json.Marshal(wrapped); err == nil {
 							return b

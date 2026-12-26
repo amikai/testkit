@@ -704,21 +704,16 @@ func (c *serverCore) applyIntraJSONEdit(
 
 	parentObj := doc
 	var ancestors []keyedAncestor
-	if len(doc) == 1 && resKey != "" {
-		resLeaf, _ := ownerPath.leaf()
-		for k, v := range doc {
-			if !fieldKeyMatches(k, resLeaf.qualifiedName()) || fieldKeyMatches(k, steps[0].qualifiedName()) {
-				continue
-			}
-			switch inner := v.(type) {
-			case map[string]any:
-				parentObj = inner
-			case []any:
-				if len(inner) == 1 {
-					if elemMap, isMap := inner[0].(map[string]any); isMap {
-						parentObj = elemMap
-					}
-				}
+	stored := classifyJSONResource(doc, resKey)
+	switch inner := stored.value.(type) {
+	case map[string]any:
+		parentObj = inner
+	case []any:
+		// A list fixture stored without its key: edit the sole entry, unless
+		// the target names the list itself.
+		if len(inner) == 1 && !fieldKeyMatches(stored.key, steps[0].qualifiedName()) {
+			if entry, isMap := inner[0].(map[string]any); isMap {
+				parentObj = entry
 			}
 		}
 	}
