@@ -4,9 +4,11 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"strings"
 	"testing"
 	"testing/iotest"
@@ -223,5 +225,46 @@ func TestDeliverNotificationsClearsPoppedSliceSlots(t *testing.T) {
 	}
 	if se.notifQ != nil {
 		t.Fatal("drained notifQ was not reset to nil")
+	}
+}
+
+// Namespace lookups must not scan every open element: a 280 KB message with
+// 40000 levels once blocked Close for seconds.
+func TestDeepNestingIsLinear(t *testing.T) {
+	const n = 20000
+	nested := strings.Repeat("<a>", n) + strings.Repeat("</a>", n)
+	flat := strings.Repeat("<a></a>", n)
+	rpc := func(filter string) []byte {
+		// No default namespace is declared, so no level answers the lookup.
+		return []byte(`<nc:rpc xmlns:nc="` + baseNS + `" message-id="1"><nc:copy-config><nc:x>` + filter +
+			`</nc:x><nc:source/></nc:copy-config></nc:rpc>`)
+	}
+	path := []xml.Name{{Space: baseNS, Local: "rpc"}, {Space: baseNS, Local: "copy-config"}, {Space: baseNS, Local: "source"}}
+	for name, parse := range map[string]func([]byte){
+		"validateDocument": func(doc []byte) {
+			if err := validateDocument(doc); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"namespaceScope": func(doc []byte) {
+			if namespaceScope(doc, path...) == nil {
+				t.Fatal("source element not found")
+			}
+		},
+	} {
+		// The fastest of three runs, so a busy machine does not decide.
+		fastest := func(doc []byte) time.Duration {
+			best := time.Duration(math.MaxInt64)
+			for range 3 {
+				start := time.Now()
+				parse(doc)
+				best = min(best, time.Since(start))
+			}
+			return best
+		}
+		deep, wide := fastest(rpc(nested)), fastest(rpc(flat))
+		if deep > 20*wide {
+			t.Errorf("%s: %d nested elements took %v, %d siblings %v", name, n, deep, n, wide)
+		}
 	}
 }

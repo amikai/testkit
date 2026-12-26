@@ -167,19 +167,8 @@ const (
 // attributes, and only XML white space outside the root.
 func validateDocument(doc []byte) error {
 	d := xml.NewDecoder(bytes.NewReader(doc))
-	type frame struct {
-		qname string
-		decls map[string]string
-	}
-	stack := []frame{{decls: map[string]string{"xml": xmlNS}}}
-	resolve := func(prefix string) (string, bool) {
-		for i := len(stack) - 1; i >= 0; i-- {
-			if uri, ok := stack[i].decls[prefix]; ok {
-				return uri, true
-			}
-		}
-		return "", prefix == ""
-	}
+	var stack []string // qualified names of the open elements
+	scope := nsScope{uris: map[string]string{"": "", "xml": xmlNS}}
 	roots := 0
 	for {
 		off := d.InputOffset()
@@ -190,7 +179,7 @@ func validateDocument(doc []byte) error {
 		if err != nil {
 			return err
 		}
-		depth := len(stack) - 1
+		depth := len(stack)
 		switch t := tok.(type) {
 		case xml.StartElement:
 			if depth == 0 {
@@ -198,10 +187,11 @@ func validateDocument(doc []byte) error {
 					return errors.New("more than one root element")
 				}
 			}
-			f := frame{qname: qualified(t.Name), decls: nsDecls(t)}
-			stack = append(stack, f)
-			if _, ok := resolve(t.Name.Space); !ok {
-				return fmt.Errorf("undeclared prefix %q on <%s>", t.Name.Space, f.qname)
+			qname := qualified(t.Name)
+			stack = append(stack, qname)
+			scope.push(t)
+			if _, ok := scope.uris[t.Name.Space]; !ok {
+				return fmt.Errorf("undeclared prefix %q on <%s>", t.Name.Space, qname)
 			}
 			seen := make(map[xml.Name]bool)
 			for _, a := range t.Attr {
@@ -210,22 +200,23 @@ func validateDocument(doc []byte) error {
 				case a.Name.Space == "xmlns" || (a.Name.Space == "" && a.Name.Local == "xmlns"):
 					key.Space = xmlnsNS
 				case a.Name.Space != "":
-					uri, ok := resolve(a.Name.Space)
+					uri, ok := scope.uris[a.Name.Space]
 					if !ok {
 						return fmt.Errorf("undeclared prefix %q on attribute %s", a.Name.Space, qualified(a.Name))
 					}
 					key.Space = uri
 				}
 				if seen[key] {
-					return fmt.Errorf("duplicate attribute %s on <%s>", qualified(a.Name), f.qname)
+					return fmt.Errorf("duplicate attribute %s on <%s>", qualified(a.Name), qname)
 				}
 				seen[key] = true
 			}
 		case xml.EndElement:
-			if depth == 0 || stack[depth].qname != qualified(t.Name) {
+			if depth == 0 || stack[depth-1] != qualified(t.Name) {
 				return fmt.Errorf("unexpected end tag </%s>", qualified(t.Name))
 			}
-			stack = stack[:depth]
+			stack = stack[:depth-1]
+			scope.pop()
 		case xml.CharData:
 			if depth == 0 && !isXMLSpace(doc[off:d.InputOffset()]) {
 				return errors.New("content outside the root element")
@@ -238,13 +229,48 @@ func validateDocument(doc []byte) error {
 			}
 		}
 	}
-	if len(stack) != 1 {
+	if len(stack) != 0 {
 		return io.ErrUnexpectedEOF
 	}
 	if roots == 0 {
 		return errors.New("no root element")
 	}
 	return nil
+}
+
+// nsScope tracks the namespace declarations in scope while walking a
+// document. Lookups do not depend on the depth, so deeply nested input stays
+// linear.
+type nsScope struct {
+	uris map[string]string // keyed by prefix, "" for the default namespace
+	undo [][]nsBinding     // per open element, what its declarations replaced
+}
+
+type nsBinding struct {
+	prefix, uri string
+	declared    bool
+}
+
+func (s *nsScope) push(t xml.StartElement) {
+	var undo []nsBinding
+	for prefix, uri := range nsDecls(t) {
+		old, ok := s.uris[prefix]
+		undo = append(undo, nsBinding{prefix, old, ok})
+		s.uris[prefix] = uri
+	}
+	s.undo = append(s.undo, undo)
+}
+
+func (s *nsScope) pop() {
+	last := len(s.undo) - 1
+	for _, b := range s.undo[last] {
+		if b.declared {
+			s.uris[b.prefix] = b.uri
+		} else {
+			delete(s.uris, b.prefix)
+		}
+	}
+	s.undo = s.undo[:last]
 }
 
 func qualified(n xml.Name) string {
@@ -326,16 +352,10 @@ func (r *datastoreRef) name() (string, []byte, bool) {
 // with "" for the default namespace.
 func namespaceScope(doc []byte, path ...xml.Name) map[string]string {
 	d := xml.NewDecoder(bytes.NewReader(doc))
-	var stack []map[string]string
-	resolve := func(prefix string) string {
-		for i := len(stack) - 1; i >= 0; i-- {
-			if uri, ok := stack[i][prefix]; ok {
-				return uri
-			}
-		}
-		return ""
-	}
-	matched := 0
+	// An absent default namespace is recorded as "" so lifted elements get
+	// xmlns="" instead of inheriting a new default.
+	scope := nsScope{uris: map[string]string{"": ""}}
+	depth, matched := 0, 0
 	for {
 		tok, err := d.RawToken()
 		if err != nil {
@@ -343,25 +363,21 @@ func namespaceScope(doc []byte, path ...xml.Name) map[string]string {
 		}
 		switch t := tok.(type) {
 		case xml.StartElement:
-			stack = append(stack, nsDecls(t))
-			name := xml.Name{Space: resolve(t.Name.Space), Local: t.Name.Local}
-			if matched == len(stack)-1 && matched < len(path) && name == path[matched] {
+			scope.push(t)
+			depth++
+			name := xml.Name{Space: scope.uris[t.Name.Space], Local: t.Name.Local}
+			if matched == depth-1 && matched < len(path) && name == path[matched] {
 				matched++
 			}
-			if matched == len(path) && len(stack) == len(path) {
-				// An absent default namespace is recorded as "" so lifted
-				// elements get xmlns="" instead of inheriting a new default.
-				scope := map[string]string{"": ""}
-				for _, m := range stack {
-					maps.Copy(scope, m)
-				}
-				return scope
+			if matched == len(path) && depth == len(path) {
+				return scope.uris
 			}
 		case xml.EndElement:
-			if len(stack) > 0 {
-				stack = stack[:len(stack)-1]
+			if depth > 0 {
+				scope.pop()
+				depth--
 			}
-			matched = min(matched, len(stack))
+			matched = min(matched, depth)
 		}
 	}
 }
