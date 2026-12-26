@@ -362,6 +362,12 @@ func (m *mibModelMachine) Delete(rt *rapid.T) {
 	m.remove(oid)
 }
 
+// visibleInV1 reports whether an SNMPv1 client can see a stored value: SNMPv1
+// has neither exception values nor Counter64 (RFC 3584 section 4.2.2).
+func visibleInV1(typ snmptest.ValueType) bool {
+	return !isExceptionType(typ) && typ != snmptest.TypeCounter64
+}
+
 func (m *mibModelMachine) GetV1(rt *rapid.T) {
 	count := rapid.IntRange(0, 5).Draw(rt, "n")
 	reqVars := make([]snmptest.VarBind, count)
@@ -382,7 +388,7 @@ func (m *mibModelMachine) GetV1(rt *rapid.T) {
 	wantVars := make([]snmptest.VarBind, count)
 	for i, vb := range reqVars {
 		idx, found := m.search(vb.OID)
-		if !found || isExceptionType(m.entries[idx].val.Type()) {
+		if !found || !visibleInV1(m.entries[idx].val.Type()) {
 			if resp.ErrorStatus != snmptest.ErrNoSuchName || resp.ErrorIndex != int32(i+1) {
 				rt.Fatalf("GetV1 missing at %d: got (%v, %d), want (noSuchName, %d)",
 					i+1, resp.ErrorStatus, resp.ErrorIndex, i+1)
@@ -452,7 +458,10 @@ func (m *mibModelMachine) GetNextV1(rt *rapid.T) {
 	wantVars := make([]snmptest.VarBind, count)
 	for i, vb := range reqVars {
 		next, ok := m.nextAfter(vb.OID)
-		if !ok || isExceptionType(next.val.Type()) {
+		for ok && !visibleInV1(next.val.Type()) {
+			next, ok = m.nextAfter(next.oid)
+		}
+		if !ok {
 			if resp.ErrorStatus != snmptest.ErrNoSuchName || resp.ErrorIndex != int32(i+1) {
 				rt.Fatalf("GetNextV1 end at %d: got (%v, %d), want (noSuchName, %d)",
 					i+1, resp.ErrorStatus, resp.ErrorIndex, i+1)
@@ -615,7 +624,10 @@ func (m *mibModelMachine) AtomicSet(rt *rapid.T) {
 		VarBinds:  vbs,
 	}
 
-	if comm != testWriteCommunity {
+	v1Counter64 := ver == snmptest.Version1 && slices.ContainsFunc(vbs, func(vb snmptest.VarBind) bool {
+		return vb.Value.Type() == snmptest.TypeCounter64
+	})
+	if comm != testWriteCommunity || v1Counter64 {
 		m.expectDropped(rt, req)
 		return
 	}
@@ -623,7 +635,7 @@ func (m *mibModelMachine) AtomicSet(rt *rapid.T) {
 	var wantStatus snmptest.ErrorStatus
 	var wantIdx int32
 	for i, vb := range vbs {
-		if isExceptionType(vb.Value.Type()) {
+		if isExceptionType(vb.Value.Type()) || vb.Value.Type() == snmptest.TypeNull {
 			if ver == snmptest.Version1 {
 				wantStatus = snmptest.ErrBadValue
 			} else {
@@ -1892,7 +1904,12 @@ func TestRapidGosnmpInterop(t *testing.T) {
 				newVal = snmptest.Bytes(b)
 			}
 			setResp, err := cli.Set([]gosnmp.SnmpPDU{valueToGoSNMPPDU(target.oid.String(), newVal)})
-			if err != nil || setResp.Error != gosnmp.NoError {
+			if newVal.Type() == snmptest.TypeNull {
+				if err != nil || setResp.Error != gosnmp.WrongType {
+					rt.Fatalf("gosnmp Set(Null) = (%+v, %v), want WrongType", setResp, err)
+				}
+				newVal = target.val
+			} else if err != nil || setResp.Error != gosnmp.NoError {
 				rt.Fatalf("gosnmp Set(%v) = (%+v, %v)", newVal.Type(), setResp, err)
 			}
 			stored, ok := agent.Get(target.oid.String())
