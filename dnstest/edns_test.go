@@ -91,3 +91,37 @@ func TestExtendedRCodeWithoutEDNSIsReported(t *testing.T) {
 		}
 	})
 }
+
+func TestUnsupportedEDNSVersionGetsBadVers(t *testing.T) {
+	t.Parallel()
+
+	const badVers = 16
+	core := newServerCore()
+	core.addRecord(RecordA("a.test", "192.0.2.1", 60))
+	var asked Question
+	core.onQuery = func(ex *Exchange) { asked = ex.Question }
+
+	question := Question{Name: "a.test.", Type: TypeA, Class: ClassIN}
+	wire, err := (Message{
+		Header:      Header{ID: 1, Opcode: OpcodeQuery},
+		Questions:   []Question{question},
+		Additionals: []Record{{Name: ".", Type: TypeOPT, Class: 1232, TTL: 1 << 16}},
+	}).MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply := core.step(time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC), coreQuery{Wire: wire, Network: "udp"})
+	resp, err := ParseMessage(reply.Wire)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Header.RCode != badVers || len(resp.Answers) != 0 || core.queries[0].ResponseRCode != badVers {
+		t.Fatalf("EDNS version 1: RCode %d with %d answers, recorded %d, want BADVERS", resp.Header.RCode, len(resp.Answers), core.queries[0].ResponseRCode)
+	}
+	if !resp.EDNS || uint8(resp.Additionals[0].TTL>>16) != 0 {
+		t.Fatalf("BADVERS reply OPT = %+v, want version 0", resp.Additionals)
+	}
+	if asked != question {
+		t.Fatalf("hook saw question %+v, want %+v", asked, question)
+	}
+}

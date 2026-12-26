@@ -223,9 +223,11 @@ func (c *serverCore) prepare(now time.Time, req coreQuery) preparedDNS {
 	ex.Query = msg
 	optCount := 0
 	badOPT := false
+	var ednsVersion uint8
 	for _, r := range msg.Additionals {
 		if r.Type == TypeOPT {
 			optCount++
+			ednsVersion = uint8(r.TTL >> 16)
 			if r.Name != "." {
 				badOPT = true
 			}
@@ -253,6 +255,14 @@ func (c *serverCore) prepare(now time.Time, req coreQuery) preparedDNS {
 		resp.EDNS = true
 		resp.UDPSize = defaultServerUDPSize
 		resp.Additionals = []Record{makeOPTRecord(defaultServerUDPSize)}
+	}
+	if ednsVersion != 0 {
+		if len(msg.Questions) > 0 {
+			ex.Question = msg.Questions[0]
+		}
+		resp.Header.RCode = rcodeBadVers
+		ex.Response = resp
+		return prep
 	}
 
 	if msg.Header.Opcode != OpcodeQuery {

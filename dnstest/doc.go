@@ -14,7 +14,8 @@
 // # Supported DNS Surface
 //
 //   - Record types: A, AAAA, CNAME, PTR, NS, TXT, MX, SRV, SOA, CAA, SVCB,
-//     HTTPS, and EDNS0 OPT.
+//     HTTPS, and EDNS0 OPT. A query with an EDNS version other than 0 gets
+//     BADVERS.
 //   - Zone semantics: case-insensitive FQDN matching, CNAME chaining (up to 8
 //     hops), NODATA (NOERROR with empty answer) when a name exists for other
 //     types or only has names below it (RFC 8020 §3.1), and NXDOMAIN when a

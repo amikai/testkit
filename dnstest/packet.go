@@ -57,6 +57,7 @@ const (
 	RCodeNXDomain RCode = 3
 	RCodeNotImp   RCode = 4
 	RCodeRefused  RCode = 5
+	rcodeBadVers  RCode = 16 // unsupported EDNS version (RFC 6891 §6.1.3)
 )
 
 // Opcode is a DNS 4-bit opcode (RFC 1035 §4.1.1).
