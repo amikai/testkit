@@ -103,14 +103,16 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		return 1
 	}
 
-	workFile, err := initGoWork(ctx, tmpDir, repoRoot)
-	if err != nil {
-		fmt.Fprintf(stderr, "deadlocktest: %v\n", err)
-		return 1
-	}
-
 	cmdDir := repoRoot
-	if module == "test" {
+	goWork := "off"
+	if module == "root" {
+		workFile, err := initGoWork(ctx, tmpDir, repoRoot)
+		if err != nil {
+			fmt.Fprintf(stderr, "deadlocktest: %v\n", err)
+			return 1
+		}
+		goWork = workFile
+	} else {
 		cmdDir = filepath.Join(repoRoot, "test")
 	}
 
@@ -120,7 +122,7 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 
 	cmd := exec.CommandContext(ctx, "go", cmdArgs...)
 	cmd.Dir = cmdDir
-	cmd.Env = setEnv(setEnv(os.Environ(), "PWD", cmdDir), "GOWORK", workFile)
+	cmd.Env = setEnv(setEnv(os.Environ(), "PWD", cmdDir), "GOWORK", goWork)
 	cmd.Stdin = stdin
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
