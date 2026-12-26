@@ -123,7 +123,7 @@ func TestRueidisLifetimeFastReply(t *testing.T) {
 // with DisableRetry. The first INCR has already been carried out.
 func TestRueidisLifetimeSlowReply(t *testing.T) {
 	if os.Getenv("TESTKIT_UPSTREAM_BUGS") == "" {
-		t.Skip("upstream bug in redis/rueidis v1.0.81, not reported yet: a write in flight when ConnLifetime expires runs twice")
+		t.Skip("upstream bug in redis/rueidis v1.0.81, https://github.com/redis/rueidis/issues/1109: a write in flight when ConnLifetime expires runs twice")
 	}
 	testRueidisLifetime(t, 2*time.Second)
 }
@@ -182,7 +182,7 @@ func TestRueidisReceiveReconnectRESP3(t *testing.T) {
 // long as the connection for the other commands lives.
 func TestRueidisReceiveReconnectRESP2(t *testing.T) {
 	if os.Getenv("TESTKIT_UPSTREAM_BUGS") == "" {
-		t.Skip("upstream bug in redis/rueidis v1.0.81, not reported yet: with RESP2, Receive never recovers when the subscriber connection is lost")
+		t.Skip("upstream bug in redis/rueidis v1.0.81, https://github.com/redis/rueidis/issues/1110: with RESP2, Receive never recovers when the subscriber connection is lost")
 	}
 	testRueidisReceive(t, true)
 }
@@ -242,7 +242,7 @@ func newRueidisLocker(t *testing.T, opt rueidis.ClientOption) rueidislock.Locker
 // not for the one it still has.
 func TestRueidisLockOneHolder(t *testing.T) {
 	if os.Getenv("TESTKIT_UPSTREAM_BUGS") == "" {
-		t.Skip("upstream bug in redis/rueidis v1.0.81, not reported yet: a rueidislock holder cut off from Redis keeps its lock after another client got it")
+		t.Skip("upstream bug in redis/rueidis v1.0.81, https://github.com/redis/rueidis/issues/1108: a rueidislock holder cut off from Redis keeps its lock after another client got it")
 	}
 	synctest.Test(t, func(t *testing.T) {
 		vnet := wiretest.NewNet(1)
@@ -332,7 +332,7 @@ func TestRueidisLockWaitHealthy(t *testing.T) {
 // forever for a free lock.
 func TestRueidisLockWaitDuringRestart(t *testing.T) {
 	if os.Getenv("TESTKIT_UPSTREAM_BUGS") == "" {
-		t.Skip("upstream bug in redis/rueidis v1.0.81, not reported yet: rueidislock WithContext called during a short Redis outage waits forever for a free lock")
+		t.Skip("upstream bug in redis/rueidis v1.0.81, https://github.com/redis/rueidis/issues/1111: rueidislock WithContext called during a short Redis outage waits forever for a free lock")
 	}
 	testRueidisLockWait(t, time.Second)
 }
