@@ -248,6 +248,43 @@ var waitforControls = []fairnessControl{
 	{"abort-fairness", "WaitForNotification", "WaiterEventuallyReturnsOnAbort", `/\ WF_vars(WaiterWakeOnCtx)`, `ctxCanceled = TRUE`},
 }
 
+var exploreWatchdogControls = []fairnessControl{
+	{"watchdog-stop-fairness", "ExploreWatchdog", "WatchdogStopTerminates", `/\ WF_vars(CoordWatchdogStopWake)`, `coordPC = "wd_waiting_idle"`},
+}
+
+var exploreModelByProperty = map[string]string{
+	"ExactInFlightAccounting":       "ExploreWatchdog",
+	"StaleGenNeverStallsNewIter":    "ExploreWatchdog",
+	"StallVsFinishMutualExclusion":  "ExploreWatchdog",
+	"NoDroppedStallOrUnsyncedPanic": "ExploreWatchdog",
+	"HostStateRetirementMonotonic":  "ExploreWatchdog",
+	"NoLockOrderCycle":              "ExploreWatchdog",
+	"OnStallBoundedOrUnrecovered":   "ExploreWatchdog",
+	"BareGoexitAlwaysFails":         "ExploreUnwind",
+	"ContractPanicAlwaysPropagates": "ExploreUnwind",
+	"CleanupsAlwaysDrain":           "ExploreUnwind",
+	"FailureBeatsSkip":              "ExploreUnwind",
+	"PanicNeverMaskedAsSkipped":     "ExploreUnwind",
+	"PanicNeverDroppedByCleanup":    "ExploreUnwind",
+}
+
+var explore = []mutation{
+	{"arm-no-in-flight", "", []edit{{"\tw.lastAdvance = now\n\tw.inFlight++\n\tw.timer = time.AfterFunc(", "\tw.lastAdvance = now\n\tw.timer = time.AfterFunc("}}, "ArmIncrementsGenAndInFlight", "ExactInFlightAccounting", nil},
+	{"stop-timer-always-releases", "", []edit{{"\tif t.Stop() {\n\t\tw.releaseInFlightLocked()\n\t}", "\t_ = t.Stop()\n\tw.releaseInFlightLocked()"}}, "StopTimerReleasesOnlyOnStop", "ExactInFlightAccounting", nil},
+	{"release-no-close-idle", "", []edit{{"\tif w.inFlight == 0 && w.idleCh != nil {\n\t\tclose(w.idleCh)\n\t\tw.idleCh = nil\n\t}", "\tif w.inFlight == 0 && w.idleCh != nil {\n\t\tw.idleCh = nil\n\t}"}}, "StopWaitsForInFlightZero", "ExactInFlightAccounting", nil},
+	{"check-no-gen-guard", "", []edit{{"\tif w.gen != gen || !w.active || w.fired || w.iter != iter {", "\tif !w.active || w.fired || w.iter != iter {"}}, "CheckGuardsGenActiveFiredIter", "StaleGenNeverStallsNewIter", nil},
+	{"mark-finished-unconditional", "", []edit{{"\tif s.stallCbDone == nil {\n\t\ts.finished = true\n\t}", "\ts.finished = true"}}, "MarkFinishedAndRecordStallMutEx", "StallVsFinishMutualExclusion", nil},
+	{"execute-skip-post-select-stall", "", []edit{{"\t\tcbDone, stallFail := iter.stallCallbackDone()\n\t\tif cbDone == nil && notifiedCbDone != nil {\n\t\t\tcbDone = notifiedCbDone\n\t\t\tstallFail = notifiedFail\n\t\t}", "\t\tcbDone := notifiedCbDone\n\t\tstallFail := notifiedFail"}}, "ExecuteChecksStallAfterDone", "NoDroppedStallOrUnsyncedPanic", nil},
+	{"grace-ignores-pending-cb", "", []edit{{"\t\t\tif !doneClosed || graceExpired {", "\t\t\tif !doneClosed {"}}, "GraceTimeoutMarksUnrecoveredWhenCbPending", "OnStallBoundedOrUnrecovered", nil},
+	{"setenv-no-retired-check", "", []edit{{"\tx.iter.mu.Lock()\n\tretired := x.iter.hostRetired\n\tx.iter.mu.Unlock()\n\tif retired {\n\t\treturn\n\t}\n\n\tx.hostGuard.ensureParallelAllowedLocked()\n\tprev, had := os.LookupEnv(key)", "\tx.iter.mu.Lock()\n\t_ = x.iter.hostRetired\n\tx.iter.mu.Unlock()\n\n\tx.hostGuard.ensureParallelAllowedLocked()\n\tprev, had := os.LookupEnv(key)"}}, "HostStateChecksRetiredUnderGuardMu", "HostStateRetirementMonotonic", nil},
+	{"watchdog-locks-iter-mu", "", []edit{{"\trunIdx := w.runIdx\n\tglobalHooks := w.globalOnStall\n\tw.mu.Unlock()\n\n\tdefer func() {\n\t\tw.mu.Lock()\n\t\tw.releaseInFlightLocked()\n\t\tw.mu.Unlock()\n\t}()\n\n\tbubbleTag := iter.currentBubbleTag()", "\trunIdx := w.runIdx\n\tglobalHooks := w.globalOnStall\n\tbubbleTag := iter.currentBubbleTag()\n\tw.mu.Unlock()\n\n\tdefer func() {\n\t\tw.mu.Lock()\n\t\tw.releaseInFlightLocked()\n\t\tw.mu.Unlock()\n\t}()"}}, "WatchdogMuIsLeafLock", "NoLockOrderCycle", nil},
+	{"panic-after-cleanups", "", []edit{{"\t\t\t\tdefer func() {\n\t\t\t\t\tif r := recover(); r != nil {\n\t\t\t\t\t\trecordPanic(r)\n\t\t\t\t\t}\n\t\t\t\t}()\n\t\t\t\trunScenario(fn, x)", "\t\t\t\trunScenario(fn, x)"}}, "ScenarioPanicCapturedBeforeCleanups", "PanicNeverDroppedByCleanup", nil},
+	{"bare-goexit-no-check", "", []edit{{"\t\t\t\tif !finished && !iter.failed.Load() && !iter.skipped.Load() {\n\t\t\t\t\titer.recordFailure(\n\t\t\t\t\t\tFailureAssertion,\n\t\t\t\t\t\t\"scenario exited via runtime.Goexit without calling Fail or Skip on *explore.T (did you call FailNow/Fatal/SkipNow on the outer *testing.T?)\",\n\t\t\t\t\t\t\"\",\n\t\t\t\t\t\t0,\n\t\t\t\t\t\t\"\",\n\t\t\t\t\t)\n\t\t\t\t}", "\t\t\t\t_ = finished"}}, "BareGoexitCheckedWhenNotFailedOrSkipped", "BareGoexitAlwaysFails", nil},
+	{"watermark-panic-without-cas", "", []edit{{"\tif name == \"\" {\n\t\tmsg := \"explore: empty watermark name\"\n\t\tx.iter.contractPanic.CompareAndSwap(nil, &msg)\n\t\tpanic(apiContractPanic{msg: msg})\n\t}", "\tif name == \"\" {\n\t\tmsg := \"explore: empty watermark name\"\n\t\tpanic(apiContractPanic{msg: msg})\n\t}"}}, "ContractPanicStoredBeforePanic", "ContractPanicAlwaysPropagates", nil},
+	{"collect-skip-beats-fail", "", []edit{{"\t\tskipped:         iter.skipped.Load() && !iter.failed.Load(),", "\t\tskipped:         iter.skipped.Load(),"}}, "CollectIterResultFailureBeatsSkip", "FailureBeatsSkip", nil},
+	{"cleanups-no-defer-resume", "", []edit{{"func (s *iterState) runCleanups() {\n\tdefer func() {\n\t\ts.mu.Lock()\n\t\tmore := len(s.cleanups) > 0\n\t\ts.mu.Unlock()\n\t\tif more {\n\t\t\ts.runCleanups()\n\t\t}\n\t}()\n\tfor {", "func (s *iterState) runCleanups() {\n\tfor {"}}, "RunCleanupsResumesOnPanicOrGoexit", "CleanupsAlwaysDrain", nil},
+}
+
 var waitforPackages = []string{
 	"dnstest", "modbustest", "netconftest", "ntptest", "radiustest",
 	"restconftest", "smtptest", "snmptest", "sshtest", "syslogtest", "tacacstest",
@@ -1044,6 +1081,14 @@ func TestMutationCatalogTargets(t *testing.T) {
 			applyEditsInDir(t, filepath.Join(root, filepath.FromSlash(m.dir)), m.edits)
 		})
 	}
+	for _, m := range explore {
+		t.Run("explore/"+m.name, func(t *testing.T) {
+			if _, ok := exploreModelByProperty[m.property]; !ok {
+				t.Fatalf("no TLA+ model mapping for explore property %q", m.property)
+			}
+			applyEditsInDir(t, filepath.Join(root, "wiretest", "explore"), m.edits)
+		})
+	}
 	for _, m := range fizzbeeGoMutations {
 		t.Run("fizzbee/"+m.name, func(t *testing.T) {
 			if len(m.wantAny) == 0 {
@@ -1064,6 +1109,7 @@ func TestMutationCatalogTargets(t *testing.T) {
 		{"wiretest-synchronization", dialQueueControls},
 		{"wiretest-synchronization", gateControls},
 		{"waitfor-notification", waitforControls},
+		{"explore-lifecycle", exploreWatchdogControls},
 	} {
 		for _, c := range group.controls {
 			t.Run("control/"+c.name, func(t *testing.T) {
