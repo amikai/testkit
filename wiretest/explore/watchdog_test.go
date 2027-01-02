@@ -519,3 +519,62 @@ func TestWatchdogRecoversPanickingOnStallCallbacks(t *testing.T) {
 		t.Fatalf("leaked goroutines after panicking OnStall test:\n%s", leaked)
 	}
 }
+
+func TestWatchdogStuckOnStallAfterDoneMarksUnrecovered(t *testing.T) {
+	base := leaktest.Snapshot()
+
+	unblock := make(chan struct{})
+	releaseHook := make(chan struct{})
+	cbExited := make(chan struct{})
+	var closeUnblock, closeHook, closeExited sync.Once
+	var onStallActive atomic.Bool
+	var concurrentNextIter atomic.Bool
+
+	releaseAll := func() {
+		closeHook.Do(func() { close(releaseHook) })
+		closeUnblock.Do(func() { close(unblock) })
+	}
+	defer func() {
+		releaseAll()
+		<-cbExited
+	}()
+
+	rep, err := explore.Check(t, func(x *explore.T) {
+		if x.RunIndex() > 0 && onStallActive.Load() {
+			concurrentNextIter.Store(true)
+		}
+		if x.Fault("op:stall-then-hang-cb") {
+			<-unblock
+		}
+		_ = x.Fault("op:next-plan")
+	},
+		explore.WithStallTimeout(25*time.Millisecond),
+		explore.WithKeepGoing(0),
+		explore.WithOnStall(func() {
+			onStallActive.Store(true)
+			defer func() {
+				onStallActive.Store(false)
+				closeExited.Do(func() { close(cbExited) })
+			}()
+			closeUnblock.Do(func() { close(unblock) })
+			<-releaseHook
+		}),
+	)
+
+	releaseAll()
+	<-cbExited
+
+	var expErr *explore.Error
+	if !errors.As(err, &expErr) || len(expErr.Failures) == 0 || expErr.Failures[0].Kind != explore.FailureStall {
+		t.Fatalf("err = %v, want FailureStall", err)
+	}
+	if concurrentNextIter.Load() {
+		t.Fatal("subsequent iteration ran concurrently with stuck OnStall callback")
+	}
+	if rep.Runs != 2 {
+		t.Fatalf("rep.Runs = %d, want 2 (baseline + stalled run, stopping on unrecovered OnStall)", rep.Runs)
+	}
+	if leaked := leaktest.Check(base); leaked != "" {
+		t.Fatalf("leaked goroutines after stuck OnStall keep-going test:\n%s", leaked)
+	}
+}

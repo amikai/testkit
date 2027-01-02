@@ -1366,3 +1366,62 @@ func TestBareGoexitFailsIteration(t *testing.T) {
 		}
 	})
 }
+
+func TestScenarioPanicPreservedAcrossCleanupSkipOrFatal(t *testing.T) {
+	t.Run("cleanup_skip_now_does_not_mask_scenario_panic", func(t *testing.T) {
+		rep, err := explore.Check(t, func(x *explore.T) {
+			x.Cleanup(func() {
+				x.SkipNow()
+			})
+			panic("scenario boom before skip cleanup")
+		}, explore.WithMaxFaults(0))
+
+		if rep.SkippedRuns != 0 {
+			t.Fatalf("SkippedRuns = %d, want 0", rep.SkippedRuns)
+		}
+		var expErr *explore.Error
+		if !errors.As(err, &expErr) || len(expErr.Failures) == 0 || expErr.Failures[0].Kind != explore.FailurePanic {
+			t.Fatalf("err = %v, want FailurePanic", err)
+		}
+		if !strings.Contains(expErr.Failures[0].Message, "scenario boom before skip cleanup") {
+			t.Fatalf("unexpected failure message: %q", expErr.Failures[0].Message)
+		}
+	})
+
+	t.Run("cleanup_fatalf_preserves_scenario_panic_first", func(t *testing.T) {
+		_, err := explore.Check(t, func(x *explore.T) {
+			x.Cleanup(func() {
+				x.Fatalf("cleanup fatal detail")
+			})
+			panic("scenario boom before fatal cleanup")
+		}, explore.WithMaxFaults(0))
+
+		var expErr *explore.Error
+		if !errors.As(err, &expErr) || len(expErr.Failures) < 2 {
+			t.Fatalf("err = %v, want FailurePanic followed by cleanup FailureAssertion", err)
+		}
+		if expErr.Failures[0].Kind != explore.FailurePanic || !strings.Contains(expErr.Failures[0].Message, "scenario boom before fatal cleanup") {
+			t.Fatalf("first failure = %+v, want scenario FailurePanic", expErr.Failures[0])
+		}
+		if expErr.Failures[1].Kind != explore.FailureAssertion || !strings.Contains(expErr.Failures[1].Message, "cleanup fatal detail") {
+			t.Fatalf("second failure = %+v, want cleanup FailureAssertion", expErr.Failures[1])
+		}
+	})
+
+	t.Run("cleanup_bare_goexit_preserves_scenario_panic", func(t *testing.T) {
+		_, err := explore.Check(t, func(x *explore.T) {
+			x.Cleanup(func() {
+				runtime.Goexit()
+			})
+			panic("scenario boom before goexit cleanup")
+		}, explore.WithMaxFaults(0))
+
+		var expErr *explore.Error
+		if !errors.As(err, &expErr) || len(expErr.Failures) == 0 || expErr.Failures[0].Kind != explore.FailurePanic {
+			t.Fatalf("err = %v, want FailurePanic", err)
+		}
+		if !strings.Contains(expErr.Failures[0].Message, "scenario boom before goexit cleanup") {
+			t.Fatalf("unexpected failure message: %q", expErr.Failures[0].Message)
+		}
+	})
+}

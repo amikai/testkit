@@ -446,25 +446,29 @@ func executeIteration(
 		}
 		x.bumpProgress()
 
+		recordPanic := func(r any) {
+			if cp, ok := r.(apiContractPanic); ok {
+				msg := cp.msg
+				iter.contractPanic.CompareAndSwap(nil, &msg)
+				return
+			}
+			frame := x.caller()
+			iter.recordFailure(
+				FailurePanic,
+				fmt.Sprintf("panic: %v", r),
+				frame.File,
+				frame.Line,
+				string(debug.Stack()),
+			)
+		}
+
 		bodyDone := make(chan struct{})
 		go func() {
 			defer close(bodyDone)
 			finished := false
 			defer func() {
 				if r := recover(); r != nil {
-					if cp, ok := r.(apiContractPanic); ok {
-						msg := cp.msg
-						iter.contractPanic.CompareAndSwap(nil, &msg)
-						return
-					}
-					frame := x.caller()
-					iter.recordFailure(
-						FailurePanic,
-						fmt.Sprintf("panic: %v", r),
-						frame.File,
-						frame.Line,
-						string(debug.Stack()),
-					)
+					recordPanic(r)
 					return
 				}
 				if !finished && !iter.failed.Load() && !iter.skipped.Load() {
@@ -480,6 +484,11 @@ func executeIteration(
 			func() {
 				defer iter.runCleanups()
 				defer cancel()
+				defer func() {
+					if r := recover(); r != nil {
+						recordPanic(r)
+					}
+				}()
 				runScenario(fn, x)
 			}()
 			finished = true
@@ -566,7 +575,14 @@ func executeIteration(
 				}
 			}
 			graceTimer.Stop()
-			if !doneClosed {
+			if graceExpired {
+				select {
+				case <-cbDone:
+					graceExpired = false
+				default:
+				}
+			}
+			if !doneClosed || graceExpired {
 				if _, latest := iter.stallCallbackDone(); latest.Kind == FailureStall {
 					stallFail = latest
 				}
