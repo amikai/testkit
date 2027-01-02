@@ -116,6 +116,8 @@ func TestVerificationMatrix(t *testing.T) {
 		{"NetconfSessionProtocol", "NetconfThorough", "netconftest-session-protocol", netconf},
 		{"NetconfTimeout", "", "netconftest-session-protocol", netconf},
 		{"WaitForNotification", "WaitForNotificationThorough", "waitfor-notification", waitfor},
+		{"ExploreWatchdog", "ExploreWatchdogThorough", "explore-lifecycle", explore},
+		{"ExploreUnwind", "ExploreUnwindThorough", "explore-lifecycle", explore},
 	} {
 		dir := filepath.Join("..", "skills", model.skill, "model")
 		pkg, _, _ := strings.Cut(model.skill, "-")
@@ -191,6 +193,9 @@ func TestVerificationMatrix(t *testing.T) {
 		case "WaitForNotification":
 			want = append(want, "SPECIFICATION WaitForSpec")
 			want = append(want, checkProgress("WaitFor liveness", waitforControls)...)
+		case "ExploreWatchdog":
+			want = append(want, "SPECIFICATION WatchdogSpec")
+			want = append(want, checkProgress("Explore watchdog liveness", exploreWatchdogControls)...)
 		}
 		for name := range rows {
 			want = append(want, kind+name)
@@ -253,6 +258,7 @@ func TestVerificationMatrix(t *testing.T) {
 		{"wiretest", wire},
 		{"netconftest", netconf},
 		{"waitfor", waitfor},
+		{"explore", explore},
 	} {
 		for _, m := range suite.cases {
 			if !documented[suite.pkg+"/"+m.name] {
