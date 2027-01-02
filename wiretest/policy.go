@@ -569,9 +569,9 @@ func (n *Net) SetLinkStreamConfig(from, to net.Addr, cfg StreamConfig) {
 
 	n.refreshActiveStreamConfigs(func(st *activeStream, fromCli bool) bool {
 		if fromCli {
-			return selectorCovers(lk.from, st.cliAP) && selectorCovers(lk.to, st.srvAP)
+			return selectorCovers(lk.from, st.cliAP) && selectorCoversDual(lk.to, st.srvAP, st.srvDualStack)
 		}
-		return selectorCovers(lk.from, st.srvAP) && selectorCovers(lk.to, st.cliAP)
+		return selectorCoversDual(lk.from, st.srvAP, st.srvDualStack) && selectorCovers(lk.to, st.cliAP)
 	})
 }
 
@@ -590,9 +590,9 @@ func (n *Net) ClearLinkStreamConfig(from, to net.Addr) {
 
 	n.refreshActiveStreamConfigs(func(st *activeStream, fromCli bool) bool {
 		if fromCli {
-			return selectorCovers(lk.from, st.cliAP) && selectorCovers(lk.to, st.srvAP)
+			return selectorCovers(lk.from, st.cliAP) && selectorCoversDual(lk.to, st.srvAP, st.srvDualStack)
 		}
-		return selectorCovers(lk.from, st.srvAP) && selectorCovers(lk.to, st.cliAP)
+		return selectorCoversDual(lk.from, st.srvAP, st.srvDualStack) && selectorCovers(lk.to, st.cliAP)
 	})
 }
 
@@ -604,20 +604,26 @@ func (n *Net) refreshActiveStreamConfigs(match func(st *activeStream, fromCli bo
 	}
 	n.mu.Lock()
 	var updates []updateItem
+	var aborts []*StreamConn
+	now := time.Now()
 	for _, st := range n.sortedStreamsLocked() {
 		if match(st, true) {
+			cfg := n.effectiveStreamCfgForHalfLocked(st, true)
 			updates = append(updates, updateItem{
 				conn: st.cliConn,
 				peer: st.srvConn,
-				cfg:  n.effectiveStreamCfgForHalfLocked(st, true),
+				cfg:  cfg,
 			})
+			aborts = append(aborts, n.rescheduleBlackholeCheckLocked(st, true, cfg.BlackholeTimeout, now)...)
 		}
 		if match(st, false) {
+			cfg := n.effectiveStreamCfgForHalfLocked(st, false)
 			updates = append(updates, updateItem{
 				conn: st.srvConn,
 				peer: st.cliConn,
-				cfg:  n.effectiveStreamCfgForHalfLocked(st, false),
+				cfg:  cfg,
 			})
+			aborts = append(aborts, n.rescheduleBlackholeCheckLocked(st, false, cfg.BlackholeTimeout, now)...)
 		}
 	}
 	n.mu.Unlock()
@@ -628,6 +634,7 @@ func (n *Net) refreshActiveStreamConfigs(match func(st *activeStream, fromCli bo
 			p.updateLiveConfig(u.cfg)
 		}
 	}
+	n.finishPostUnlock(aborts)
 }
 
 func (c *StreamConn) ctrlPolicy() StreamOutboundPolicy {
@@ -678,22 +685,28 @@ func (n *Net) armBlackholeCheckLocked(st *activeStream, fromCli bool) {
 	if cfg.BlackholeTimeout <= 0 {
 		return
 	}
-	var seq uint64
+	var seq, gen uint64
 	var since time.Time
 	if fromCli {
-		if st.cliUnackedSeq == 0 || st.cliBlackholeSeq == st.cliUnackedSeq {
+		if st.cliUnackedSeq == 0 || (st.cliBlackholeSeq == st.cliUnackedSeq && st.cliBlackholeTimeout == cfg.BlackholeTimeout) {
 			return
 		}
 		seq = st.cliUnackedSeq
 		since = st.cliUnackedSince
 		st.cliBlackholeSeq = seq
+		st.cliBlackholeTimeout = cfg.BlackholeTimeout
+		st.cliBlackholeGen++
+		gen = st.cliBlackholeGen
 	} else {
-		if st.srvUnackedSeq == 0 || st.srvBlackholeSeq == st.srvUnackedSeq {
+		if st.srvUnackedSeq == 0 || (st.srvBlackholeSeq == st.srvUnackedSeq && st.srvBlackholeTimeout == cfg.BlackholeTimeout) {
 			return
 		}
 		seq = st.srvUnackedSeq
 		since = st.srvUnackedSince
 		st.srvBlackholeSeq = seq
+		st.srvBlackholeTimeout = cfg.BlackholeTimeout
+		st.srvBlackholeGen++
+		gen = st.srvBlackholeGen
 	}
 	due := addDurationClamped(since, cfg.BlackholeTimeout)
 	_, preempted := n.events.Push(due, scheduledEvent{
@@ -701,8 +714,63 @@ func (n *Net) armBlackholeCheckLocked(st *activeStream, fromCli bool) {
 		stream:   st,
 		fromCli:  fromCli,
 		writeSeq: seq,
+		bhGen:    gen,
 	})
 	n.sched.EnsureStartedLocked(n.events.Len() > 0, preempted)
+}
+
+func (n *Net) rescheduleBlackholeCheckLocked(st *activeStream, fromCli bool, timeout time.Duration, now time.Time) []*StreamConn {
+	if n.closed || st.isTerminatedLocked() || !(st.cliToSrvBlocked || st.srvToCliBlocked) {
+		return nil
+	}
+	var (
+		unackedSeq uint64
+		since      time.Time
+		bhSeq      *uint64
+		bhGen      *uint64
+		bhTimeout  *time.Duration
+	)
+	if fromCli {
+		unackedSeq = st.cliUnackedSeq
+		since = st.cliUnackedSince
+		bhSeq = &st.cliBlackholeSeq
+		bhGen = &st.cliBlackholeGen
+		bhTimeout = &st.cliBlackholeTimeout
+	} else {
+		unackedSeq = st.srvUnackedSeq
+		since = st.srvUnackedSince
+		bhSeq = &st.srvBlackholeSeq
+		bhGen = &st.srvBlackholeGen
+		bhTimeout = &st.srvBlackholeTimeout
+	}
+	if unackedSeq == 0 {
+		return nil
+	}
+	if timeout <= 0 {
+		if *bhSeq != 0 {
+			*bhSeq = 0
+			*bhTimeout = 0
+			*bhGen++
+		}
+		return nil
+	}
+	if *bhSeq == unackedSeq && *bhTimeout == timeout {
+		return nil
+	}
+	*bhSeq = unackedSeq
+	*bhTimeout = timeout
+	*bhGen++
+	due := addDurationClamped(since, timeout)
+	_, preempted := n.events.Push(due, scheduledEvent{
+		kind:     evBlackholeCheck,
+		stream:   st,
+		fromCli:  fromCli,
+		writeSeq: unackedSeq,
+		bhGen:    *bhGen,
+	})
+	aborts := n.flushDueLocked(now)
+	n.sched.EnsureStartedLocked(n.events.Len() > 0, preempted)
+	return aborts
 }
 
 func (n *Net) handleBlackholeCheckLocked(now time.Time, ev scheduledEvent) (abortConn *StreamConn) {
@@ -717,12 +785,13 @@ func (n *Net) handleBlackholeCheckLocked(now time.Time, ev scheduledEvent) (abor
 		return nil
 	}
 	if ev.fromCli {
-		if st.cliUnackedSeq != ev.writeSeq {
+		if st.cliUnackedSeq != ev.writeSeq || st.cliBlackholeGen != ev.bhGen {
 			return nil
 		}
 		st.cliUnackedSeq = 0
 		st.cliUnackedSince = time.Time{}
 		st.cliBlackholeSeq = 0
+		st.cliBlackholeTimeout = 0
 		abortConn = st.cliConn
 		n.recordTraceLocked(TraceEvent{
 			ConnSeq: st.seq,
@@ -733,12 +802,13 @@ func (n *Net) handleBlackholeCheckLocked(now time.Time, ev scheduledEvent) (abor
 			Reason:  "blackhole",
 		}, nil)
 	} else {
-		if st.srvUnackedSeq != ev.writeSeq {
+		if st.srvUnackedSeq != ev.writeSeq || st.srvBlackholeGen != ev.bhGen {
 			return nil
 		}
 		st.srvUnackedSeq = 0
 		st.srvUnackedSince = time.Time{}
 		st.srvBlackholeSeq = 0
+		st.srvBlackholeTimeout = 0
 		abortConn = st.srvConn
 		n.recordTraceLocked(TraceEvent{
 			ConnSeq: st.seq,

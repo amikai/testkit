@@ -1596,3 +1596,100 @@ func TestServerDropThenPassClosesNonSingleConnect(t *testing.T) {
 		t.Fatalf("expected EOF after Drop()+Pass() on non-single-connect, got (%d, %v)", n, err)
 	}
 }
+
+func TestExchangeCrossTypeReplyHelpersPanic(t *testing.T) {
+	t.Parallel()
+
+	type helperCase struct {
+		name     string
+		wantType tacacstest.PacketType
+		call     func(*tacacstest.Exchange)
+	}
+	helpers := []helperCase{
+		{"Pass", tacacstest.TypeAuthentication, func(ex *tacacstest.Exchange) { ex.Pass("ok") }},
+		{"Fail", tacacstest.TypeAuthentication, func(ex *tacacstest.Exchange) { ex.Fail("no") }},
+		{"GetUser", tacacstest.TypeAuthentication, func(ex *tacacstest.Exchange) { ex.GetUser("user:") }},
+		{"GetPass", tacacstest.TypeAuthentication, func(ex *tacacstest.Exchange) { ex.GetPass("pass:", true) }},
+		{"GetData", tacacstest.TypeAuthentication, func(ex *tacacstest.Exchange) { ex.GetData("otp:", false) }},
+		{"AuthenError", tacacstest.TypeAuthentication, func(ex *tacacstest.Exchange) { ex.AuthenError("err") }},
+		{"SetAuthenReply", tacacstest.TypeAuthentication, func(ex *tacacstest.Exchange) {
+			ex.SetAuthenReply(tacacstest.AuthenReply{Status: tacacstest.AuthenStatusPass})
+		}},
+
+		{"AuthorPassAdd", tacacstest.TypeAuthorization, func(ex *tacacstest.Exchange) { ex.AuthorPassAdd("k=v") }},
+		{"AuthorPassRepl", tacacstest.TypeAuthorization, func(ex *tacacstest.Exchange) { ex.AuthorPassRepl("k=v") }},
+		{"AuthorFail", tacacstest.TypeAuthorization, func(ex *tacacstest.Exchange) { ex.AuthorFail("no") }},
+		{"AuthorError", tacacstest.TypeAuthorization, func(ex *tacacstest.Exchange) { ex.AuthorError("err") }},
+		{"SetAuthorResponse", tacacstest.TypeAuthorization, func(ex *tacacstest.Exchange) {
+			ex.SetAuthorResponse(tacacstest.AuthorResponse{Status: tacacstest.AuthorStatusPassAdd})
+		}},
+
+		{"AcctSuccess", tacacstest.TypeAccounting, func(ex *tacacstest.Exchange) { ex.AcctSuccess("ok") }},
+		{"AcctError", tacacstest.TypeAccounting, func(ex *tacacstest.Exchange) { ex.AcctError("err") }},
+		{"SetAcctReply", tacacstest.TypeAccounting, func(ex *tacacstest.Exchange) {
+			ex.SetAcctReply(tacacstest.AcctReply{Status: tacacstest.AcctStatusSuccess})
+		}},
+	}
+
+	allTypes := []tacacstest.PacketType{
+		0,
+		tacacstest.TypeAuthentication,
+		tacacstest.TypeAuthorization,
+		tacacstest.TypeAccounting,
+	}
+
+	for _, h := range helpers {
+		for _, typ := range allTypes {
+			ex := &tacacstest.Exchange{Header: tacacstest.Header{Type: typ}}
+			var panicked any
+			func() {
+				defer func() { panicked = recover() }()
+				h.call(ex)
+			}()
+			if typ == h.wantType && panicked != nil {
+				t.Errorf("%s on matching %s panicked: %v", h.name, typ, panicked)
+			}
+			if typ != h.wantType && panicked == nil {
+				t.Errorf("%s on mismatched %s did not panic", h.name, typ)
+			}
+		}
+	}
+
+	// Verify live Server hook recovers and reports cross-type helper panic.
+	ft := &tacacsFakeTB{TB: t}
+	srv := tacacstest.NewServer(ft, "k")
+	srv.SetOnRequest(func(ex *tacacstest.Exchange) {
+		ex.Pass("wrong type for authorization")
+	})
+	authBody, err := (tacacstest.AuthorRequest{User: "alice", Args: []string{"service=shell"}}).MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wire, err := tacacstest.MarshalPacket(tacacstest.Header{
+		Version:   tacacstest.VersionByte(tacacstest.MajorVersion, tacacstest.MinorVersionDefault),
+		Type:      tacacstest.TypeAuthorization,
+		SeqNo:     1,
+		SessionID: 901,
+	}, "k", authBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := net.DialTimeout("tcp", srv.Addr, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+	if _, err := conn.Write(wire); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := conn.Read(make([]byte, 1)); n != 0 || !errors.Is(err, io.EOF) {
+		t.Fatalf("expected EOF after cross-type helper panic, got (%d, %v)", n, err)
+	}
+	if !ft.hasError("panic in OnRequest") {
+		ft.mu.Lock()
+		joined := strings.Join(ft.errors, "\n")
+		ft.mu.Unlock()
+		t.Fatalf("expected reported OnRequest panic, got %q", joined)
+	}
+}

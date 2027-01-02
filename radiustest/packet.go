@@ -212,8 +212,10 @@ func VSA(vendorID uint32, subAttrs ...VendorAttribute) Attribute {
 }
 
 // ParseVSA decodes a Vendor-Specific (type 26) Attribute into its vendor ID
-// and RFC 2865 §5.26 sub-attributes. The error wraps [ErrInvalidAttribute] if a
-// is not a well-formed Vendor-Specific Attribute.
+// and RFC 2865 §5.26 sub-attributes. A 4-byte vendor-only Vendor-Specific
+// Attribute with no sub-attributes is accepted and returns a nil subAttrs
+// slice. The error wraps [ErrInvalidAttribute] if a is not a well-formed
+// Vendor-Specific Attribute.
 func ParseVSA(a Attribute) (vendorID uint32, subAttrs []VendorAttribute, err error) {
 	if a.Type != AttrVendorSpecific {
 		return 0, nil, fmt.Errorf("%w: type %d is not Vendor-Specific", ErrInvalidAttribute, a.Type)

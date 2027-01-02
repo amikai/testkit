@@ -72,8 +72,10 @@ type Exchange struct {
 }
 
 // Drop aborts the client connection without writing an HTTP response and skips
-// any response delay. The last call among Drop, [Exchange.SendRaw], and
-// [Exchange.RespondError] wins.
+// any response delay. The request is still recorded in [Server.Requests] with
+// the staged [Exchange.StatusCode] (such as the handler's status code, 401,
+// 501, or a prior [Exchange.SendRaw] or [Exchange.RespondError] status). The
+// last call among Drop, [Exchange.SendRaw], and [Exchange.RespondError] wins.
 func (e *Exchange) Drop() {
 	e.dropConn = true
 	e.overridden = true

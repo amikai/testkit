@@ -38,15 +38,20 @@ import (
 //   - Server owns transport (TCP, TLS, mTLS, and in-memory endpoints),
 //     ephemeral loopback and client certificates ([Server.CertPool],
 //     [Server.ClientTLSConfig], [Server.IssueClientCert], [Server.Client]), the
-//     10 MiB request body cap (returning 413 too-big, recording an entry with
-//     empty Body, and skipping [Server.SetOnRequest]), optional HTTP Basic
-//     ([Server.SetUser]), Bearer ([Server.SetToken]), and RFC 8040 section 2.5
-//     TLS client certificate ([Server.SetClientCertUser]) authentication
-//     (skipping GET and HEAD on /.well-known/host-meta per RFC 8040 section
-//     3.1), fault injection ([Server.SetOnRequest], [Server.SetDelay]),
-//     streaming [http.Flusher] support, panic recovery (aborting the client
-//     connection with EOF and reporting the panic), and request recording
-//     ([Server.Requests], [Server.ResetRequests], [Server.WaitForRequest]).
+//     10 MiB request body cap (checked before authentication, returning 413
+//     too-big rather than 401 even for unauthenticated requests, recording an
+//     entry with empty Body and Authenticated reflecting credential status, and
+//     skipping [Server.SetOnRequest]), optional HTTP Basic ([Server.SetUser]),
+//     Bearer ([Server.SetToken]), and RFC 8040 section 2.5 TLS client
+//     certificate ([Server.SetClientCertUser]) authentication (skipping GET and
+//     HEAD on /.well-known/host-meta per RFC 8040 section 3.1; 401 responses
+//     omit WWW-Authenticate when only client certificate identities are
+//     configured), fault injection ([Server.SetOnRequest], [Server.SetDelay]),
+//     streaming [http.Flusher] support (the internal responseCapture wrapper
+//     does not implement Unwrap() http.ResponseWriter), panic recovery
+//     (aborting the client connection with EOF and reporting the panic), and
+//     request recording ([Server.Requests], [Server.ResetRequests],
+//     [Server.WaitForRequest]).
 //   - The caller-supplied [http.Handler] owns discovery, datastore routing,
 //     YANG schema validation, list keys, query parameters, payload encoding,
 //     YANG Patch, actions, and SSE streams.
@@ -376,7 +381,9 @@ func (s *Server) onConnState(c net.Conn, state http.ConnState) {
 //
 // Each invocation receives a cloned [*http.Request] whose Body contains the
 // raw request bytes, so mutating r.URL or draining r.Body inside h does not
-// affect recorded requests. Handlers may safely call other [Server] methods
+// affect recorded requests. The supplied [http.ResponseWriter] buffers
+// responses (or streams on [http.Flusher.Flush]) and does not implement
+// Unwrap() http.ResponseWriter. Handlers may safely call other [Server] methods
 // except [Server.Close].
 func (s *Server) SetHandler(h http.Handler) {
 	s.mu.Lock()
@@ -431,8 +438,9 @@ func (s *Server) DeleteToken(token string) {
 
 // SetClientCertUser registers an RFC 8040 §2.5 TLS client certificate identity
 // matched against Subject.CommonName of a verified client leaf certificate
-// (requiring non-empty VerifiedChains on the TLS connection). Panics if
-// commonName is empty.
+// (requiring non-empty VerifiedChains on the TLS connection). When only client
+// certificate identities are configured (no HTTP Basic users or Bearer tokens),
+// 401 responses omit WWW-Authenticate. Panics if commonName is empty.
 func (s *Server) SetClientCertUser(commonName string) {
 	if commonName == "" {
 		panic("restconftest: SetClientCertUser commonName must not be empty")

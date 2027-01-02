@@ -114,7 +114,11 @@ func (se *session) builtinLocked(p *parsedRPC) (reply, builtinEffect) {
 		if rerr != nil {
 			return errorReply(*rerr), effectNone
 		}
-		s.setConfigLocked(target, content)
+		if target == Candidate && srcOK && src == string(Running) {
+			s.clearCandidateLocked()
+		} else {
+			s.setConfigLocked(target, content)
+		}
 		return okReply(), effectNone
 
 	case "delete-config":

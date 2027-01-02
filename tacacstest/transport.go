@@ -25,10 +25,10 @@ func writeAll(w io.Writer, b []byte) error {
 
 // ReadPacketFrame reads a single TACACS+ header and body from r, validating
 // major version and packet type immediately after the 12-byte header, enforcing
-// maxBody, and reading large bodies in 4 KiB windows so truncated oversized
-// headers cannot trigger upfront allocation spikes. It returns the parsed
-// header and the complete wire frame. The obfuscated body is
-// frame[HeaderLength:].
+// maxBody (a zero maxBody defaults to [MaxBodyLength], 65535), and reading
+// large bodies in 4 KiB windows so truncated oversized headers cannot trigger
+// upfront allocation spikes. It returns the parsed header and the complete wire
+// frame. The obfuscated body is frame[HeaderLength:].
 //
 // When r hits a clean EOF before reading any byte of the frame, ReadPacketFrame
 // returns [io.EOF]. A read error other than EOF is returned as is before the

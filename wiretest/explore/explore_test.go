@@ -1349,3 +1349,38 @@ func TestBareGoexitFailsIteration(t *testing.T) {
 		}
 	})
 }
+
+func TestTempDirReadOnlyCleanupReportsFailureWithoutLeaking(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("requires non-root Unix permissions")
+	}
+
+	var dirPath string
+	_, err := explore.Check(t, func(x *explore.T) {
+		dirPath = x.TempDir()
+		sub := filepath.Join(dirPath, "ro")
+		if mkErr := os.Mkdir(sub, 0o700); mkErr != nil {
+			x.Fatalf("Mkdir: %v", mkErr)
+		}
+		if wErr := os.WriteFile(filepath.Join(sub, "file.txt"), []byte("data"), 0o600); wErr != nil {
+			x.Fatalf("WriteFile: %v", wErr)
+		}
+		if chErr := os.Chmod(sub, 0o555); chErr != nil {
+			x.Fatalf("Chmod sub: %v", chErr)
+		}
+		if chErr := os.Chmod(dirPath, 0o555); chErr != nil {
+			x.Fatalf("Chmod root: %v", chErr)
+		}
+	}, explore.WithAllowNoFaults())
+
+	var expErr *explore.Error
+	if !errors.As(err, &expErr) || len(expErr.Failures) == 0 || expErr.Failures[0].Kind != explore.FailureAssertion {
+		t.Fatalf("Check err = %v, want FailureAssertion for read-only TempDir cleanup", err)
+	}
+	if !strings.Contains(expErr.Failures[0].Message, "TempDir RemoveAll cleanup:") {
+		t.Fatalf("failure message = %q, want TempDir RemoveAll cleanup error", expErr.Failures[0].Message)
+	}
+	if _, statErr := os.Stat(dirPath); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("read-only TempDir %q leaked on disk: %v", dirPath, statErr)
+	}
+}

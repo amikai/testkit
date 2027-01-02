@@ -54,6 +54,16 @@ func selectorCovers(sel, target netip.AddrPort) bool {
 	return sel.Port() == 0 || sel.Port() == target.Port()
 }
 
+func selectorCoversDual(sel, target netip.AddrPort, dual bool) bool {
+	if selectorCovers(sel, target) {
+		return true
+	}
+	if dual && target.Addr().Is4() {
+		return selectorCovers(sel, netip.AddrPortFrom(netip.IPv6Unspecified(), target.Port()))
+	}
+	return false
+}
+
 type routedPacket struct {
 	fromHost hostID
 	toHost   hostID
@@ -85,6 +95,7 @@ type scheduledEvent struct {
 	stream   *activeStream
 	fromCli  bool
 	writeSeq uint64
+	bhGen    uint64
 	kaGen    uint64
 }
 
@@ -132,9 +143,13 @@ type activeStream struct {
 	cliConn             *StreamConn
 	dialC2SCfg          StreamConfig
 	dialS2CCfg          StreamConfig
+	srvDualStack        bool
 	accepted            bool
 	disconnected        bool
 	resetRecorded       bool
+	resetClaimed        bool
+	cliCloseClaimed     bool
+	srvCloseClaimed     bool
 	cliCrashed          bool
 	srvCrashed          bool
 	cliToSrvBlocked     bool
@@ -149,6 +164,10 @@ type activeStream struct {
 	srvUnackedSince     time.Time
 	cliBlackholeSeq     uint64
 	srvBlackholeSeq     uint64
+	cliBlackholeGen     uint64
+	srvBlackholeGen     uint64
+	cliBlackholeTimeout time.Duration
+	srvBlackholeTimeout time.Duration
 	cliKeepAliveGen     uint64
 	srvKeepAliveGen     uint64
 	cliKeepAliveOn      bool
@@ -158,7 +177,7 @@ type activeStream struct {
 }
 
 func (st *activeStream) isTerminatedLocked() bool {
-	if st.cliCrashed || st.srvCrashed || st.disconnected {
+	if st.cliCrashed || st.srvCrashed || st.disconnected || st.resetClaimed || (st.cliCloseClaimed && st.srvCloseClaimed) {
 		return true
 	}
 	cliSnap := st.cliConn.end.Snapshot()
@@ -225,6 +244,7 @@ type Net struct {
 	sched           *core.Scheduler
 
 	nextHostID  hostID
+	nextAutoIP  uint32
 	hosts       map[hostID]*hostState
 	ipToHost    map[netip.Addr]hostID
 	subnetBcast map[netip.Addr]bool
@@ -525,6 +545,46 @@ func runAcceptHooks(hooks []ConnHook, info ConnInfo) {
 	}
 }
 
+func (n *Net) ensureAutoHostIPLocked(hs *hostState, is6 bool) netip.Addr {
+	if is6 {
+		if hs.autoV6.IsValid() {
+			return hs.autoV6
+		}
+		for range 131070 {
+			n.nextAutoIP++
+			seq := n.nextAutoIP
+			if seq == 0 {
+				n.nextAutoIP++
+				seq = n.nextAutoIP
+			}
+			var b [16]byte
+			b[0], b[1], b[2], b[3] = 0xfd, 0xff, 0xff, 0xff
+			binary.BigEndian.PutUint32(b[12:], seq)
+			ip := netip.AddrFrom16(b)
+			if _, used := n.ipToHost[ip]; !used {
+				hs.autoV6 = ip
+				n.ipToHost[ip] = hs.id
+				return ip
+			}
+		}
+		return ipv6Loopback
+	}
+	if hs.autoV4.IsValid() {
+		return hs.autoV4
+	}
+	for range 131070 {
+		n.nextAutoIP++
+		offset := (n.nextAutoIP-1)%131070 + 1
+		ip := netip.AddrFrom4([4]byte{198, byte(18 + (offset >> 16)), byte(offset >> 8), byte(offset)})
+		if _, used := n.ipToHost[ip]; !used {
+			hs.autoV4 = ip
+			n.ipToHost[ip] = hs.id
+			return ip
+		}
+	}
+	return ipv4Loopback
+}
+
 func (n *Net) ensureHostForIPLocked(ip netip.Addr) hostID {
 	ip = ip.WithZone("").Unmap()
 	if ip.IsLoopback() || ip.IsUnspecified() || !ip.IsValid() {
@@ -823,8 +883,26 @@ func (n *Net) allocUDPPortLocked(hid hostID, ip netip.Addr, v6Only bool) (uint16
 	return 0, syscall.EADDRNOTAVAIL
 }
 
-func (n *Net) effectiveStreamCfgForListenerLocked(ln *StreamListener, from, to netip.AddrPort) StreamConfig {
-	if cfg, ok := lookupLinkValue(n.linkStreamCfgs, from, to); ok {
+func (n *Net) isDualStackAddrLocked(hid hostID, ap netip.AddrPort) bool {
+	if !ap.Addr().Is4() || ap.Port() == 0 {
+		return false
+	}
+	key := hostAddrPort{host: hid, ap: netip.AddrPortFrom(netip.IPv6Unspecified(), ap.Port())}
+	if ln := n.tcpListeners[key]; ln != nil && !ln.v6Only {
+		return true
+	}
+	if ep := n.udpEndpoints[key]; ep != nil && !ep.v6Only {
+		return true
+	}
+	return false
+}
+
+func isDualStackListener(ln *StreamListener) bool {
+	return ln != nil && !ln.v6Only && ln.ap.Addr() == netip.IPv6Unspecified()
+}
+
+func (n *Net) effectiveStreamCfgForListenerLocked(ln *StreamListener, from, to netip.AddrPort, fromDual, toDual bool) StreamConfig {
+	if cfg, ok := lookupLinkValueDual(n.linkStreamCfgs, from, to, fromDual, toDual); ok {
 		return cfg
 	}
 	if ln != nil && !ln.closed {
@@ -838,15 +916,15 @@ func (n *Net) effectiveStreamCfgForListenerLocked(ln *StreamListener, from, to n
 
 func (n *Net) effectiveStreamCfgForHalfLocked(st *activeStream, fromCli bool) StreamConfig {
 	if fromCli {
-		return n.effectiveStreamCfgForListenerLocked(st.ln, st.cliAP, st.srvAP)
+		return n.effectiveStreamCfgForListenerLocked(st.ln, st.cliAP, st.srvAP, false, st.srvDualStack)
 	}
-	return n.effectiveStreamCfgForListenerLocked(st.ln, st.srvAP, st.cliAP)
+	return n.effectiveStreamCfgForListenerLocked(st.ln, st.srvAP, st.cliAP, st.srvDualStack, false)
 }
 
 const resolveGlobalQueueCap = 0
 
-func (n *Net) packetConfigLocked(from, to netip.AddrPort) (cfg PacketConfig, isLink bool) {
-	if lcfg, ok := lookupLinkValue(n.linkPktCfgs, from, to); ok {
+func (n *Net) packetConfigLocked(fromHost, toHost hostID, from, to netip.AddrPort) (cfg PacketConfig, isLink bool) {
+	if lcfg, ok := lookupLinkValueDual(n.linkPktCfgs, from, to, n.isDualStackAddrLocked(fromHost, from), n.isDualStackAddrLocked(toHost, to)); ok {
 		if lcfg.QueueCap == 0 {
 			lcfg.QueueCap = n.pktCfg.QueueCap
 		}
@@ -857,34 +935,35 @@ func (n *Net) packetConfigLocked(from, to netip.AddrPort) (cfg PacketConfig, isL
 	return c, false
 }
 
-func lookupLinkValue[V any](m map[linkKey]V, from, to netip.AddrPort) (V, bool) {
+func linkCandidates(ap netip.AddrPort, dual bool) ([6]netip.AddrPort, int) {
+	var cands [6]netip.AddrPort
+	unspec := netip.IPv4Unspecified()
+	if ap.Addr().Is6() {
+		unspec = netip.IPv6Unspecified()
+	}
+	cands[0] = ap
+	cands[1] = netip.AddrPortFrom(ap.Addr(), 0)
+	cands[2] = netip.AddrPortFrom(unspec, ap.Port())
+	if dual && ap.Addr().Is4() {
+		cands[3] = netip.AddrPortFrom(netip.IPv6Unspecified(), ap.Port())
+		cands[4] = netip.AddrPortFrom(unspec, 0)
+		cands[5] = netip.AddrPortFrom(netip.IPv6Unspecified(), 0)
+		return cands, 6
+	}
+	cands[3] = netip.AddrPortFrom(unspec, 0)
+	return cands, 4
+}
+
+func lookupLinkValueDual[V any](m map[linkKey]V, from, to netip.AddrPort, fromDual, toDual bool) (V, bool) {
 	if len(m) == 0 {
 		var zero V
 		return zero, false
 	}
-	fromUnspec := netip.IPv4Unspecified()
-	if from.Addr().Is6() {
-		fromUnspec = netip.IPv6Unspecified()
-	}
-	toUnspec := netip.IPv4Unspecified()
-	if to.Addr().Is6() {
-		toUnspec = netip.IPv6Unspecified()
-	}
-	fromCands := [4]netip.AddrPort{
-		from,
-		netip.AddrPortFrom(from.Addr(), 0),
-		netip.AddrPortFrom(fromUnspec, from.Port()),
-		netip.AddrPortFrom(fromUnspec, 0),
-	}
-	toCands := [4]netip.AddrPort{
-		to,
-		netip.AddrPortFrom(to.Addr(), 0),
-		netip.AddrPortFrom(toUnspec, to.Port()),
-		netip.AddrPortFrom(toUnspec, 0),
-	}
-	for _, f := range fromCands {
-		for _, t := range toCands {
-			if v, ok := m[linkKey{from: f, to: t}]; ok {
+	fromCands, fn := linkCandidates(from, fromDual)
+	toCands, tn := linkCandidates(to, toDual)
+	for i := range fn {
+		for j := range tn {
+			if v, ok := m[linkKey{from: fromCands[i], to: toCands[j]}]; ok {
 				return v, true
 			}
 		}
@@ -1118,6 +1197,15 @@ func mustAddrSelectors(method string, addrs []net.Addr) []netip.AddrPort {
 func matchesAnySelector(sels []netip.AddrPort, target netip.AddrPort) bool {
 	for _, s := range sels {
 		if selectorCovers(s, target) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchesAnySelectorDual(sels []netip.AddrPort, target netip.AddrPort, dual bool) bool {
+	for _, s := range sels {
+		if selectorCoversDual(s, target, dual) {
 			return true
 		}
 	}

@@ -311,10 +311,10 @@ func (p Packet) MarshalBinary() ([]byte, error) {
 // ParsePacket decodes an ASN.1 BER SNMPv1, SNMPv2c, or plaintext SNMPv3 packet.
 //
 // ParsePacket is a low-level BER codec: it decodes plaintext ScopedPDUs
-// regardless of authNoPriv flags (returning [ErrEncryptedPDU] only when the
-// privacy flag is set), accepts non-minimal BER integer encodings, and permits
-// invalid Version/PDUType combinations so tests can inspect arbitrary wire
-// vectors.
+// regardless of message flags (returning [ErrEncryptedPDU] when the ASN.1
+// msgData is an encrypted OCTET STRING rather than a plaintext ScopedPDU
+// SEQUENCE), accepts non-minimal BER integer encodings, and permits invalid
+// Version/PDUType combinations so tests can inspect arbitrary wire vectors.
 func ParsePacket(b []byte) (Packet, error) {
 	r := newBERReader(b)
 	seq, _, err := r.readSequence()

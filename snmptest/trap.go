@@ -113,20 +113,30 @@ func (e *TrapExchange) SetError(status ErrorStatus, index int32) {
 //
 // TrapReceiver captures SNMPv1 traps (mapping [Trap.TrapOID] per RFC 3584),
 // SNMPv2c traps and informs, and SNMPv3 traps and informs, and acknowledges
-// informs automatically. An SNMPv3 inform without the reportable flag is
-// acknowledged using the engineID it carries even when different from
-// [TrapReceiver.EngineID]. Malformed datagrams and failed SNMPv3 trap
-// authentications are recorded with [Trap.Raw] and [Trap.ParseErr] populated.
-// A reportable SNMPv3 message for another engine that cannot be decrypted is
-// treated as an inform discovery probe, answered with a Report PDU, and not
-// recorded as a trap.
+// informs automatically (echoing the request's varbinds without enforcing
+// [V3Header.MaxSize]). Empty zero-length UDP datagrams are ignored. An SNMPv3
+// inform without the reportable flag is acknowledged using the engineID it
+// carries even when different from [TrapReceiver.EngineID]. Malformed
+// datagrams record [Trap.RemoteAddr], [Trap.Version] (if decoded), [Trap.Raw],
+// and [Trap.ParseErr]; failed SNMPv3 USM verifications also record
+// [Trap.UserName], [Trap.SecurityLevel], and [Trap.EngineID] while leaving PDU
+// fields zero; post-decode notification or timeliness errors populate the
+// decoded PDU fields alongside [Trap.ParseErr]. Any reportable SNMPv3 message
+// carrying a foreign engineID other than a decodable or decryptable [PDUTrapV2]
+// — including a decryptable or plaintext foreign-engine reportable
+// [PDUInformRequest] — is answered with an usmStatsUnknownEngineIDs Report PDU
+// and not recorded as a trap.
 //
 // TrapReceiver tracks the engine boots and engine time of each SNMPv3 sender
-// across [TrapReceiver.Reset] calls. An authenticated trap whose boots
-// decreased or whose engine time lags by more than 150 seconds is recorded
-// with [ErrNotInTimeWindow] (RFC 3414 section 3.2). A reportable message
-// carrying [TrapReceiver.EngineID] is checked against the receiver's own
-// clock, so sender engine time must advance alongside virtual time inside a
+// across [TrapReceiver.Reset] calls. An authenticated trap or non-reportable
+// inform from a foreign engine whose boots decreased, whose engine time lags by
+// more than 150 seconds, or whose boots or time are negative is recorded with
+// [ErrNotInTimeWindow] (RFC 3414 section 3.2). When a message carries
+// [TrapReceiver.EngineID], non-reportable [PDUTrapV2] messages skip the
+// receiver-clock timeliness check (while still rejecting negative boots or
+// time), whereas reportable messages and all authenticated [PDUInformRequest]
+// messages (reportable or non-reportable) are checked against the receiver's
+// own clock, so sender engine time must advance alongside virtual time inside a
 // [testing/synctest] bubble.
 //
 // # testing/synctest
@@ -309,8 +319,12 @@ func (r *TrapReceiver) EngineID() []byte {
 	return bytes.Clone(r.core.engineID)
 }
 
-// SetEngineBoots sets the receiver's SNMPv3 snmpEngineBoots value.
+// SetEngineBoots sets the receiver's SNMPv3 snmpEngineBoots value. Panics if
+// boots < 0 (RFC 3414 section 2.2 requires 0..2147483647).
 func (r *TrapReceiver) SetEngineBoots(boots int32) {
+	if boots < 0 {
+		panic(fmt.Sprintf("snmptest: EngineBoots must be non-negative, got %d", boots))
+	}
 	r.mu.Lock()
 	r.core.engineBoots = boots
 	r.mu.Unlock()

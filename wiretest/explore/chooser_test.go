@@ -907,3 +907,60 @@ func TestChooserBeginOpWithOptions(t *testing.T) {
 		t.Fatalf("seenActions = %v, want %v", seenActions, want)
 	}
 }
+
+func TestChooserDeferredPartialResetEOFRefundsBudget(t *testing.T) {
+	var calls int
+	rep, err := explore.Check(t, func(x *explore.T) {
+		vnet := wiretest.NewNet(0)
+		x.Cleanup(func() { _ = vnet.Close() })
+		ln := vnet.MustListen("tcp", "10.0.0.1:8182")
+		x.Cleanup(func() { _ = ln.Close() })
+
+		srvDone := make(chan struct{})
+		go func() {
+			defer close(srvDone)
+			conn, lErr := ln.Accept()
+			if lErr != nil {
+				return
+			}
+			_ = conn.Close()
+		}()
+
+		raw, dErr := vnet.DialContext(x.Context(), "tcp", "10.0.0.1:8182")
+		if dErr != nil {
+			x.Fatal(dErr)
+		}
+		c := x.WrapConn(raw, "tcp:cli",
+			explore.WithWriteFaults(),
+			explore.WithReadFaults(explore.TransferPartialReset(4)),
+		)
+		defer c.Close()
+
+		var buf [16]byte
+		n, rerr := c.Read(buf[:])
+		if n != 0 || !errors.Is(rerr, io.EOF) {
+			x.Fatalf("Read = (%d, %v), want (0, EOF)", n, rerr)
+		}
+		<-srvDone
+
+		if !x.Fault("op:after-eof") {
+			x.Fatal("expected op:after-eof to receive refunded fault budget")
+		}
+		wantAfterEOF := explore.MustPlan(explore.Step{Site: "op:after-eof", At: 1, Action: "fault"})
+		if got := x.Plan(); !got.Equal(wantAfterEOF) {
+			x.Fatalf("x.Plan() = %s, want %s (EOF partial-reset must not enter plan)", got, wantAfterEOF)
+		}
+	}, explore.WithMaxFaults(1), explore.WithChooser(func(cp explore.ChoicePoint) string {
+		calls++
+		return cp.Actions[0]
+	}))
+	if err != nil {
+		t.Fatalf("Check: %v", err)
+	}
+	if calls != 2 {
+		t.Fatalf("calls = %d, want 2 (deferred EOF + refunded op:after-eof)", calls)
+	}
+	if rep.FaultPlans != 1 {
+		t.Fatalf("FaultPlans = %d, want 1", rep.FaultPlans)
+	}
+}

@@ -66,7 +66,8 @@ type Exchange struct {
 }
 
 // Drop suppresses the response and skips any configured delay. On TCP, DoT,
-// and DoH connections, the connection or stream is aborted.
+// and DoH connections, the connection or stream is aborted. The last call
+// between Drop and [Exchange.SendRaw] wins.
 func (e *Exchange) Drop() {
 	e.dropConn = true
 	e.rawSet = false
@@ -78,17 +79,18 @@ func (e *Exchange) Drop() {
 // (\x00\x00) frame on TCP and DoT, or a 200 OK empty body on DoH, with
 // [RecordedQuery.Dropped] set to false. Over TCP and DoT, a wire longer than
 // 65535 bytes cannot be framed: it is reported as an error and the connection
-// is closed.
+// is closed. The last call between [Exchange.Drop] and SendRaw wins.
 func (e *Exchange) SendRaw(wire []byte) {
 	e.dropConn = false
 	e.rawSet = true
 	e.rawWire = bytes.Clone(wire)
 }
 
-// SetRCode replaces the response RCode and clears any answer records. An extended
-// code (above 15) needs an EDNS0 OPT record, which the default response has only
-// when the query has one; without it, the response is reported as an encoding
-// error and dropped.
+// SetRCode replaces the response RCode and clears any answer records. SetRCode
+// does not clear a prior [Exchange.Drop] or [Exchange.SendRaw] selection, which
+// still takes precedence over Response. An extended code (above 15) needs an
+// EDNS0 OPT record, which the default response has only when the query has one;
+// without it, the response is reported as an encoding error and dropped.
 func (e *Exchange) SetRCode(rc RCode) {
 	e.Response.Header.RCode = rc
 	e.Response.Answers = nil

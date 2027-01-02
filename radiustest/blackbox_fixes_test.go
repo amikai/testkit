@@ -1,6 +1,7 @@
 package radiustest
 
 import (
+	"crypto/tls"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -118,4 +119,45 @@ func TestExchangeDelayPrepopulatedFromServerSetDelay(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestServerTLSMinVersionEnforcesTLS12(t *testing.T) {
+	assertPanics := func(name string, cfg *tls.Config) {
+		t.Helper()
+		t.Run(name, func(t *testing.T) {
+			defer func() {
+				if recover() == nil {
+					t.Fatalf("expected Start panic for %s", name)
+				}
+			}()
+			srv := NewUnstartedServer(t)
+			srv.Listener = wiretest.NewPipeListener()
+			srv.TLS = cfg
+			srv.Start()
+		})
+	}
+
+	assertPanics("min_tls10", &tls.Config{MinVersion: tls.VersionTLS10})
+	assertPanics("min_tls11", &tls.Config{MinVersion: tls.VersionTLS11})
+	assertPanics("max_tls11_default_min", &tls.Config{MaxVersion: tls.VersionTLS11})
+	assertPanics("min_tls10_max_tls11", &tls.Config{MinVersion: tls.VersionTLS10, MaxVersion: tls.VersionTLS11})
+	assertPanics("min_exceeds_max", &tls.Config{MinVersion: tls.VersionTLS13, MaxVersion: tls.VersionTLS12})
+
+	for _, tc := range []struct {
+		name string
+		cfg  *tls.Config
+	}{
+		{"default_zero", &tls.Config{}},
+		{"min_tls12", &tls.Config{MinVersion: tls.VersionTLS12}},
+		{"min_tls13", &tls.Config{MinVersion: tls.VersionTLS13}},
+		{"tls12_to_tls13", &tls.Config{MinVersion: tls.VersionTLS12, MaxVersion: tls.VersionTLS13}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := NewUnstartedServer(t)
+			srv.Listener = wiretest.NewPipeListener()
+			srv.TLS = tc.cfg
+			srv.Start()
+			srv.Close()
+		})
+	}
 }

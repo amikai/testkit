@@ -235,8 +235,13 @@ func validateDocument(doc []byte) error {
 		case xml.Directive:
 			return errors.New("DTDs and other directives are not allowed")
 		case xml.ProcInst:
-			if off != 0 && strings.EqualFold(t.Target, "xml") {
-				return errors.New("XML declaration not at the start")
+			if strings.EqualFold(t.Target, "xml") {
+				if off != 0 {
+					return errors.New("XML declaration not at the start")
+				}
+				if t.Target != "xml" {
+					return fmt.Errorf("invalid XML declaration target %q", t.Target)
+				}
 			}
 		}
 	}

@@ -30,13 +30,16 @@ import (
 //   - Transport and framing: TCP (RFC 8907) and TLS 1.3 (RFC 9887), 12-byte
 //     header encoding and decoding, MD5 pseudo-pad body obfuscation (RFC 8907
 //     section 4.5), [FlagUnencrypted] handling, and single-connect negotiation
-//     ([FlagSingleConnect], section 4.3).
+//     ([FlagSingleConnect], section 4.3). On an established single-connect
+//     connection, mid-session protocol-error replies echo [FlagSingleConnect]
+//     while closing the connection by default.
 //   - Authentication: ASCII multi-round login (with empty or pre-filled user
 //     and silent session termination on [AuthenContinueFlagAbort]) and enable
 //     service, PAP single-round login, and constant-time CHAP MD5 verification.
 //     When a non-terminal reply would be sent for client sequence number 253 or
 //     higher, the session and connection are closed because client sequence 255
-//     cannot receive a non-wrapping reply.
+//     cannot receive a non-wrapping reply; calling [Exchange.SetCloseConn](false)
+//     keeps the TCP/TLS connection open while still terminating the session.
 //   - Authorization and accounting: user lookup returning
 //     [AuthorStatusPassAdd] with configured AV pairs or [AuthorStatusFail],
 //     and accounting requests returning [AcctStatusSuccess]. Header minor
@@ -392,10 +395,13 @@ func (s *Server) SetDelay(d time.Duration) {
 // The hook runs for valid packets and for packets that produce a protocol-error
 // reply ([ErrUnencryptedRequired], [ErrUnencryptedDisallowed], or a body parse
 // error such as a mismatched secret; in those cases all typed body fields on
-// [Exchange] are nil). It is not called for framing errors, unsupported major
-// versions, unknown packet types, invalid sequence numbers, duplicate session
-// starts, unknown sessions, or mid-session packet-type mismatches, which record
-// the header and close the connection directly.
+// [Exchange] are nil). It is not called for framing errors (truncated header or
+// body, body exceeding [Server.MaxBodyLength]), unsupported major versions, or
+// unknown packet types, which are rejected by [ReadPacketFrame] and close the
+// connection directly without recording. It is also not called for valid-header
+// protocol errors (invalid sequence numbers, duplicate session starts, unknown
+// sessions, or mid-session packet-type mismatches), which record the header and
+// close the connection directly.
 func (s *Server) SetOnRequest(fn func(*Exchange)) {
 	s.mu.Lock()
 	s.onRequest = fn

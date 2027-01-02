@@ -466,7 +466,7 @@ func (s *Server) WaitFor(ctx context.Context, match func(Message) bool) (Message
 		s.mu.Unlock()
 
 		for _, m := range batch {
-			if match(m) {
+			if match(cloneMessage(m)) {
 				return m, nil
 			}
 		}

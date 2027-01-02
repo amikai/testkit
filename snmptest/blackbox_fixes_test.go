@@ -238,3 +238,262 @@ func TestTrapExchangeSetErrorPanicsOnUnacknowledgedTrap(t *testing.T) {
 	}()
 	ex.SetError(ErrGenErr, 1)
 }
+
+func TestTrapReceiverNonReportableInformOwnEngineTimeliness(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		srvConn, cliConn := wiretest.NewPacketPair(16421, 16422)
+		defer cliConn.Close()
+
+		recv := NewUnstartedTrapReceiver(t)
+		recv.PacketConn = srvConn
+		recv.SetEngineBoots(5)
+		user := V3User{Name: "auth", AuthProtocol: AuthSHA1, AuthPass: "authpass123"}
+		recv.SetUser(user)
+		recv.Start()
+		defer recv.Close()
+
+		send := func(id int32, pdu PDUType, boots, engTime int32) {
+			t.Helper()
+			wire, err := encodeV3Message(Packet{
+				Version:   Version3,
+				PDUType:   pdu,
+				RequestID: id,
+				VarBinds:  []VarBind{{OID: oidSnmpTrap, Value: ObjectID("1.3.6.1.6.3.1.1.5.3")}},
+				V3: &V3Header{
+					MsgID:       id,
+					Flags:       v3FlagAuth, // non-reportable
+					UserName:    user.Name,
+					EngineID:    recv.EngineID(),
+					EngineBoots: boots,
+					EngineTime:  engTime,
+				},
+			}, &user)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := cliConn.Write(wire); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// 1. Non-reportable InformRequest carrying receiver EngineID with wrong boots must fail timeliness and send no ACK.
+		send(1, PDUInformRequest, 0, 0)
+		if tr := waitTrap(t, recv, 1); !errors.Is(tr.ParseErr, ErrNotInTimeWindow) {
+			t.Fatalf("stale non-reportable inform (wrong boots) ParseErr = %v, want ErrNotInTimeWindow", tr.ParseErr)
+		}
+
+		// 2. Non-reportable InformRequest carrying receiver EngineID with out-of-window time must fail timeliness and send no ACK.
+		send(2, PDUInformRequest, 5, 1000)
+		if tr := waitTrap(t, recv, 2); !errors.Is(tr.ParseErr, ErrNotInTimeWindow) {
+			t.Fatalf("stale non-reportable inform (out-of-window time) ParseErr = %v, want ErrNotInTimeWindow", tr.ParseErr)
+		}
+
+		synctest.Wait()
+		_ = cliConn.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
+		if n, err := cliConn.Read(make([]byte, 1500)); err == nil {
+			t.Fatalf("unexpected ACK (%d bytes) for out-of-window non-reportable InformRequest", n)
+		}
+		_ = cliConn.SetReadDeadline(time.Time{})
+
+		// 3. Non-reportable TrapV2 carrying receiver EngineID with made-up non-negative boots/time still passes.
+		send(3, PDUTrapV2, 0, 0)
+		if tr := waitTrap(t, recv, 3); tr.ParseErr != nil {
+			t.Fatalf("non-reportable TrapV2 with own engine got ParseErr = %v, want nil", tr.ParseErr)
+		}
+
+		// 4. Non-reportable InformRequest carrying receiver EngineID with matching boots/time succeeds and returns ACK.
+		send(4, PDUInformRequest, 5, 0)
+		if tr := waitTrap(t, recv, 4); tr.ParseErr != nil {
+			t.Fatalf("valid non-reportable inform ParseErr = %v, want nil", tr.ParseErr)
+		}
+		buf := make([]byte, readBufferSize)
+		_ = cliConn.SetReadDeadline(time.Now().Add(time.Second))
+		n, err := cliConn.Read(buf)
+		if err != nil {
+			t.Fatalf("expected Inform ACK, got read err: %v", err)
+		}
+		ack, err := newUSMProcessor().decodeV3Message(buf[:n], func(string, []byte) (V3User, bool) { return user, true })
+		if err != nil {
+			t.Fatalf("decode Inform ACK: %v", err)
+		}
+		if ack.PDUType != PDUGetResponse || ack.RequestID != 4 {
+			t.Fatalf("Inform ACK = (PDUType=%v, RequestID=%d), want (GetResponse, 4)", ack.PDUType, ack.RequestID)
+		}
+	})
+}
+
+func TestNegativeEngineBootsAndTimeRejected(t *testing.T) {
+	t.Parallel()
+
+	assertPanics := func(name string, fn func()) {
+		t.Helper()
+		defer func() {
+			if recover() == nil {
+				t.Fatalf("%s did not panic", name)
+			}
+		}()
+		fn()
+	}
+
+	agent := NewAgent(t)
+	assertPanics("Agent.SetEngineBoots(-1)", func() { agent.SetEngineBoots(-1) })
+
+	recv := NewTrapReceiver(t)
+	assertPanics("TrapReceiver.SetEngineBoots(-1)", func() { recv.SetEngineBoots(-1) })
+
+	user := V3User{Name: "auth", AuthProtocol: AuthSHA1, AuthPass: "authpass123"}
+	agent.SetUser(user)
+	recv.SetUser(user)
+
+	// Agent must reject negative EngineBoots or EngineTime with usmStatsNotInTimeWindows.
+	agentConn := dialUDP(t, agent.Addr)
+	for _, tc := range []struct {
+		name  string
+		boots int32
+		time  int32
+	}{
+		{"negative boots", -1, 0},
+		{"negative time", 1, -1},
+	} {
+		t.Run("agent/"+tc.name, func(t *testing.T) {
+			wire, err := encodeV3Message(Packet{
+				Version:   Version3,
+				PDUType:   PDUGetRequest,
+				RequestID: 1,
+				V3: &V3Header{
+					MsgID:       1,
+					Flags:       v3FlagAuth | v3FlagReportable,
+					UserName:    user.Name,
+					EngineID:    agent.EngineID(),
+					EngineBoots: tc.boots,
+					EngineTime:  tc.time,
+				},
+			}, &user)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := agentConn.Write(wire); err != nil {
+				t.Fatal(err)
+			}
+			buf := make([]byte, readBufferSize)
+			n, err := agentConn.Read(buf)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rep, err := newUSMProcessor().decodeV3Message(buf[:n], func(string, []byte) (V3User, bool) { return user, true })
+			if err != nil {
+				t.Fatalf("decode Report: %v", err)
+			}
+			if rep.PDUType != PDUReport || len(rep.VarBinds) != 1 || !rep.VarBinds[0].OID.Equal(oidUsmStatsNotInTimeWindows) {
+				t.Fatalf("Report = %+v, want usmStatsNotInTimeWindows", rep)
+			}
+		})
+	}
+
+	// TrapReceiver must reject negative boots/time from both foreign and own engines
+	// without polluting engineClocks.
+	trapConn := dialUDP(t, recv.Addr)
+	foreignEngine := []byte{0x80, 0x00, 0x1f, 0x88, 0x04, 'n', 'e', 'g'}
+	seq := 0
+	for _, tc := range []struct {
+		name   string
+		engine []byte
+		pdu    PDUType
+		boots  int32
+		time   int32
+		want   error
+	}{
+		{"foreign negative boots", foreignEngine, PDUTrapV2, -1, 0, ErrNotInTimeWindow},
+		{"foreign negative time", foreignEngine, PDUTrapV2, 0, -1, ErrNotInTimeWindow},
+		{"foreign valid zero after negatives", foreignEngine, PDUTrapV2, 0, 0, nil},
+		{"own engine negative boots trap", recv.EngineID(), PDUTrapV2, -1, 0, ErrNotInTimeWindow},
+		{"own engine negative time trap", recv.EngineID(), PDUTrapV2, 1, -1, ErrNotInTimeWindow},
+		{"own engine negative time inform", recv.EngineID(), PDUInformRequest, 1, -1, ErrNotInTimeWindow},
+	} {
+		seq++
+		wire, err := encodeV3Message(Packet{
+			Version:   Version3,
+			PDUType:   tc.pdu,
+			RequestID: int32(seq),
+			VarBinds:  []VarBind{{OID: oidSnmpTrap, Value: ObjectID("1.3.6.1.6.3.1.1.5.3")}},
+			V3: &V3Header{
+				MsgID:       int32(seq),
+				Flags:       v3FlagAuth,
+				UserName:    user.Name,
+				EngineID:    tc.engine,
+				EngineBoots: tc.boots,
+				EngineTime:  tc.time,
+			},
+		}, &user)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := trapConn.Write(wire); err != nil {
+			t.Fatal(err)
+		}
+		if tr := waitTrap(t, recv, seq); !errors.Is(tr.ParseErr, tc.want) {
+			t.Fatalf("%s: ParseErr = %v, want %v", tc.name, tr.ParseErr, tc.want)
+		}
+	}
+}
+
+func TestTrapReceiverEmptyEngineIDDoesNotMatchScopedUser(t *testing.T) {
+	t.Parallel()
+
+	recv := NewTrapReceiver(t)
+	scopedEngine := []byte{0x80, 0x00, 0x1f, 0x88, 0x04, 's', 'c', 'p'}
+	recv.SetUser(V3User{Name: "scoped-plain", EngineID: scopedEngine})
+	recv.SetUser(V3User{Name: "unpinned-plain"})
+
+	conn := dialUDP(t, recv.Addr)
+
+	// Empty EngineID must NOT match scoped-plain.
+	scopedWire, err := (Packet{
+		Version:   Version3,
+		PDUType:   PDUTrapV2,
+		RequestID: 1,
+		VarBinds:  []VarBind{{OID: oidSnmpTrap, Value: ObjectID("1.3.6.1.6.3.1.1.5.3")}},
+		V3: &V3Header{
+			MsgID:         1,
+			MaxSize:       65507,
+			Flags:         0,
+			SecurityModel: v3SecurityUSM,
+			EngineID:      nil,
+			UserName:      "scoped-plain",
+		},
+	}).MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Write(scopedWire); err != nil {
+		t.Fatal(err)
+	}
+	if tr := waitTrap(t, recv, 1); !errors.Is(tr.ParseErr, ErrUnknownUserName) {
+		t.Fatalf("empty EngineID against scoped user: ParseErr = %v, want ErrUnknownUserName", tr.ParseErr)
+	}
+
+	// Empty EngineID MUST still match an unpinned user.
+	unpinnedWire, err := (Packet{
+		Version:   Version3,
+		PDUType:   PDUTrapV2,
+		RequestID: 2,
+		VarBinds:  []VarBind{{OID: oidSnmpTrap, Value: ObjectID("1.3.6.1.6.3.1.1.5.3")}},
+		V3: &V3Header{
+			MsgID:         2,
+			MaxSize:       65507,
+			Flags:         0,
+			SecurityModel: v3SecurityUSM,
+			EngineID:      nil,
+			UserName:      "unpinned-plain",
+		},
+	}).MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Write(unpinnedWire); err != nil {
+		t.Fatal(err)
+	}
+	if tr := waitTrap(t, recv, 2); tr.ParseErr != nil {
+		t.Fatalf("empty EngineID against unpinned user: ParseErr = %v, want nil", tr.ParseErr)
+	}
+}

@@ -319,3 +319,42 @@ func TestClientRoleRequiresVerifiedChains(t *testing.T) {
 		}
 	}
 }
+
+func TestModbusStartPanicsOnTLSBelow12(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name string
+		cfg  *tls.Config
+	}{
+		{"MinVersion_TLS10", &tls.Config{MinVersion: tls.VersionTLS10}},
+		{"MinVersion_TLS11", &tls.Config{MinVersion: tls.VersionTLS11}},
+		{"MaxVersion_TLS11", &tls.Config{MaxVersion: tls.VersionTLS11}},
+		{"MinAndMax_Below12", &tls.Config{MinVersion: tls.VersionTLS10, MaxVersion: tls.VersionTLS11}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ln := wiretest.NewPipeListener()
+			defer ln.Close()
+			srv := NewUnstartedServer(t)
+			srv.Listener = ln
+			srv.TLS = tc.cfg
+			defer func() {
+				if recover() == nil {
+					t.Fatalf("%s: expected Start panic for TLS below 1.2", tc.name)
+				}
+			}()
+			srv.Start()
+		})
+	}
+
+	// TLS 1.2 and TLS 1.3 configurations start cleanly.
+	for _, minVer := range []uint16{tls.VersionTLS12, tls.VersionTLS13} {
+		ln := wiretest.NewPipeListener()
+		srv := NewUnstartedServer(t)
+		srv.Listener = ln
+		srv.TLS = &tls.Config{MinVersion: minVer}
+		srv.Start()
+		srv.Close()
+	}
+}

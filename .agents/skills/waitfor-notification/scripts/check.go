@@ -32,15 +32,15 @@ const (
 
 var coveredScopes = []checkscope.Scope{
 	{Dir: "dnstest", SHA256: "71f301fa427489d73da46bd2c417d07d376f653d57e5d41dd879cab65254fbe7"},
-	{Dir: "modbustest", SHA256: "759d2909885618b0aabaf47337d81d598b531b99388ded9a6edc92adf4d30e26"},
-	{Dir: "netconftest", SHA256: "0f163a37f506ac42b5656cabb1ad014f2ac9091e62cbdb46dbe0b3ddfbd0432b"},
+	{Dir: "modbustest", SHA256: "4eec9237c330b6fdbd9c8ccae1678ee93ae9abaf0ee9cac38c0b8617879b97ce"},
+	{Dir: "netconftest", SHA256: "2f04079af2e63aa6cc646753d7de63da71890da11db2e3885b8fc02badc8204e"},
 	{Dir: "ntptest", SHA256: "e7ee800b3ceed7f0975e1011ceb3b9b83cb03e409b0132caa1902686427eb7ad"},
-	{Dir: "radiustest", SHA256: "d244e386f8e0b257cf33e298f553f048f763d4cc4c950cdb87f30ccc1d45a0fa"},
+	{Dir: "radiustest", SHA256: "c7a10d9e5075ecc53b0e3f90752ad1e5481eb9d0fc6354e1a09fdec202b83dee"},
 	{Dir: "restconftest", SHA256: "738886e136c7a742349196edaea773443fad963fc1f2d279531e8811e42786e8"},
 	{Dir: "smtptest", SHA256: "38cc1f0e2c55f7a465576881cb7b483cca3d08a40f376b3ae019641b839d2b3c"},
-	{Dir: "snmptest", SHA256: "338419dedb5a25a9a5e6f1d5b5a8dedb199229e117b473cfffcef9bc16309635"},
+	{Dir: "snmptest", SHA256: "152eb828c4fea02cad8adef274871d46ea5685e8f85221fe2862056c3bb07fdd"},
 	{Dir: "sshtest", SHA256: "033a4ca3fafe427b5f15c39a04f35f29dd818d60cd04285f3ac93772f086e33e"},
-	{Dir: "syslogtest", SHA256: "7074c7b28af09b3b66a7e095d278d91785bf81a7659b1fb4aaa2680533986f9e"},
+	{Dir: "syslogtest", SHA256: "2b28a557e33d89c704b86f21a858c4262e69045b9661c160452766219cb31aff"},
 	{Dir: "tacacstest", SHA256: "61061d585117c2b090eb4843c0ec3fa5f1bf3c65c952aec896355b78ed4858ef"},
 }
 

@@ -49,6 +49,12 @@ const (
 //     2-byte length-prefixed TCP and DoT framing (processed sequentially per
 //     connection), RFC 8484 DNS-over-HTTPS GET and POST over HTTP/2 and
 //     HTTP/1.1, and DNS name-compression decoding with pointer-loop guards.
+//   - Malformed and non-query packets: packets shorter than 12 bytes or with
+//     QR=1 are ignored on UDP, close the connection on TCP and DoT, and return
+//     HTTP 400 on DoH (none are recorded in [Server.Queries]). Malformed
+//     queries of at least 12 bytes with QR=0 receive [RCodeFormErr], skip
+//     [Server.SetOnQuery], and are recorded in [Server.Queries] with an empty
+//     [RecordedQuery.Message].
 //   - Fault injection: [Server.SetDelay], [Server.SetUDPSizeLimit], and
 //     [Server.SetOnQuery] ([Exchange.Drop], [Exchange.SendRaw],
 //     [Exchange.SetRCode], [Exchange.Delay]).
@@ -214,9 +220,11 @@ func NewUnstartedServer(t testing.TB) *Server {
 }
 
 // Start binds any unconfigured loopback listener(s) and begins serving DNS
-// queries. Start panics if already started, closed, or if [Server.PacketConn]
+// queries. Start panics if already started or closed, if [Server.PacketConn]
 // is set without [Server.Listener] while [Server.TLS] or [Server.DoH] is
-// enabled.
+// enabled, if a configured transport returns a nil address, if [Server.TLS]
+// specifies MaxVersion != 0 and MinVersion > MaxVersion, or if ephemeral TLS
+// certificate generation fails.
 func (s *Server) Start() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -607,6 +615,11 @@ func (s *Server) SetUDPSizeLimit(n int) {
 // SetOnQuery sets a per-query hook invoked before encoding and sending the DNS
 // response. The hook may safely call other [Server] methods except
 // [Server.Close]; concurrent queries are not serialized across the hook.
+// Malformed queries (>= 12 bytes with QR=0) skip the hook and receive
+// [RCodeFormErr]. If fn panics or calls [runtime.Goexit], the failure is
+// reported via t.Errorf (or logged when t is nil), the reply is dropped (and
+// stream connections/requests are aborted), and the query is omitted from
+// [Server.Queries].
 func (s *Server) SetOnQuery(fn func(*Exchange)) {
 	s.mu.Lock()
 	s.core.onQuery = fn
@@ -615,7 +628,10 @@ func (s *Server) SetOnQuery(fn func(*Exchange)) {
 
 // Queries returns a deep-copied snapshot of all recorded DNS queries in arrival
 // order ([RecordedQuery.Seq]). A query is recorded when its [Server.SetOnQuery]
-// hook finishes, so a later query can appear before an earlier one does.
+// hook returns normally, so a later query can appear before an earlier one
+// does; queries whose hook panics or calls [runtime.Goexit] are omitted.
+// Malformed queries (>= 12 bytes with QR=0) skip [Server.SetOnQuery] and are
+// recorded with an empty [RecordedQuery.Message] and [RCodeFormErr].
 func (s *Server) Queries() []RecordedQuery {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -639,7 +655,7 @@ func (s *Server) ResetQueries() {
 // finishes while WaitForQuery is waiting are checked as they are recorded.
 // Calling [Server.ResetQueries] concurrently with WaitForQuery may still return a
 // query snapshotted before the reset; call [Server.ResetQueries] before starting
-// the next WaitForQuery to separate test phases.
+// the next WaitForQuery to separate test phases. Panics if pred is nil.
 func (s *Server) WaitForQuery(ctx context.Context, pred func(RecordedQuery) bool) (RecordedQuery, error) {
 	if pred == nil {
 		panic("dnstest: WaitForQuery predicate is nil")

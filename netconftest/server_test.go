@@ -241,6 +241,55 @@ func TestCopyConfigBetweenDatastores(t *testing.T) {
 	c.rpc(`<copy-config><source><running/></source></copy-config>`).err(t, "missing-element")
 }
 
+func TestCopyConfigRunningToCandidateClearsDirty(t *testing.T) {
+	srv := netconftest.NewServer(t)
+	srv.SetConfig(netconftest.Running, runningCfg)
+	a, b := open(t, srv), open(t, srv)
+
+	a.rpc(`<copy-config><target><candidate/></target><source><config>` + otherCfg + `</config></source></copy-config>`).ok(t)
+	a.rpc(`<lock><target><candidate/></target></lock>`).err(t, "lock-denied")
+
+	// Copying running to candidate clears dirty state like discard-changes.
+	a.rpc(`<copy-config><target><candidate/></target><source><running/></source></copy-config>`).ok(t)
+	if got := srv.Config(netconftest.Candidate); got != runningCfg {
+		t.Fatalf("candidate after copy-config running->candidate = %q, want %q", got, runningCfg)
+	}
+	a.rpc(`<lock><target><candidate/></target></lock>`).ok(t)
+
+	// Foreign candidate lock still blocks copy-config from running to candidate.
+	b.rpc(`<copy-config><target><candidate/></target><source><running/></source></copy-config>`).err(t, "in-use")
+
+	// Invalid non-empty <running> source is still rejected.
+	a.rpc(`<copy-config><target><candidate/></target><source><running><extra/></running></source></copy-config>`).err(t, "invalid-value")
+
+	// Unlock and verify clean candidate still tracks subsequent running updates.
+	a.rpc(`<unlock><target><candidate/></target></unlock>`).ok(t)
+	srv.SetConfig(netconftest.Running, otherCfg)
+	if got := srv.Config(netconftest.Candidate); got != otherCfg {
+		t.Fatalf("clean candidate did not track running update: got %q, want %q", got, otherCfg)
+	}
+}
+
+func TestXMLDeclarationTargetCaseRejected(t *testing.T) {
+	srv := netconftest.NewServer(t)
+	c := open(t, srv)
+	for _, decl := range []string{
+		`<?XML version="1.0" encoding="UTF-8"?>`,
+		`<?Xml version="1.0"?>`,
+	} {
+		c.send(decl + `<rpc xmlns="` + baseNS + `" message-id="1"><get/></rpc>`)
+		parseReply(t, c.recv()).err(t, "malformed-message")
+	}
+	if n := len(srv.RPCs()); n != 0 {
+		t.Fatalf("recorded %d invalid RPCs with non-lowercase XML declaration", n)
+	}
+
+	h := dial(t, srv)
+	_ = h.recv() // server hello
+	h.send(`<?XML version="1.0"?><hello xmlns="` + baseNS + `"><capabilities><capability>` + netconftest.CapBase11 + `</capability></capabilities></hello>`)
+	h.expectClosed()
+}
+
 func TestDeleteConfig(t *testing.T) {
 	srv := netconftest.NewServer(t)
 	srv.SetConfig(netconftest.Startup, runningCfg)

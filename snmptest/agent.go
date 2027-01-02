@@ -99,10 +99,14 @@ func cloneRecordedRequest(r RecordedRequest) RecordedRequest {
 // RFC 3826, and RFC 7860) with MD5, SHA-1, SHA-224, SHA-256, SHA-384, and
 // SHA-512 authentication and DES, AES-128, AES-192, and AES-256 privacy
 // (Blumenthal and Reeder key-extension variants). Agent handles SNMPv3
-// engineID discovery and timeliness Report PDUs automatically. When a response
-// exceeds the UDP size limit or the client's msgMaxSize, GetBulk returns fewer
-// variable bindings (down to 0 varbinds with [ErrNoError] if even the first
-// varbind exceeds the limit) and other requests return [ErrTooBig].
+// engineID discovery and timeliness Report PDUs automatically. GetBulk caps
+// its accumulated varbind payload at 8192 bytes by default (or lower when the
+// SNMPv3 client's msgMaxSize minus envelope overhead is smaller), always
+// including non-repeaters and at least one repetition row before applying the
+// final UDP/msgMaxSize trim. When a response exceeds the UDP size limit or the
+// client's msgMaxSize, GetBulk returns fewer variable bindings (down to 0
+// varbinds with [ErrNoError] if even the first varbind exceeds the limit) and
+// other requests return [ErrTooBig].
 //
 // Agent is intentionally lenient for test setups. A SET may create a new
 // object or change an existing object's value type. SNMPv3 requests are
@@ -395,8 +399,12 @@ func (a *Agent) EngineID() []byte {
 	return bytes.Clone(a.core.engineID)
 }
 
-// SetEngineBoots sets the agent's SNMPv3 snmpEngineBoots value.
+// SetEngineBoots sets the agent's SNMPv3 snmpEngineBoots value. Panics if
+// boots < 0 (RFC 3414 section 2.2 requires 0..2147483647).
 func (a *Agent) SetEngineBoots(boots int32) {
+	if boots < 0 {
+		panic(fmt.Sprintf("snmptest: EngineBoots must be non-negative, got %d", boots))
+	}
 	a.mu.Lock()
 	a.core.engineBoots = boots
 	a.mu.Unlock()

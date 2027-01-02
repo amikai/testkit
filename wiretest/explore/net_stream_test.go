@@ -1659,4 +1659,170 @@ func TestWithDialSitePropagationAndMultipleStreamOptions(t *testing.T) {
 			t.Fatalf("seen=%v FaultPlans=%d, want [\"[]\" %s] and 1", seen, rep.FaultPlans, want)
 		}
 	})
+
+	t.Run("precanceled_context_short_circuits_before_site_filter_fault_and_dial", func(t *testing.T) {
+		var siteCalls, filterCalls, dialCalls int
+		rep, err := explore.Check(t, func(x *explore.T) {
+			dial := x.WrapDialContext(
+				func(context.Context, string, string) (net.Conn, error) {
+					dialCalls++
+					return nil, errors.New("dial should not run")
+				},
+				"dial:canceled",
+				explore.WithDialSite(func(explore.DialInfo) (string, bool) {
+					siteCalls++
+					return "classified", true
+				}),
+				explore.WithDialFilter(func(explore.DialInfo) bool {
+					filterCalls++
+					return true
+				}),
+			)
+			ctx, cancel := context.WithCancel(x.Context())
+			cancel()
+			conn, dErr := dial(ctx, "tcp", "10.0.0.2:9303")
+			if conn != nil || !errors.Is(dErr, context.Canceled) {
+				x.Fatalf("dial(canceled) = (%v, %v), want (nil, context.Canceled)", conn, dErr)
+			}
+		}, explore.WithAllowNoFaults())
+		if err != nil {
+			t.Fatalf("Check err = %v", err)
+		}
+		if rep.FaultPlans != 0 || siteCalls != 0 || filterCalls != 0 || dialCalls != 0 {
+			t.Fatalf("FaultPlans=%d siteCalls=%d filterCalls=%d dialCalls=%d, want all 0",
+				rep.FaultPlans, siteCalls, filterCalls, dialCalls)
+		}
+	})
+}
+
+type dataWithEOFConn struct {
+	net.Conn
+	payload []byte
+	read    bool
+	closed  bool
+}
+
+func (c *dataWithEOFConn) Read(p []byte) (int, error) {
+	if c.closed {
+		return 0, net.ErrClosed
+	}
+	if c.read {
+		return 0, io.EOF
+	}
+	c.read = true
+	n := copy(p, c.payload)
+	return n, io.EOF
+}
+
+func (c *dataWithEOFConn) Close() error {
+	c.closed = true
+	return c.Conn.Close()
+}
+
+func TestTransferPartialResetInboundEOFAndDataWithEOF(t *testing.T) {
+	base := leaktest.Snapshot()
+	defer func() {
+		if leaked := leaktest.Check(base); leaked != "" {
+			t.Fatalf("leaked goroutines:\n%s", leaked)
+		}
+	}()
+
+	t.Run("clean_peer_eof_refunds_replay_and_does_not_reset", func(t *testing.T) {
+		_, err := explore.Check(t, func(x *explore.T) {
+			vnet := wiretest.NewNet(0)
+			x.Cleanup(func() { _ = vnet.Close() })
+			ln := vnet.MustListen("tcp", "10.0.0.1:8181")
+			x.Cleanup(func() { _ = ln.Close() })
+
+			srvDone := make(chan struct{})
+			go func() {
+				defer close(srvDone)
+				c, lErr := ln.Accept()
+				if lErr != nil {
+					return
+				}
+				_ = c.Close()
+			}()
+
+			raw, dErr := vnet.DialContext(x.Context(), "tcp", "10.0.0.1:8181")
+			if dErr != nil {
+				x.Fatal(dErr)
+			}
+			ec := x.WrapConn(raw, "s",
+				explore.WithWriteFaults(),
+				explore.WithReadFaults(explore.TransferPartialReset(4)),
+			)
+			defer ec.Close()
+
+			var buf [8]byte
+			n, rErr := ec.Read(buf[:])
+			if n != 0 || !errors.Is(rErr, io.EOF) {
+				x.Fatalf("Read on peer FIN = (%d, %v), want (0, io.EOF)", n, rErr)
+			}
+			<-srvDone
+		}, explore.WithReplay(explore.MustPlan(explore.ReadStep("s", 1, explore.TransferPartialReset(4)))))
+
+		var expErr *explore.Error
+		if !errors.As(err, &expErr) || len(expErr.Failures) != 1 || expErr.Failures[0].Kind != explore.FailureReplay {
+			t.Fatalf("Check err = %v, want FailureReplay for unfired read partial-reset on clean EOF", err)
+		}
+	})
+
+	t.Run("idle_deadline_refunds_replay_and_preserves_open_conn", func(t *testing.T) {
+		_, err := explore.Check(t, func(x *explore.T) {
+			a, b := wiretest.NewPipePair()
+			x.Cleanup(func() {
+				_ = a.Close()
+				_ = b.Close()
+			})
+			ec := x.WrapConn(a, "s",
+				explore.WithWriteFaults(),
+				explore.WithReadFaults(explore.TransferPartialReset(4)),
+			)
+			_ = ec.SetReadDeadline(time.Now().Add(20 * time.Millisecond))
+			var buf [8]byte
+			n, rErr := ec.Read(buf[:])
+			if n != 0 || !errors.Is(rErr, os.ErrDeadlineExceeded) {
+				x.Fatalf("idle Read = (%d, %v), want (0, os.ErrDeadlineExceeded)", n, rErr)
+			}
+
+			// Connection must still be usable because partial-reset was refunded.
+			_ = ec.SetReadDeadline(time.Now().Add(time.Second))
+			go func() {
+				_, _ = b.Write([]byte("OK"))
+			}()
+			n, rErr = ec.Read(buf[:])
+			if rErr != nil || string(buf[:n]) != "OK" {
+				x.Fatalf("subsequent Read after refunded partial-reset = (%q, %v), want (\"OK\", nil)", buf[:n], rErr)
+			}
+		}, explore.WithReplay(explore.MustPlan(explore.ReadStep("s", 1, explore.TransferPartialReset(4)))))
+
+		var expErr *explore.Error
+		if !errors.As(err, &expErr) || len(expErr.Failures) != 1 || expErr.Failures[0].Kind != explore.FailureReplay {
+			t.Fatalf("Check err = %v, want FailureReplay for unfired read partial-reset on timeout", err)
+		}
+	})
+
+	t.Run("data_and_eof_in_same_read_commits_and_returns_econnreset", func(t *testing.T) {
+		explore.Replay(t, explore.MustPlan(explore.ReadStep("s", 1, explore.TransferPartialReset(8))), func(x *explore.T) {
+			a, b := net.Pipe()
+			x.Cleanup(func() {
+				_ = a.Close()
+				_ = b.Close()
+			})
+			raw := &dataWithEOFConn{Conn: a, payload: []byte("HELLO")}
+			ec := x.WrapConn(raw, "s",
+				explore.WithWriteFaults(),
+				explore.WithReadFaults(explore.TransferPartialReset(8)),
+			)
+
+			data, rErr := io.ReadAll(ec)
+			if string(data) != "HELLO" || !errors.Is(rErr, syscall.ECONNRESET) {
+				x.Fatalf("io.ReadAll = (%q, %v), want (\"HELLO\", ECONNRESET)", string(data), rErr)
+			}
+			if !raw.closed {
+				x.Fatal("expected underlying conn to be closed/reset after partial-reset on (n>0, io.EOF)")
+			}
+		})
+	})
 }

@@ -64,8 +64,12 @@ type usmEngine struct {
 }
 
 // accepts reports whether h is in the time window of e (RFC 3414 section 3.2
-// step 7a).
+// step 7a). Negative EngineBoots or EngineTime are rejected per RFC 3414
+// section 2.2.
 func (e usmEngine) accepts(h *V3Header) bool {
+	if h.EngineBoots < 0 || h.EngineTime < 0 {
+		return false
+	}
 	return e.boots != math.MaxInt32 && h.EngineBoots == e.boots && inTimeWindow(h.EngineTime, e.time)
 }
 
@@ -254,8 +258,12 @@ type engineClocks map[string]engineClock
 
 // check updates the clock of engine id from an authentic message received at now
 // and reports whether the message is in the time window. It implements RFC 3414
-// section 3.2 step 7b.
+// section 3.2 step 7b and rejects negative boots or engTime per RFC 3414
+// section 2.2.
 func (c engineClocks) check(now time.Time, id []byte, boots, engTime int32) bool {
+	if boots < 0 || engTime < 0 {
+		return false
+	}
 	clock, known := c[string(id)]
 	if !known || boots > clock.boots || (boots == clock.boots && engTime > clock.time) {
 		clock = engineClock{boots: boots, time: engTime, at: now}

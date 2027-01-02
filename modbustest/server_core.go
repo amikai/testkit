@@ -23,7 +23,6 @@ type exchangeAction uint8
 const (
 	actionDefault exchangeAction = iota
 	actionDrop
-	actionException
 	actionCustomPDU
 	actionRaw
 )
@@ -33,14 +32,16 @@ const (
 //
 // Response holds the pre-computed default reply frame when OnRequest is entered.
 // Calling [Exchange.Drop], [Exchange.ReplyException], [Exchange.ReplyPDU], or
-// [Exchange.SendRaw] (or directly modifying Response.Function or Response.Data)
-// overrides default handling and suppresses any register/coil write that the
-// request would otherwise perform; among those four methods, the last call
-// wins. Adjusting Delay, CloseConn, or Response.Header (for example, to inject
-// a mismatched TransactionID) while keeping default handling still commits
-// register writes atomically. The server sends Response.Header.TransactionID,
-// ProtocolID, and UnitID as set, but always computes Length from Response.Data;
-// use [Exchange.SendRaw] to send a wrong Length.
+// [Exchange.SendRaw] (or directly modifying Response.Function or Response.Data;
+// Response.Data is compared by value with [bytes.Equal], so rewriting it to
+// identical bytes does not suppress writes) overrides default handling and
+// suppresses any register/coil write that the request would otherwise perform;
+// among those four methods, the last call wins. Adjusting Delay, CloseConn, or
+// Response.Header (for example, to inject a mismatched TransactionID) while
+// keeping default handling still commits register writes atomically. The server
+// sends Response.Header.TransactionID, ProtocolID, and UnitID as set, but
+// always computes Length from Response.Data; use [Exchange.SendRaw] to send a
+// wrong Length.
 type Exchange struct {
 	Seq        int                  // 1-based monotonic request sequence
 	RemoteAddr netip.AddrPort       // unmapped client address and port
@@ -60,7 +61,6 @@ type Exchange struct {
 	CloseConn bool
 
 	action          exchangeAction
-	excCode         ExceptionCode
 	rawResp         []byte
 	defaultHeader   MBAPHeader
 	defaultFunction FunctionCode
@@ -96,11 +96,11 @@ func (e *Exchange) Drop() {
 
 // ReplyException overrides the response with a 2-byte Modbus exception PDU
 // (Request.Function | [ExceptionBit], code) and skips any register/coil mutation.
-// The last call among [Exchange.Drop], ReplyException, [Exchange.ReplyPDU],
-// and [Exchange.SendRaw] wins.
+// Subsequent direct edits to Response.Function or Response.Data are preserved
+// while keeping writes suppressed. The last call among [Exchange.Drop],
+// ReplyException, [Exchange.ReplyPDU], and [Exchange.SendRaw] wins.
 func (e *Exchange) ReplyException(code ExceptionCode) {
-	e.action = actionException
-	e.excCode = code
+	e.action = actionCustomPDU
 	e.rawResp = nil
 	protoID := e.Response.Header.ProtocolID
 	e.Response = makeExceptionFrame(e.Response.Header, e.Request.Function, code)
@@ -111,8 +111,9 @@ func (e *Exchange) ReplyException(code ExceptionCode) {
 // any register/coil mutation. The last call among [Exchange.Drop],
 // [Exchange.ReplyException], ReplyPDU, and [Exchange.SendRaw] wins. If
 // len(data) exceeds the uint16 MBAP framing limit (65533 bytes), encoding fails
-// with [ErrFrameTooLarge], no reply is written, and [RecordedRequest] records
-// Dropped: true with a zero Response.
+// with [ErrFrameTooLarge], [Exchange.Delay] is skipped, no reply is written,
+// the TCP connection is closed, and [RecordedRequest] records Dropped: true
+// with a zero Response.
 func (e *Exchange) ReplyPDU(fn FunctionCode, data []byte) {
 	e.action = actionCustomPDU
 	e.rawResp = nil
@@ -127,9 +128,10 @@ func (e *Exchange) ReplyPDU(fn FunctionCode, data []byte) {
 // malformed MBAP headers, short frames, or multiple pipelined frames) and skips
 // any register/coil mutation. Calling SendRaw(nil) or SendRaw([]byte{}) writes
 // 0 bytes, leaves the connection open unless [Exchange.CloseConn] is set, and
-// records [RecordedRequest.Dropped] == false with a zero Response. The last
-// call among [Exchange.Drop], [Exchange.ReplyException], [Exchange.ReplyPDU],
-// and SendRaw wins.
+// records [RecordedRequest.Dropped] == false with a zero Response. Multi-frame
+// payloads or bytes that fail [ParseFrame] likewise record a zero
+// [RecordedRequest.Response]. The last call among [Exchange.Drop],
+// [Exchange.ReplyException], [Exchange.ReplyPDU], and SendRaw wins.
 func (e *Exchange) SendRaw(b []byte) {
 	e.action = actionRaw
 	e.rawResp = bytes.Clone(b)
@@ -144,7 +146,7 @@ type RecordedRequest struct {
 	TLS        *tls.ConnectionState // deep-copied TLS state, or nil on plaintext TCP
 	Request    Frame                // decoded request frame (deep-copied Data)
 	Raw        []byte               // full received wire bytes (MBAP header + PDU)
-	Response   Frame                // final response frame (zero if Dropped or unparseable SendRaw)
+	Response   Frame                // final response frame (zero if Dropped, multi-frame SendRaw, or unparseable SendRaw)
 	Exception  ExceptionCode        // non-zero if the response is a Modbus exception PDU
 	Dropped    bool                 // true if [Exchange.Drop] or an encoding error suppressed the reply
 }
@@ -986,10 +988,6 @@ func (c *serverCore) commit(prep preparedModbus) modbusCommitResult {
 
 	case hookOverrodePDU(ex):
 		finalResp := ex.Response
-		if ex.action == actionException {
-			finalResp = makeExceptionFrame(ex.Response.Header, prep.orig.request.Function, ex.excCode)
-			finalResp.Header.ProtocolID = ex.Response.Header.ProtocolID
-		}
 		wire, err := finalResp.marshalAnyProtocol()
 		if err != nil {
 			rec.Dropped = true

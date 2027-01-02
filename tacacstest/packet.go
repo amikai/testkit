@@ -267,8 +267,9 @@ func MarshalPacket(hdr Header, secret string, body []byte) ([]byte, error) {
 }
 
 // ParsePacket parses a complete TACACS+ wire frame (header + body) and
-// deobfuscates the body using secret. Trailing bytes beyond
-// HeaderLength + hdr.Length are ignored.
+// deobfuscates the body using secret. A zero maxBody defaults to
+// [MaxBodyLength] (65535). Trailing bytes beyond HeaderLength + hdr.Length are
+// ignored.
 func ParsePacket(wire []byte, secret string, maxBody uint32) (Header, []byte, error) {
 	if maxBody == 0 {
 		maxBody = MaxBodyLength

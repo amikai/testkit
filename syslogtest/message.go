@@ -254,8 +254,11 @@ func cloneMessage(m Message) Message {
 //
 // For RFC 5424 messages with non-fatal conformance violations (such as more
 // than 6 fractional timestamp digits, field lengths exceeding RFC 5424 §6.2
-// caps, duplicate SD-IDs, or invalid UTF-8), ParseMessage records the first
-// violation in ParseErr while continuing to decode the remaining fields.
+// caps, duplicate SD-IDs, or invalid UTF-8 in SD-PARAM values or BOM-prefixed
+// MSG-UTF8), ParseMessage records the first violation in ParseErr while
+// continuing to decode the remaining fields. Per RFC 5424 §6.4, unprefixed
+// MSG-ANY payloads may contain arbitrary bytes without triggering a UTF-8
+// error, and RFC 5424 TIME-SECOND = 00-59 excludes ":60" leap seconds.
 // Invalid escape sequences (such as "\x") inside RFC 5424 SD-PARAM values are
 // preserved verbatim per RFC 5424 §6.3.3.
 //

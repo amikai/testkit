@@ -26,6 +26,8 @@ type hostState struct {
 	explicit bool
 	prefixes []netip.Prefix
 	ips      []netip.Addr
+	autoV4   netip.Addr
+	autoV6   netip.Addr
 	groups   map[netip.Addr]bool
 	paused   bool
 	isolated bool
@@ -55,6 +57,9 @@ func (hs *hostState) firstIP(is6 bool) (netip.Addr, bool) {
 
 func (hs *hostState) ownsIP(ip netip.Addr) bool {
 	if ip.IsLoopback() || ip.IsUnspecified() {
+		return true
+	}
+	if ip == hs.autoV4 || ip == hs.autoV6 {
 		return true
 	}
 	return slices.Contains(hs.ips, ip)
@@ -483,8 +488,9 @@ func (h *Host) Resume() {
 // Crash atomically resets active connections touching h, discards unsent
 // queued packets/inflight buffers for h, and synchronously closes and unbinds
 // all listeners and UDP endpoints owned by h. Crash clears any active
-// [Host.Pause] state and leaves no lingering [Net.RefuseDials] rules, while
-// preserving [Host.Isolate] state and multicast [Host.JoinGroup] memberships.
+// [Host.Pause] state and does not install new [Net.RefuseDials] rules, while
+// preserving pre-existing [Net.RefuseDials] rules, [Host.Isolate] state, and
+// multicast [Host.JoinGroup] memberships.
 func (h *Host) Crash() {
 	h.net.crashHost(h.id)
 }

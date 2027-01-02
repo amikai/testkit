@@ -519,3 +519,113 @@ func TestWatchdogRecoversPanickingOnStallCallbacks(t *testing.T) {
 		t.Fatalf("leaked goroutines after panicking OnStall test:\n%s", leaked)
 	}
 }
+
+func TestWatchdogSlowAndStuckOnStallCallbacks(t *testing.T) {
+	base := leaktest.Snapshot()
+
+	t.Run("slow_on_stall_completes_captures_late_panic_and_serializes_keep_going", func(t *testing.T) {
+		unblock := make(chan struct{})
+		var closeOnce sync.Once
+		var secondHookDone atomic.Bool
+		var secondPlanRan atomic.Bool
+
+		_, err := explore.Check(t, func(x *explore.T) {
+			switch x.Point("step", "slow-stall", "after-stall") {
+			case "slow-stall":
+				x.OnStall(func() {
+					closeOnce.Do(func() { close(unblock) })
+					time.Sleep(180 * time.Millisecond)
+					panic("late slow-hook panic")
+				})
+				x.OnStall(func() {
+					secondHookDone.Store(true)
+				})
+				<-unblock
+			case "after-stall":
+				secondPlanRan.Store(true)
+				if !secondHookDone.Load() {
+					x.Fatal("next WithKeepGoing iteration overlapped previous OnStall callback")
+				}
+			}
+		},
+			explore.WithMaxFaults(1),
+			explore.WithStallTimeout(25*time.Millisecond),
+			explore.WithKeepGoing(10),
+		)
+
+		var expErr *explore.Error
+		if !errors.As(err, &expErr) || len(expErr.Failures) != 1 || expErr.Failures[0].Kind != explore.FailureStall {
+			t.Fatalf("err = %v, want 1 FailureStall", err)
+		}
+		if !secondHookDone.Load() {
+			t.Fatal("second OnStall callback did not finish before Check returned")
+		}
+		if !secondPlanRan.Load() {
+			t.Fatal("expected WithKeepGoing to run second plan after slow OnStall recovered")
+		}
+		if !strings.Contains(expErr.Error(), "late slow-hook panic") {
+			t.Fatalf("stall failure missing late callback panic in logs:\n%s", expErr.Error())
+		}
+	})
+
+	t.Run("stuck_on_stall_after_unblocking_stops_keep_going_within_bounded_grace", func(t *testing.T) {
+		iterUnblock := make(chan struct{})
+		hookRelease := make(chan struct{})
+		cbExited := make(chan struct{})
+		var closeIterOnce, closeHookOnce, exitOnce sync.Once
+		var secondPlanRan atomic.Bool
+
+		releaseAll := func() {
+			closeHookOnce.Do(func() { close(hookRelease) })
+			closeIterOnce.Do(func() { close(iterUnblock) })
+		}
+		defer releaseAll()
+
+		resCh := make(chan error, 1)
+		go func() {
+			_, err := explore.Check(t, func(x *explore.T) {
+				switch x.Point("step", "stuck-hook", "should-not-run") {
+				case "stuck-hook":
+					x.OnStall(func() {
+						defer exitOnce.Do(func() { close(cbExited) })
+						closeIterOnce.Do(func() { close(iterUnblock) })
+						<-hookRelease
+					})
+					<-iterUnblock
+				case "should-not-run":
+					secondPlanRan.Store(true)
+				}
+			},
+				explore.WithMaxFaults(1),
+				explore.WithStallTimeout(25*time.Millisecond),
+				explore.WithKeepGoing(10),
+			)
+			resCh <- err
+		}()
+
+		select {
+		case err := <-resCh:
+			releaseAll()
+			<-cbExited
+			var expErr *explore.Error
+			if !errors.As(err, &expErr) || len(expErr.Failures) != 1 || expErr.Failures[0].Kind != explore.FailureStall {
+				t.Fatalf("err = %v, want 1 FailureStall", err)
+			}
+			if secondPlanRan.Load() {
+				t.Fatal("WithKeepGoing started next iteration while previous OnStall was still stuck")
+			}
+			if !strings.Contains(expErr.Error(), "OnStall callback did not finish within") {
+				t.Fatalf("stall failure missing OnStall grace-timeout log:\n%s", expErr.Error())
+			}
+		case <-time.After(750 * time.Millisecond):
+			releaseAll()
+			<-resCh
+			<-cbExited
+			t.Fatal("Check hung waiting on stuck OnStall callback under WithKeepGoing")
+		}
+	})
+
+	if leaked := leaktest.Check(base); leaked != "" {
+		t.Fatalf("leaked goroutines after slow/stuck OnStall tests:\n%s", leaked)
+	}
+}

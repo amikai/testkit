@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"slices"
@@ -86,8 +87,12 @@ func TransferDropSilent() TransferFault {
 }
 
 // TransferPartialReset transfers at most maxBytes of the buffer, then aborts
-// the connection with TCP RST (token: "partial-reset:<n>"). It panics if
-// maxBytes < 0.
+// the connection with TCP RST (token: "partial-reset:<n>"). For inbound Read
+// faults with maxBytes > 0, if the underlying Read returns 0 bytes (for
+// example, on a clean peer [io.EOF] or idle deadline), the fault is not
+// committed and the underlying result is returned without resetting the
+// connection; if bytes are read alongside [io.EOF], the connection is reset and
+// [syscall.ECONNRESET] is returned. It panics if maxBytes < 0.
 func TransferPartialReset(maxBytes int) TransferFault {
 	if maxBytes < 0 {
 		panic("explore: negative TransferPartialReset maxBytes")
@@ -472,7 +477,8 @@ func (c *Conn) transfer(isRead bool, buf []byte) (int, error) {
 	var deferPred func(string) bool
 	if isRead {
 		deferPred = func(act string) bool {
-			return byName[act].kind == transferDropSilent
+			f := byName[act]
+			return f.kind == transferDropSilent || (f.kind == transferPartialReset && f.n > 0)
 		}
 	}
 	act, commit := c.x.evalPoint(site, wiretestPkgPath, names, deferPred)
@@ -529,13 +535,40 @@ func (c *Conn) applyFault(f TransferFault, isRead bool, dir wiretest.Direction, 
 		return c.raw.Read(buf)
 
 	case transferPartialReset:
-		var n int
-		var ioErr error
-		if f.n > 0 {
-			n, ioErr = c.rawIO(isRead, buf[:min(f.n, len(buf))])
+		if !isRead || f.n == 0 {
+			var n int
+			var ioErr error
+			if f.n > 0 {
+				n, ioErr = c.raw.Write(buf[:min(f.n, len(buf))])
+			}
+			c.resetRaw()
+			if ioErr != nil {
+				return n, ioErr
+			}
+			return n, c.opErr(isRead, syscall.ECONNRESET)
+		}
+		committed := false
+		if commit != nil {
+			defer func() {
+				if !committed {
+					commit(false)
+				}
+			}()
+		}
+		n, ioErr := c.raw.Read(buf[:min(f.n, len(buf))])
+		if n == 0 {
+			if commit != nil {
+				committed = true
+				commit(false)
+			}
+			return 0, ioErr
+		}
+		if commit != nil {
+			committed = true
+			commit(true)
 		}
 		c.resetRaw()
-		if ioErr != nil {
+		if ioErr != nil && !errors.Is(ioErr, io.EOF) {
 			return n, ioErr
 		}
 		return n, c.opErr(isRead, syscall.ECONNRESET)
@@ -916,11 +949,13 @@ func WithDialFilter(pred func(DialInfo) bool) DialOption {
 
 // WithDialSite classifies a dial attempt for the full connection lifecycle.
 // It runs once per dial before [WithDialFilter] and dial-fault checks, even
-// when dial faults are disabled via zero-argument [WithDialFaults]().
-// Returning ok=false or an empty site skips both dial fault injection and
-// [WithDialStreamOptions] wrapping, returning the dialed connection unwrapped.
-// Otherwise the returned site updates DialInfo.Site for [WithDialFilter] and
-// dial faults, and propagates "<dialSite>:conn" as the default stream site to
+// when dial faults are disabled via zero-argument [WithDialFaults](), unless
+// ctx is already canceled on entry (in which case [T.WrapDialContext] returns
+// (nil, ctx.Err()) immediately without calling classify). Returning ok=false
+// or an empty site skips both dial fault injection and [WithDialStreamOptions]
+// wrapping, returning the dialed connection unwrapped. Otherwise the returned
+// site updates DialInfo.Site for [WithDialFilter] and dial faults, and
+// propagates "<dialSite>:conn" as the default stream site to
 // [WithDialStreamOptions] (still overridable via [WithTransferSite]). It panics
 // if classify is nil.
 func WithDialSite(classify func(DialInfo) (site string, ok bool)) DialOption {
@@ -947,9 +982,12 @@ func WithDialStreamOptions(opts ...StreamOption) DialOption {
 // WrapDialContext wraps dial to explore client dial failures under site and
 // optionally wrap dialed stream connections when [WithDialStreamOptions] is
 // passed (using "<dialSite>:conn" for Write faults and "<dialSite>:conn:read"
-// for Read faults unless overridden by [WithTransferSite]). If dial returns a
-// non-nil error alongside a non-nil connection, WrapDialContext returns
-// (nil, err). It panics if dial is nil or site is empty.
+// for Read faults unless overridden by [WithTransferSite]). If ctx is already
+// canceled on entry, the returned [DialFunc] returns (nil, ctx.Err())
+// immediately without invoking [WithDialSite], [WithDialFilter], dial fault
+// points, or dial. If dial returns a non-nil error alongside a non-nil
+// connection, WrapDialContext returns (nil, err). It panics if dial is nil or
+// site is empty.
 func (x *T) WrapDialContext(dial DialFunc, site string, opts ...DialOption) DialFunc {
 	if dial == nil {
 		panic("explore: nil DialFunc in WrapDialContext")

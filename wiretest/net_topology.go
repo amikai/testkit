@@ -22,7 +22,7 @@ func (n *Net) isHostIsolatedLocked(hid hostID) bool {
 
 func (n *Net) clearHostIsolationForSelectorLocked(sel netip.AddrPort) {
 	for _, hs := range n.hosts {
-		if !hs.isolated || len(hs.ips) == 0 {
+		if !hs.isolated {
 			continue
 		}
 		for _, ip := range hs.ips {
@@ -31,10 +31,16 @@ func (n *Net) clearHostIsolationForSelectorLocked(sel netip.AddrPort) {
 				break
 			}
 		}
+		if hs.isolated && hs.autoV4.IsValid() && selectorCovers(sel, netip.AddrPortFrom(hs.autoV4, 0)) {
+			hs.isolated = false
+		}
+		if hs.isolated && hs.autoV6.IsValid() && selectorCovers(sel, netip.AddrPortFrom(hs.autoV6, 0)) {
+			hs.isolated = false
+		}
 	}
 }
 
-func matchesAddrSet(m map[netip.AddrPort]bool, ap netip.AddrPort) bool {
+func matchesAddrSet(m map[netip.AddrPort]bool, ap netip.AddrPort, dual bool) bool {
 	if len(m) == 0 {
 		return false
 	}
@@ -45,14 +51,20 @@ func matchesAddrSet(m map[netip.AddrPort]bool, ap netip.AddrPort) bool {
 	if ap.Addr().Is6() {
 		unspec = netip.IPv6Unspecified()
 	}
-	return m[netip.AddrPortFrom(unspec, ap.Port())] || m[netip.AddrPortFrom(unspec, 0)]
-}
-
-func (n *Net) isPartitionedLocked(from, to netip.AddrPort) bool {
-	if matchesAddrSet(n.isolated, from) || matchesAddrSet(n.isolated, to) {
+	if m[netip.AddrPortFrom(unspec, ap.Port())] || m[netip.AddrPortFrom(unspec, 0)] {
 		return true
 	}
-	blocked, _ := lookupLinkValue(n.partitions, from, to)
+	if dual && ap.Addr().Is4() {
+		return m[netip.AddrPortFrom(netip.IPv6Unspecified(), ap.Port())] || m[netip.AddrPortFrom(netip.IPv6Unspecified(), 0)]
+	}
+	return false
+}
+
+func (n *Net) isPartitionedDualLocked(from, to netip.AddrPort, fromDual, toDual bool) bool {
+	if matchesAddrSet(n.isolated, from, fromDual) || matchesAddrSet(n.isolated, to, toDual) {
+		return true
+	}
+	blocked, _ := lookupLinkValueDual(n.partitions, from, to, fromDual, toDual)
 	return blocked
 }
 
@@ -64,16 +76,21 @@ func (n *Net) isBlockedByPartOrPauseLocked(fromHost, toHost hostID, from, to net
 	if !selfLoop && (n.isHostIsolatedLocked(fromHost) || n.isHostIsolatedLocked(toHost)) {
 		return true
 	}
-	return n.isPartitionedLocked(from, to)
+	return n.isPartitionedDualLocked(from, to, n.isDualStackAddrLocked(fromHost, from), n.isDualStackAddrLocked(toHost, to))
 }
 
-func (n *Net) isHeldLocked(from, to netip.AddrPort) bool {
-	held, _ := lookupLinkValue(n.holds, from, to)
+func (n *Net) isHeldDualLocked(from, to netip.AddrPort, fromDual, toDual bool) bool {
+	held, _ := lookupLinkValueDual(n.holds, from, to, fromDual, toDual)
 	return held
 }
 
-func (n *Net) isRefusedLocked(cliAP, srvAP netip.AddrPort) bool {
-	return matchesAddrSet(n.refused, cliAP) || matchesAddrSet(n.refused, srvAP)
+func (n *Net) isHeldLocked(fromHost, toHost hostID, from, to netip.AddrPort) bool {
+	return n.isHeldDualLocked(from, to, n.isDualStackAddrLocked(fromHost, from), n.isDualStackAddrLocked(toHost, to))
+}
+
+func (n *Net) isRefusedLocked(cliHost, srvHost hostID, cliAP, srvAP netip.AddrPort) bool {
+	return matchesAddrSet(n.refused, cliAP, n.isDualStackAddrLocked(cliHost, cliAP)) ||
+		matchesAddrSet(n.refused, srvAP, n.isDualStackAddrLocked(srvHost, srvAP))
 }
 
 func (n *Net) setHostPaused(hid hostID, paused bool) {
@@ -378,7 +395,9 @@ func (n *Net) Release(from, to net.Addr) int {
 	var toRelease []heldPacket
 	var kept []heldPacket
 	for _, hp := range n.held {
-		if sel.covers(hp.link) && !n.isHeldLocked(hp.link.from, hp.link.to) {
+		fromCovers := selectorCoversDual(sel.from, hp.link.from, n.isDualStackAddrLocked(hp.fromHost, hp.link.from))
+		toCovers := selectorCoversDual(sel.to, hp.link.to, n.isDualStackAddrLocked(hp.toHost, hp.link.to))
+		if fromCovers && toCovers && !n.isHeldLocked(hp.fromHost, hp.toHost, hp.link.from, hp.link.to) {
 			toRelease = append(toRelease, hp)
 		} else {
 			kept = append(kept, hp)
@@ -428,7 +447,7 @@ func (n *Net) ReleaseAll() int {
 	return released
 }
 
-// Heal removes partition and isolation rules covering any selector in addrs.
+// Heal removes partition and isolation rules covered by any selector in addrs.
 // Panics if any selector in addrs is nil or invalid.
 func (n *Net) Heal(addrs ...net.Addr) {
 	if len(addrs) == 0 {
@@ -543,8 +562,11 @@ func (n *Net) CloseConnections(addrs ...net.Addr) int {
 }
 
 // ResetConnections resets accepted live TCP streams touching any selector in
-// addrs, skipping streams that have already been terminated. Passing no addrs
-// is a no-op returning 0. Panics if any selector in addrs is nil or invalid.
+// addrs, skipping streams that have already been terminated. When a selector
+// matches only an endpoint that already closed gracefully (CLOSE_WAIT), the
+// still-open peer is aborted with [syscall.ECONNRESET] so the stream terminates
+// immediately and repeated calls return 0. Passing no addrs is a no-op
+// returning 0. Panics if any selector in addrs is nil or invalid.
 func (n *Net) ResetConnections(addrs ...net.Addr) int {
 	return n.cutConnections("ResetConnections", true, addrs...)
 }
@@ -562,23 +584,49 @@ func (n *Net) cutConnections(method string, reset bool, addrs ...net.Addr) int {
 	type target struct {
 		srv, cli           *StreamConn
 		closeSrv, closeCli bool
+		abortSrv, abortCli bool
 	}
 	var targets []target
 	for _, st := range n.sortedStreamsLocked() {
 		if !st.accepted || st.isTerminatedLocked() {
 			continue
 		}
-		closeSrv := matchesAnySelector(sels, st.srvAP)
+		closeSrv := matchesAnySelectorDual(sels, st.srvAP, st.srvDualStack)
 		closeCli := matchesAnySelector(sels, st.cliAP)
-		if !reset {
-			if closeSrv && st.srvConn.end.Snapshot().State != core.LifeOpen {
-				closeSrv = false
-			}
-			if closeCli && st.cliConn.end.Snapshot().State != core.LifeOpen {
-				closeCli = false
-			}
+		if !closeSrv && !closeCli {
+			continue
+		}
+		if reset {
+			st.resetClaimed = true
+			srvSnap := st.srvConn.end.Snapshot()
+			cliSnap := st.cliConn.end.Snapshot()
+			srvClosedBoth := st.srvCloseClaimed || srvSnap.State != core.LifeOpen || (srvSnap.Read.Closed && srvSnap.Write.Closed)
+			cliClosedBoth := st.cliCloseClaimed || cliSnap.State != core.LifeOpen || (cliSnap.Read.Closed && cliSnap.Write.Closed)
+			abortSrv := !closeSrv && closeCli && cliClosedBoth && srvSnap.State == core.LifeOpen
+			abortCli := !closeCli && closeSrv && srvClosedBoth && cliSnap.State == core.LifeOpen
+			targets = append(targets, target{
+				srv:      st.srvConn,
+				cli:      st.cliConn,
+				closeSrv: closeSrv,
+				closeCli: closeCli,
+				abortSrv: abortSrv,
+				abortCli: abortCli,
+			})
+			continue
+		}
+		if closeSrv && (st.srvCloseClaimed || st.srvConn.end.Snapshot().State != core.LifeOpen) {
+			closeSrv = false
+		}
+		if closeCli && (st.cliCloseClaimed || st.cliConn.end.Snapshot().State != core.LifeOpen) {
+			closeCli = false
 		}
 		if closeSrv || closeCli {
+			if closeSrv {
+				st.srvCloseClaimed = true
+			}
+			if closeCli {
+				st.cliCloseClaimed = true
+			}
 			targets = append(targets, target{srv: st.srvConn, cli: st.cliConn, closeSrv: closeSrv, closeCli: closeCli})
 		}
 	}
@@ -591,6 +639,16 @@ func (n *Net) cutConnections(method string, reset bool, addrs ...net.Addr) int {
 			}
 			if t.closeCli {
 				_ = t.cli.Reset()
+			}
+			if t.abortSrv {
+				_ = t.srv.abortLocal(syscall.ECONNRESET)
+				t.srv.gate.NotifyDeadline(true)
+				t.srv.gate.NotifyDeadline(false)
+			}
+			if t.abortCli {
+				_ = t.cli.abortLocal(syscall.ECONNRESET)
+				t.cli.gate.NotifyDeadline(true)
+				t.cli.gate.NotifyDeadline(false)
 			}
 		} else {
 			if t.closeSrv {
@@ -620,8 +678,12 @@ func (n *Net) syncOneStreamLocked(st *activeStream) (healReset bool) {
 	wasPartBlocked := st.cliToSrvPartBlocked || st.srvToCliPartBlocked
 	c2sPart := n.isBlockedByPartOrPauseLocked(st.cliHost, st.srvHost, st.cliAP, st.srvAP)
 	s2cPart := n.isBlockedByPartOrPauseLocked(st.srvHost, st.cliHost, st.srvAP, st.cliAP)
-	c2s := c2sPart || n.isHeldLocked(st.cliAP, st.srvAP)
-	s2c := s2cPart || n.isHeldLocked(st.srvAP, st.cliAP)
+	if st.srvDualStack && st.srvAP.Addr().Is4() {
+		c2sPart = c2sPart || n.isPartitionedDualLocked(st.cliAP, st.srvAP, false, true)
+		s2cPart = s2cPart || n.isPartitionedDualLocked(st.srvAP, st.cliAP, true, false)
+	}
+	c2s := c2sPart || n.isHeldLocked(st.cliHost, st.srvHost, st.cliAP, st.srvAP) || (st.srvDualStack && st.srvAP.Addr().Is4() && n.isHeldDualLocked(st.cliAP, st.srvAP, false, true))
+	s2c := s2cPart || n.isHeldLocked(st.srvHost, st.cliHost, st.srvAP, st.cliAP) || (st.srvDualStack && st.srvAP.Addr().Is4() && n.isHeldDualLocked(st.srvAP, st.cliAP, true, false))
 	st.cliToSrvPartBlocked = c2sPart
 	st.srvToCliPartBlocked = s2cPart
 	st.cliToSrvBlocked = c2s
@@ -650,9 +712,13 @@ func (n *Net) syncOneStreamLocked(st *activeStream) (healReset bool) {
 		st.cliUnackedSeq = 0
 		st.cliUnackedSince = time.Time{}
 		st.cliBlackholeSeq = 0
+		st.cliBlackholeGen++
+		st.cliBlackholeTimeout = 0
 		st.srvUnackedSeq = 0
 		st.srvUnackedSince = time.Time{}
 		st.srvBlackholeSeq = 0
+		st.srvBlackholeGen++
+		st.srvBlackholeTimeout = 0
 		st.cliKeepAliveGen++
 		st.srvKeepAliveGen++
 	} else if !wasBlocked && nowBlocked {
@@ -721,7 +787,7 @@ func (n *Net) syncPendingDialsLocked() {
 			continue
 		}
 		part := n.isBlockedByPartOrPauseLocked(pd.cliHost, pd.srvHost, pd.cliAP, pd.srvAP) || n.isBlockedByPartOrPauseLocked(pd.srvHost, pd.cliHost, pd.srvAP, pd.cliAP)
-		held := !part && (n.isHeldLocked(pd.cliAP, pd.srvAP) || n.isHeldLocked(pd.srvAP, pd.cliAP))
+		held := !part && (n.isHeldLocked(pd.cliHost, pd.srvHost, pd.cliAP, pd.srvAP) || n.isHeldLocked(pd.srvHost, pd.cliHost, pd.srvAP, pd.cliAP))
 		wasBlocked := pd.blocked
 		pd.blocked = part || held
 		if pd.blocked {
@@ -735,7 +801,7 @@ func (n *Net) syncPendingDialsLocked() {
 
 func (n *Net) refusePendingDialsLocked() {
 	match := func(pd *pendingTCPDial) bool {
-		return n.isRefusedLocked(pd.cliAP, pd.srvAP)
+		return n.isRefusedLocked(pd.cliHost, pd.srvHost, pd.cliAP, pd.srvAP)
 	}
 	n.blockedDials.refuseLocked(match)
 }

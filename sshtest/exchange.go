@@ -68,14 +68,18 @@ func (e *Exchange) Drop() {
 }
 
 // SendRaw sends b as is in place of the output and prompt. As with
-// [Exchange.Drop], a mode change still happens.
+// [Exchange.Drop], a mode change still happens. On an exec request, SendRaw
+// still sends [Exchange.ExitStatus] and closes the channel once b is written
+// (unless [Exchange.CloseConn] is set).
 func (e *Exchange) SendRaw(b []byte) {
 	e.SendChunks(Chunk{Data: string(b)})
 }
 
 // SendChunks sends each chunk as is and in its own write, after its delay, in
 // place of the output and prompt. As with [Exchange.Drop], a mode change still
-// happens.
+// happens. On an exec request, SendChunks still sends [Exchange.ExitStatus]
+// and closes the channel once all chunks are written (unless
+// [Exchange.CloseConn] is set).
 func (e *Exchange) SendChunks(chunks ...Chunk) {
 	e.action, e.chunks = actChunks, slices.Clone(chunks)
 }

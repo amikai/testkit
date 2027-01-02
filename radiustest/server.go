@@ -348,6 +348,12 @@ func NewUnstartedServer(t testing.TB) *Server {
 
 // Start binds a loopback UDP socket or TCP listener when neither PacketConn nor
 // Listener is set and begins serving RADIUS requests.
+//
+// Start panics if the server is already started or closed, if PacketConn and
+// TLS are set without Listener, if Secret is empty while TLS is nil, if
+// PacketConn.LocalAddr or Listener.Addr returns nil, if TLS specifies
+// MinVersion or MaxVersion below TLS 1.2 (RFC 6614) or MinVersion > MaxVersion,
+// or if ephemeral TLS certificate generation fails.
 func (s *Server) Start() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -406,6 +412,11 @@ func (s *Server) Start() {
 			cfg := s.TLS.Clone()
 			if cfg.MinVersion == 0 {
 				cfg.MinVersion = tls.VersionTLS12
+			} else if cfg.MinVersion < tls.VersionTLS12 {
+				panic("radiustest: Server.TLS.MinVersion must be at least TLS 1.2 (RFC 6614)")
+			}
+			if cfg.MaxVersion != 0 && cfg.MaxVersion < tls.VersionTLS12 {
+				panic("radiustest: Server.TLS.MaxVersion must be at least TLS 1.2 (RFC 6614)")
 			}
 			sanAddrs := []net.Addr{lnAddr}
 			if s.PacketConn != nil && s.PacketConn.LocalAddr() != nil {
@@ -572,7 +583,10 @@ func (s *Server) SetRequireMessageAuthenticator(require bool) {
 
 // SetOnPacket sets a per-packet hook called concurrently across goroutines for
 // each verified request. Pass nil to restore default replies. Hooks must not
-// block or call [Server.Close].
+// block or call [Server.Close]. If fn panics or calls [runtime.Goexit], the
+// failure is reported via t.Errorf (or logged when t is nil), no reply is sent,
+// and the request is omitted from [Server.Requests] (though
+// [Server.RequestCount] still counts it).
 func (s *Server) SetOnPacket(fn func(*Exchange)) {
 	s.mu.Lock()
 	s.core.onPacket = fn
@@ -586,7 +600,8 @@ func (s *Server) RequestCount() int { return int(s.reqCount.Load()) }
 // Requests returns a deep-copied snapshot of all verified requests handled
 // since [Server.Start] or the last [Server.ResetRequests], ordered by arrival
 // sequence ([RecordedRequest.Seq]). A request is recorded when its
-// [Server.SetOnPacket] hook returns.
+// [Server.SetOnPacket] hook returns normally; requests whose hook panics or
+// calls [runtime.Goexit] are omitted.
 func (s *Server) Requests() []RecordedRequest {
 	s.mu.Lock()
 	defer s.mu.Unlock()

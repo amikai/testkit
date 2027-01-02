@@ -341,8 +341,9 @@ func TestNetResetConnectionsSemantics(t *testing.T) {
 			if err := srv2.Close(); err != nil {
 				t.Fatalf("srv2 Close: %v", err)
 			}
-			if n := vnet.ResetConnections(tcpAddr(t, "10.0.1.1:8080")); n != 1 {
-				t.Fatalf("ResetConnections on FIN-closed StreamConn = %d, want 1", n)
+			// Standalone StreamConn.Reset after Close preserves the prior FIN.
+			if err := srv2.(*wiretest.StreamConn).Reset(); err != nil {
+				t.Fatalf("srv2 Reset after Close: %v", err)
 			}
 			n, err := cli2.Read(buf)
 			if err != nil || string(buf[:n]) != "keep-me" {
@@ -350,6 +351,30 @@ func TestNetResetConnectionsSemantics(t *testing.T) {
 			}
 			if _, err := cli2.Read(buf); !errors.Is(err, io.EOF) {
 				t.Fatalf("cli2 second Read err = %v, want io.EOF", err)
+			}
+			_ = cli2.Close()
+
+			// Net.ResetConnections targeting the already-closed side of a CLOSE_WAIT
+			// stream terminates it once by aborting the open peer with ECONNRESET.
+			srv3, cli3 := acceptDialPair(t, vnet, ln, "10.0.0.3:41003", "10.0.1.1:8080")
+			defer cli3.Close()
+			if _, err := srv3.Write([]byte("abort-me")); err != nil {
+				t.Fatalf("srv3 Write: %v", err)
+			}
+			if err := srv3.Close(); err != nil {
+				t.Fatalf("srv3 Close: %v", err)
+			}
+			if n := vnet.ResetConnections(tcpAddr(t, "10.0.1.1:8080")); n != 1 {
+				t.Fatalf("ResetConnections on CLOSE_WAIT stream = %d, want 1", n)
+			}
+			if got := vnet.ActiveConnections(); got != 0 {
+				t.Fatalf("ActiveConnections after CLOSE_WAIT ResetConnections = %d, want 0", got)
+			}
+			if n := vnet.ResetConnections(tcpAddr(t, "10.0.1.1:8080")); n != 0 {
+				t.Fatalf("second ResetConnections on CLOSE_WAIT stream = %d, want 0", n)
+			}
+			if _, err := cli3.Read(buf); !errors.Is(err, syscall.ECONNRESET) {
+				t.Fatalf("cli3 Read err = %v, want ECONNRESET", err)
 			}
 		})
 	})

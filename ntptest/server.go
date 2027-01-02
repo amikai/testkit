@@ -331,11 +331,14 @@ func (s *Server) ClearKeys() {
 	s.mu.Unlock()
 }
 
-// SetRequireAuth configures whether bare 48-byte unauthenticated client
-// requests (without a symmetric MAC) are discarded. When require is false and
-// at least one key is registered via [Server.SetKey], bare 48-byte requests
-// are accepted, while requests carrying an unknown key ID, an invalid MAC,
-// malformed trailing bytes, or a crypto-NAK are still discarded.
+// SetRequireAuth configures whether unauthenticated client requests (without a
+// symmetric MAC) are discarded. When require is false and at least one key is
+// registered via [Server.SetKey], bare 48-byte packets and valid
+// unauthenticated NTPv4 RFC 7822 extension-field packets (whose final extension
+// field is at least 28 bytes) are accepted, while requests carrying an unknown
+// key ID, an invalid MAC, malformed trailing bytes, or a crypto-NAK are still
+// discarded. When require is false and no keys are registered, trailing-byte
+// authentication checks are skipped.
 func (s *Server) SetRequireAuth(require bool) {
 	s.mu.Lock()
 	s.core.requireAuth = require

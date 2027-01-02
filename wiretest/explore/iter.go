@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"path/filepath"
 	"runtime"
 	"runtime/debug"
 	"slices"
@@ -22,6 +23,12 @@ type envRestore struct {
 	key   string
 	val   string
 	unset bool
+}
+
+type tempDirEntry struct {
+	dir  string
+	file string
+	line int
 }
 
 // ObservedPoint records one fault decision point visited within MaxPerSite.
@@ -65,7 +72,7 @@ type iterState struct {
 	logs           []string
 	skipReason     string
 	cleanups       []func()
-	tempDirs       []string
+	tempDirs       []tempDirEntry
 	artifactDir    string
 	envRestores    []envRestore
 	origWD         string
@@ -366,8 +373,44 @@ func (s *iterState) finishHostState(g *hostStateGuard) {
 	if g != nil {
 		g.mu.Unlock()
 	}
-	for _, d := range dirs {
-		_ = os.RemoveAll(d)
+	for _, td := range dirs {
+		if err := os.RemoveAll(td.dir); err != nil {
+			s.recordFailure(
+				FailureAssertion,
+				fmt.Sprintf("TempDir RemoveAll cleanup: %v", err),
+				td.file,
+				td.line,
+				"",
+			)
+			forceRemoveAll(td.dir)
+		}
+	}
+}
+
+func forceRemoveAll(root string) {
+	makeWritableTree(root)
+	_ = os.RemoveAll(root)
+}
+
+func makeWritableTree(path string) {
+	info, err := os.Lstat(path)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 {
+		return
+	}
+	if !info.IsDir() {
+		_ = os.Chmod(path, info.Mode()|0o200)
+		return
+	}
+	_ = os.Chmod(path, info.Mode()|0o700)
+	entries, err := os.ReadDir(path)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if e.Type()&os.ModeSymlink != 0 {
+			continue
+		}
+		makeWritableTree(filepath.Join(path, e.Name()))
 	}
 }
 
@@ -539,21 +582,29 @@ func executeIteration(
 			stallFail = notifiedFail
 		}
 		if cbDone != nil {
-			grace := min(max(cfg.stallTimeout, 100*time.Millisecond), 250*time.Millisecond)
+			grace := min(max(cfg.stallTimeout, 350*time.Millisecond), 5*time.Second)
 			graceTimer := time.NewTimer(grace)
-			graceExpired := false
+			cbClosed := false
 			select {
 			case <-cbDone:
+				cbClosed = true
 			case <-graceTimer.C:
-				graceExpired = true
 			}
-			if !doneClosed && !graceExpired {
+			if !cbClosed {
+				select {
+				case <-cbDone:
+					cbClosed = true
+				default:
+				}
+			}
+			if !doneClosed && cbClosed {
 				select {
 				case <-doneCh:
 					doneClosed = true
 				case <-graceTimer.C:
 				}
-			} else if !doneClosed {
+			}
+			if !doneClosed {
 				select {
 				case <-doneCh:
 					doneClosed = true
@@ -561,9 +612,15 @@ func executeIteration(
 				}
 			}
 			graceTimer.Stop()
-			if !doneClosed {
+			if !doneClosed || !cbClosed {
 				if _, latest := iter.stallCallbackDone(); latest.Kind == FailureStall {
 					stallFail = latest
+				}
+				if !cbClosed {
+					stallFail.Logs = append(
+						slices.Clone(stallFail.Logs),
+						fmt.Sprintf("explore: OnStall callback did not finish within %s grace window", grace),
+					)
 				}
 				iter.finishHostState(hostGuard)
 				return iterResult{

@@ -27,7 +27,10 @@ var (
 
 // AuthMethod identifies the authentication mechanism carried in an Access-Request.
 // Mechanisms that [Server] does not support, such as MS-CHAPv1 and EAP, are
-// reported as [AuthNone].
+// reported as [AuthNone]. When an Access-Request mixes multiple authentication
+// mechanisms, [Server] rejects the request and reports the highest-precedence
+// detected method with precedence [AuthMSCHAPv2] > [AuthCHAP] > [AuthPAP]
+// (or [AuthNone] when only unsupported mechanisms are present).
 type AuthMethod uint8
 
 const (

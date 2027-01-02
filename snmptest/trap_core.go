@@ -81,9 +81,6 @@ func (c *trapCore) lookupUser(name string, engineID []byte) (V3User, bool) {
 			return u.Clone(), true
 		}
 	}
-	if len(engineID) == 0 {
-		return list[0].Clone(), true
-	}
 	return V3User{}, false
 }
 
@@ -195,13 +192,21 @@ func (s trapSnapshot) lookup(string, []byte) (V3User, bool) {
 }
 
 // inTimeWindow checks the engine boots and time of an authentic message.
-func (s trapSnapshot) inTimeWindow(h *V3Header) bool {
+func (s trapSnapshot) inTimeWindow(h *V3Header, pduType PDUType) bool {
+	if h.EngineBoots < 0 || h.EngineTime < 0 {
+		return false
+	}
 	if !bytes.Equal(h.EngineID, s.engine.id) {
 		return s.senders.check(s.now, h.EngineID, h.EngineBoots, h.EngineTime)
 	}
 	// Tests commonly send traps with the engine ID of the receiver and made-up
-	// boots and time. Without the reportable flag, accept them.
-	return h.Flags&v3FlagReportable == 0 || s.engine.accepts(h)
+	// boots and time. Without the reportable flag, accept TrapV2 without
+	// checking the receiver's clock, but always enforce timeliness for
+	// InformRequest.
+	if pduType == PDUTrapV2 && h.Flags&v3FlagReportable == 0 {
+		return true
+	}
+	return s.engine.accepts(h)
 }
 
 // carriesTrapV2 reports whether the PDU of a reportable message can be decoded
@@ -310,7 +315,7 @@ func evalTrapV3NonReportable(parsed parsedV3Raw, snap trapSnapshot, remoteAP net
 
 	trap := trapFromPacket(remoteAP, pkt, raw)
 	trap.ParseErr = checkNotification(pkt)
-	if trap.ParseErr == nil && h.Flags&v3FlagAuth != 0 && !snap.inTimeWindow(h) {
+	if trap.ParseErr == nil && h.Flags&v3FlagAuth != 0 && !snap.inTimeWindow(h, pkt.PDUType) {
 		trap.ParseErr = ErrNotInTimeWindow
 	}
 	ex := &TrapExchange{action: actionDrop}

@@ -43,8 +43,10 @@ import (
 // are limited to 12288 octets plus CRLF; longer lines return 500 and keep the
 // session open. A DATA line over 1000 octets including CRLF (998 content bytes)
 // or a message larger than [Server.MaxMessageSize] (default 10 MiB across DATA
-// and BDAT) is drained and rejected with 554 or 552. BDAT transfers exact octet counts without dot-stuffing and cannot be
-// mixed with DATA in one transaction. Each transaction accepts up to 1000
+// and BDAT) is drained and rejected with 554 or 552. BDAT transfers exact octet
+// counts without dot-stuffing, drains the declared chunk octets before issuing
+// 530, 503, or 552 so the stream stays synchronized, and cannot be mixed with
+// DATA in one transaction. Each transaction accepts up to 1000
 // recipients before returning "452 4.5.3 Too many recipients". BINARYMIME,
 // ENHANCEDSTATUSCODES, DSN (RFC 3461), LMTP, relaying, XOAUTH2, and SCRAM are
 // out of scope. Server does not parse headers or MIME; use [net/mail] on
@@ -404,6 +406,8 @@ func (s *Server) Close() {
 // user is registered, AUTH is advertised and MAIL from an unauthenticated
 // session is rejected with 530 (a MAIL AUTH= parameter does not satisfy this).
 // On a STARTTLS server AUTH is advertised and accepted only after STARTTLS.
+// Per RFC 4616, AUTH PLAIN rejects empty passwords even if registered with an
+// empty password, whereas AUTH LOGIN (and CRAM-MD5) accept them.
 // SetUser panics if username is empty, because an empty authenticated user
 // means "not authenticated".
 func (s *Server) SetUser(username, password string) {
@@ -429,6 +433,8 @@ func (s *Server) DeleteUser(username string) {
 
 // SetRequireTLS configures whether commands other than EHLO, HELO, NOOP,
 // RSET, STARTTLS, and QUIT are rejected with 530 on a plaintext session.
+// Unimplemented commands (EXPN, TURN, ETRN, SEND, SOML, SAML) still return 502
+// and unknown commands still return 500 before the 530 check runs.
 // While TLS is required, EHLO advertises AUTH only after TLS is active. For
 // AUTH, 503 replies for an open mail transaction or an already-authenticated
 // session take precedence. Setting require to true when [Server.TLS] is nil

@@ -41,7 +41,11 @@ import (
 //
 // One-shot SSH exec requests run a single command without echo, prompts, or
 // mode transitions and report [Exchange.ExitStatus] (default 0, including for
-// unknown commands). Command abbreviations, tab completion, "--More--" paging,
+// unknown commands). Unlike interactive shells, an empty exec command ("")
+// still invokes [Server.SetOnCommand], is recorded in [Server.Commands] with
+// Line "", and answers with [Server.UnknownOutput] (default "% Unknown command")
+// unless "" was registered with [Server.SetOutput]. Command abbreviations, tab
+// completion, "--More--" paging,
 // public-key or keyboard-interactive login, SFTP, SCP, port forwarding, and
 // Telnet are out of scope; use [Server.SetOnCommand] for custom output,
 // streaming chunks, or session drops.

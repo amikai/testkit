@@ -155,7 +155,9 @@ type Server struct {
 	Listener net.Listener
 
 	// TLS enables Modbus/TCP Security (MBAPS) over TLS on [Server.Listener]
-	// when non-nil. If Certificates, GetCertificate, and GetConfigForClient are
+	// when non-nil. MinVersion defaults to TLS 1.2 when zero; [Server.Start]
+	// panics if MinVersion or MaxVersion is below TLS 1.2 (Modbus/TCP Security
+	// Protocol). If Certificates, GetCertificate, and GetConfigForClient are
 	// all empty, [Server.Start] generates an ephemeral self-signed loopback
 	// certificate without mutating TLS. Independently, when ClientAuth verifies
 	// client certificates ([tls.VerifyClientCertIfGiven] or
@@ -252,8 +254,8 @@ func NewUnstartedServer(t testing.TB) *Server {
 //
 // Start panics if the server is already started or closed, if MaxPDULength < 0
 // or MaxPDULength > 65534, if Listener.Addr returns nil, if TLS specifies
-// MaxVersion != 0 and MinVersion > MaxVersion, or if ephemeral TLS certificate
-// generation fails.
+// MinVersion or MaxVersion below TLS 1.2 (Modbus/TCP Security Protocol) or
+// MinVersion > MaxVersion, or if ephemeral TLS certificate generation fails.
 func (s *Server) Start() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -292,6 +294,11 @@ func (s *Server) Start() {
 		cfg := s.TLS.Clone()
 		if cfg.MinVersion == 0 {
 			cfg.MinVersion = tls.VersionTLS12
+		} else if cfg.MinVersion < tls.VersionTLS12 {
+			panic("modbustest: Server.TLS.MinVersion must be at least TLS 1.2 (Modbus/TCP Security Protocol)")
+		}
+		if cfg.MaxVersion != 0 && cfg.MaxVersion < tls.VersionTLS12 {
+			panic("modbustest: Server.TLS.MaxVersion must be at least TLS 1.2 (Modbus/TCP Security Protocol)")
 		}
 		pki, err := tlstest.SetupServerWithAddrs("modbustest", cfg, localAddr)
 		if err != nil {
@@ -538,9 +545,11 @@ func (s *Server) Clear() {
 //
 // Per Modbus V1.1b3 §6.21, [ReadDevIDSpecific] returns the requested object
 // directly without pagination. Stream modes ([ReadDevIDBasic],
-// [ReadDevIDRegular], [ReadDevIDExtended]) paginate against [Server.MaxPDULength]
-// (with a 9-byte data floor) and always emit at least one object per page to
-// prevent infinite pagination loops.
+// [ReadDevIDRegular], [ReadDevIDExtended]) restart from the first configured
+// object (object 0 or the lowest configured ID in the category) whenever the
+// requested Object ID does not match a configured object in that category,
+// paginate against [Server.MaxPDULength] (with a 9-byte data floor), and always
+// emit at least one object per page to prevent infinite pagination loops.
 func (s *Server) SetDeviceIdentification(objects map[uint8]string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

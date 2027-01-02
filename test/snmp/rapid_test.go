@@ -1403,7 +1403,7 @@ func runV3USMInvariantsProp(rt *rapid.T) {
 				wantReportOID = usmOIDUnsupportedSecLevels
 			case flagAuth && macMode != 0:
 				wantReportOID = usmOIDWrongDigests
-			case flagAuth && (agentBoots == math.MaxInt32 || reqBoots != agentBoots || timeDelta < -150 || timeDelta > 150):
+			case flagAuth && (agentBoots == math.MaxInt32 || reqBoots < 0 || reqTime < 0 || reqBoots != agentBoots || timeDelta < -150 || timeDelta > 150):
 				wantReportOID = usmOIDNotInTimeWindows
 				wantReportAuth = true
 			case user.PrivProtocol != snmptest.PrivNone && !flagPriv:

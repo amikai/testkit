@@ -509,8 +509,11 @@ func TestTrapReceiverEdgeCasesAndTransportErrors(t *testing.T) {
 		defer recv.mu.Unlock()
 		return recv.core.lookupUser(name, engineID)
 	}
-	if u, ok := lookupUser("pinned-plain", nil); !ok || u.Name != "pinned-plain" {
-		t.Fatalf("lookupUser(pinned-only, empty engine) = (%+v, %v)", u, ok)
+	if u, ok := lookupUser("pinned-plain", nil); ok {
+		t.Fatalf("lookupUser(pinned-only, empty engine) = (%+v, %v), want false", u, ok)
+	}
+	if u, ok := lookupUser(authUser.Name, nil); !ok || u.Name != authUser.Name {
+		t.Fatalf("lookupUser(unpinned, empty engine) = (%+v, %v), want (%s, true)", u, ok, authUser.Name)
 	}
 	if _, ok := lookupUser("pinned-plain", []byte{0x80, 0x99}); ok {
 		t.Fatal("lookupUser(pinned-only, wrong engine) should be false")

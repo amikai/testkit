@@ -439,11 +439,18 @@ func (f *FaultConn) Read(b []byte) (int, error) {
 			}
 			return k, err
 		}
+		inboundEnabled := f.fault.Direction.includesRead()
+		mayDelay := inboundEnabled && (f.fault.Delay > 0 || f.fault.Jitter > 0 || (f.fault.TailRate > 0 && f.fault.TailDelay > 0) || f.fault.Bandwidth > 0)
+		readForDrop := drop != DropNone && len(b) > 0
 		readBuf := b
-		useScratch := drop != DropNone && len(b) > 0
+		useScratch := (readForDrop || mayDelay) && len(b) > 0
 		if useScratch {
-			readBuf = make([]byte, len(b))
-		} else if f.fault.Direction.includesRead() && len(readBuf) > 0 {
+			scratchLen := len(b)
+			if !readForDrop && inboundEnabled {
+				scratchLen = f.clampLenLocked(scratchLen)
+			}
+			readBuf = make([]byte, scratchLen)
+		} else if inboundEnabled && len(readBuf) > 0 {
 			readBuf = readBuf[:f.clampLenLocked(len(readBuf))]
 		}
 		f.mu.Unlock()
@@ -459,6 +466,9 @@ func (f *FaultConn) Read(b []byte) (int, error) {
 		f.mu.Lock()
 		snap = f.gate.Inspect(streamctl.Snapshot{})
 		if gateErr := dirStateErr(snap, true); gateErr != nil {
+			if !useScratch && n > 0 {
+				clear(readBuf[:n])
+			}
 			f.mu.Unlock()
 			return 0, gateErr
 		}
@@ -493,8 +503,11 @@ func (f *FaultConn) Read(b []byte) (int, error) {
 		}
 		if delay > 0 {
 			f.pending = append([]byte(nil), readBuf[:n]...)
+			if !useScratch && n > 0 {
+				clear(readBuf[:n])
+			}
 			f.pendingErr = err
-			if useScratch && enabled {
+			if readForDrop && enabled {
 				f.pendingMaxSeg = f.fault.MaxSegment
 			} else {
 				f.pendingMaxSeg = 0
@@ -505,7 +518,7 @@ func (f *FaultConn) Read(b []byte) (int, error) {
 		}
 		retN := n
 		retErr := err
-		if useScratch && enabled && n > 0 {
+		if readForDrop && enabled && n > 0 {
 			retN = f.clampLenLocked(n)
 			if retN < n {
 				f.pending = append([]byte(nil), readBuf[retN:n]...)
@@ -595,17 +608,39 @@ func (f *FaultConn) Write(p []byte) (int, error) {
 			if err := f.waitDelay(delay, false); err != nil {
 				return totalWritten, err
 			}
-			f.mu.Lock()
-			snap, err = f.checkLocked(false)
-			if err != nil {
+			for {
+				f.mu.Lock()
+				snap, err = f.checkLocked(false)
+				if err != nil {
+					f.mu.Unlock()
+					return totalWritten, err
+				}
+				if snap.Write.Failing {
+					err := snap.Write.FailErr
+					f.mu.Unlock()
+					return totalWritten, err
+				}
+				if snap.Write.Stalled {
+					f.waitStallUnlock(false)
+					continue
+				}
+				if snap.Write.PendingDrop != 0 && remaining > 0 {
+					if rawAct, consumed := f.gate.TakeDrop(false); rawAct != 0 {
+						if consumed != nil {
+							consumed.Store(true)
+						}
+						act := DropAction(rawAct)
+						if act == DropSilent {
+							f.mu.Unlock()
+							return len(p), nil
+						}
+						f.teardownDropUnlock(act)
+						return totalWritten, ErrDisconnected
+					}
+				}
 				f.mu.Unlock()
-				return totalWritten, err
+				break
 			}
-			if snap.Write.Failing || snap.Write.Stalled || snap.Write.PendingDrop != 0 {
-				f.mu.Unlock()
-				continue
-			}
-			f.mu.Unlock()
 		}
 
 		n, err := f.c.Write(p[totalWritten : totalWritten+chunkLen])
@@ -618,6 +653,9 @@ func (f *FaultConn) Write(p []byte) (int, error) {
 				return totalWritten, gateErr
 			}
 			return totalWritten, err
+		}
+		if n == 0 && chunkLen > 0 {
+			return totalWritten, io.ErrShortWrite
 		}
 		if totalWritten >= len(p) {
 			return totalWritten, nil
@@ -768,6 +806,10 @@ func (f *FaultConn) SetReadBufferSize(size int) error {
 	}
 	return rs.SetReadBufferSize(size)
 }
+
+// NetConn returns the underlying [net.Conn] wrapped by f, allowing helpers such
+// as [Net.ConnInfo] to unwrap layered connections.
+func (f *FaultConn) NetConn() net.Conn { return f.c }
 
 // LocalAddr returns the underlying connection's local network address.
 func (f *FaultConn) LocalAddr() net.Addr { return f.c.LocalAddr() }

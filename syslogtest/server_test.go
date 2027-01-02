@@ -1171,3 +1171,51 @@ func TestCallerSuppliedUDPConnAllowsLargeDatagram(t *testing.T) {
 		t.Fatalf("WaitFor BIG = (len=%d, err=%v), want len=%d", len(msg.Msg), err, len(payload))
 	}
 }
+
+func TestWaitForCloneIsolatesMatchMutation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ln := wiretest.NewPipeListener()
+		srv := NewUnstartedServer(t)
+		srv.Listener = ln
+		srv.Start()
+
+		conn, err := ln.DialContext(t.Context(), "tcp", srv.Addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+
+		const wire = `<34>1 2026-12-02T19:40:00Z host app 123 ID1 [auth@32473 user="alice"] ok`
+		if _, err := fmt.Fprintf(conn, "%s\n", wire); err != nil {
+			t.Fatal(err)
+		}
+
+		got, err := srv.WaitFor(t.Context(), func(m Message) bool {
+			if m.MsgID != "ID1" {
+				return false
+			}
+			m.Raw[0] = 'X'
+			m.StructuredData[0].ID = "mutated@1"
+			m.StructuredData[0].Params[0].Value = "mallory"
+			return true
+		})
+		if err != nil {
+			t.Fatalf("WaitFor: %v", err)
+		}
+		if string(got.Raw) != wire {
+			t.Fatalf("returned Raw was mutated: got %q, want %q", got.Raw, wire)
+		}
+		if got.StructuredData[0].ID != "auth@32473" {
+			t.Fatalf("returned SD ID was mutated: got %q, want auth@32473", got.StructuredData[0].ID)
+		}
+		if got.StructuredData[0].Params[0].Value != "alice" {
+			t.Fatalf("returned SD Param value was mutated: got %q, want alice", got.StructuredData[0].Params[0].Value)
+		}
+
+		msgs := srv.Messages()
+		if len(msgs) != 1 || msgs[0].StructuredData[0].Params[0].Value != "alice" {
+			t.Fatalf("stored Messages mutated: %+v", msgs)
+		}
+		srv.Close()
+	})
+}

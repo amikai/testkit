@@ -242,7 +242,8 @@ func RecordAAAA(name, ip string, ttl uint32) Record {
 	}
 }
 
-// RecordCNAME constructs a CNAME resource record.
+// RecordCNAME constructs a CNAME resource record. Panics if target is not a
+// valid DNS domain name.
 func RecordCNAME(name, target string, ttl uint32) Record {
 	return Record{
 		Name:  NormalizeName(name),
@@ -253,7 +254,8 @@ func RecordCNAME(name, target string, ttl uint32) Record {
 	}
 }
 
-// RecordPTR constructs a PTR resource record.
+// RecordPTR constructs a PTR resource record. Panics if target is not a valid
+// DNS domain name.
 func RecordPTR(name, target string, ttl uint32) Record {
 	return Record{
 		Name:  NormalizeName(name),
@@ -264,7 +266,8 @@ func RecordPTR(name, target string, ttl uint32) Record {
 	}
 }
 
-// RecordNS constructs an NS resource record.
+// RecordNS constructs an NS resource record. Panics if host is not a valid DNS
+// domain name.
 func RecordNS(name, host string, ttl uint32) Record {
 	return Record{
 		Name:  NormalizeName(name),
@@ -300,7 +303,8 @@ func RecordTXT(name string, ttl uint32, txts ...string) Record {
 	}
 }
 
-// RecordMX constructs an MX resource record.
+// RecordMX constructs an MX resource record. Panics if exchange is not a valid
+// DNS domain name.
 func RecordMX(name, exchange string, preference uint16, ttl uint32) Record {
 	target := mustEncodeName(exchange)
 	buf := make([]byte, 2+len(target))
@@ -323,7 +327,8 @@ type SRV struct {
 	Port     uint16
 }
 
-// RecordSRV constructs an SRV resource record (RFC 2782).
+// RecordSRV constructs an SRV resource record (RFC 2782). Panics if srv.Target
+// is not a valid DNS domain name.
 func RecordSRV(name string, srv SRV, ttl uint32) Record {
 	encodedTarget := mustEncodeName(srv.Target)
 	buf := make([]byte, 6+len(encodedTarget))
@@ -352,7 +357,8 @@ type SOA struct {
 	Minimum uint32 // negative-caching TTL (RFC 2308)
 }
 
-// RecordSOA constructs an SOA resource record (RFC 1035 §3.3.13).
+// RecordSOA constructs an SOA resource record (RFC 1035 §3.3.13). Panics if
+// soa.MName or soa.RName is not a valid DNS domain name.
 func RecordSOA(name string, soa SOA, ttl uint32) Record {
 	encM := mustEncodeName(soa.MName)
 	encR := mustEncodeName(soa.RName)
@@ -578,10 +584,11 @@ func buildSVCBRData(priority uint16, target string, params []SvcParam) []byte {
 // RecordSVCB constructs an SVCB resource record (RFC 9460). Parameters are
 // automatically sorted by SvcParamKey into strictly ascending wire order.
 //
-// Panics on SvcParams that a server should not publish: any SvcParam in
-// AliasMode (priority 0), duplicate keys, a mandatory key that is missing, or
-// no-default-alpn without alpn. To test how a client handles such a record, build
-// a [Record] with [TypeSVCB] or [TypeHTTPS] and the RDATA in Data.
+// Panics if target is not a valid DNS domain name or on SvcParams that a
+// server should not publish: any SvcParam in AliasMode (priority 0), duplicate
+// keys, a mandatory key that is missing, or no-default-alpn without alpn. To
+// test how a client handles such a record, build a [Record] with [TypeSVCB] or
+// [TypeHTTPS] and the RDATA in Data.
 func RecordSVCB(name string, priority uint16, target string, ttl uint32, params ...SvcParam) Record {
 	return Record{
 		Name:  NormalizeName(name),
@@ -594,7 +601,8 @@ func RecordSVCB(name string, priority uint16, target string, ttl uint32, params 
 
 // RecordHTTPS constructs an HTTPS service-binding resource record (RFC 9460).
 // Parameters are automatically sorted by SvcParamKey into strictly ascending
-// wire order. Panics on the same SvcParams as [RecordSVCB].
+// wire order. Panics if target is not a valid DNS domain name or on the same
+// SvcParams as [RecordSVCB].
 func RecordHTTPS(name string, priority uint16, target string, ttl uint32, params ...SvcParam) Record {
 	return Record{
 		Name:  NormalizeName(name),
@@ -1098,6 +1106,9 @@ func parseRecords(wire []byte, off, count int) ([]Record, int, error) {
 // used over TCP. It implements [encoding.BinaryMarshaler]. An [RCode] above 15
 // needs an EDNS0 OPT record in Additionals. Message.EDNS and Message.UDPSize are
 // ignored by MarshalBinary unless a [TypeOPT] record is present in Additionals.
+// MarshalBinary does not enforce the 65535-byte stream message limit and may
+// produce wire messages larger than 65535 bytes, which TCP, DoT, and DoH
+// transports reject.
 func (msg Message) MarshalBinary() ([]byte, error) {
 	if len(msg.Questions) > 0xFFFF || len(msg.Answers) > 0xFFFF ||
 		len(msg.Authorities) > 0xFFFF || len(msg.Additionals) > 0xFFFF {

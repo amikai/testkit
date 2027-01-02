@@ -79,7 +79,11 @@ const (
 // the session (and reports an error via t.Errorf), while [Server.Notify] drops
 // that single notification and reports an error via t.Errorf. Incoming messages
 // must contain a single root element with declared prefixes, unique attributes,
-// and no DTDs or directives (RFC 6241 section 3.2).
+// and no DTDs or directives (RFC 6241 section 3.2). Leading UTF-8 BOMs and XML
+// white space before messages (including before <?xml) are ignored for
+// interoperability with base:1.0 clients (such as scrapligo) that emit
+// newlines after "]]>]]>", while non-lowercase XML declaration targets (such
+// as <?XML) and declarations after non-whitespace content are rejected.
 //
 // # Built-in operations and YANG boundary
 //
@@ -96,10 +100,12 @@ const (
 // RFC 6241 section 7.5 and release when the holding session ends or is killed.
 // Locking running fails with lock-denied while another session has an ongoing
 // confirmed commit. Candidate dirtiness is tracked by pointer: candidate
-// mirrors running until edited (or set via [Server.SetConfig]), copy-config
-// from candidate to running does not clear candidate's dirty state, and
-// unlocking candidate discards uncommitted candidate changes per RFC 6241
-// section 8.3.5.2. Ephemeral confirmed commits roll back when confirm-timeout
+// mirrors running until edited (or set via [Server.SetConfig]); copy-config
+// from running to candidate clears candidate's dirty state (like
+// discard-changes) so candidate can be locked, whereas copy-config from
+// candidate to running does not clear candidate's dirty state; and unlocking
+// candidate discards uncommitted candidate changes per RFC 6241 section
+// 8.3.5.2. Ephemeral confirmed commits roll back when confirm-timeout
 // (default 600s) expires or when the owning session ends without a persist
 // token, restoring running while preserving uncommitted candidate edits. A
 // follow-up confirmed commit carrying <persist-id> that omits <persist> retains
@@ -411,6 +417,10 @@ func (s *Server) setConfigLocked(ds Datastore, config string) {
 	default:
 		panic(fmt.Sprintf("netconftest: unknown datastore %q", ds))
 	}
+}
+
+func (s *Server) clearCandidateLocked() {
+	s.candidate = nil
 }
 
 func (s *Server) configLocked(ds Datastore) string {

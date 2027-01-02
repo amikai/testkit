@@ -716,6 +716,8 @@ func (g *hostStateGuard) cleanup() {
 	g.artifactBase = ""
 	g.mu.Unlock()
 	if base != "" {
-		_ = os.RemoveAll(base)
+		if err := os.RemoveAll(base); err != nil {
+			forceRemoveAll(base)
+		}
 	}
 }

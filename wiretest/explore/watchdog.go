@@ -157,15 +157,19 @@ func (w *watchdog) check(gen uint64, iter *iterState) {
 	if !ok {
 		return
 	}
-	go func() {
-		defer close(cbDone)
-		for _, fn := range globalHooks {
-			runOnStallCallback(fn, iter)
-		}
-		for _, fn := range iterOnStall {
-			runOnStallCallback(fn, iter)
-		}
-	}()
+	if len(globalHooks) == 0 && len(iterOnStall) == 0 {
+		close(cbDone)
+	} else {
+		go func() {
+			defer close(cbDone)
+			for _, fn := range globalHooks {
+				runOnStallCallback(fn, iter)
+			}
+			for _, fn := range iterOnStall {
+				runOnStallCallback(fn, iter)
+			}
+		}()
+	}
 
 	select {
 	case iter.stallCh <- stallNotification{fail: fail, cbDone: cbDone}:

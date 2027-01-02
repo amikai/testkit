@@ -137,6 +137,12 @@ func (n *Net) deliverLocked(now time.Time, pkt routedPacket) {
 	if ep.connected && ep.remoteAP != pkt.from {
 		return
 	}
+	if pkt.fromHost != pkt.toHost && pkt.from.Addr().IsLoopback() {
+		if ep.loopbackPeers == nil {
+			ep.loopbackPeers = make(map[netip.AddrPort]hostID)
+		}
+		ep.loopbackPeers[pkt.from] = pkt.fromHost
+	}
 	if !pkt.isDup {
 		prevMax := n.maxDeliv[pkt.link]
 		if pkt.linkSeq < prevMax {
@@ -217,7 +223,32 @@ func (n *Net) resolveTargetAddrLocked(ep *PacketEndpoint, is6 bool, preferredIP 
 	return ep.ap
 }
 
-func (n *Net) expandUDPTargetsLocked(buf []udpTarget, srcHost hostID, dstAP netip.AddrPort) []udpTarget {
+func (n *Net) resolveUDPDstHostLocked(srcEP *PacketEndpoint, dstAP netip.AddrPort) hostID {
+	dstIP := dstAP.Addr().WithZone("").Unmap()
+	if dstIP.IsLoopback() {
+		if hs := n.hosts[srcEP.host]; hs != nil && hs.explicit {
+			if n.lookupUDPEndpointLocked(srcEP.host, dstAP) != nil {
+				return srcEP.host
+			}
+			if !srcEP.ap.Addr().IsLoopback() {
+				if peerHost, ok := srcEP.loopbackPeers[dstAP]; ok && n.lookupUDPEndpointLocked(peerHost, dstAP) != nil {
+					return peerHost
+				}
+				if ep := n.lookupUDPEndpointLocked(defaultHostID, dstAP); ep != nil && ep.connected &&
+					n.resolveDstHostLocked(defaultHostID, ep.remoteAP) == srcEP.host &&
+					ep.remoteAP.Port() == srcEP.ap.Port() {
+					return defaultHostID
+				}
+			}
+			return srcEP.host
+		}
+		return defaultHostID
+	}
+	return n.resolveDstHostLocked(srcEP.host, dstAP)
+}
+
+func (n *Net) expandUDPTargetsLocked(buf []udpTarget, srcEP *PacketEndpoint, dstAP netip.AddrPort) []udpTarget {
+	srcHost := srcEP.host
 	dstIP := dstAP.Addr().WithZone("").Unmap()
 	port := dstAP.Port()
 
@@ -281,17 +312,17 @@ func (n *Net) expandUDPTargetsLocked(buf []udpTarget, srcHost hostID, dstAP neti
 			return out
 		}
 	}
-	dstHost := n.resolveDstHostLocked(srcHost, dstAP)
+	dstHost := n.resolveUDPDstHostLocked(srcEP, dstAP)
 	return append(buf[:0], udpTarget{host: dstHost, ap: dstAP})
 }
 
-func (n *Net) resolveWildcardSrcLocked(hid hostID, srcAP, dstAP netip.AddrPort) (netip.AddrPort, error) {
+func (n *Net) resolveWildcardSrcLocked(hid, dstHost hostID, srcAP, dstAP netip.AddrPort) (netip.AddrPort, error) {
 	if !srcAP.Addr().IsUnspecified() {
 		return srcAP, nil
 	}
 	dstIP := dstAP.Addr().WithZone("").Unmap()
 	is6 := dstIP.Is6()
-	if dstIP.IsLoopback() {
+	if dstIP.IsLoopback() && dstHost == hid {
 		if is6 {
 			return netip.AddrPortFrom(ipv6Loopback, srcAP.Port()), nil
 		}
@@ -303,6 +334,9 @@ func (n *Net) resolveWildcardSrcLocked(hid hostID, srcAP, dstAP netip.AddrPort) 
 		}
 		if len(hs.ips) > 0 {
 			return netip.AddrPort{}, syscall.ENETUNREACH
+		}
+		if hs.explicit {
+			return netip.AddrPortFrom(n.ensureAutoHostIPLocked(hs, is6), srcAP.Port()), nil
 		}
 	}
 	if is6 {
@@ -335,6 +369,7 @@ type PacketEndpoint struct {
 	closed        bool
 	closedCh      chan struct{}
 	queue         core.PacketQueue[datagram]
+	loopbackPeers map[netip.AddrPort]hostID
 	readable      chan struct{}
 	readWake      chan struct{}
 	readDeadline  time.Time
@@ -618,7 +653,7 @@ func (e *PacketEndpoint) writeTo(p []byte, dstAP netip.AddrPort) (int, error) {
 			return 0, e.opErr("write", udpAddrFromAddrPort(dstAP), os.ErrDeadlineExceeded)
 		}
 		srcAP := e.ap
-		if resolved, err := n.resolveWildcardSrcLocked(e.host, e.ap, dstAP); err == nil {
+		if resolved, err := n.resolveWildcardSrcLocked(e.host, n.resolveUDPDstHostLocked(e, dstAP), e.ap, dstAP); err == nil {
 			srcAP = resolved
 		}
 		n.pktStats.Sent++
@@ -652,7 +687,7 @@ func (e *PacketEndpoint) writeTo(p []byte, dstAP netip.AddrPort) (int, error) {
 		n.mu.Unlock()
 		return 0, e.opErr("write", udpAddrFromAddrPort(dstAP), os.ErrDeadlineExceeded)
 	}
-	targets := n.expandUDPTargetsLocked(targetBuf[:0], e.host, dstAP)
+	targets := n.expandUDPTargetsLocked(targetBuf[:0], e, dstAP)
 	policies = n.snapshotPacketPoliciesLocked()
 	n.mu.Unlock()
 
@@ -678,7 +713,7 @@ func (e *PacketEndpoint) sendToOneTarget(tgt udpTarget, origData []byte, pre pre
 		n.mu.Unlock()
 		return e.opErr("write", udpAddrFromAddrPort(tgt.ap), os.ErrDeadlineExceeded)
 	}
-	srcAP, srcErr := n.resolveWildcardSrcLocked(e.host, e.ap, tgt.ap)
+	srcAP, srcErr := n.resolveWildcardSrcLocked(e.host, tgt.host, e.ap, tgt.ap)
 	if srcErr != nil {
 		n.mu.Unlock()
 		return e.opErr("write", udpAddrFromAddrPort(tgt.ap), srcErr)
@@ -751,7 +786,7 @@ func (e *PacketEndpoint) sendToOneTarget(tgt udpTarget, origData []byte, pre pre
 		return nil
 	}
 
-	cfg, isLink := n.packetConfigLocked(srcAP, tgt.ap)
+	cfg, isLink := n.packetConfigLocked(e.host, tgt.host, srcAP, tgt.ap)
 	qCap := 0
 	if isLink {
 		qCap = cfg.QueueCap
@@ -839,7 +874,7 @@ func (e *PacketEndpoint) sendToOneTarget(tgt udpTarget, origData []byte, pre pre
 			Reason:       "duplicate",
 		}, outData)
 	}
-	if act.hold || n.isHeldLocked(srcAP, tgt.ap) {
+	if act.hold || n.isHeldLocked(e.host, tgt.host, srcAP, tgt.ap) {
 		n.held = append(n.held, heldPacket{routedPacket: rp, delay: delay})
 		n.pktStats.Held++
 		n.recordTraceLocked(TraceEvent{
@@ -876,6 +911,7 @@ func (e *PacketEndpoint) closeLocked() {
 	if !e.closed {
 		e.closed = true
 		e.queue.Clear()
+		e.loopbackPeers = nil
 		close(e.closedCh)
 	}
 }

@@ -1161,3 +1161,84 @@ func TestStartTLSMaxVersionLessThanMinVersionPanics(t *testing.T) {
 	}
 	srv.Start()
 }
+
+func TestReplyExceptionPreservesSubsequentResponseEditsAndSuppressesWrites(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name     string
+		hook     func(*Exchange)
+		wantFunc FunctionCode
+		wantData []byte
+	}{
+		{
+			name: "edit Data after ReplyException",
+			hook: func(ex *Exchange) {
+				ex.ReplyException(ExceptionServerDeviceBusy)
+				ex.Response.Data = []byte{byte(ExceptionServerDeviceFailure), 0x42}
+			},
+			wantFunc: FuncWriteSingleRegister | ExceptionBit,
+			wantData: []byte{byte(ExceptionServerDeviceFailure), 0x42},
+		},
+		{
+			name: "edit Function and Data after ReplyException",
+			hook: func(ex *Exchange) {
+				ex.ReplyException(ExceptionServerDeviceBusy)
+				ex.Response.Function = FuncReadHoldingRegisters
+				ex.Response.Data = []byte{2, 0x12, 0x34}
+			},
+			wantFunc: FuncReadHoldingRegisters,
+			wantData: []byte{2, 0x12, 0x34},
+		},
+		{
+			name: "restore default echo after ReplyException still suppresses write",
+			hook: func(ex *Exchange) {
+				ex.ReplyException(ExceptionServerDeviceBusy)
+				ex.Response.Function = ex.Request.Function
+				ex.Response.Data = bytes.Clone(ex.Request.Data)
+			},
+			wantFunc: FuncWriteSingleRegister,
+			wantData: u16Pair(0, 0x9999),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			srv := NewServer(t)
+			srv.SetHoldingRegisters(0, 0x1111)
+			srv.SetOnRequest(tc.hook)
+
+			conn, err := net.Dial("tcp", srv.Addr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+
+			req, err := (Frame{
+				Header:   MBAPHeader{TransactionID: 5, UnitID: 1},
+				Function: FuncWriteSingleRegister,
+				Data:     u16Pair(0, 0x9999),
+			}).MarshalBinary()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := conn.Write(req); err != nil {
+				t.Fatal(err)
+			}
+			resp, _, err := ReadFrame(conn, MaxPDULength)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if resp.Function != tc.wantFunc || !bytes.Equal(resp.Data, tc.wantData) {
+				t.Fatalf("wire resp = (func=0x%02X, data=%x), want (0x%02X, %x)", resp.Function, resp.Data, tc.wantFunc, tc.wantData)
+			}
+			if got := srv.HoldingRegisters(0, 1)[0]; got != 0x1111 {
+				t.Fatalf("holding register 0 = 0x%04X, want 0x1111 (write must remain suppressed)", got)
+			}
+			reqs := srv.Requests()
+			if len(reqs) != 1 || reqs[0].Response.Function != tc.wantFunc || !bytes.Equal(reqs[0].Response.Data, tc.wantData) {
+				t.Fatalf("recorded response = %+v, want (func=0x%02X, data=%x)", reqs, tc.wantFunc, tc.wantData)
+			}
+		})
+	}
+}

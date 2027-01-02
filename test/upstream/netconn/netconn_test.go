@@ -329,7 +329,7 @@ func TestMihomoDeadlineInsideRecord(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				_, client, server := newConns(t, wiretest.StreamConfig{
-					MinDelay: 10 * time.Millisecond, MinSegment: 8, Bandwidth: 800,
+					MinDelay: 10 * time.Millisecond, MinSegment: 8, MaxSegment: 8, Bandwidth: 800,
 				})
 				cipher, err := core.PickCipher("AEAD_CHACHA20_POLY1305", nil, "password")
 				require.NoError(t, err)

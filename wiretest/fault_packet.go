@@ -280,7 +280,7 @@ func (f *FaultPacketConn) writePacket(p []byte, preflight func() error, send fun
 	}
 
 	f.recordDelivered(false)
-	if truncated {
+	if truncated && n == len(payload) {
 		return len(p), nil
 	}
 	return n, nil

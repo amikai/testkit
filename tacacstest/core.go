@@ -76,6 +76,16 @@ const (
 //
 // Hooks must not block, must not call [Server.Close], and must not retain
 // [*Exchange] after returning.
+//
+// Typed reply helpers panic if called on an Exchange whose Header.Type does not
+// match: authentication helpers ([Exchange.Pass], [Exchange.Fail],
+// [Exchange.GetUser], [Exchange.GetPass], [Exchange.GetData],
+// [Exchange.AuthenError], [Exchange.SetAuthenReply]) require
+// [TypeAuthentication], authorization helpers ([Exchange.AuthorPassAdd],
+// [Exchange.AuthorPassRepl], [Exchange.AuthorFail], [Exchange.AuthorError],
+// [Exchange.SetAuthorResponse]) require [TypeAuthorization], and accounting
+// helpers ([Exchange.AcctSuccess], [Exchange.AcctError],
+// [Exchange.SetAcctReply]) require [TypeAccounting].
 type Exchange struct {
 	Seq            int
 	RemoteAddr     netip.AddrPort
@@ -173,6 +183,7 @@ func (e *Exchange) clearReplies() {
 }
 
 // Pass replaces the reply with an Authentication PASS reply.
+// Panics if Header.Type is not [TypeAuthentication].
 func (e *Exchange) Pass(msg string, data ...byte) {
 	e.SetAuthenReply(AuthenReply{
 		Status:    AuthenStatusPass,
@@ -182,6 +193,7 @@ func (e *Exchange) Pass(msg string, data ...byte) {
 }
 
 // Fail replaces the reply with an Authentication FAIL reply.
+// Panics if Header.Type is not [TypeAuthentication].
 func (e *Exchange) Fail(msg string, data ...byte) {
 	e.SetAuthenReply(AuthenReply{
 		Status:    AuthenStatusFail,
@@ -191,6 +203,7 @@ func (e *Exchange) Fail(msg string, data ...byte) {
 }
 
 // GetUser replaces the reply with an Authentication GETUSER prompt.
+// Panics if Header.Type is not [TypeAuthentication].
 func (e *Exchange) GetUser(msg string) {
 	e.SetAuthenReply(AuthenReply{
 		Status:    AuthenStatusGetUser,
@@ -199,6 +212,7 @@ func (e *Exchange) GetUser(msg string) {
 }
 
 // GetPass replaces the reply with an Authentication GETPASS prompt.
+// Panics if Header.Type is not [TypeAuthentication].
 func (e *Exchange) GetPass(msg string, noEcho bool) {
 	var flags uint8
 	if noEcho {
@@ -212,6 +226,7 @@ func (e *Exchange) GetPass(msg string, noEcho bool) {
 }
 
 // GetData replaces the reply with an Authentication GETDATA prompt.
+// Panics if Header.Type is not [TypeAuthentication].
 func (e *Exchange) GetData(msg string, noEcho bool) {
 	var flags uint8
 	if noEcho {
@@ -225,6 +240,7 @@ func (e *Exchange) GetData(msg string, noEcho bool) {
 }
 
 // AuthenError replaces the reply with an Authentication ERROR reply.
+// Panics if Header.Type is not [TypeAuthentication].
 func (e *Exchange) AuthenError(msg string) {
 	e.SetAuthenReply(AuthenReply{
 		Status:    AuthenStatusError,
@@ -233,7 +249,11 @@ func (e *Exchange) AuthenError(msg string) {
 }
 
 // SetAuthenReply sets a custom Authentication REPLY body.
+// Panics if Header.Type is not [TypeAuthentication].
 func (e *Exchange) SetAuthenReply(r AuthenReply) {
+	if e.Header.Type != TypeAuthentication {
+		panic(fmt.Sprintf("tacacstest: authentication reply helper called on %s exchange", e.Header.Type))
+	}
 	r.Data = bytes.Clone(r.Data)
 	e.clearReplies()
 	e.authenResp = &r
@@ -241,6 +261,7 @@ func (e *Exchange) SetAuthenReply(r AuthenReply) {
 }
 
 // AuthorPassAdd replaces the reply with an Authorization PASS_ADD response.
+// Panics if Header.Type is not [TypeAuthorization].
 func (e *Exchange) AuthorPassAdd(args ...string) {
 	e.SetAuthorResponse(AuthorResponse{
 		Status: AuthorStatusPassAdd,
@@ -249,6 +270,7 @@ func (e *Exchange) AuthorPassAdd(args ...string) {
 }
 
 // AuthorPassRepl replaces the reply with an Authorization PASS_REPL response.
+// Panics if Header.Type is not [TypeAuthorization].
 func (e *Exchange) AuthorPassRepl(args ...string) {
 	e.SetAuthorResponse(AuthorResponse{
 		Status: AuthorStatusPassRepl,
@@ -257,6 +279,7 @@ func (e *Exchange) AuthorPassRepl(args ...string) {
 }
 
 // AuthorFail replaces the reply with an Authorization FAIL response.
+// Panics if Header.Type is not [TypeAuthorization].
 func (e *Exchange) AuthorFail(msg string) {
 	e.SetAuthorResponse(AuthorResponse{
 		Status:    AuthorStatusFail,
@@ -265,6 +288,7 @@ func (e *Exchange) AuthorFail(msg string) {
 }
 
 // AuthorError replaces the reply with an Authorization ERROR response.
+// Panics if Header.Type is not [TypeAuthorization].
 func (e *Exchange) AuthorError(msg string) {
 	e.SetAuthorResponse(AuthorResponse{
 		Status:    AuthorStatusError,
@@ -273,7 +297,11 @@ func (e *Exchange) AuthorError(msg string) {
 }
 
 // SetAuthorResponse sets a custom Authorization RESPONSE body.
+// Panics if Header.Type is not [TypeAuthorization].
 func (e *Exchange) SetAuthorResponse(r AuthorResponse) {
+	if e.Header.Type != TypeAuthorization {
+		panic(fmt.Sprintf("tacacstest: authorization reply helper called on %s exchange", e.Header.Type))
+	}
 	r.Data = bytes.Clone(r.Data)
 	r.Args = slices.Clone(r.Args)
 	e.clearReplies()
@@ -282,6 +310,7 @@ func (e *Exchange) SetAuthorResponse(r AuthorResponse) {
 }
 
 // AcctSuccess replaces the reply with an Accounting SUCCESS reply.
+// Panics if Header.Type is not [TypeAccounting].
 func (e *Exchange) AcctSuccess(msg string) {
 	e.SetAcctReply(AcctReply{
 		Status:    AcctStatusSuccess,
@@ -290,6 +319,7 @@ func (e *Exchange) AcctSuccess(msg string) {
 }
 
 // AcctError replaces the reply with an Accounting ERROR reply.
+// Panics if Header.Type is not [TypeAccounting].
 func (e *Exchange) AcctError(msg string) {
 	e.SetAcctReply(AcctReply{
 		Status:    AcctStatusError,
@@ -298,7 +328,11 @@ func (e *Exchange) AcctError(msg string) {
 }
 
 // SetAcctReply sets a custom Accounting REPLY body.
+// Panics if Header.Type is not [TypeAccounting].
 func (e *Exchange) SetAcctReply(r AcctReply) {
+	if e.Header.Type != TypeAccounting {
+		panic(fmt.Sprintf("tacacstest: accounting reply helper called on %s exchange", e.Header.Type))
+	}
 	r.Data = bytes.Clone(r.Data)
 	e.clearReplies()
 	e.acctResp = &r
@@ -308,7 +342,10 @@ func (e *Exchange) SetAcctReply(r AcctReply) {
 // SetCloseConn forces whether the server closes the connection after this
 // exchange regardless of the chosen reply or [FlagSingleConnect] mode. Calling
 // [Exchange.Drop] clears a prior SetCloseConn override; call SetCloseConn again
-// after Drop to force closing on a dropped packet.
+// after Drop to force closing on a dropped packet. Calling SetCloseConn(false)
+// on a non-terminal reply at client sequence number 253 still terminates the
+// TACACS+ session (because sequence 255 cannot receive a non-wrapping reply)
+// while keeping the underlying TCP/TLS connection open.
 func (e *Exchange) SetCloseConn(closeConn bool) {
 	v := closeConn
 	e.closeConnOverride = &v

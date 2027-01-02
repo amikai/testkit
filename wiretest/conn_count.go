@@ -30,7 +30,7 @@ func (n *Net) ActiveConnections(addrs ...net.Addr) int {
 		if !st.accepted || st.isTerminatedLocked() {
 			continue
 		}
-		if len(sels) == 0 || matchesAnySelector(sels, st.srvAP) || matchesAnySelector(sels, st.cliAP) {
+		if len(sels) == 0 || matchesAnySelectorDual(sels, st.srvAP, st.srvDualStack) || matchesAnySelector(sels, st.cliAP) {
 			count++
 		}
 	}
